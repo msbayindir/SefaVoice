@@ -882,7 +882,8 @@ mod tests {
         let report = rx.process(&mut block, &RxContext::default());
         assert_eq!(usize::from(report.bypassed), MAX_STAGES);
         rx.reset();
-        assert_eq!(rx.stages.iter().map(|s| s.name()).count(), MAX_STAGES);
+        assert_eq!(rx.stages.len(), MAX_STAGES);
+        assert!(rx.stages.iter().all(|s| s.name() == "bypass"));
     }
 
     #[test]

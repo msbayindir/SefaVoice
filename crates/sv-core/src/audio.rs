@@ -416,6 +416,83 @@ pub trait AudioStream: Send {
 /// Yöntemler RT thread'inde çağrılmaz. Arka uç, capture/render thread'lerini kendisi
 /// başlatır, MMCSS'e **thread başlatılırken** kaydeder (ADR-003 Ek A) ve callback'lerde
 /// yalnızca verilen uçları çağırır.
+///
+/// Örnek: tek frame'lik sahte bir arka uç (gerçek arka uç callback'i kendi thread'inde
+/// çağırır; burada eşzamanlı gösterilir). Callback'ler yalnızca önceden ayrılmış
+/// tamponlara dokunur.
+///
+/// ```
+/// use sv_core::audio::*;
+/// use sv_core::error::AudioError;
+/// use sv_core::redact::Redacted;
+///
+/// /// Sabit kapasiteli hedef: dolunca yeni örnekleri atar ve sayısını bildirir.
+/// struct Sink { buf: [f32; 480], len: usize }
+/// impl CaptureSink for Sink {
+///     fn push_interleaved(&mut self, samples: &[f32], _info: CaptureInfo) -> usize {
+///         let room = self.buf.len() - self.len;
+///         let n = samples.len().min(room);
+///         self.buf[self.len..self.len + n].copy_from_slice(&samples[..n]);
+///         self.len += n;
+///         samples.len() - n
+///     }
+/// }
+///
+/// struct Stream { format: DeviceFormat, direction: Direction, counters: AudioStreamCounters }
+/// impl AudioStream for Stream {
+///     fn format(&self) -> DeviceFormat { self.format }
+///     fn direction(&self) -> Direction { self.direction }
+///     fn counters(&self) -> AudioStreamCounters { self.counters }
+///     fn stop(&mut self) -> Result<(), AudioError> { Ok(()) }
+/// }
+///
+/// struct FakeBackend { format: DeviceFormat }
+/// impl AudioBackend for FakeBackend {
+///     fn list_devices(&self, direction: Direction) -> Result<Vec<DeviceInfo>, AudioError> {
+///         Ok(vec![DeviceInfo {
+///             id: DeviceId::new("fake".into()),
+///             name: Redacted::new("Sahte".into()),
+///             direction,
+///             is_default: true,
+///             likely_bluetooth: false,
+///         }])
+///     }
+///     fn open_capture(
+///         &mut self,
+///         options: &StreamOptions,
+///         mut wiring: CaptureWiring,
+///     ) -> Result<Box<dyn AudioStream>, AudioError> {
+///         self.format.validate()?;
+///         // "Callback": cihaz biçiminde bir periyotluk sessizlik.
+///         let period = [0.0f32; 960];
+///         let n = self.format.interleaved_samples_for_ms(options.period_ms);
+///         let dropped = wiring.sink.push_interleaved(&period[..n], CaptureInfo::default());
+///         let counters = AudioStreamCounters {
+///             callbacks: 1,
+///             overrun_samples: dropped as u64,
+///             ..Default::default()
+///         };
+///         Ok(Box::new(Stream { format: self.format, direction: Direction::Capture, counters }))
+///     }
+///     fn open_render(
+///         &mut self,
+///         _options: &StreamOptions,
+///         _wiring: RenderWiring,
+///     ) -> Result<Box<dyn AudioStream>, AudioError> {
+///         Err(AudioError::DeviceNotFound)
+///     }
+/// }
+///
+/// // 44.1 kHz stereo i16 cihaz: arka uç aralıklı f32 verir; mono/48 kHz pipeline'ın işi.
+/// let format = DeviceFormat { sample_rate_hz: 44_100, channels: 2, sample_format: SampleFormat::I16 };
+/// let mut backend = FakeBackend { format };
+/// assert_eq!(backend.list_devices(Direction::Capture).unwrap().len(), 1);
+/// let wiring = CaptureWiring { sink: Box::new(Sink { buf: [0.0; 480], len: 0 }) };
+/// let stream = backend.open_capture(&StreamOptions::default(), wiring).unwrap();
+/// assert_eq!(stream.format(), format);
+/// // 10 ms × 44.1 kHz × 2 kanal = 882 örnek; 480'lik hedef 402'sini atar (biriktirmez).
+/// assert_eq!(stream.counters().overrun_samples, 402);
+/// ```
 pub trait AudioBackend {
     /// Yöndeki cihazları listeler.
     fn list_devices(&self, direction: Direction) -> Result<Vec<DeviceInfo>, AudioError>;

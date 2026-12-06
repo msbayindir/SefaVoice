@@ -172,6 +172,57 @@ pub struct PathStats {
 ///
 /// Tüm yöntemler bloklamaz. Kontrol gönderim kuyruğu sınırlıdır; dolarsa
 /// [`TransportError::ControlQueueFull`] döner (kuyruk büyütülmez).
+///
+/// Örnek: sahte bir tutamaç (gerçeği `sv-net`, T004). Kontrol kuyruğu sabit kapasitelidir.
+///
+/// ```
+/// use std::sync::Arc;
+/// use sv_core::error::TransportError;
+/// use sv_core::net::CloseCode;
+/// use sv_core::net::control::ControlMessage;
+/// use sv_core::net::transport::*;
+/// use sv_core::redact::PublicKey;
+/// use sv_core::signal::WakeSignal;
+///
+/// struct Fake {
+///     queued: [Option<ControlMessage>; 2],
+///     closed: Option<CloseCode>,
+///     signal: Option<Arc<dyn WakeSignal>>,
+/// }
+///
+/// impl Transport for Fake {
+///     fn take_datagram_channels(&mut self) -> Option<DatagramChannels> { None }
+///     fn send_control(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
+///         if self.closed.is_some() {
+///             return Err(TransportError::Closed(self.closed));
+///         }
+///         let slot = self.queued.iter_mut().find(|s| s.is_none());
+///         let slot = slot.ok_or(TransportError::ControlQueueFull)?;
+///         *slot = Some(*message);
+///         Ok(())
+///     }
+///     fn poll_event(&mut self) -> Option<TransportEvent> {
+///         self.closed.take().map(|code| TransportEvent::Closed { code: Some(code), by_peer: false })
+///     }
+///     fn set_event_signal(&mut self, signal: Arc<dyn WakeSignal>) { self.signal = Some(signal); }
+///     fn peer_public_key(&self) -> Option<PublicKey> { None }
+///     fn path_stats(&self) -> PathStats { PathStats::default() }
+///     fn close(&mut self, code: CloseCode) {
+///         if self.closed.is_none() {
+///             self.closed = Some(code);
+///         }
+///     }
+/// }
+///
+/// let mut t = Fake { queued: [None, None], closed: None, signal: None };
+/// let mute = ControlMessage::MediaState { muted: true, deafened: false };
+/// assert!(t.send_control(&mute).is_ok());
+/// assert!(t.send_control(&mute).is_ok());
+/// // Kuyruk sınırlı: büyütülmez, hata döner.
+/// assert!(matches!(t.send_control(&mute), Err(TransportError::ControlQueueFull)));
+/// t.close(CloseCode::Normal);
+/// assert!(matches!(t.poll_event(), Some(TransportEvent::Closed { code: Some(CloseCode::Normal), .. })));
+/// ```
 pub trait Transport: Send {
     /// Sıcak yol uçlarını bir kez verir; ikinci çağrı `None`.
     fn take_datagram_channels(&mut self) -> Option<DatagramChannels>;
