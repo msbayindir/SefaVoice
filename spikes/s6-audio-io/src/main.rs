@@ -92,6 +92,15 @@ fn main() {
     }
 }
 
+/// Akış açılamadıysa (cihaz yok vb.) sıfır dolu raporu başarı gibi göstermemek için hata döner.
+fn stream_ok(sh: &shared::Shared) -> Result<(), String> {
+    if sh.failed.load(std::sync::atomic::Ordering::SeqCst) {
+        Err("akış açılamadı (ayrıntı yukarıda: OPEN FAILED / start ERR)".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn jitter(a: &Args) -> Result<(), String> {
     let secs: u64 = a.num("--secs", 60);
     match a.val("--backend").unwrap_or("wasapi") {
@@ -110,6 +119,7 @@ fn jitter(a: &Args) -> Result<(), String> {
             println!("[wasapi] opts={opts:?} mmcss={:?}", mmcss_task(a));
             let sh = wasapi_io::duplex(secs, opts, mmcss_task(a), RenderSource::Silence, 0.0);
             sh.report(&format!("wasapi jitter {opts:?}"), secs);
+            stream_ok(&sh)?;
         }
         "cpal" => {
             let buf = a.val("--cpal-buffer").and_then(|v| v.parse().ok());
@@ -168,7 +178,7 @@ fn loopback(a: &Args) -> Result<(), String> {
     };
     sh.report("loopback-latency", secs);
     shared::print_latencies(&sh);
-    Ok(())
+    stream_ok(&sh)
 }
 
 fn ducking(a: &Args) -> Result<(), String> {
@@ -188,6 +198,7 @@ fn ducking(a: &Args) -> Result<(), String> {
     );
     let sh = wasapi_io::duplex(secs, opts, Some("Pro Audio"), RenderSource::Silence, 0.0);
     sh.report("ducking-test", secs);
+    stream_ok(&sh)?;
     println!("Akışlar kapandı. Gözleminizi (kısıldı / kısılmadı) RESULT.md'ye yazın.");
     Ok(())
 }

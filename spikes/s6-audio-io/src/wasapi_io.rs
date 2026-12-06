@@ -318,17 +318,33 @@ pub fn probe(show_names: bool) -> Result<(), String> {
     for dir in [Direction::Capture, Direction::Render] {
         let def_console = en
             .get_default_device_for_role(dir, Role::Console)
-            .and_then(|d| d.get_id())
-            .unwrap_or_default();
+            .and_then(|d| d.get_id());
         let def_comm = en
             .get_default_device_for_role(dir, Role::Communications)
-            .and_then(|d| d.get_id())
-            .unwrap_or_default();
-        println!(
-            "== {dir}: default console == default communications: {}",
-            def_console == def_comm
-        );
+            .and_then(|d| d.get_id());
         let coll = en.get_device_collection(dir).map_err(e2s)?;
+        let count = coll.get_nbr_devices().map_err(e2s)?;
+        let def_console = match def_console {
+            Ok(id) => id,
+            Err(e) => {
+                println!(
+                    "== {dir}: active endpoints={count}; default console device: NONE {}",
+                    e2s(e)
+                );
+                String::new()
+            }
+        };
+        let def_comm = match def_comm {
+            Ok(id) => id,
+            Err(e) => {
+                println!("== {dir}: default communications device: NONE {}", e2s(e));
+                String::new()
+            }
+        };
+        println!(
+            "== {dir}: active endpoints={count}; default console == default communications: {}",
+            !def_console.is_empty() && def_console == def_comm
+        );
         for (i, d) in (&coll).into_iter().enumerate() {
             let d = match d {
                 Ok(d) => d,

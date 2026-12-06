@@ -63,7 +63,7 @@ if ((Test-Path $err) -and (Get-Item $err).Length -gt 0) { "--- spike stderr ---"
 if ($null -ne $cpuPct) {
     "renderer=$Renderer mode=$Mode measure=${Measure}s  Get-Process CPU farkı: {0:N3}% tek çekirdek" -f $cpuPct
 } else {
-    "renderer=$Renderer mode=$Mode: süreç ölçüm penceresinden önce çıktı (CPU farkı yok)"
+    "renderer=$Renderer mode=${Mode}: süreç ölçüm penceresinden önce çıktı (CPU farkı yok)"
 }
 "GPU (süreç, tüm motorlar toplamı, 1 s örnek): ortalama={0:N2}% max={1:N2}% sıfırdan büyük örnek={2}/{3}" -f $gpuAvg, $gpuMax, $gpuNonZero, $gpuSamples.Count
 $left = Get-Process -Name 's3-gui-tray' -ErrorAction SilentlyContinue

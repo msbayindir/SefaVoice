@@ -185,7 +185,7 @@ jobs:
                 Out-String -Width 400 | Tee-Object -FilePath $log
               "### $r / $m" >> $env:GITHUB_STEP_SUMMARY
               '```' >> $env:GITHUB_STEP_SUMMARY
-              Get-Content $log >> $env:GITHUB_STEP_SUMMARY
+              if (Test-Path $log) { Get-Content $log >> $env:GITHUB_STEP_SUMMARY } else { "(çıktı dosyası yok)" >> $env:GITHUB_STEP_SUMMARY }
               '```' >> $env:GITHUB_STEP_SUMMARY
             }
           }
