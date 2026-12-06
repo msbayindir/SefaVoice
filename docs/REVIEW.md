@@ -6,10 +6,15 @@ Bu dosya plan ve (ileride) kod incelemelerinin kaydıdır: önem, kanıt, Fable 
 | ID | Önem | Kalem | Nerede kapanacak | Durum |
 |---|---|---|---|---|
 | N7 | YÜKSEK | İki yönlü davette çapraz bağlantı ile davet tüketimi: düzeltme plana yazıldı, bağımsızca yeniden doğrulanmadı | T000/S1 geçme ölçütü + T004 incelemesi | AÇIK (doğrulama bekliyor) |
+| T001-O1 | ORTA | İki yönlü davetin **yanıt kodu** bayt biçimi `sv-core`'da yok (yalnız opak `SessionCommand::AcceptInviteResponse`) | T010 (tel protokolüne ekleme; sözleşme değişikliği isteği) | ERTELENDİ |
+| T001-Y1 | DÜŞÜK | Taşma sözleşmesi: tüketici durup uyanınca en çok `hedef` kadar (≈40–80 ms) bayat ses bir kez işlenebilir | T002 (yakalama) ve T004/T005 (TX kuyruğu): tüketici doluluğa **ek olarak yaşa göre** de atar; test edilir | AÇIK |
+| T001-Y3 | DÜŞÜK | `ByeReason`'da SAS reddi için ayrı neden yok (UI "kardeşin onaylamadı" diyemez) | T006 başında sözleşme değişikliği isteği (`ByeReason::SasRejected`) — önceden onaylı | AÇIK |
+| T001-Y2 | DÜŞÜK | CI `--offline` adımları henüz önbelleksiz (sıfırdan) derlemede sınanmadı; `--offline` build.rs'in kendi ağ erişimini engellemez | `Cargo.lock` değişen ilk koşuda (T002–T004) log kontrolü; T013 | AÇIK |
+| T001-D12 | DÜŞÜK | `PanicReport.file` derleme makinesi yolunu taşıyabilir | T013 (`--remap-path-prefix`) | ERTELENDİ |
 | N8–N11 | ORTA | Düzeltmeler plana yazıldı, yeniden denetlenmedi | T004 / T005 görev incelemeleri | AÇIK (doğrulama bekliyor) |
 
 ## Kod incelemeleri
-_Henüz kod yok; görev başına inceleme kayıtları buraya eklenecek._
+Görev başına kayıtlar aşağıda: [T000](#t000--spike-incelemesi-2026-12-07), [T001](#t001--workspace-ci-sv-core-2026-12-06).
 
 ## Plan denetimi (2026-12-06)
 
@@ -112,3 +117,23 @@ Sonuç: önceki 9 kalemin **tümü KAPALI**. Revizyonun getirdiği yeni bulgular
 - **N8 (ORTA):** iki rolde sabitleme ve yalnız tek yönlü host'ta bilinmeyen anahtar kabulü çalışma zamanında doğrulandı; yanıt kodu içeriği uygulanmadı → T004/T010.
 - **N9, N10 (ORTA):** değişmedi → T005/T008/T009 incelemesinde.
 - **N11 (ORTA):** S1 kapsamında **kapalı** (NAT ölçütü "ÇALIŞTIRILAMADI" olarak raporlandı, yanlış başarısızlık üretmedi; elle koşu talimatı önkoşulu taşıyor).
+
+## T001 — workspace, CI, `sv-core` (2026-12-06)
+Uygulama: `sv-implementer` (dal `main-rqaht3`, `e0adffe` + `83d726f`, `8c8d149`, `e16f9ec`, `ea282fd`, `7d9d5ed`). İnceleme: ayrı `sv-reviewer`, 2 tur; kapıları kendi yeniden çalıştırdı, CI loglarını kendi okudu. **Sonuç: KRİTİK 0, YÜKSEK 0; kabul.**
+
+Kanıt (GitHub `windows-latest`, Windows Server 2025 10.0.26100, rustc 1.100.1; PC-A/PC-B **değil**): CI koşusu 47718798761 (`7d9d5ed`) — fmt, check, clippy `-D warnings`, test (`sv-core` 54 birim + 17 doctest), release, `cargo deny` (advisories/bans/licenses/sources ok, istisnasız), `cargo audit` (418 crate, bulgu yok); dumpbin: 5 exe yalnız KERNEL32/ntdll/api-ms-win-core-synch (exe'ler henüz boş iskelet); olumsuz örnekler ret üretti (git kaynağı rc 8, lisans rc 4). Önceki koşular: 47715070185 KALDI (ilk), 47716254789 geçti.
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| O1 | ORTA | "Yanıt kodu" `AuthResult` ile karıştırılmış; yanıt kodu tipi yok | Etiket düzeltildi; tip T010'a ertelendi (T010 zaten "tel protokolüne ekleme" diyor) | Ertelendi → T001-O1 |
+| O2 | ORTA | SAS çift onayı mesajı, SAS'ı UI'ya taşıyan olay, mute/deafen/NS komutları yok | Donmadan eklendi: `ControlMessage::SasConfirmed` (0x0A), `EngineEvent::SasReady/PeerConfirmedSas`, `SessionCommand::SetMuted/SetDeafened/SetNsMode` | Kapalı (2. tur) |
+| D1/D2 | DÜŞÜK | "En eskiyi at" üreticiye yüklenmiş; `rtrb` üreticisi öğe çıkaramaz | Yeni bağımlılık/unsafe halka yok. Sözleşme: birikmeyi **tüketici** en eskiyi atarak önler; dolu kuyrukta üretici yeniyi sayaçla düşürür; bloklama yok ([ARCHITECTURE §2](ARCHITECTURE.md)) | Kapalı; artığı T001-Y1 |
+| D3, D4, D7, D15 | DÜŞÜK | dumpbin sağlamlığı; `cargo deny --locked`; araç zinciri sabit değil; `--offline` yok | Düzeltildi (toolchain `1.100.1`) | Kapalı; D15 artığı T001-Y2 |
+| D8–D11, D13 | DÜŞÜK | Aday adres denetimi, ayrılmış alan, ileri uyumluluk kuralı, aritmetik/indeks lint'leri, panik kancası testi | Düzeltildi | Kapalı |
+| D5, D6 | — | Sapma: CI izni `read-all` yerine daha dar `contents: read`; deny/audit `ubuntu-latest`'te (hedef grafiği Windows) | Kabul edilen sapma | Kayıt |
+| D12 | DÜŞÜK | Panik raporunda derleme yolu | T013 | Ertelendi |
+| D14 | DÜŞÜK | cargo 1.100 "unused dependency" manifest uyarıları (184) iskelet crate'lerde | Crate'ler doldukça kaybolur; T005 kabulünde sıfır olmalı | Kabul |
+| Y1–Y3 | DÜŞÜK | 2. tur yeni bulguları | Yukarıdaki "Açık kalemler" | Açık |
+
+Ek doğrulamalar: cargo metadata (255) ile cargo-deny (248) paket farkı Windows derlemesine girmeyen platform fazlalığıdır — denetim dışı crate yok. tract/DFN3 `Cargo.lock`'tan tamamen çıktı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)). **Doğrulanamayan:** Action SHA'larının etiket karşılığı (API 403); ilk koşuda `deep_filter`'ın cargo-deny grafiğinde görünmemesinin kök nedeni (T008'de AI bağımlılığı eklenirken `cargo deny list` ile aday crate'in grafikte olduğu gösterilmeli).
+

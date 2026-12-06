@@ -78,25 +78,23 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 ---
 
-## Güncel devir — 2026-12-07 (bu bölüm üsttekilerle çelişirse bu geçerlidir)
+## Güncel devir — 2026-12-06, bulut oturumu (bu bölüm üsttekilerle çelişirse bu geçerlidir)
 
-**Nerede kaldık:** T000 ACCEPTED (kısmi). **T001 IN_PROGRESS, yarıda devredildi:** dal `t001/workspace`'te tek commit var (workspace iskeleti, `sv-core`, `ci.yml`, `deny.toml`); ilk CI koşusu **KALDI**. Geliştirici ajan oturum buluta taşınırken durduruldu; rapor vermedi, bağımsız inceleme yapılmadı.
+**Nerede kaldık:** T000 ACCEPTED (kısmi). **T001 ACCEPTED** (`main-rqaht3` `7d9d5ed`, CI 47718798761; kayıt [REVIEW](REVIEW.md) "T001"). `sv-core` sözleşmeleri **donduruldu**: bundan sonraki her değişiklik entegratör sırasından geçen "sözleşme değişikliği isteği"dir. Önceden onaylı istekler: `ByeReason::SasRejected` (T006), yanıt kodu biçimi (T010).
 
-**T001 ilk koşusunda kalan adımlar (CI logundan, Fable okudu):**
-1. `cargo clippy -D warnings`: `sv-core` testinde `map()` + `count()` (clippy `suspicious_map`) → derleme hatası.
-2. `cargo deny check` advisories: `paste` (bakımsız), `anymap2` (bakımsız), **`tract-nnef` güvenlik açığı** (NNEF tensör ayrıştırıcısında tamsayı taşması → model yüklemede sınır dışı okuma). bans/licenses/sources temiz.
-3. `cargo audit`: 1 güvenlik açığı (aynı tract kaydı).
-4. "Negatif örnek — bilinmeyen git kaynağı reddedilmeli" adımı kaldı (neden okunmadı).
-5. Uyarılar: kullanılmayan workspace bağımlılığı `windows-sys`; `workspace.package.repository` alanı.
+**Sıradaki iş:** T002 ∥ T003 ∥ T004 → her biri için ayrı `sv-reviewer` → triage → kabul → T005.
 
-**Fable kararı gereken yeni bulgu:** DFN3 için sabitlenen tract `=0.21.4` zincirinde bilinen bir güvenlik açığı var. Seçenekler: (a) `deep_filter`/tract'i T001 workspace'inden tamamen çıkarıp T008'e bırakmak (**önerilen**: AI kipi zaten isteğe bağlı ve bake-off'a bağlı; `Cargo.lock`'ta açık taşımayız), (b) gerekçeli `deny.toml` istisnası (model dosyası ikiliye gömülü ve SHA-256 sabit olduğundan saldırı yüzeyi dar — ama istisna kalıcılaşır). ADR-005 Ek A'ya işlenmeli. Bakımsız `paste`/`anymap2` hangi bağımlılıktan geliyor, `cargo tree -i` ile bakılmalı.
+**Kararlar (bu oturum):**
+- DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
+- Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
+- rustls sağlayıcısı: gerekçeli `#[allow(deprecated)]` + daraltma ([ADR-001 Ek A](adr/ADR-001-transport.md)).
+- Rust araç zinciri `1.100.1`'e sabit; yükseltme entegratör kararıdır.
 
 **Depo ve ortam:**
-- Herkese açık depo: `msbayindir/SefaVoice` (MIT). Geçmiş, yazar e-postası GitHub noreply adresiyle değiştirilerek **yeniden yazıldı**; 2026-12-07 öncesi belgelerde geçen commit SHA'ları ve Actions koşu numaraları (`1f77c72`, `958a198`, `4770…` vb.) **özel arşiv deposuna** (`msbayindir/SefaVoice-private-archive`) aittir, açık depoda çözülmez. T000 CI kanıtı (loglar/artifact'lar) orada ve spike `RESULT.md` dosyalarındadır.
-- Depo açık olduğundan Actions dakikaları sınırsızdır; koşu sınırı kalktı, yine de israf edilmez.
-- PC-A'da Smart App Control yerel Rust ikililerini engeller (ADR-009 Ek A). Bulut (Linux) ortamında SAC yoktur: Windows'a özgü olmayan crate'ler (`sv-core`, `sv-jitter`, `sv-dsp-core`, kısmen `sv-codec`/`sv-net`) orada doğrudan `cargo test` ile denenebilir; **kabul kapıları yine `windows-latest` CI'dır** (hedef `x86_64-pc-windows-msvc`).
-- Commit kimliği GitHub noreply adresi olmalı; kişisel e-posta, gerçek ad, yerel kullanıcı yolu depoya/loglara yazılmaz.
+- Herkese açık depo `msbayindir/SefaVoice` (MIT). Geçmiş yeniden yazıldı; 2026-12-07 öncesi belgelerdeki SHA/koşu numaraları özel arşiv deposuna (`msbayindir/SefaVoice-private-archive`) aittir.
+- **Bulut oturumu yalnız `main-rqaht3` dalına push edebilir.** CI (`.github/workflows/ci.yml`) `main`, `main-*`, `t0*/**` push'larında koşar; aynı dalda yeni push eski koşuyu iptal eder. Paralel görevler ayrı worktree'lerde yürür, entegratör sırayla bu dala birleştirip push eder; Windows kanıtı o koşudur.
+- Bulut (Linux) ortamında SAC yok: `sv-core`, `sv-ai`, `sv-jitter`, `sv-codec`, `sv-dsp`, `sv-dsp-core` yerelde derlenir/test edilir; `cargo check --target x86_64-pc-windows-msvc` C bağımlılığı olmayan crate'lerde (ör. `sv-audio-io`, `sv-platform`, `sv-secrets`) tip denetimi verir; `ring` isteyenler (`sv-net` ve üstü) yalnız Windows CI'da derlenir. **Kabul kapıları `windows-latest` CI'dır.** GitHub'a yalnız `gh api` (REST) ile erişilir.
+- PC-A'da Smart App Control yerel Rust ikililerini engeller (ADR-009 Ek A); karar gerçek cihaz testlerine ertelendi.
+- Commit kimliği bulut oturumunda `Claude <noreply@anthropic.com>`; kişisel e-posta, gerçek ad, yerel kullanıcı yolu depoya/loglara yazılmaz.
 
-**Kullanıcı kararları (kalıcı):** T000–T014 için toplu kodlama onayı (aşamalar arası sorulmaz); SAC kararı gerçek cihaz testlerine ertelendi; depo herkese açık + MIT; kullanıcıyla sade, teknik olmayan Türkçe konuşulur. Durulacak yerler: SAC, iki-PC/kardeş testleri, modem/firewall/UPnP, yeni dış servis, ücret.
-
-**Sıradaki iş:** T001'i bitir (yukarıdaki 1–5 + tract kararı) → bağımsız `sv-reviewer` → triage → kabul → T002 ∥ T003 ∥ T004. Fable kod yazmaz; düzeltmeler `sv-implementer`'a atanır.
+**Kullanıcı kararları (kalıcı):** T000–T014 için toplu kodlama onayı (aşamalar arası sorulmaz); depo herkese açık + MIT; kullanıcıyla sade, teknik olmayan Türkçe konuşulur. Durulacak yerler: SAC, iki-PC/kardeş testleri, modem/firewall/UPnP, yeni dış servis, ücret.

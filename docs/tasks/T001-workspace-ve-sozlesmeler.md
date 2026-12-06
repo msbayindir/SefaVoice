@@ -1,6 +1,6 @@
 # T001 — Workspace, CI ve `sv-core` sözleşmeleri
 
-**Durum:** IN_PROGRESS
+**Durum:** ACCEPTED (2026-12-06; kanıt ve ertelenenler: [REVIEW](../REVIEW.md))
 
 ## Amaç
 Cargo workspace iskeletini, CI'ı, tedarik zinciri denetimlerini ve tüm crate'lerin paylaştığı **dondurulmuş** tip/trait sözleşmelerini kurmak; böylece T002–T004 aynı dosyalara dokunmadan paralel yürür.

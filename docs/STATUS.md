@@ -1,6 +1,6 @@
 # SefaVoice — durum
 
-Son güncelleme: 2026-12-07 · Aşama: **T000 kabul edildi (kısmi); T001 yarıda (ilk CI koşusu kaldı) — ayrıntı [HANDOFF](HANDOFF.md) "Güncel devir".** Depo herkese açık (MIT); geçmiş yeniden yazıldı, eski SHA'lar özel arşiv deposunda. Kullanıcı 2026-12-07'de **T000–T014'ün tümü için kodlamaya toplu onay** verdi ("Hepsine onay"): aşamalar arasında sorulmaz, yalnızca gerçek kullanıcı kararlarında (SAC, iki-PC testleri, modem/firewall, dış servis, ücret) durulur. Bağımsız inceleme ve "Fable kod yazmaz" kuralı aynen geçerli. SAC kararı kullanıcı tarafından gerçek cihaz testlerine ertelendi.
+Son güncelleme: 2026-12-06 (bulut oturumu) · Aşama: **T001 kabul edildi; sıradaki T002 ∥ T003 ∥ T004.** Çalışma dalı `main-rqaht3` (bulut oturumu yalnız buna push edebilir; CI `main-*` dallarında koşar). DFN3/tract workspace'ten çıkarıldı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)). Kullanıcının toplu kodlama onayı (T000–T014) geçerli; durulacak yerler: SAC, iki-PC testleri, modem/firewall, dış servis, ücret. Ayrıntı [HANDOFF](HANDOFF.md) "Güncel devir".
 
 Ürün kodu yok. Ortam (PC-A): Ryzen 7 7800X3D, 31 GB RAM, rustc 1.100.1, cmake 4.4.4, MSVC 14.50 (VS 2026), Windows SDK 10.0.26100. Rust ve cmake 2026-12-06'da kullanıcı onayıyla winget üzerinden kuruldu. Depo `git init` edildi, commit yok.
 
@@ -9,7 +9,7 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | ID | Görev | Durum | Sahip | Commit/diff | Ölçüm | Blocker | Sonraki adım |
 |---|---|---|---|---|---|---|---|
 | T000 | Risk spike'ları S1–S6 | **ACCEPTED (kısmi)** — S1, S2, S4, S5 karar kuralları sonuçlandı; **S3 ve S6 sonuçsuz** (gerçek GPU/ses cihazı yok) | 3 × `sv-implementer`; 2 × `sv-reviewer` (KRİTİK 0, YÜKSEK 0) | `main` `958a198` (`t000/net`, `t000/dsp`, `t000/win` birleştirildi) | Yalnız CI runner'ı, PC-A/PC-B değil: [spikes/README.md](../spikes/README.md) | PC-A'da Smart App Control → yerel derleme/koşu yok ([ADR-009 Ek A](adr/ADR-009-paketleme.md)); derleme/test GitHub Actions'ta (gizli depo `msbayindir/SefaVoice`) | Devredilenler: S6 gerçek cihaz → T002'nin ilk işi; S3 gerçek GPU/tray → T006/T011; S1 gerçek LAN → T006, iki-NAT → T010; S2 gerçek ağ → T007 |
-| T001 | Workspace, CI, `sv-core` sözleşmeleri | IN_PROGRESS | `sv-implementer` | dal `t001/workspace` | — | — | Bağımsız inceleme |
+| T001 | Workspace, CI, `sv-core` sözleşmeleri | **ACCEPTED** | `sv-implementer`; `sv-reviewer` 2 tur (KRİTİK 0, YÜKSEK 0) | `main-rqaht3` `7d9d5ed` | Ölçüm yok. CI 47718798761 (windows-latest, PC-A/PC-B değil): 7 kapı + dumpbin + olumsuz örnekler geçti | — | Ertelenenler [REVIEW](REVIEW.md): T001-O1 (T010), Y1 (T002/T004/T005), Y2, Y3 (T006), D12 (T013) |
 | T002 | Ses G/Ç + yerel loopback | PLANNED | — | — | — | T001 | — |
 | T003 | Codec, jitter buffer, resampler | PLANNED | — | — | — | T001 | — |
 | T004 | Kimlik, davet, güvenli transport | PLANNED | — | — | — | T001 | — |

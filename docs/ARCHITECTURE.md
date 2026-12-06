@@ -46,13 +46,13 @@ flowchart LR
   UI[UI thread - eframe] <-- kanal/atomik --> ENG
   PLAT[Platform thread\nRaw Input, tray, güç/ağ/cihaz] --> ENG
 ```
-**Gerçek zamanlı kurallar:** callback ve sıcak yolda allocation, kilit, log, sistem çağrısı, ağ, model yükleme yok; tamponlar önceden ayrılmış ve sınırlı; debug'da `assert_no_alloc`; taşmada en eski ses atılır. TX/RX de MMCSS'e kaydedilir (DSP/AI deadline'ı en çok orada kaçar); oyun etkisi T013'te ölçülür. Süreç önceliği normal kalır.
+**Gerçek zamanlı kurallar:** callback ve sıcak yolda allocation, kilit, log, sistem çağrısı, ağ, model yükleme yok; tamponlar önceden ayrılmış ve sınırlı; debug'da `assert_no_alloc`; taşmada en eski ses atılır. **Taşma sözleşmesi (T001):** thread'ler arası kuyruk `rtrb` SPSC'dir; birikmeyi *tüketici* önler (hedef doluluğun üstündeki ve yaş eşiğini aşan en eski öğeleri atar ve sayar); kuyruk doluysa (yalnız tüketici durmuşsa) üretici yeni öğeyi beklemeden, sayaçla düşürür; hiçbir tarafta bloklama yok. TX/RX de MMCSS'e kaydedilir (DSP/AI deadline'ı en çok orada kaçar); oyun etkisi T013'te ölçülür. Süreç önceliği normal kalır.
 
 ## 3. Tel protokolü
 - **Sürümleme:** davet sürümü + ALPN `sefavoice/1` + `Hello` sürümü/yetenekleri. Ana sürüm eşleşmezse bağlantı reddedilir; aşağı pazarlık yok.
 - **Ses datagramı:** 8 B başlık (sürüm/tip, bayraklar [DTX/susturma, NS-uygulandı, FEC], 16-bit sıra no, 32-bit 48 kHz zaman damgası) + Opus yükü (≤1275 B). Sıra/zaman damgası aralık denetimi (kötü niyetli eş jitter buffer'a bellek ayırtamaz). **`Bağlı` durumundan önce gelen datagramlar atılır.**
 - **Alıcı raporu:** saniyede 1 datagram.
-- **Kontrol stream'i:** uzunluk önekli, ≤1 KiB/mesaj, uzunluk bellek ayırmadan önce denetlenir, mesaj hızı sınırlı; aşım bağlantıyı kapatır. Mesajlar: `Hello`, `Auth`, mute/deafen, NS bayrağı, adres adayı güncellemesi, bitrate ipucu, `Bye`.
+- **Kontrol stream'i:** uzunluk önekli, ≤1 KiB/mesaj, uzunluk bellek ayırmadan önce denetlenir, mesaj hızı sınırlı; aşım bağlantıyı kapatır. Mesajlar: `Hello`, `Auth`, Auth yanıtı, mute/deafen, NS bayrağı, adres adayı güncellemesi, bitrate ipucu, `KeepLeg`, `SasConfirmed` (0x0A; yalnız geçici bağlı durumda, bağlantı başına bir kez), `Bye`. Bilinmeyen tip bağlantıyı kapatır; v1 sonrası tipler yalnız eş ilgili `Capabilities` bitini bildirdiyse gönderilir. Adres adayları ayrıştırıcıda süzülür (port 0, unspecified, multicast, broadcast, IPv4-mapped ret); loopback'i politika katmanı (T006/T010) süzer.
 - **Trafik bütçesi (hesaplanmış tahmin; 8 B CID varsayımı doğrulanmadı):** 20 ms'de IPv4 ≈ 89.6 kbps, IPv6 ≈ 97.6 kbps (64 kbps profilde); ters yönde ACK ≈ +10–12 kbps en kötü durum.
 
 ## 4. El sıkışma, yetkilendirme, eşleşme
