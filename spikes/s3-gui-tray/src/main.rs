@@ -101,6 +101,60 @@ fn cpu_time_100ns() -> u64 {
     f(k) + f(u)
 }
 
+/// Bu sürece ait üst düzey pencerelerin gerçek Win32 durumu (eframe'in kendi
+/// görünürlük bilgisinden bağımsız doğrulama). tray-icon'un gizli yardımcı pencereleri
+/// de `total` içinde sayılır; görünür olanlar `visible`, simge durumundakiler `iconic`.
+#[derive(Default)]
+struct WinCount {
+    pid: u32,
+    total: u32,
+    visible: u32,
+    iconic: u32,
+}
+
+unsafe extern "system" fn enum_own_windows(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+    // SAFETY: `lparam`, `own_windows` içinde EnumWindows çağrısı süresince yaşayan
+    // `WinCount`'a işaret eder; EnumWindows geri çağrıyı eşzamanlı olarak yapar.
+    let c = unsafe { &mut *(lparam as *mut WinCount) };
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` EnumWindows'tan gelen geçerli tanıtıcı; çıktı işaretçisi yerel.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == c.pid {
+            c.total += 1;
+            if IsWindowVisible(hwnd) != 0 {
+                c.visible += 1;
+            }
+            if IsIconic(hwnd) != 0 {
+                c.iconic += 1;
+            }
+        }
+    }
+    1
+}
+
+fn own_windows() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+    let mut c = WinCount {
+        pid: std::process::id(),
+        ..Default::default()
+    };
+    // SAFETY: geri çağrı yalnızca `c`'yi değiştirir; `c` çağrı boyunca yaşar.
+    unsafe {
+        EnumWindows(Some(enum_own_windows), &mut c as *mut WinCount as isize);
+    }
+    format!(
+        "win32_windows(total/visible/iconic)={}/{}/{}",
+        c.total, c.visible, c.iconic
+    )
+}
+
 // ---------------------------------------------------------------------------
 // eframe uygulaması
 // ---------------------------------------------------------------------------
@@ -372,15 +426,20 @@ fn main() {
             sh.phase.store(PH_IN_MODE, Ordering::SeqCst);
             sh.wake_ui();
             std::thread::sleep(Duration::from_secs(settle));
+            let win_start = own_windows();
             let (c0, w0) = (cpu_time_100ns(), Instant::now());
             let (u0, l0, p0) = (
                 sh.ui_calls.load(Ordering::Relaxed),
                 sh.logic_calls.load(Ordering::Relaxed),
                 sh.pump_wakes.load(Ordering::Relaxed),
             );
-            println!("MEASURE_START t={:.1}s", sh.t0.elapsed().as_secs_f64());
+            println!(
+                "MEASURE_START t={:.1}s {win_start}",
+                sh.t0.elapsed().as_secs_f64()
+            );
             std::thread::sleep(Duration::from_secs(measure));
             let (c1, w1) = (cpu_time_100ns(), Instant::now());
+            println!("MEASURE_END {}", own_windows());
             let (u1, l1, p1) = (
                 sh.ui_calls.load(Ordering::Relaxed),
                 sh.logic_calls.load(Ordering::Relaxed),
@@ -449,9 +508,11 @@ fn main() {
     // Pencere döngüsü. destroyed modunda pencere kapanır, tray için kendi pompamız döner,
     // geri getirmede pencere yeniden yaratılır.
     let mut applied = PH_WARM;
+    let mut failed = false;
     loop {
         if let Err(e) = run_window(&sh, renderer, mode, applied) {
             println!("ERROR {e}");
+            failed = true;
             break;
         }
         let ph = sh.phase.load(Ordering::SeqCst);
@@ -476,6 +537,9 @@ fn main() {
         break;
     }
     println!("EXIT t={:.1}s", sh.t0.elapsed().as_secs_f64());
+    if failed {
+        std::process::exit(2);
+    }
 }
 
 #[cfg(test)]

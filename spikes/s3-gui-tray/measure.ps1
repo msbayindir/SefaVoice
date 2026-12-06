@@ -35,20 +35,24 @@ Start-Sleep -Seconds ($Warm + $Settle)
 $p.Refresh()
 $cpu0 = if ($p.HasExited) { [TimeSpan]::Zero } else { $p.TotalProcessorTime }
 $gpuSamples = @()
-for ($i = 0; $i -lt $Measure; $i++) {
+# Örnekleme süreye bağlı (WMI sorgusu ~1 s sürebilir; sayaçla döngü ölçüm penceresini aşar).
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while ($sw.Elapsed.TotalSeconds -lt ($Measure - 0.5)) {
     if ($p.HasExited) { break }
     $eng = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -like "pid_$($p.Id)_*" }
     $sum = ($eng | Measure-Object -Property UtilizationPercentage -Sum).Sum
     if ($null -eq $sum) { $sum = 0 }
     $gpuSamples += [double]$sum
-    Start-Sleep -Seconds 1
+    $left = $Measure - $sw.Elapsed.TotalSeconds
+    if ($left -gt 0) { Start-Sleep -Milliseconds ([int](1000 * [Math]::Min(1.0, $left))) }
 }
 $p.Refresh()
 $cpuPct = $null
+$elapsed = $sw.Elapsed.TotalSeconds
 if (-not $p.HasExited) {
     $cpu1 = $p.TotalProcessorTime
-    $cpuPct = 100.0 * ($cpu1 - $cpu0).TotalSeconds / $Measure
+    $cpuPct = 100.0 * ($cpu1 - $cpu0).TotalSeconds / $elapsed
 }
 $gpuNonZero = @($gpuSamples | Where-Object { $_ -gt 0 }).Count
 $gpuMax = ($gpuSamples | Measure-Object -Maximum).Maximum
@@ -61,7 +65,7 @@ if ((Test-Path $err) -and (Get-Item $err).Length -gt 0) { "--- spike stderr ---"
 "--- dış ölçüm ---"
 "exit code: $($p.ExitCode)"
 if ($null -ne $cpuPct) {
-    "renderer=$Renderer mode=$Mode measure=${Measure}s  Get-Process CPU farkı: {0:N3}% tek çekirdek" -f $cpuPct
+    "renderer=$Renderer mode=$Mode measure={1:N1}s  Get-Process CPU farkı: {0:N3}% tek çekirdek" -f $cpuPct, $elapsed
 } else {
     "renderer=$Renderer mode=${Mode}: süreç ölçüm penceresinden önce çıktı (CPU farkı yok)"
 }
