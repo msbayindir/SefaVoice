@@ -1,0 +1,15 @@
+[package]
+name = "sv-dsp"
+description = "sonora zinciri, NoiseSuppressor uygulamaları (T008)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[dependencies]
+sv-core.workspace = true
+sonora.workspace = true
+nnnoiseless.workspace = true
+thiserror.workspace = true
+[lints]
+workspace = true

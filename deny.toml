@@ -1,0 +1,58 @@
+# cargo-deny yapılandırması (T001; SECURITY §3 #17 tedarik zinciri).
+# Sürüm: cargo-deny 0.22.3 (CI'da `cargo install --locked` ile sabit).
+
+[graph]
+# Yalnızca hedef platform: Windows x64 MSVC.
+targets = ["x86_64-pc-windows-msvc"]
+# İsteğe bağlı bağımlılıklar da (sv-ai `dfn3`, sv-audio-io `cpal-fallback`) denetlensin.
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Varsayılan RustSec veritabanı. Bilinen her istisna gerekçesiyle buraya yazılır.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+# Lisans beyaz listesi (CLAUDE.md "Yeni bağımlılık = entegratör onayı + lisans beyaz listesi").
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+exceptions = [
+    # egui'nin gömülü yazı tipleri (Ubuntu-Light, Hack, emoji): yalnızca bu crate için.
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    # Debug derlemede RT allocation denetimi (CLAUDE.md "assert_no_alloc").
+    { crate = "assert_no_alloc", allow = ["BSD-1-Clause"] },
+    # const-random → tiny-keccak (derleme zamanı); kamu malı.
+    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+]
+
+[licenses.private]
+# Workspace crate'leri de (MIT, `publish = false`) aynı izin listesiyle denetlenir.
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+# Bilinmeyen kayıt ve git kaynağı reddedilir; izinliler açıkça listelidir.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# DeepFilterNet (yalnız sv-ai `dfn3`; rev ile sabit, ADR-005 Ek A).
+allow-git = ["https://github.com/Rikorose/DeepFilterNet"]

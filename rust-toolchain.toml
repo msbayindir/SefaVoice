@@ -1,0 +1,6 @@
+[toolchain]
+# Rust stable (CLAUDE.md). Gerçek sürüm her CI koşusunun "Environment" adımında kaydedilir.
+channel = "stable"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]
+profile = "minimal"

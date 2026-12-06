@@ -1,0 +1,25 @@
+[package]
+name = "sv-tools"
+description = "Geliştirici araçları: loopback, codec_sim, call, dsp_eval (dosya başına tek sahip)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[dependencies]
+sv-core.workspace = true
+sv-audio-io.workspace = true
+sv-dsp-core.workspace = true
+sv-codec.workspace = true
+sv-jitter.workspace = true
+sv-net.workspace = true
+sv-secrets.workspace = true
+sv-engine.workspace = true
+sv-dsp.workspace = true
+assert_no_alloc.workspace = true
+hound.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+[lints]
+workspace = true

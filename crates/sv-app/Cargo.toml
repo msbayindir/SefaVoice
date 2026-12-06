@@ -1,0 +1,33 @@
+[package]
+name = "sv-app"
+description = "SefaVoice masaüstü uygulaması (eframe arayüzü) (T006, T012, T013)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[[bin]]
+name = "sefavoice"
+path = "src/main.rs"
+
+[dependencies]
+sv-core = { workspace = true, features = ["serde"] }
+sv-engine.workspace = true
+sv-platform.workspace = true
+sv-secrets.workspace = true
+sv-net.workspace = true
+sv-dsp.workspace = true
+sv-ai.workspace = true
+eframe.workspace = true
+assert_no_alloc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+] }
+[lints]
+workspace = true

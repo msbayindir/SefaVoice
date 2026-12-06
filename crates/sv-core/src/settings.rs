@@ -1,0 +1,269 @@
+//! Sürümlü ayar şeması (`%APPDATA%\SefaVoice`; **sır içermez**).
+//!
+//! Dosya biçimi ve okuma/yazma T011'dedir (`sv-platform`; `serde` feature'ı ile).
+//! Sürüm kuralı: dosyadaki `version` bu derlemenin [`SETTINGS_VERSION`]'ından büyükse
+//! dosya **değiştirilmez** ve varsayılanlarla açılır ([`Settings::check_version`]);
+//! küçükse eksik alanlar varsayılan alır (`serde(default)`), bilinmeyen alanlar yok sayılır.
+//! Ayarlar IP adresi, anahtar ya da davet taşımaz; sabitlenmiş eş `sv-secrets`'tedir.
+//!
+//! ```
+//! use sv_core::settings::{Settings, SETTINGS_VERSION};
+//!
+//! let s = Settings::default();
+//! assert_eq!(s.version, SETTINGS_VERSION);
+//! assert!(s.validate().is_ok());
+//! assert!(!s.network.stun_enabled && !s.network.upnp_enabled); // varsayılan kapalı
+//! ```
+
+use crate::audio::DeviceId;
+use crate::error::SettingsError;
+use crate::pipeline::{NsMode, PttConfig};
+
+/// Bu derlemenin ayar şeması sürümü.
+pub const SETTINGS_VERSION: u32 = 1;
+
+/// Kullanıcı ayarları.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct Settings {
+    /// Şema sürümü.
+    pub version: u32,
+    /// Ses cihazları.
+    pub audio: AudioSettings,
+    /// Ses işleme ve gönderim.
+    pub voice: VoiceSettings,
+    /// Ağ.
+    pub network: NetworkSettings,
+    /// Arayüz.
+    pub ui: UiSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            audio: AudioSettings::default(),
+            voice: VoiceSettings::default(),
+            network: NetworkSettings::default(),
+            ui: UiSettings::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// Dosyadaki sürümün bu derlemeyle okunabilir olduğunu denetler.
+    pub const fn check_version(version: u32) -> Result<(), SettingsError> {
+        if version == 0 || version > SETTINGS_VERSION {
+            Err(SettingsError::UnsupportedVersion(version))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Tüm alanları denetler.
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        Self::check_version(self.version)?;
+        let ptt = self.voice.ptt;
+        if ptt.preroll_ms > PttConfig::MAX_PREROLL_MS {
+            return Err(SettingsError::InvalidField("voice.ptt.preroll_ms"));
+        }
+        if ptt.tail_ms > PttConfig::MAX_TAIL_MS {
+            return Err(SettingsError::InvalidField("voice.ptt.tail_ms"));
+        }
+        if self.network.listen_port == Some(0) {
+            return Err(SettingsError::InvalidField("network.listen_port"));
+        }
+        Ok(())
+    }
+
+    /// Sınır dışı değerleri kırpar ve sürümü günceller (okunan eski dosya için).
+    pub fn sanitized(self) -> Self {
+        let mut s = self;
+        s.version = SETTINGS_VERSION;
+        s.voice.ptt = s.voice.ptt.clamped();
+        if s.network.listen_port == Some(0) {
+            s.network.listen_port = None;
+        }
+        s
+    }
+}
+
+/// Ses cihazı ayarları.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct AudioSettings {
+    /// Seçili mikrofon; `None` = Windows varsayılanı.
+    pub input_device: Option<DeviceId>,
+    /// Seçili çıkış; `None` = Windows varsayılanı.
+    pub output_device: Option<DeviceId>,
+    /// "Hoparlör kullanıyorum": AEC açılır (ADR-005; varsayılan kapalı).
+    pub speaker_mode: bool,
+    /// Windows ducking'inden çık (ADR-003; S6/T002 ölçümüyle kesinleşir).
+    pub opt_out_of_ducking: bool,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            speaker_mode: false,
+            opt_out_of_ducking: true,
+        }
+    }
+}
+
+/// Kısayol tuşu (T011 Raw Input).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Hotkey {
+    /// Klavye sanal tuş kodu (`VK_*`).
+    Keyboard(u16),
+    /// Fare düğmesi (1 = sol … 5 = XBUTTON2).
+    Mouse(u8),
+}
+
+/// Codec profili tercihi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ProfilePreference {
+    /// Ölçülen kayba göre otomatik `Kalite` ↔ `Dayanıklı` (T009).
+    #[default]
+    Auto,
+    /// Her zaman `Kalite`.
+    Quality,
+    /// Her zaman `Dayanıklı`.
+    Resilient,
+}
+
+/// Ses işleme ve gönderim ayarları.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct VoiceSettings {
+    /// Gürültü bastırma kipi.
+    pub ns_mode: NsMode,
+    /// Codec profili tercihi.
+    pub profile: ProfilePreference,
+    /// PTT süreleri ve açık/kapalı.
+    pub ptt: PttConfig,
+    /// PTT tuşu.
+    pub ptt_key: Option<Hotkey>,
+    /// Mute aç/kapa kısayolu.
+    pub mute_key: Option<Hotkey>,
+    /// Deafen aç/kapa kısayolu.
+    pub deafen_key: Option<Hotkey>,
+    /// Opus DTX (varsayılan kapalı; A/B).
+    pub dtx: bool,
+}
+
+/// Ağ ayarları. STUN/UPnP **varsayılan kapalı** ve yalnızca açık kullanıcı onayıyla
+/// (ADR-002, SECURITY §6). Sunucu adresleri burada tutulmaz (T010 kararı).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct NetworkSettings {
+    /// Sabit dinleme portu (manuel port yönlendirme için); `None` = sistem seçer.
+    pub listen_port: Option<u16>,
+    /// LAN'da mDNS keşfi (yalnızca etkin davetle hosting sırasında yayın).
+    pub mdns_enabled: bool,
+    /// Kamu adresi için isteğe bağlı STUN.
+    pub stun_enabled: bool,
+    /// UPnP/NAT-PMP port açma (her seferinde ayrıca onay istenir).
+    pub upnp_enabled: bool,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            listen_port: None,
+            mdns_enabled: true,
+            stun_enabled: false,
+            upnp_enabled: false,
+        }
+    }
+}
+
+/// Arayüz ayarları.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct UiSettings {
+    /// Tray'e küçültülmüş başla.
+    pub start_hidden: bool,
+    /// Pencere kapatılınca tray'de çalışmayı sürdür.
+    pub close_to_tray: bool,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid_and_private() {
+        let s = Settings::default();
+        assert_eq!(s.version, SETTINGS_VERSION);
+        assert!(s.validate().is_ok());
+        assert!(!s.network.stun_enabled);
+        assert!(!s.network.upnp_enabled);
+        assert!(!s.audio.speaker_mode);
+        assert_eq!(s.voice.ns_mode, NsMode::Light);
+        assert_eq!(s.voice.profile, ProfilePreference::Auto);
+        assert!(!s.voice.dtx);
+    }
+
+    #[test]
+    fn version_rules() {
+        assert!(Settings::check_version(SETTINGS_VERSION).is_ok());
+        assert_eq!(
+            Settings::check_version(SETTINGS_VERSION + 1),
+            Err(SettingsError::UnsupportedVersion(SETTINGS_VERSION + 1))
+        );
+        assert_eq!(
+            Settings::check_version(0),
+            Err(SettingsError::UnsupportedVersion(0))
+        );
+    }
+
+    #[test]
+    fn validate_and_sanitize_out_of_range() {
+        let s = Settings {
+            voice: VoiceSettings {
+                ptt: PttConfig {
+                    preroll_ms: 10_000,
+                    ..PttConfig::default()
+                },
+                ..VoiceSettings::default()
+            },
+            network: NetworkSettings {
+                listen_port: Some(0),
+                ..NetworkSettings::default()
+            },
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.validate(),
+            Err(SettingsError::InvalidField("voice.ptt.preroll_ms"))
+        );
+        let fixed = s.sanitized();
+        assert!(fixed.validate().is_ok());
+        assert_eq!(fixed.voice.ptt.preroll_ms, PttConfig::MAX_PREROLL_MS);
+        assert_eq!(fixed.network.listen_port, None);
+    }
+
+    #[test]
+    fn device_ids_not_in_debug() {
+        let s = Settings {
+            audio: AudioSettings {
+                input_device: Some(DeviceId::new("{SECRET-ENDPOINT-ID}".to_owned())),
+                ..AudioSettings::default()
+            },
+            ..Settings::default()
+        };
+        let out = format!("{s:?}");
+        assert!(!out.contains("SECRET"), "{out}");
+    }
+}

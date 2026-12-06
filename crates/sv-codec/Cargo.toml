@@ -1,0 +1,15 @@
+[package]
+name = "sv-codec"
+description = "Opus sarmalayıcı ve EncoderControl uygulaması (T003, T009)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[dependencies]
+sv-core.workspace = true
+opus.workspace = true
+opusic-sys.workspace = true
+thiserror.workspace = true
+[lints]
+workspace = true

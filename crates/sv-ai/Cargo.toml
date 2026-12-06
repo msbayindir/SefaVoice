@@ -1,0 +1,32 @@
+[package]
+name = "sv-ai"
+description = "tract tabanlı AI gürültü bastırma adayları (T008)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[features]
+default = []
+# DeepFilterNet3 adayı (ADR-005 Ek A): sıcak yolda allocation yapar → yalnız izole
+# thread'de aday. Ağır ve eski tract'e bağlı olduğundan varsayılan derlemeye girmez.
+dfn3 = [
+    "dep:deep_filter",
+    "dep:tract-core",
+    "dep:tract-onnx",
+    "dep:tract-pulse",
+    "dep:tract-hir",
+    "dep:ndarray",
+]
+
+[dependencies]
+sv-core.workspace = true
+thiserror.workspace = true
+deep_filter = { workspace = true, optional = true }
+tract-core = { workspace = true, optional = true }
+tract-onnx = { workspace = true, optional = true }
+tract-pulse = { workspace = true, optional = true }
+tract-hir = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }
+[lints]
+workspace = true

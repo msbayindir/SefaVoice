@@ -1,0 +1,30 @@
+[package]
+name = "sv-audio-io"
+description = "WASAPI ses G/Ç arka ucu, sahte cihaz ve cihaz olayları (T002, T011)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[features]
+default = []
+# ADR-003 fallback'i: kategori/RAW/ducking/IAudioClient3 kaybıyla (ADR-003 Ek A).
+cpal-fallback = ["dep:cpal"]
+
+[dependencies]
+sv-core.workspace = true
+wasapi.workspace = true
+cpal = { workspace = true, optional = true }
+rtrb.workspace = true
+assert_no_alloc.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
+[lints]
+workspace = true

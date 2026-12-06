@@ -1,0 +1,19 @@
+[package]
+name = "sv-secrets"
+description = "Sır deposu trait'i, DPAPI uygulaması, bellek içi sahte (T004)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[dependencies]
+sv-core.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }
+[lints]
+workspace = true
