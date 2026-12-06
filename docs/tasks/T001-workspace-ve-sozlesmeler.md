@@ -1,6 +1,6 @@
 # T001 — Workspace, CI ve `sv-core` sözleşmeleri
 
-**Durum:** PLANNED
+**Durum:** IN_PROGRESS
 
 ## Amaç
 Cargo workspace iskeletini, CI'ı, tedarik zinciri denetimlerini ve tüm crate'lerin paylaştığı **dondurulmuş** tip/trait sözleşmelerini kurmak; böylece T002–T004 aynı dosyalara dokunmadan paralel yürür.
@@ -32,6 +32,15 @@ Tümü; özellikle [001](../adr/ADR-001-transport.md), [006](../adr/ADR-006-jitt
 - `.cargo/config.toml`: MSVC hedefinde `+crt-static`.
 - CI (`windows-latest`): CLAUDE.md "Test kapıları" komutları; Actions SHA ile sabit; `permissions: read-all`.
 - `deny.toml`: lisans beyaz listesi, `[sources]` bilinmeyen kayıt/git reddi (izinli depolar açıkça listeli), advisories.
+
+## T000 sonrası ekler (2026-12-07, bağlayıcı)
+- **Yerelde derleme yok:** PC-A'da Smart App Control yerel ikilileri engeller (`os error 4551`). `cargo build/check/clippy/test/run` yalnızca GitHub Actions'ta koşar; yerelde yalnız `cargo fmt`, `cargo fetch`, `cargo tree`, `cargo generate-lockfile`, `cargo metadata` serbesttir. Kabul kriterindeki "yerelde geçer" → "CI'da geçer". `dumpbin /dependents` CI adımı olarak koşar.
+- **CI bütçesi:** gizli depoda Windows dakikaları 2× sayılır. İş akışı tek dosya (`.github/workflows/ci.yml`), cargo önbellekli, `concurrency` ile eski koşuları iptal eder, yalnız `.md` değişen push'ta koşmaz. `cargo deny` ve `cargo audit` araçları önbelleğe alınır (`cargo install --locked`, sürümü sabit). Spike iş akışları (`spikes-*.yml`) dokunulmadan kalır; `spikes/` workspace üyesi **değildir** (`exclude`).
+- **Kontrol mesajlarına `KeepLeg` eklenir** ([ADR-002 Ek A](../adr/ADR-002-baglanti-ve-davet.md)); exporter etiket sabitleri `sv-core`'da: `EXPORTER-SefaVoice-pair-v1`, `-sas-v1`, `-leg-v1`.
+- **Sürümler T000'da çözülenlerle sabitlenir:** quinn 0.11.12, rustls 0.23.x (`ring`, `tls12` kapalı), ring 0.17, opus 0.4.0, opusic-sys 0.7.9, sonora 0.3.0, nnnoiseless 0.5.2, wasapi 0.28.0, cpal 0.18.2, eframe 0.38.0 (`glow` + `wgpu`), tray-icon 0.28.0, rubato 5.1, rtrb, tract `=0.21.4` + ndarray `=0.15.6` ve `deep_filter` git `rev = 7b14b895fe7fc42cab72b4a4c1e49c982bd6404b` (yalnız `sv-ai`, isteğe bağlı feature arkasında — varsayılan derlemeye girmez).
+- **rustls `ring::default_provider` deprecation'ı** ([ADR-001 Ek A](../adr/ADR-001-transport.md)): bu görev sağlayıcı kurulumunu **yazmaz** (T004), ama `-D warnings` kapısının bu yüzden kırılmayacağı yolu (açık `CryptoProvider` kurulumu mümkün mü) kaynak okuyarak raporlar.
+- `Transport` trait'i: `send_datagram` çağrısının kilit aldığı varsayılır → trait, TX thread'inden çağrılacak kilitsiz bir gönderim ucu (SPSC üretici) ile ağ runtime'ındaki tüketiciyi ayırır.
+- `PipelineCommand`/aşama sözleşmesi, kendi thread'inde çalışan izole bir NS aşamasına izin verir ([ADR-005 Ek A](../adr/ADR-005-dsp-ve-ai.md) ölçüt 5).
 
 ## Güvenlik / gerçek zamanlı sınırlar
 `AudioFrame` ve aşama trait'leri allocation gerektirmeyecek biçimde tasarlanır (sabit boyut, `&mut` dilimler). Sır tipleri `Debug`/`Display`'de içerik basmaz.

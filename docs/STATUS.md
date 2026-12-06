@@ -1,6 +1,6 @@
 # SefaVoice — durum
 
-Son güncelleme: 2026-12-06 · Aşama: **Faz 0 — T000 spike'ları sürüyor.** Kullanıcı 2026-12-07'de **T000–T014'ün tümü için kodlamaya toplu onay** verdi ("Hepsine onay"): aşamalar arasında sorulmaz, yalnızca gerçek kullanıcı kararlarında (SAC, iki-PC testleri, modem/firewall, dış servis, ücret) durulur. Bağımsız inceleme ve "Fable kod yazmaz" kuralı aynen geçerli. SAC kararı kullanıcı tarafından gerçek cihaz testlerine ertelendi.
+Son güncelleme: 2026-12-07 · Aşama: **T000 kabul edildi (kısmi); T001 sürüyor.** Kullanıcı 2026-12-07'de **T000–T014'ün tümü için kodlamaya toplu onay** verdi ("Hepsine onay"): aşamalar arasında sorulmaz, yalnızca gerçek kullanıcı kararlarında (SAC, iki-PC testleri, modem/firewall, dış servis, ücret) durulur. Bağımsız inceleme ve "Fable kod yazmaz" kuralı aynen geçerli. SAC kararı kullanıcı tarafından gerçek cihaz testlerine ertelendi.
 
 Ürün kodu yok. Ortam (PC-A): Ryzen 7 7800X3D, 31 GB RAM, rustc 1.100.1, cmake 4.4.4, MSVC 14.50 (VS 2026), Windows SDK 10.0.26100. Rust ve cmake 2026-12-06'da kullanıcı onayıyla winget üzerinden kuruldu. Depo `git init` edildi, commit yok.
 
@@ -8,8 +8,8 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 
 | ID | Görev | Durum | Sahip | Commit/diff | Ölçüm | Blocker | Sonraki adım |
 |---|---|---|---|---|---|---|---|
-| T000 | Risk spike'ları S1–S6 | **BLOCKED** (S1–S6; üç ajan da raporladı, ölçüm yok; S3/S4/S6 kodu yazıldı ama hiç derlenmedi) | 3 × `sv-implementer` (S1+S2 · S3+S6 · S4+S5) | — | Yok | **Smart App Control (PC-A, zorlama kipi)** yerelde derlenen imzasız ikilileri engelliyor: `cargo build` build script'te `os error 4551`. Fable doğruladı: `VerifiedAndReputablePolicyState = 1`, CodeIntegrity olayları 3077/3118. Engelleme tutarsız: bağımlılıksız hello-world bir ajanda çalıştı, diğerinde engellendi | **Kullanıcı kararı (2026-12-07): GitHub Actions.** Gizli depo `msbayindir/SefaVoice`, ilk commit `1f77c72`. Üç ajan `t000/net`, `t000/dsp`, `t000/win` dallarında, kendi workflow dosyalarıyla, CI'da derleyip çalıştırıyor (ajan başına en çok 8 koşu). CI sayıları runner donanımına aittir, PC-A/PC-B kabul ölçümü değildir. Gerçek ses cihazı, GPU, tray tıklaması ve iki-NAT ölçümleri CI'da yapılamaz → SAC kararına kadar açık |
-| T001 | Workspace, CI, `sv-core` sözleşmeleri | PLANNED | — | — | — | T000 | — |
+| T000 | Risk spike'ları S1–S6 | **ACCEPTED (kısmi)** — S1, S2, S4, S5 karar kuralları sonuçlandı; **S3 ve S6 sonuçsuz** (gerçek GPU/ses cihazı yok) | 3 × `sv-implementer`; 2 × `sv-reviewer` (KRİTİK 0, YÜKSEK 0) | `main` `958a198` (`t000/net`, `t000/dsp`, `t000/win` birleştirildi) | Yalnız CI runner'ı, PC-A/PC-B değil: [spikes/README.md](../spikes/README.md) | PC-A'da Smart App Control → yerel derleme/koşu yok ([ADR-009 Ek A](adr/ADR-009-paketleme.md)); derleme/test GitHub Actions'ta (gizli depo `msbayindir/SefaVoice`) | Devredilenler: S6 gerçek cihaz → T002'nin ilk işi; S3 gerçek GPU/tray → T006/T011; S1 gerçek LAN → T006, iki-NAT → T010; S2 gerçek ağ → T007 |
+| T001 | Workspace, CI, `sv-core` sözleşmeleri | IN_PROGRESS | `sv-implementer` | dal `t001/workspace` | — | — | Bağımsız inceleme |
 | T002 | Ses G/Ç + yerel loopback | PLANNED | — | — | — | T001 | — |
 | T003 | Codec, jitter buffer, resampler | PLANNED | — | — | — | T001 | — |
 | T004 | Kimlik, davet, güvenli transport | PLANNED | — | — | — | T001 | — |
