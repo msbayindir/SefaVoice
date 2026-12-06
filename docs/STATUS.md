@@ -1,6 +1,6 @@
 # SefaVoice — durum
 
-Son güncelleme: 2026-12-07 · Aşama: **T000 kabul edildi (kısmi); T001 sürüyor.** Kullanıcı 2026-12-07'de **T000–T014'ün tümü için kodlamaya toplu onay** verdi ("Hepsine onay"): aşamalar arasında sorulmaz, yalnızca gerçek kullanıcı kararlarında (SAC, iki-PC testleri, modem/firewall, dış servis, ücret) durulur. Bağımsız inceleme ve "Fable kod yazmaz" kuralı aynen geçerli. SAC kararı kullanıcı tarafından gerçek cihaz testlerine ertelendi.
+Son güncelleme: 2026-12-07 · Aşama: **T000 kabul edildi (kısmi); T001 yarıda (ilk CI koşusu kaldı) — ayrıntı [HANDOFF](HANDOFF.md) "Güncel devir".** Depo herkese açık (MIT); geçmiş yeniden yazıldı, eski SHA'lar özel arşiv deposunda. Kullanıcı 2026-12-07'de **T000–T014'ün tümü için kodlamaya toplu onay** verdi ("Hepsine onay"): aşamalar arasında sorulmaz, yalnızca gerçek kullanıcı kararlarında (SAC, iki-PC testleri, modem/firewall, dış servis, ücret) durulur. Bağımsız inceleme ve "Fable kod yazmaz" kuralı aynen geçerli. SAC kararı kullanıcı tarafından gerçek cihaz testlerine ertelendi.
 
 Ürün kodu yok. Ortam (PC-A): Ryzen 7 7800X3D, 31 GB RAM, rustc 1.100.1, cmake 4.4.4, MSVC 14.50 (VS 2026), Windows SDK 10.0.26100. Rust ve cmake 2026-12-06'da kullanıcı onayıyla winget üzerinden kuruldu. Depo `git init` edildi, commit yok.
 
