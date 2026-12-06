@@ -38,3 +38,15 @@ T000/S1: eşzamanlı arama, çapraz bağlantı tekilleştirme, Auth tam bir kez 
 
 ## Değişiklik kaydı
 - 2026-12-06: İlk sürüm (plan revizyon 4).
+- 2026-12-07: T000 S1 sonucu işlendi (aşağıdaki ek).
+
+## Ek A — T000 S1 sonucu (2026-12-07)
+Kanıt: `spikes/s1-quinn-dial/RESULT.md` (dal `t000/net`), CI koşuları 47704716362 ve 47706169358; bağımsız inceleme: KRİTİK/YÜKSEK yok.
+
+- **Loopback ölçütü GEÇTİ:** eşzamanlı (0 ms) ve kaydırmalı (0–30 ms) setlerde 100/100 + 100/100, iki koşuda: iki tarafta tam bir canlı bağlantı, iki taraf aynı bağlantıda (exporter eşitliği), yaşayan bacağı küçük anahtar başlatmış, davet tam bir kez bağlanmış. **Gerçek LAN'da ve iki-NAT'ta ÇALIŞTIRILAMADI** (tek PC; PC-A'da SAC). `Transport` trait'i T001'de dondurulur ama LAN ölçütü T006'da iki PC'de yeniden koşulur; NAT ölçütü T010'da.
+- **N7 davranışı doğrulandı (loopback):** ilk Auth daveti katılımcı anahtarına bağlar; aynı anahtardan ikinci Auth kabul; başka anahtar ret; başka bağlantıda tekrar oynatma ret (kanal bağlama); 5 hatalı MAC daveti yakar.
+- **Kural genişletmesi (inceleme bulgusu O1 — spike'ta sınanmadı):** mevcut kural yalnızca "her yönde tek bacak" durumunda deterministik. Ürün kuralı:
+  1. Tutulacak bağlantı = küçük anahtarlı tarafın başlattıkları arasından, **TLS exporter'dan türetilen bağlantı kimliği** (`exporter("EXPORTER-SefaVoice-leg-v1")`) sözlük sırasında en küçük olan. İki taraf aynı değeri hesaplar; "ilk görülen" gibi yerel sıraya dayanılmaz.
+  2. Hiçbir taraf bir bacağı tek taraflı zaman aşımıyla "yedek" ilan edip diğerini kapatmaz. Küçük anahtarlı taraf seçtiği bacakta kontrol akışından `KeepLeg` bildirir; diğer taraf yalnızca bu bildirimi aldığı bacağı tutar, kalanları kapatır. Bildirim penceresi dolarsa (ör. 3 s) tüm bacaklar kapatılır ve arama yeniden başlar (bağlantısız kalma yerine yeniden deneme).
+  3. Aynı yönde yeniden arama, önceki deneme sonuçlanmadan yeni bacak açmaz (deneme başına tek bekleyen bacak/aday).
+  Bayt düzeyi tarif T004 görev dosyasına; kayıp/gecikme enjekte eden tekilleştirme testi T004 (loopback + bozma katmanı) ve T010 (çoklu aday) için zorunlu. `KeepLeg` mesaj tipi T001'de `sv-core` kontrol mesajlarına eklenir.

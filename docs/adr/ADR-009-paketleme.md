@@ -16,3 +16,11 @@ T013: dumpbin ile VC çalışma zamanı bağımlılığı olmadığı; Process M
 
 ## Değişiklik kaydı
 - 2026-12-06: İlk sürüm (plan revizyon 4).
+- 2026-12-07: Smart App Control gözlemi işlendi (aşağıdaki ek).
+
+## Ek A — Smart App Control gözlemi (2026-12-06/07)
+PC-A'da Smart App Control zorlama kipinde (`VerifiedAndReputablePolicyState = 1`; CodeIntegrity olayları 3077/3118). Yerelde derlenen imzasız ikililer `os error 4551` ile engellendi (cargo build script'leri, test ve spike ikilileri). "SAC imzasız EXE'yi engelleyebilir" artık varsayım değil, **PC-A'da gözlemdir**; CI'da derlenen imzasız `SefaVoice.exe` için de engellenme **beklenir (DENENMEDİ)**.
+
+- Geliştirme etkisi: derleme ve test GitHub Actions'ta (gizli depo) yapılır; PC-A'da gerçek cihaz ölçümleri SAC kararına kadar yapılamaz.
+- Ürün etkisi: SAC açık bir PC'de uygulama çalışmaz. Seçenekler: (1) kullanıcı SAC'yi kapatır (kullanıcı kararı; yeni derlemelerde yeniden açılabildiği bildiriliyor, bu makinede DOĞRULANMADI); (2) güvenilir kod imzalama (ücretli; Artifact Signing Türkiye'deki bireylere kapalı); (3) kabul edilmiş kısıt.
+- **Karar kullanıcıda ve ertelendi** (2026-12-07: gerçek cihaz testlerine kadar). PC-B'nin SAC durumu **bilinmiyor**; T006'dan önce kontrol edilir.

@@ -19,3 +19,12 @@ T000/S3: gizle/göster/yok et + tray pompası, gizliyken CPU/GPU. T011: Raw Inpu
 
 ## Değişiklik kaydı
 - 2026-12-06: İlk sürüm (plan revizyon 4).
+- 2026-12-07: T000 S3 sonucu işlendi (aşağıdaki ek).
+
+## Ek A — T000 S3 sonucu (2026-12-07)
+Kanıt: `spikes/s3-gui-tray/RESULT.md` (dal `t000/win`), CI koşuları 47704525053–47706044205; bağımsız inceleme: KRİTİK/YÜKSEK yok. **Karar kuralı (gizliyken <%0.2 CPU, GPU etkinliği yok) SONUÇSUZ:** ölçümler GPU'suz Hyper-V runner'ında, yazılım render (WARP) ile ve 8 s pencereyle yapıldı; gerçek GPU'da ve gerçek tray tıklamasıyla ÇALIŞTIRILAMADI.
+
+- **eframe 0.38, `ViewportCommand::Visible(false)` (SW_HIDE) ile gizlenen pencerede uygulamanın repaint isteklerini bastırmaz** (küçültmede bastırır). Spike'ta gizliyken `request_repaint_after(250 ms)` sürünce `ui()` 4/s çağrıldı; istek kesilince (`hidden-quiet`) ui=0, CPU 0 tik, GPU örneği 0/6. → **Zorunlu kural:** uygulama gizli durumunu kendisi izler; gizliyken hiçbir yeniden çizim istemez; tray olayı `set_event_handler` içinden tek bir `request_repaint` ile uyandırır. Test: gizliyken `ui()` sayacı artmaz (T006/T011).
+- `run_and_return: true` zorunlu (`false` iken pencere kapanınca `process::exit(0)`). Yok et–yeniden yarat ve gizle–göster yaşam döngüleri çökmeden döndü (wgpu/WARP); geri getirme → ilk `ui()` ≈ 100–125 ms (simüle tıklama).
+- eframe 0.38'de `App` `logic`/`ui` olarak ayrıldı; motorla konuşan kısım `logic`'te değil, motor tarafında kalır (UI ses yolunda değildir).
+- **Renderer:** `glow`, OpenGL 2.0+ sunmayan ortamda (VM, RDP, temel ekran sürücüsü) hiç açılmıyor; `wgpu` aynı ortamda DX12/WARP ile açılıyor. **Karar ertelendi (gerçek GPU ölçümü, T006/T011):** geçici varsayılan `glow` + açılamazsa `wgpu`'ya düşme; ikili boyutu ve boşta GPU kullanımı ölçülünce kesinleşir.

@@ -21,3 +21,11 @@ T000/S6: cpal ↔ wasapi-rs loopback gecikmesi; Default/Communications × RAW ×
 
 ## Değişiklik kaydı
 - 2026-12-06: İlk sürüm (plan revizyon 4).
+- 2026-12-07: T000 S6 sonucu işlendi (aşağıdaki ek).
+
+## Ek A — T000 S6 sonucu (2026-12-07)
+Kanıt: `spikes/s6-audio-io/RESULT.md` (dal `t000/win`); bağımsız inceleme: KRİTİK/YÜKSEK yok. **Karar kuralı SONUÇSUZ:** CI runner'ında ses uç noktası yok (`0x80070490`), PC-A'da SAC yerel ikiliyi engelliyor → hiçbir ses ölçümü yapılmadı. Birincil seçim (wasapi) **ölçümle değil, yetenek farkıyla** korunuyor:
+- Kaynak düzeyinde doğrulandı (çalışma zamanı DOĞRULANMADI): `wasapi` 0.28.0'da IAudioClient3 (`get_shared_mode_engine_period`, `initialize_shared_audio_stream`), akış kategorisi + RAW (`set_properties`, `Initialize`'dan önce), `set_ducking_preference`, `get_stream_latency`, yakalama paketinde discontinuity bayrağı/QPC damgası var. `cpal` 0.18.2'de bunların **hiçbiri yok** → cpal fallback'ine düşülürse kategori/RAW/ducking/IAudioClient3 kaybedilir; fallback maddesi bu kayıpla birlikte okunur.
+- MMCSS iki crate'te de uygulamanın sorumluluğundadır. Kayıt, ses thread'i **başlatılırken** yapılır (callback içinde ilk çağrıda değil); tanıtıcı `!Send` sarmalayıcıda tutulur ve aynı thread'de geri alınır.
+- `read_from_device(&mut [u8])` kullanılır; `read_from_device_to_deque` (tampon büyütebilir) yasak.
+- Spike derlenir, birim testleri ve clippy CI'da geçer; `probe`, `matrix [--ac3]`, `jitter`, `loopback-latency`, `ducking-test` komutları hazırdır. **T002'nin ilk işi** bu komutları gerçek cihazda koşmaktır (SAC kararından sonra PC-A'da ya da PC-B'de); periyot, kategori×RAW×ducking varsayılanı ve fiziksel gecikme o zaman kesinleşir.

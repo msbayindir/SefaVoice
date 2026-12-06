@@ -33,3 +33,17 @@ T000/S5: sonora ve DFN3'ün tract'te gerçek zamanlı çalışması. T008: bake-
 
 ## Değişiklik kaydı
 - 2026-12-06: İlk sürüm (plan revizyon 4).
+- 2026-12-07: T000 S5 sonucu işlendi (aşağıdaki ek).
+
+## Ek A — T000 S5 sonucu (2026-12-07)
+Kanıt: `spikes/s5-dsp-ai/RESULT.md` (dal `t000/dsp`), CI koşuları 47702753767 ve 47704311245; bağımsız inceleme: KRİTİK/YÜKSEK yok. **Sinyaller sentetik; süreler paylaşımlı runner (1 çekirdek/2 mantıksal EPYC) ölçümüdür, PC-A/PC-B kabul ölçümü değildir.**
+
+- **sonora 0.3.0** (NS+AGC2, ±AEC3; iç 32k/48k) 48 kHz mono 10 ms'de çalışıyor; kararlı durumda **0 allocation** (çağıran thread; 4 yapılandırma × 5500 frame × 2 koşu). Runner'da medyan 39–124 µs, p99 85–349 µs. → `Hafif` kipinin birincil motoru olarak **korunur**.
+- **nnnoiseless 0.5.2:** yalnızca ilk frame'de 48 allocation → başlatmada bir frame ile ısıtılır. Fallback olarak geçerli.
+- **DeepFilterNet3** (git rev `7b14b895fe7fc42cab72b4a4c1e49c982bd6404b`, tract): derleniyor, ağırlıklar `include_bytes!` ile gömülü (ek indirme yok), yükleme ≈ 0.49 s, runner'da medyan 0.6–0.8 ms / p99 ≈ 1.2 ms / RTF ≈ 0.07–0.08. Ancak:
+  - **Her 10 ms hop'ta 2132 heap allocation** (5500/5500 frame). Gerçek zamanlı kuralla **bugünkü haliyle uyuşmaz.**
+  - Gecikme: 1440 örnek = **30 ms, 10 ms hop tamponlamasına ek** algoritmik gecikme (hop dahil 40 ms; tablodaki 40 ms bu tanımla doğrudur). Çapraz korelasyon ölçümü hop hizalıdır, formülden bağımsız doğrulama değildir.
+  - 48 kHz tam bant korunumu **DOĞRULANMADI** (sentetik sinyalde üst bant güçlü bastırıldı) → T008'de gerçek konuşmayla.
+- **Sert ölçütlere eklendi (5):** aday, TX sıcak yolunda allocation yapmaz **ya da** TX thread'inden SPSC ile beslenen, kendi thread'inde çalışan izole bir aşamada koşar; izole aşamanın eklediği gecikme ve deadline kaçırmada `Hafif`e düşme davranışı bake-off'ta ölçülür. DFN3 ancak bu izole biçimde aday kalır.
+- **Sabitleme:** DFN3 için tract `=0.21.4` ve ndarray `=0.15.6` (DeepFilterNet'in kendi lock'undaki sürümler). tract 0.21.20'nin uyumsuz olduğu **çıkarımdır, denenmedi.** Eski tract'e bağlılık + 2024-10'dan beri hareketsiz repo, DFN3 riskini büyütür.
+- Varsayılan kip **`Hafif` olarak kalır**; AI kipi T008 bake-off'una bağlıdır.

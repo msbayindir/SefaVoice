@@ -89,3 +89,26 @@ Sonuç: önceki 9 kalemin **tümü KAPALI**. Revizyonun getirdiği yeni bulgular
 | — | DÜŞÜK | S1 satırı ifadesi; 140 ms geçme sınırı en kötü tahminin 2 ms altında | İfade düzeltildi; sınır medyan olduğu için korundu |
 
 **Durum:** N7–N11 düzeltmeleri bu revizyona işlendi ancak **üçüncü bir bağımsız turla yeniden denetlenmedi** (kör döngüden kaçınmak için üç denetim turunda duruldu). Belge yazımı sırasında `docs/REVIEW.md`'ye "N7–N11 kapanışı T000/S1 ve T004 incelemesinde doğrulanacak" maddesi açık kalem olarak girer; S1'in geçme ölçütü N7'yi doğrudan sınar.
+
+## T000 — spike incelemesi (2026-12-07)
+İki bağımsız `sv-reviewer` koşusu (yazarlardan ayrı ajanlar; kod değiştirmediler). Yerelde SAC yüzünden cargo çalıştırılamadı; doğrulama CI logları ve artifact'ları, dal diff'leri ve crate kaynakları üzerinden yapıldı. `cargo deny`/`cargo audit` spike'larda **koşmadı**.
+
+**Hüküm: KRİTİK 0, YÜKSEK 0.** Yetkili dosya dışına çıkılmadı; dış ağ isteği, sır/anahtar/IP sızıntısı yok; action SHA'ları gerçek; runner sayıları PC-A sayısı gibi sunulmamış.
+
+| ID | Önem | Bulgu | Fable kararı | Durum |
+|---|---|---|---|---|
+| T000-O1 (dsp) | ORTA | S4/S5 `cargo fmt --check`'ten geçmiyor; workflow'da fmt/clippy yok | Düzeltme implementer'a atandı | Düzeltme bekleniyor |
+| T000-O2 (win) | ORTA | S3/S6 RESULT.md ortam CPU kaydı koşuya göre yanlış | Düzeltildi (`d337b42`) | Kapalı (yeniden incelenmedi; yalnız belge) |
+| T000-O3 (dsp) | ORTA | DFN3 "30 ms" tanımı: hop hariç; hop dahil 40 ms | ADR-005 Ek A'ya işlendi; RESULT düzeltmesi atandı | ADR kapalı; RESULT bekleniyor |
+| T000-O1 (net) | ORTA | Çapraz bağlantı tekilleştirmesi: yedek yol / aynı yönde çoklu bacakta iki taraf farklı bacağı kapatabilir; loopback'te hiç tetiklenmedi | **Tasarım değişikliği:** ADR-002 Ek A (exporter türevli bacak kimliği + `KeepLeg`); T004/T010'a zorunlu bozmalı test | Tasarım yazıldı, **bağımsız doğrulanmadı** → T004 incelemesinde |
+| T000-O2 (net) | ORTA | "Sabitli SPKI + başka anahtarla imza" negatif testi yok (kod incelemesinde doğru) | T004'te zorunlu test (ADR-001 Ek A) | T004'e ertelendi — gerekçe: spike atılabilir kod; ürün doğrulayıcısı T004'te yeniden yazılır |
+| T000-O3 (net) | ORTA | S2 kararının kanıtı yalnız runner/loopback; quinn zamanlayıcı etkisi ayrıştırılmadı; taban takılmayı çözmüyor | Karar korunur (özel denetleyici), sınırlar ADR-001 Ek A'da; T007'de gerçek ağda yeniden ölçüm | Ertelendi (T007) |
+| DÜŞÜK'ler | DÜŞÜK | dsp D1–D8, win D2/D6/D7, net D1–D7 | RESULT.md düzeltmeleri atandı; ürüne dair olanlar ADR eklerine taşındı (MMCSS `!Send`, callback'te kilit yok, sınırsız kanal yok, Auth zaman aşımı, PKCS#8 sıfırlama → T002/T004 checklist) | win+net kapalı; dsp bekleniyor |
+
+**Ölçülemeyenler (başarı sayılmaz):** S6'nın tamamı (ses cihazı yok); S3 karar kuralı (gerçek GPU/tray tıklaması yok); S1 gerçek LAN ve iki-NAT; tüm PC-A/PC-B süre ölçümleri. Neden: PC-A'da Smart App Control, tek PC. Bkz. ADR-009 Ek A.
+
+### Açık kalemlerin güncel durumu
+- **N7 (YÜKSEK → "S1 kanıtı var, T004'te kapanır"):** loopback'te doğrulandı (ilk Auth bağlar, aynı anahtar kabul, başka anahtar ret, bacak yarışında `binds == 1`). Açık: gerçek ağ, çoklu bacak (T000-O1 net), "ses tekilleştirmeden sonra başlar", T004 incelemesi. T004 kabulünü engeller, T001'i engellemez.
+- **N8 (ORTA):** iki rolde sabitleme ve yalnız tek yönlü host'ta bilinmeyen anahtar kabulü çalışma zamanında doğrulandı; yanıt kodu içeriği uygulanmadı → T004/T010.
+- **N9, N10 (ORTA):** değişmedi → T005/T008/T009 incelemesinde.
+- **N11 (ORTA):** S1 kapsamında **kapalı** (NAT ölçütü "ÇALIŞTIRILAMADI" olarak raporlandı, yanlış başarısızlık üretmedi; elle koşu talimatı önkoşulu taşıyor).
