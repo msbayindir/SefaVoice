@@ -9,6 +9,8 @@ name: spikes-dsp
 on:
   push:
     branches: [t000/dsp]
+    # Result write-ups (RESULT.md) do not need a rebuild.
+    paths-ignore: ['**/*.md']
   workflow_dispatch:
 
 permissions:

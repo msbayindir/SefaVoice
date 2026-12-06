@@ -228,6 +228,15 @@ impl Rec {
         let steady_allocs: u64 = self.allocs[w..].iter().sum();
         let steady_alloc_frames = self.allocs[w..].iter().filter(|&&a| a > 0).count();
         let warm_allocs: u64 = self.allocs[..w].iter().sum();
+        let steady_min = self.allocs[w..].iter().min().copied().unwrap_or(0);
+        let steady_max = self.allocs[w..].iter().max().copied().unwrap_or(0);
+        let warm_alloc_frames: Vec<usize> = self.allocs[..w]
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| **a > 0)
+            .map(|(i, _)| i)
+            .take(10)
+            .collect();
         let first5: Vec<String> = self.ns.iter().take(5).map(|&x| format!("{:.0}", x as f64 / 1000.0)).collect();
         let budget_us = self.frame_ms * 1000.0 * 0.5;
         let verdict = if steady.p99_us < budget_us { "PASS" } else { "FAIL" };
@@ -251,11 +260,14 @@ impl Rec {
         );
         let _ = writeln!(
             out,
-            "steady allocations: total={} in {} of {} frames ({:.2}/frame)",
+            "steady allocations: total={} in {} of {} frames ({:.2}/frame, min {} max {} per frame) | warm-up frames that allocated (first 10): {:?}",
             steady_allocs,
             steady_alloc_frames,
             n - w,
-            steady_allocs as f64 / (n - w).max(1) as f64
+            steady_allocs as f64 / (n - w).max(1) as f64,
+            steady_min,
+            steady_max,
+            warm_alloc_frames
         );
         let _ = writeln!(
             out,
@@ -266,7 +278,8 @@ impl Rec {
 
     fn csv(&self, out: &mut String) {
         for (i, (ns, a)) in self.ns.iter().zip(self.allocs.iter()).enumerate() {
-            let _ = writeln!(out, "{},{},{},{}", self.name, i, ns, a);
+            // Engine names contain commas: quote the field.
+            let _ = writeln!(out, "\"{}\",{},{},{}", self.name.replace('"', "'"), i, ns, a);
         }
     }
 }
