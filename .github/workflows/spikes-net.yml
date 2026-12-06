@@ -89,7 +89,7 @@ jobs:
       - name: S2 kos (loopback + surec ici bozma)
         id: s2
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 15
         shell: bash
         run: |
           "$(cygpath -u "$CARGO_TARGET_DIR")/release/s2-datagram-cc.exe" --out out 2>&1 | tee out/s2-stdout.txt

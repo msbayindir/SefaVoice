@@ -1004,6 +1004,28 @@ fn scenarios() -> Vec<Scenario> {
             secs: 60,
             decision: true,
         },
+        // Kosu 2: karar senaryolarinin farkli tohumla tekrari (kosu 1'de buf5
+        // sirasinda runner CPU acligi -> gonderici uyanma gecikmesi p95 21 ms).
+        Scenario {
+            id: "rtt200_loss5_buf5_r2",
+            rtt_ms: 200,
+            loss: Loss::Bernoulli(0.05),
+            stall: None,
+            buf_frames: 5,
+            floor: None,
+            secs: 60,
+            decision: true,
+        },
+        Scenario {
+            id: "rtt200_loss5_buf3_r2",
+            rtt_ms: 200,
+            loss: Loss::Bernoulli(0.05),
+            stall: None,
+            buf_frames: 3,
+            floor: None,
+            secs: 60,
+            decision: true,
+        },
         Scenario {
             id: "rtt50_burst5",
             rtt_ms: 50,

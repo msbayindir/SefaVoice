@@ -664,13 +664,24 @@ async fn handshake_pair(
     Ok((c, s, sep, cep))
 }
 
-fn both_failed(name: &'static str, r: &HsOut) -> Check {
+/// TLS 1.3'te istemci el sikismasini sunucu istemci sertifikasini dogrulamadan
+/// once tamamlar; bu yuzden istemci tarafinda "baglandi" gorulup ardindan sunucu
+/// tarafindan kapatilma beklenen davranistir. Ret = sunucu hata verdi VE istemci
+/// baglantisi en gec 2 s icinde kapandi (hic kullanilabilir baglanti kalmadi).
+async fn both_failed(name: &'static str, r: &HsOut) -> Check {
     let (c, s, _, _) = r;
-    let pass = c.is_err() && s.is_err();
+    let client_closed = match c {
+        Err(_) => true,
+        Ok(conn) => tokio::time::timeout(Duration::from_secs(2), conn.closed())
+            .await
+            .is_ok(),
+    };
+    let pass = client_closed && s.is_err();
     let detail = format!(
         "client={} server={}",
         match c {
-            Ok(_) => "CONNECTED".to_string(),
+            Ok(_) if client_closed => "CONNECTED_THEN_CLOSED_BY_PEER".to_string(),
+            Ok(_) => "CONNECTED_STILL_OPEN".to_string(),
             Err(e) => format!("err({e})"),
         },
         match s {
@@ -700,7 +711,7 @@ async fn tls_checks() -> Result<Vec<Check>, BoxErr> {
         )?,
     )
     .await?;
-    out.push(both_failed("pinned_server_rejects_unknown_client_key", &r));
+    out.push(both_failed("pinned_server_rejects_unknown_client_key", &r).await);
 
     // 2) Istemci beklenmeyen sunucu anahtarini reddeder.
     let r = handshake_pair(
@@ -714,7 +725,7 @@ async fn tls_checks() -> Result<Vec<Check>, BoxErr> {
         )?,
     )
     .await?;
-    out.push(both_failed("client_rejects_unexpected_server_key", &r));
+    out.push(both_failed("client_rejects_unexpected_server_key", &r).await);
 
     // 3) ALPN uyusmazligi reddedilir.
     let r = handshake_pair(
@@ -728,7 +739,7 @@ async fn tls_checks() -> Result<Vec<Check>, BoxErr> {
         )?,
     )
     .await?;
-    out.push(both_failed("alpn_mismatch_rejected", &r));
+    out.push(both_failed("alpn_mismatch_rejected", &r).await);
 
     // 4) Davet kipinde bile Ed25519 olmayan istemci sertifikasi reddedilir.
     let (ecert, ekey) = tlsconf::ecdsa_test_cert()?;
@@ -748,10 +759,7 @@ async fn tls_checks() -> Result<Vec<Check>, BoxErr> {
         )?,
     )
     .await?;
-    out.push(both_failed(
-        "non_ed25519_client_rejected_in_invite_mode",
-        &r,
-    ));
+    out.push(both_failed("non_ed25519_client_rejected_in_invite_mode", &r).await);
 
     // 5) Olumlu: iki rolde sabitleme; exporter esit; esin anahtari TLS'ten; ALPN.
     let r = handshake_pair(
@@ -814,7 +822,12 @@ fn spawn_host_serve(ep: Endpoint, state: Arc<Mutex<InviteState>>, host_pk: [u8; 
             tokio::spawn(async move {
                 if let Ok(connecting) = inc.accept() {
                     if let Ok(conn) = connecting.await {
+                        // Son Connection tutamaci dusurulurse quinn baglantiyi hemen
+                        // kapatir ve yanit bayti kaybolabilir (kosu 1 bulgusu):
+                        // tutamaci baglanti kapanana kadar tut.
+                        let keep = conn.clone();
                         let _ = host_auth(conn, state, host_pk).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(20), keep.closed()).await;
                     }
                 }
             });
