@@ -101,7 +101,7 @@ fn reset_heap_peak() {
 mod winmem {
     #[repr(C)]
     #[derive(Default)]
-    #[allow(non_snake_case)]
+    #[allow(non_snake_case, dead_code)] // Win32 PROCESS_MEMORY_COUNTERS layout; not all fields read
     struct ProcessMemoryCounters {
         cb: u32,
         PageFaultCount: u32,
@@ -115,10 +115,35 @@ mod winmem {
         PeakPagefileUsage: usize,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(non_snake_case, dead_code)] // Win32 THREADENTRY32 layout; not all fields read
+    struct ThreadEntry32 {
+        dwSize: u32,
+        cntUsage: u32,
+        th32ThreadID: u32,
+        th32OwnerProcessID: u32,
+        tpBasePri: i32,
+        tpDeltaPri: i32,
+        dwFlags: u32,
+    }
+
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Thread32First(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
         fn GetCurrentProcess() -> isize;
-        fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: isize,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
     }
 
     /// (working set, peak working set, private commit, peak private commit) in bytes.
@@ -134,7 +159,39 @@ mod winmem {
         if ok == 0 {
             None
         } else {
-            Some((c.WorkingSetSize, c.PeakWorkingSetSize, c.PagefileUsage, c.PeakPagefileUsage))
+            Some((
+                c.WorkingSetSize,
+                c.PeakWorkingSetSize,
+                c.PagefileUsage,
+                c.PeakPagefileUsage,
+            ))
+        }
+    }
+
+    /// Number of threads currently owned by this process (Toolhelp32 snapshot).
+    pub fn thread_count() -> Option<usize> {
+        // SAFETY: plain Win32 calls; the snapshot handle is checked and closed;
+        // `e` is a correctly sized THREADENTRY32 with dwSize set.
+        unsafe {
+            let pid = GetCurrentProcessId();
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == INVALID_HANDLE_VALUE || snap == 0 {
+                return None;
+            }
+            let mut e = ThreadEntry32 {
+                dwSize: std::mem::size_of::<ThreadEntry32>() as u32,
+                ..Default::default()
+            };
+            let mut n = 0usize;
+            let mut ok = Thread32First(snap, &mut e);
+            while ok != 0 {
+                if e.th32OwnerProcessID == pid {
+                    n += 1;
+                }
+                ok = Thread32Next(snap, &mut e);
+            }
+            CloseHandle(snap);
+            Some(n)
         }
     }
 }
@@ -144,17 +201,21 @@ mod winmem {
     pub fn query() -> Option<(usize, usize, usize, usize)> {
         None
     }
+    pub fn thread_count() -> Option<usize> {
+        None
+    }
 }
 
 fn mem_line(label: &str) -> String {
     match winmem::query() {
         Some((ws, pws, pb, ppb)) => format!(
-            "{label}: working set {:.1} MiB (peak {:.1}), private {:.1} MiB (peak {:.1}), heap live {:.1} MiB",
+            "{label}: working set {:.1} MiB (peak {:.1}), private {:.1} MiB (peak {:.1}), heap live {:.1} MiB, process threads {:?}",
             mib(ws),
             mib(pws),
             mib(pb),
             mib(ppb),
-            mib(heap_now())
+            mib(heap_now()),
+            winmem::thread_count()
         ),
         None => format!("{label}: process memory unavailable, heap live {:.1} MiB", mib(heap_now())),
     }
@@ -171,6 +232,8 @@ const SR: usize = 48_000;
 const FRAME_10MS: usize = 480;
 const SECONDS: usize = 60;
 const WARMUP_FRAMES: usize = 500; // first 5 s at 10 ms
+                                  // nnnoiseless processes exactly one 10 ms frame per call.
+const _: () = assert!(nnnoiseless::DenoiseState::FRAME_SIZE == FRAME_10MS);
 
 #[derive(Default, Clone, Copy, Debug)]
 struct Pct {
@@ -237,9 +300,18 @@ impl Rec {
             .map(|(i, _)| i)
             .take(10)
             .collect();
-        let first5: Vec<String> = self.ns.iter().take(5).map(|&x| format!("{:.0}", x as f64 / 1000.0)).collect();
+        let first5: Vec<String> = self
+            .ns
+            .iter()
+            .take(5)
+            .map(|&x| format!("{:.0}", x as f64 / 1000.0))
+            .collect();
         let budget_us = self.frame_ms * 1000.0 * 0.5;
-        let verdict = if steady.p99_us < budget_us { "PASS" } else { "FAIL" };
+        let verdict = if steady.p99_us < budget_us {
+            "PASS"
+        } else {
+            "FAIL"
+        };
         let _ = writeln!(out, "### {}", self.name);
         let _ = writeln!(
             out,
@@ -279,7 +351,14 @@ impl Rec {
     fn csv(&self, out: &mut String) {
         for (i, (ns, a)) in self.ns.iter().zip(self.allocs.iter()).enumerate() {
             // Engine names contain commas: quote the field.
-            let _ = writeln!(out, "\"{}\",{},{},{}", self.name.replace('"', "'"), i, ns, a);
+            let _ = writeln!(
+                out,
+                "\"{}\",{},{},{}",
+                self.name.replace('"', "'"),
+                i,
+                ns,
+                a
+            );
         }
     }
 }
@@ -318,7 +397,12 @@ fn make_signals(seconds: usize) -> Sigs {
             (noisy[i] + e).clamp(-1.0, 1.0)
         })
         .collect();
-    Sigs { near, far, noisy, mic }
+    Sigs {
+        near,
+        far,
+        noisy,
+        mic,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -350,7 +434,11 @@ fn run_sonora(sig: &Sigs, aec: bool, rate48: bool, report: &mut String) -> Rec {
                 ..Pipeline::default()
             },
             high_pass_filter: Some(HighPassFilter::default()),
-            echo_canceller: if aec { Some(EchoCanceller::default()) } else { None },
+            echo_canceller: if aec {
+                Some(EchoCanceller::default())
+            } else {
+                None
+            },
             noise_suppression: Some(NoiseSuppression {
                 level: NoiseSuppressionLevel::Moderate,
                 ..NoiseSuppression::default()
@@ -445,7 +533,6 @@ fn run_nnnoiseless(sig: &Sigs, report: &mut String) -> Rec {
     let mut st = DenoiseState::new();
     let init_us = t0.elapsed().as_secs_f64() * 1e6;
     let init_allocs = thread_allocs() - a0;
-    assert_eq!(DenoiseState::FRAME_SIZE, FRAME_10MS);
 
     // nnnoiseless expects i16-range floats.
     let scaled: Vec<f32> = sig.noisy.iter().map(|v| v * 32767.0).collect();
@@ -482,7 +569,10 @@ fn run_nnnoiseless(sig: &Sigs, report: &mut String) -> Rec {
 /// `y` against `x` over `x[start..start+len]`.
 fn best_lag(x: &[f32], y: &[f32], start: usize, len: usize, max_lag: usize) -> (usize, f64) {
     let mut best = (0usize, f64::MIN);
-    let ex: f64 = x[start..start + len].iter().map(|v| (*v as f64).powi(2)).sum();
+    let ex: f64 = x[start..start + len]
+        .iter()
+        .map(|v| (*v as f64).powi(2))
+        .sum();
     for lag in 0..=max_lag {
         if start + lag + len > y.len() {
             break;
@@ -567,7 +657,11 @@ fn run_dfn3(sig: &Sigs, report: &mut String) -> Option<Rec> {
 
     let n = sig.noisy.len() / hop;
     let frame_ms = hop as f64 * 1000.0 / model.sr as f64;
-    let mut rec = Rec::new("DeepFilterNet3 (libDF rev 7b14b89, tract 0.21.4) one hop per call", frame_ms, n);
+    let mut rec = Rec::new(
+        "DeepFilterNet3 (libDF rev 7b14b89, tract 0.21.4) one hop per call",
+        frame_ms,
+        n,
+    );
     let mut out = vec![0f32; n * hop];
     let mut errors = 0usize;
     let mut first_err: Option<String> = None;
@@ -578,8 +672,14 @@ fn run_dfn3(sig: &Sigs, report: &mut String) -> Option<Rec> {
         let o = &mut out[f * hop..(f + 1) * hop];
         let a_before = thread_allocs();
         let t = Instant::now();
-        let res = match (ArrayView2::from_shape((1, hop), inp), ArrayViewMut2::from_shape((1, hop), o)) {
-            (Ok(iv), Ok(ov)) => model.process(iv, ov).map(|_| ()).map_err(|e| format!("{e:#}")),
+        let res = match (
+            ArrayView2::from_shape((1, hop), inp),
+            ArrayViewMut2::from_shape((1, hop), o),
+        ) {
+            (Ok(iv), Ok(ov)) => model
+                .process(iv, ov)
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}")),
             _ => Err("shape".to_string()),
         };
         let dt = t.elapsed().as_nanos() as u64;
@@ -653,22 +753,33 @@ fn write_out(outdir: &str, report: &str, csv: &str) {
 }
 
 fn main() {
-    let outdir = std::env::args().nth(1).unwrap_or_else(|| "results".to_string());
+    let outdir = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "results".to_string());
     let _ = std::fs::create_dir_all(&outdir);
     let mut report = String::new();
     let _ = writeln!(report, "# S5 run");
-    let _ = writeln!(
+    let _ =
+        writeln!(
         report,
         "build profile: {} | available_parallelism: {:?} | threads used by this program: 1 (main)",
         if cfg!(debug_assertions) { "debug" } else { "release" },
         std::thread::available_parallelism().map(|n| n.get()).ok()
     );
-    let _ = writeln!(report, "signals: SYNTHETIC speech-like + pink noise, NOT speech; 48 kHz mono, {} s", SECONDS);
+    let _ = writeln!(
+        report,
+        "signals: SYNTHETIC speech-like + pink noise, NOT speech; 48 kHz mono, {} s",
+        SECONDS
+    );
     let _ = writeln!(report, "{}\n", mem_line("start"));
 
     let t = Instant::now();
     let sig = make_signals(SECONDS);
-    let _ = writeln!(report, "signal generation: {:.1} s\n", t.elapsed().as_secs_f64());
+    let _ = writeln!(
+        report,
+        "signal generation: {:.1} s\n",
+        t.elapsed().as_secs_f64()
+    );
 
     let mut csv = String::from("engine,frame,ns,allocs\n");
     let _ = writeln!(report, "## sonora 0.3.0");

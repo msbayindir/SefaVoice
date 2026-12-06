@@ -3,7 +3,7 @@
 **Özet:**
 - `sonora` 0.3.0 (HPF+NS+AGC2, AEC3 açık/kapalı, iç hız 32k/48k) MSVC'de derlendi; **sıcak yolda 0 allocation** (5500 kararlı frame × 4 yapılandırma × 2 koşu), p99 ≤ 349 µs.
 - `nnnoiseless` 0.5.2: kararlı durumda 0 allocation; **yalnızca ilk frame 48 allocation** (tembel başlatma) → gerçek zamanlı yola girmeden önce bir frame ile ısıtılmalı.
-- **DeepFilterNet3 tract ile derlendi, yüklendi, 48 kHz çalıştı.** hop 480 (10 ms), **bildirilen ve ölçülen algoritmik gecikme 30 ms** (ADR-005'teki 40 ms değil). RTF 0.070–0.080, p99 1.2 ms (runner). **Ancak her hop'ta tam 2132 heap allocation** yapıyor → CLAUDE.md "sıcak yolda allocation yok" kuralıyla bugünkü haliyle uyumsuz.
+- **DeepFilterNet3 tract ile derlendi, yüklendi, 48 kHz çalıştı.** hop 480 (10 ms). libDF formülüyle algoritmik gecikme **1440 örnek = 30 ms; bu, pipeline'ın zaten yaptığı 10 ms hop (frame) tamponlamasına EK gecikmedir — hop tamponlaması dahil sayılırsa toplam 40 ms** (ADR-005'teki 40 ms bu toplamla tutarlı). Çapraz korelasyon da 30 ms buldu, ancak bu formülden bağımsız bir doğrulama değildir (aşağıya bakın). RTF 0.070–0.080, p99 1.2 ms (runner). **Ancak her hop'ta tam 2132 heap allocation** yapıyor → CLAUDE.md "sıcak yolda allocation yok" kuralıyla bugünkü haliyle uyumsuz.
 - ADR-005 ölçütü (p99 < frame periyodunun %50'si = 5 ms) runner'da üç motor için de sağlandı. Bu **PC-A/PC-B kabul ölçümü değildir.**
 - Hiçbir sonuç ADR-005'i geçersiz kılmıyor; iki düzeltme ve bir entegrasyon kısıtı öneriliyor (aşağıda).
 
@@ -57,8 +57,8 @@ sonora AEC3 sağlama (sentetik, sürekli yakın uç + gürültü = sürekli çif
 | Yükleme | `DfParams::default` (gömülü tar.gz açma) 42.6–43.3 ms + `DfTract::new` (ONNX ayrıştırma/optimizasyon) 445.6–448.8 ms = **488–492 ms**; 1 485 563 allocation |
 | Bellek | yükleme sırasında heap tepe +20.2–20.8 MiB; working set 52.6 → 77.5–78.1 MiB (tepe 86.4–87.2) yükleme sonrası, işleme sonrası 89.5–90.3 MiB; private 72.4–72.5 MiB; işleme sırasında heap tepe +0.40 MiB |
 | Model | sr=48000, fft_size=960, hop_size=480 (10 ms), lookahead=2 (conv=2, df=2), nb_erb=32, nb_df=96, df_order=5 |
-| Bildirilen algoritmik gecikme | (fft−hop) + lookahead·hop = 480 + 960 = **1440 örnek = 30.00 ms** (libDF `enhance_wav` formülü) |
-| Ölçülen gecikme | çıktı ile temiz yakın uç arası çapraz korelasyon (10–13 s, 0–100 ms aranır): **1440 örnek = 30.00 ms**, normalize korelasyon 0.990 |
+| Bildirilen algoritmik gecikme | (fft−hop) + lookahead·hop = 480 + 960 = **1440 örnek = 30.00 ms** (libDF `enhance_wav` formülü). Bu, girişin 480 örneklik hop'lar hâlinde toplanmasından (10 ms) **sonra** eklenen gecikmedir; mikrofondan çıkışa uçtan uca katkı hop tamponlamasıyla birlikte **40 ms** |
+| Ölçülen gecikme | çıktı dizisi ile temiz yakın uç arası çapraz korelasyon (10–13 s, 0–100 ms aranır): **1440 örnek = 30.00 ms**, normalize korelasyon 0.990. Not: ölçüm, giriş ve çıkış dizilerini aynı örnek indeksinde hizalar; her `process` çağrısı tam bir hop alıp tam bir hop döndürdüğü için hop tamponlamasının 10 ms'si bu ölçümde **görünmez**. Ayrıca hop-hizalı bir gecikmeyi ölçtüğü için formülden bağımsız doğrulama sayılmaz; yalnızca kütüphanenin formülüyle tutarlılığını gösterir |
 | 48 kHz çıkış | Model sr 48000, çıkış örnek sayısı girişe eşit. Kaba HF/toplam enerji oranı (3. fark yüksek geçiren): temiz −24.8 dB, gürültülü giriş −6.5 dB, DFN3 çıkışı −41.2 dB → üst bant güçlü bastırılıyor; sentetik sinyalde tam bant korunumu **DOĞRULANMADI** (gerçek konuşma ile T008) |
 | Çalıştırma parametresi | `RuntimeParams::default_with_ch(1).with_thresholds(-15, 35, 35)` (libDF CLI varsayılanları), post-filter kapalı, attenuation limiti yok |
 
@@ -67,7 +67,7 @@ sonora AEC3 sağlama (sentetik, sürekli yakın uç + gürültü = sürekli çif
 ADR-005 ölçütü p99 < frame periyodunun %50'si: runner'da sonora (4 yapılandırma), nnnoiseless ve DFN3 için GEÇTİ — **runner donanımı; PC-A ve PC-B satırları ÇALIŞTIRILAMADI.**
 
 ## ADR-005 değişiklik önerileri (Fable karar verir)
-1. DFN3 algoritmik gecikmesi tabloda **40 ms → 30 ms** (bu rev'deki DFN3 modeli: 960/480 STFT + 2 hop lookahead; hem config'den hesaplanan hem ölçülen değer).
+1. DFN3 gecikme satırı netleştirilmeli: **algoritmik 30 ms (STFT 960/480 + 2 hop lookahead) + 10 ms hop tamponlaması = uçtan uca 40 ms katkı.** ADR'deki 40 ms toplam olarak doğru; gecikme bütçesinde 10 ms hop tamponu ayrıca sayılıyorsa DFN3 payı 30 ms'dir. Gerçek uçtan uca değer (ses kartı dahil) T008'de loopback ile ölçülmeli.
 2. **DFN3 (libDF + tract 0.21.4) her 10 ms hop'ta 2132 heap allocation yapıyor.** Gerçek zamanlı kurala uyması için seçenekler T008'de değerlendirilmeli: (a) AI işlemini ses callback'i/pipeline thread'i dışında, kendi thread'inde SPSC ile çalıştırmak (ek ~10 ms tampon gecikmesi), (b) allocation'sız bir çıkarım yolu (tract'te önceden ayrılmış durum / başka motor), (c) DFN3'ü adaydan düşürmek. "Sert ölçüt (3) tract'te çalışır" ölçütüne "sıcak yolda allocation yok ya da izole thread" eklenmesi önerilir.
 3. tract sürümü `=0.21.4`'e ve ndarray 0.15'e sabitlenmeli (libDF uyumluluğu); 0.21.x içinde semver kırılması var. Bu, eski bir tract'e bağımlılık riski demektir (bakım/güvenlik takibi).
 4. nnnoiseless ilk `process_frame` çağrısında 48 allocation yapıyor → başlatmada bir boş frame ile ısıtma zorunlu. sonora için kararlı durumda 0 allocation gözlendi (AEC3 dahil); başlatma allocation'ları gerçek zamanlı yol dışında kalmalı.

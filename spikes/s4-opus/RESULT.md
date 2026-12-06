@@ -1,6 +1,6 @@
 # S4 — Opus (T000) — SONUÇ: ÇALIŞTIRILDI (yalnızca GitHub Actions runner'ında)
 
-**Özet:** `opus` 0.4.0 + `opusic-sys` 0.7.9 (gömülü libopus **1.6.1**) MSVC'de cmake 4.5 ile ek ortam değişkeni olmadan derlendi ve çalıştı. LBRR (in-band FEC) bit akışında gerçekten üretiliyor ve kurtarma PLC'ye göre 15–26 dB SNR kazandırıyor (sentetik sinyal). Önemli bulgu: **FEC=1 ve `packet_loss_perc` ≥ 5 iken libopus 1.6.1 64 kbps'de bile CELT'e geçmiyor, hybrid FB + LBRR üretiyor**; `packet_loss_perc = 0` iken FEC=1 hiç LBRR üretmiyor. ADR-004 geçersiz kılınmıyor; profil gerekçesi güncellenmeli (aşağıda).
+**Özet:** `opus` 0.4.0 + `opusic-sys` 0.7.9 (gömülü libopus **1.6.1**) MSVC'de cmake 4.5 ile ek ortam değişkeni olmadan derlendi ve çalıştı. LBRR (in-band FEC) bit akışında gerçekten üretiliyor ve kurtarma PLC'ye göre 15–26 dB SNR kazandırıyor (sentetik sinyal). Önemli bulgu: **FEC=1 iken libopus 1.6.1 64 kbps'de bile hybrid FB + LBRR üretiyor** (plp ≥ 10'da 0 CELT; plp = 5'te 54/3000 CELT paketi); `packet_loss_perc = 0` iken FEC=1 hiç LBRR üretmiyor. ADR-004 geçersiz kılınmıyor; profil gerekçesi güncellenmeli (aşağıda).
 
 ## Ortam (bu sayıların ait olduğu donanım)
 | Kalem | Değer |
@@ -52,8 +52,9 @@ Tam tablo (gerçek bitrate, SNR, süreler dahil 80 satır): `s4_report.txt`. Di�
 
 Yorum:
 - `packet_loss_perc = 0` ile FEC=1 **hiç LBRR üretmiyor** → Dayanıklı profilde plp ≥ 5 zorunlu.
-- FEC=1 + plp ≥ 5, 64 kbps VOIP ve AUDIO'da bile kodlayıcıyı hybrid'de tutuyor (ADR-004'teki "64 kbps'de FEC sessizce kapanabilir" varsayımı bu sürüm + sentetik sinyal için gözlenmedi; DOĞRULANMADI → gerçek konuşmada T003'te tekrar).
-- 24 kbps + FEC + plp = 5 **LBRR üretmiyor** (bitrate FEC eşiğinin altında); 24 kbps + FEC + plp ≥ 10 bandı **WB'ye (8 kHz) düşürüyor**; Dayanıklı için alt sınır 32 kbps olmalı.
+- FEC=1 + plp ≥ 5, 32–64 kbps'de VOIP ve AUDIO'da kodlayıcıyı hybrid'de tutuyor ve LBRR üretiyor: plp=5'te 2946 hybrid + **54 CELT** / 3000 (CELT paketlerinde LBRR yok; LBRR 2252), plp ≥ 10'da 3000 hybrid, 0 CELT (LBRR 2304). ADR-004'teki "64 kbps'de FEC sessizce kapanabilir" varsayımı bu sürüm + sentetik sinyal için plp ≥ 5'te gözlenmedi; DOĞRULANMADI → gerçek konuşmada T003'te tekrar.
+- "AUDIO'da LBRR yok" yalnızca **FEC=0** için geçerli (AUDIO 64k FEC0 = %100 CELT). AUDIO 64k **FEC=1 + plp ≥ 5'te hybrid + LBRR** var (plp=5: 2946 HYB/54 CELT, LBRR 2252; plp ≥ 10: 3000 HYB, LBRR 2304).
+- 24 kbps + FEC + plp = 5 **LBRR üretmiyor** (bitrate FEC eşiğinin altında). 24 kbps + FEC: **plp = 10'da tamamen SILK WB'ye (8 kHz) düşüyor** (3000/3000); plp = 20'de 14 SILK-WB + 2986 hybrid-**SWB** (FB değil). İki durumda da bant daralıyor; Dayanıklı için alt sınır 32 kbps olmalı.
 - LBRR, aktif (VAD) frame'lerde üretiliyor: 2304/3000 = %76.8; kalan frame'ler sentetik sinyalin duraklarıdır.
 
 ## LBRR kanıtı (doğrudan + dolaylı)
@@ -86,7 +87,7 @@ FEC açıkken encode ~%30 daha pahalı. AUDIO 64k (saf CELT) encode medyan 84 µ
 - Dayanıklı (VOIP 32–40k, FEC1, plp ≥ 5): %98–100 hybrid FB, LBRR aktif frame'lerin tamamında.
 
 ## ADR-004 değişiklik önerileri (Fable karar verir)
-1. "64 kbps'de FEC sessizce kapanabilir" ifadesi libopus 1.6.1 için şöyle düzeltilmeli: FEC=1 + plp ≥ 5 iken 64 kbps'de de hybrid + LBRR gözlendi (sentetik); asıl tuzak **plp=0 ile FEC=1'in LBRR üretmemesi**.
+1. "64 kbps'de FEC sessizce kapanabilir" ifadesi libopus 1.6.1 için şöyle düzeltilmeli: FEC=1 + plp ≥ 5 iken 64 kbps'de de hybrid + LBRR gözlendi (plp=5'te %1.8 CELT paketi, plp ≥ 10'da 0; sentetik); asıl tuzak **plp=0 ile FEC=1'in LBRR üretmemesi**.
 2. Dayanıklı profilde `packet_loss_perc` alt sınırı ≥ 5 (ölçülen kayıp 0 olsa bile), bitrate alt sınırı 32 kbps (24k + FEC → WB).
 3. Kalite profili için `VOIP` korunmalı; `AUDIO` 64k FEC0 saf CELT'e geçiyor (FEC/LBRR imkânı yok).
 4. DRED/OSCE: `opusic-sys` feature'larıyla MSVC'de derleniyor ve CTL'ler OK; sarmalayıcıda API yok → T009'da ham FFI ile değerlendirme mümkün.

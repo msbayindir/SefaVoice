@@ -74,6 +74,14 @@ jobs:
         shell: bash
         run: cargo fetch --locked
 
+      - name: Format check
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        shell: bash
+        run: cargo clippy --release --all-targets --locked -- -D warnings 2>&1 | tee results/clippy.txt
+
       - name: Build + test (release)
         shell: bash
         run: |
@@ -153,6 +161,14 @@ jobs:
       - name: Fetch (locked)
         shell: bash
         run: cargo fetch --locked
+
+      - name: Format check
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        shell: bash
+        run: cargo clippy --release --all-targets --locked -- -D warnings 2>&1 | tee results/clippy.txt
 
       - name: Build + test (release)
         shell: bash

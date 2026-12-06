@@ -18,9 +18,10 @@ nnnoiseless = { version = "0.5.2", default-features = false }
 deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"] }
 # libDF's public API (`DfTract::process`) takes ndarray 0.15 views.
 ndarray = "=0.15.6"
-# tract pinned to the version in DeepFilterNet's own Cargo.lock at that rev.
-# tract 0.21.20 (what `^0.21.4` resolves to today) moved to ndarray 0.16, which
-# does not type-check against libDF's ndarray 0.15 usage.
+# tract pinned to the version in DeepFilterNet's own Cargo.lock at that rev
+# (the combination upstream builds with). `^0.21.4` resolves to 0.21.20 today,
+# whose lock pulled in ndarray 0.16; a type mismatch with libDF's ndarray 0.15
+# usage is EXPECTED but was NOT tried (no build with 0.21.20 was attempted).
 tract-core = "=0.21.4"
 tract-onnx = "=0.21.4"
 tract-pulse = "=0.21.4"

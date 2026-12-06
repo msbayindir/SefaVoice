@@ -58,7 +58,13 @@ pub fn parse_toc(toc: u8) -> Toc {
             (Mode::Celt, bw, d)
         }
     };
-    Toc { mode, bw, frame_half_ms, stereo, code }
+    Toc {
+        mode,
+        bw,
+        frame_half_ms,
+        stereo,
+        code,
+    }
 }
 
 /// Minimal range decoder, only what is needed for `ec_dec_bit_logp`.
@@ -78,7 +84,13 @@ const EC_SYM_MAX: u32 = 255;
 
 impl<'a> RangeDec<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        let mut d = RangeDec { buf, offs: 0, rem: 0, rng: 0, val: 0 };
+        let mut d = RangeDec {
+            buf,
+            offs: 0,
+            rem: 0,
+            rng: 0,
+            val: 0,
+        };
         d.rem = d.read_byte();
         d.rng = 1 << EC_CODE_EXTRA;
         d.val = d.rng - 1 - (d.rem >> (EC_SYM_BITS - EC_CODE_EXTRA));
@@ -100,7 +112,8 @@ impl<'a> RangeDec<'a> {
             let mut sym = self.rem;
             self.rem = self.read_byte();
             sym = ((sym << EC_SYM_BITS) | self.rem) >> (EC_SYM_BITS - EC_CODE_EXTRA);
-            self.val = ((self.val << EC_SYM_BITS).wrapping_add(EC_SYM_MAX & !sym)) & (EC_CODE_TOP - 1);
+            self.val =
+                ((self.val << EC_SYM_BITS).wrapping_add(EC_SYM_MAX & !sym)) & (EC_CODE_TOP - 1);
         }
     }
     fn bit_logp(&mut self, logp: u32) -> bool {
@@ -137,7 +150,10 @@ mod tests {
     fn toc_table() {
         // config 15 (hybrid FB 20 ms), mono, code 0 => 15<<3 = 0x78
         let t = parse_toc(0x78);
-        assert_eq!((t.mode, t.bw, t.frame_half_ms, t.stereo, t.code), (Mode::Hybrid, Bw::Fb, 40, false, 0));
+        assert_eq!(
+            (t.mode, t.bw, t.frame_half_ms, t.stereo, t.code),
+            (Mode::Hybrid, Bw::Fb, 40, false, 0)
+        );
         // config 31 (CELT FB 20 ms) => 0xF8
         let t = parse_toc(0xF8);
         assert_eq!((t.mode, t.bw, t.frame_half_ms), (Mode::Celt, Bw::Fb, 40));

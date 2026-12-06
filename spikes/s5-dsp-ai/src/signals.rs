@@ -122,7 +122,11 @@ pub fn speech_like(n: usize, seed: u64) -> Vec<f32> {
             let v0 = VOWELS[(rng.next_u64() % VOWELS.len() as u64) as usize];
             let v1 = VOWELS[(rng.next_u64() % VOWELS.len() as u64) as usize];
             let has_fric = rng.uniform() < 0.35;
-            let fric_len = if has_fric { (rng.range(0.04, 0.09) * SR) as usize } else { 0 };
+            let fric_len = if has_fric {
+                (rng.range(0.04, 0.09) * SR) as usize
+            } else {
+                0
+            };
             let fric_freq = rng.range(3500.0, 6500.0);
             let amp = rng.range(0.6, 1.0);
             let f0 = base_f0 * f0_decl;
@@ -155,7 +159,7 @@ pub fn speech_like(n: usize, seed: u64) -> Vec<f32> {
                     let y1 = res[0].tick(src, fm(v0.0, v1.0), 90.0);
                     let y2 = res[1].tick(src, fm(v0.1, v1.1), 120.0);
                     let y3 = res[2].tick(src, fm(v0.2, v1.2), 170.0);
-                    s += y1 * 1.0 + y2 * 0.6 + y3 * 0.3;
+                    s += y1 + y2 * 0.6 + y3 * 0.3;
                 }
                 // Syllabic envelope (raised cosine).
                 let env = (PI * t).sin().powf(0.6);
@@ -190,6 +194,7 @@ pub fn white(n: usize, seed: u64) -> Vec<f32> {
 }
 
 /// Pink noise (Paul Kellet's filter), normalised to -30 dBFS RMS.
+#[allow(clippy::excessive_precision)] // published filter coefficients
 pub fn pink(n: usize, seed: u64) -> Vec<f32> {
     let mut rng = Rng::new(seed);
     let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) =
@@ -267,7 +272,10 @@ mod tests {
             let a = by_name(name, 48_000, 7);
             let b = by_name(name, 48_000, 7);
             assert_eq!(a, b, "{name} not deterministic");
-            assert!(a.iter().all(|v| v.is_finite() && v.abs() <= 1.0), "{name} out of range");
+            assert!(
+                a.iter().all(|v| v.is_finite() && v.abs() <= 1.0),
+                "{name} out of range"
+            );
         }
     }
 
