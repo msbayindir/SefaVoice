@@ -6,7 +6,7 @@ use crate::common::{
 use crate::shared::{Shared, MAX_EVENTS};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, ErrorKind, FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat,
+    BufferSize, ErrorKind, FromSample, InputCallbackInfo, OutputCallbackInfo, Sample, SampleFormat,
     SizedSample, StreamConfig,
 };
 use std::sync::atomic::Ordering;
@@ -51,7 +51,7 @@ struct InState {
     mono: Vec<f32>,
     det: OnsetDetector,
     prev_t: u64,
-    mmcss: Option<Mmcss>,
+    _mmcss: Option<Mmcss>,
     mmcss_task: Option<&'static str>,
     mmcss_log: Arc<Mutex<String>>,
 }
@@ -66,9 +66,12 @@ where
         if let Some(task) = st.mmcss_task {
             let m = Mmcss::register(task);
             if let Ok(mut l) = st.mmcss_log.lock() {
-                l.push_str(&format!("[cpal input] MMCSS on cpal thread: {}\n", m.result));
+                l.push_str(&format!(
+                    "[cpal input] MMCSS on cpal thread: {}\n",
+                    m.result
+                ));
             }
-            st.mmcss = Some(m);
+            st._mmcss = Some(m);
         }
         mark_rt(true);
     }
@@ -79,14 +82,16 @@ where
     st.prev_t = t;
     let frames = data.len() / st.ch;
     let n = frames.min(st.mono.len());
-    for i in 0..n {
-        st.mono[i] = f32::from_sample(data[i * st.ch]);
+    for (m, frame) in st.mono[..n].iter_mut().zip(data.chunks_exact(st.ch)) {
+        *m = f32::from_sample(frame[0]);
     }
     let mut pk = 0f32;
     for s in &st.mono[..n] {
         pk = pk.max(s.abs());
     }
-    st.sh.cap_peak_bits.fetch_max(pk.to_bits(), Ordering::Relaxed);
+    st.sh
+        .cap_peak_bits
+        .fetch_max(pk.to_bits(), Ordering::Relaxed);
     st.sh.cap_packets.fetch_add(1, Ordering::Relaxed);
     st.sh.cap_frames.fetch_add(frames as u64, Ordering::Relaxed);
     if let Some(j) = st.det.process(&st.mono[..n]) {
@@ -94,7 +99,10 @@ where
         if k < MAX_EVENTS {
             st.sh.det_read[k].store(t, Ordering::Relaxed);
             let cap = (info.timestamp().capture.as_nanos() / 100) as u64;
-            st.sh.det_frame[k].store(cap + j as u64 * 10_000_000 / st.sr as u64, Ordering::Relaxed);
+            st.sh.det_frame[k].store(
+                cap + j as u64 * 10_000_000 / st.sr as u64,
+                Ordering::Relaxed,
+            );
         }
     }
     st.sh.cap_work.record((qpc_100ns() - t) / 10);
@@ -109,7 +117,7 @@ struct OutState {
     since_click: u64,
     click_phase: usize,
     prev_t: u64,
-    mmcss: Option<Mmcss>,
+    _mmcss: Option<Mmcss>,
     mmcss_task: Option<&'static str>,
     mmcss_log: Arc<Mutex<String>>,
 }
@@ -122,9 +130,12 @@ where
         if let Some(task) = st.mmcss_task {
             let m = Mmcss::register(task);
             if let Ok(mut l) = st.mmcss_log.lock() {
-                l.push_str(&format!("[cpal output] MMCSS on cpal thread: {}\n", m.result));
+                l.push_str(&format!(
+                    "[cpal output] MMCSS on cpal thread: {}\n",
+                    m.result
+                ));
             }
-            st.mmcss = Some(m);
+            st._mmcss = Some(m);
         }
         mark_rt(true);
     }
@@ -135,7 +146,7 @@ where
     st.prev_t = t;
     let frames = data.len() / st.ch;
     let clen = click_len(st.sr);
-    for fr in 0..frames {
+    for (fr, out) in data.chunks_exact_mut(st.ch).enumerate() {
         if st.amp > 0.0
             && st.click_phase == usize::MAX
             && fr == 0
@@ -160,10 +171,7 @@ where
         } else {
             0.0
         };
-        let s = T::from_sample(v);
-        for c in 0..st.ch {
-            data[fr * st.ch + c] = s;
-        }
+        out.fill(T::from_sample(v));
         st.since_click = st.since_click.saturating_add(1);
     }
     st.sh.ren_frames.fetch_add(frames as u64, Ordering::Relaxed);
@@ -193,16 +201,30 @@ pub fn duplex(
     let sh = Arc::new(Shared::new());
     let log = Arc::new(Mutex::new(String::new()));
     let host = cpal::default_host();
-    let idev = host.default_input_device().ok_or("no default input device")?;
-    let odev = host.default_output_device().ok_or("no default output device")?;
-    let icfg = idev.default_input_config().map_err(|e| format!("default_input_config: {e}"))?;
-    let ocfg = odev.default_output_config().map_err(|e| format!("default_output_config: {e}"))?;
+    let idev = host
+        .default_input_device()
+        .ok_or("no default input device")?;
+    let odev = host
+        .default_output_device()
+        .ok_or("no default output device")?;
+    let icfg = idev
+        .default_input_config()
+        .map_err(|e| format!("default_input_config: {e}"))?;
+    let ocfg = odev
+        .default_output_config()
+        .map_err(|e| format!("default_output_config: {e}"))?;
     let bs = match buffer {
         Some(n) => BufferSize::Fixed(n),
         None => BufferSize::Default,
     };
-    let ic = StreamConfig { buffer_size: bs, ..icfg.config() };
-    let oc = StreamConfig { buffer_size: bs, ..ocfg.config() };
+    let ic = StreamConfig {
+        buffer_size: bs,
+        ..icfg.config()
+    };
+    let oc = StreamConfig {
+        buffer_size: bs,
+        ..ocfg.config()
+    };
     println!(
         "[cpal] input  {:?} {} ch {} Hz requested buffer={:?}",
         icfg.sample_format(),
@@ -225,7 +247,7 @@ pub fn duplex(
         mono: vec![0.0; 1 << 16],
         det: OnsetDetector::new(dbfs_to_lin(det_threshold_dbfs), ic.sample_rate as u64 / 4),
         prev_t: 0,
-        mmcss: None,
+        _mmcss: None,
         mmcss_task,
         mmcss_log: log.clone(),
     };
@@ -242,7 +264,7 @@ pub fn duplex(
         since_click: 0,
         click_phase: usize::MAX,
         prev_t: 0,
-        mmcss: None,
+        _mmcss: None,
         mmcss_task,
         mmcss_log: log.clone(),
     };
@@ -297,12 +319,16 @@ pub fn duplex(
     );
     // cpal, başlangıç periyodunu nominal kabul eder.
     if let Ok(n) = istream.buffer_size() {
-        sh.cap_nominal_us
-            .store(n as u64 * 1_000_000 / ic.sample_rate as u64, Ordering::Relaxed);
+        sh.cap_nominal_us.store(
+            n as u64 * 1_000_000 / ic.sample_rate as u64,
+            Ordering::Relaxed,
+        );
     }
     if let Ok(n) = ostream.buffer_size() {
-        sh.ren_nominal_us
-            .store(n as u64 * 1_000_000 / oc.sample_rate as u64, Ordering::Relaxed);
+        sh.ren_nominal_us.store(
+            n as u64 * 1_000_000 / oc.sample_rate as u64,
+            Ordering::Relaxed,
+        );
     }
     ostream.play().map_err(|e| format!("output play: {e}"))?;
     istream.play().map_err(|e| format!("input play: {e}"))?;

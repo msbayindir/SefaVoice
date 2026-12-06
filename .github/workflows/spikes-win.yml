@@ -1,0 +1,218 @@
+# T000 / S3 (eframe + tray) ve S6 (WASAPI / cpal ses G/Ç) spike'larını GitHub-hosted
+# Windows runner'da derler, birim testlerini ve clippy'yi koşar, runner'da çalışabilen
+# kısımları (ses ucu sondası, kısa GUI yaşam döngüsü) dener.
+# Runner'da gerçek ses kartı, GPU ve etkileşimli kullanıcı yoktur: çıkan sayılar kabul
+# ölçümü DEĞİLDİR. Sistem ayarı değiştirilmez, sürücü/servis kurulmaz, dış ağ yok (cargo hariç).
+name: spikes-win
+
+on:
+  push:
+    branches: [t000/win]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spikes-win-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  s3-s6:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      OUT: ${{ github.workspace }}\ci-out
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ortam bilgisi (salt okunur)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force $env:OUT | Out-Null
+          & {
+            rustc -Vv; cargo -V; cargo clippy -V; rustfmt -V
+            Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber
+            Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores, NumberOfLogicalProcessors
+            Get-CimInstance Win32_ComputerSystem | Format-List TotalPhysicalMemory, Model
+            Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion
+            "--- ses servisleri ve aygıtları ---"
+            Get-Service Audiosrv, AudioEndpointBuilder -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType
+            Get-CimInstance Win32_SoundDevice | Format-Table Name, Status
+            "--- oturum ---"
+            "UserInteractive=$([Environment]::UserInteractive) SessionId=$((Get-Process -Id $PID).SessionId)"
+          } *>&1 | Out-String -Width 200 | Tee-Object -FilePath "$env:OUT\env.txt"
+          "## Ortam (GitHub-hosted windows-latest runner, PC-A değil)" >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          Get-Content "$env:OUT\env.txt" >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Cargo önbelleği (geri yükle)
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            spikes/s3-gui-tray/target
+            spikes/s6-audio-io/target
+          key: spikes-win-v1-${{ hashFiles('spikes/s3-gui-tray/Cargo.lock', 'spikes/s6-audio-io/Cargo.lock') }}
+          restore-keys: spikes-win-v1-
+
+      # ---------------------------------------------------------------- S6
+      - name: S6 fmt
+        id: s6_fmt
+        if: ${{ !cancelled() }}
+        working-directory: spikes/s6-audio-io
+        run: cargo fmt --all -- --check
+
+      - name: S6 build --release
+        id: s6_build
+        if: ${{ !cancelled() }}
+        working-directory: spikes/s6-audio-io
+        run: cargo build --release --locked
+
+      - name: S6 test --release
+        id: s6_test
+        if: ${{ !cancelled() && steps.s6_build.outcome == 'success' }}
+        working-directory: spikes/s6-audio-io
+        run: cargo test --release --locked 2>&1 | Tee-Object -FilePath "$env:OUT\s6-test.txt"
+
+      - name: S6 clippy -D warnings
+        id: s6_clippy
+        if: ${{ !cancelled() }}
+        working-directory: spikes/s6-audio-io
+        run: cargo clippy --release --all-targets --locked -- -D warnings 2>&1 | Tee-Object -FilePath "$env:OUT\s6-clippy.txt"
+
+      - name: S6 çalıştır (probe / matrix / jitter) — sanal/CI cihazı, kabul ölçümü değil
+        id: s6_run
+        if: ${{ !cancelled() && steps.s6_build.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 6
+        working-directory: spikes/s6-audio-io
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $exe = Resolve-Path 'target\release\s6-audio-io.exe'
+          "## S6 çalıştırma (GitHub-hosted runner; sanal/CI cihazı, kabul ölçümü DEĞİL)" >> $env:GITHUB_STEP_SUMMARY
+          function Invoke-S6([string]$name, [string[]]$a, [int]$limitSec) {
+            $f = "$env:OUT\s6-$name.txt"
+            $p = Start-Process -FilePath $exe -ArgumentList $a -PassThru -NoNewWindow `
+                   -RedirectStandardOutput $f -RedirectStandardError "$f.err"
+            $null = $p.Handle
+            if (-not $p.WaitForExit($limitSec * 1000)) {
+              Stop-Process -Id $p.Id -Force
+              "DIŞ ZAMAN AŞIMI ($limitSec s) — süreç durduruldu" | Add-Content $f
+            }
+            $code = $p.ExitCode
+            "exit=$code" | Add-Content $f
+            if ((Test-Path "$f.err") -and (Get-Item "$f.err").Length -gt 0) {
+              "--- stderr ---" | Add-Content $f; Get-Content "$f.err" | Add-Content $f
+            }
+            Get-Content $f | Out-Host
+            "### s6-audio-io $($a -join ' ')  (exit=$code)" >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            Get-Content $f >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            return $code
+          }
+          $probe = Invoke-S6 'probe' @('probe') 60
+          $null = Invoke-S6 'matrix' @('matrix', '--ac3') 120
+          $null = Invoke-S6 'jitter-wasapi' @('jitter', '--backend', 'wasapi', '--secs', '10') 60
+          $null = Invoke-S6 'jitter-wasapi-ac3' @('jitter', '--backend', 'wasapi', '--secs', '10', '--ac3') 60
+          $null = Invoke-S6 'jitter-cpal' @('jitter', '--backend', 'cpal', '--secs', '10') 60
+          exit 0
+
+      # ---------------------------------------------------------------- S3
+      - name: S3 fmt
+        id: s3_fmt
+        if: ${{ !cancelled() }}
+        working-directory: spikes/s3-gui-tray
+        run: cargo fmt --all -- --check
+
+      - name: S3 build --release
+        id: s3_build
+        if: ${{ !cancelled() }}
+        working-directory: spikes/s3-gui-tray
+        run: cargo build --release --locked
+
+      - name: S3 test --release
+        id: s3_test
+        if: ${{ !cancelled() && steps.s3_build.outcome == 'success' }}
+        working-directory: spikes/s3-gui-tray
+        run: cargo test --release --locked 2>&1 | Tee-Object -FilePath "$env:OUT\s3-test.txt"
+
+      - name: S3 clippy -D warnings
+        id: s3_clippy
+        if: ${{ !cancelled() }}
+        working-directory: spikes/s3-gui-tray
+        run: cargo clippy --release --all-targets --locked -- -D warnings 2>&1 | Tee-Object -FilePath "$env:OUT\s3-clippy.txt"
+
+      - name: Cargo önbelleği (kaydet)
+        if: ${{ always() && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            spikes/s3-gui-tray/target
+            spikes/s6-audio-io/target
+          key: spikes-win-v1-${{ hashFiles('spikes/s3-gui-tray/Cargo.lock', 'spikes/s6-audio-io/Cargo.lock') }}
+
+      - name: S3 çalıştır (glow/wgpu × 5 mod, her biri ≤30 s bekçili) — bilgi amaçlı
+        id: s3_run
+        if: ${{ !cancelled() && steps.s3_build.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        working-directory: spikes/s3-gui-tray
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $exe = (Resolve-Path 'target\release\s3-gui-tray.exe').Path
+          $runs = "$env:OUT\s3-runs"
+          "## S3 çalıştırma (GitHub-hosted runner; GPU yok, CPU/GPU sayıları yalnızca bilgi)" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($r in 'glow', 'wgpu') {
+            foreach ($m in 'visible', 'minimized', 'hidden', 'hidden-quiet', 'destroyed') {
+              $log = "$env:OUT\s3-$r-$m.txt"
+              & .\measure.ps1 -Exe $exe -RunsDir $runs -Renderer $r -Mode $m `
+                  -Warm 2 -Settle 2 -Measure 8 -Restore -Timeout 30 *>&1 |
+                Out-String -Width 400 | Tee-Object -FilePath $log
+              "### $r / $m" >> $env:GITHUB_STEP_SUMMARY
+              '```' >> $env:GITHUB_STEP_SUMMARY
+              if (Test-Path $log) { Get-Content $log >> $env:GITHUB_STEP_SUMMARY } else { "(çıktı dosyası yok)" >> $env:GITHUB_STEP_SUMMARY }
+              '```' >> $env:GITHUB_STEP_SUMMARY
+            }
+          }
+          exit 0
+
+      - name: Özet — adım sonuçları
+        if: ${{ always() }}
+        run: |
+          "## Adım sonuçları" >> $env:GITHUB_STEP_SUMMARY
+          "| adım | sonuç |" >> $env:GITHUB_STEP_SUMMARY
+          "|---|---|" >> $env:GITHUB_STEP_SUMMARY
+          "| S6 fmt | ${{ steps.s6_fmt.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+          "| S6 build | ${{ steps.s6_build.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+          "| S6 test | ${{ steps.s6_test.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+          "| S6 clippy | ${{ steps.s6_clippy.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+          "| S6 run (bilgi) | ${{ steps.s6_run.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+          "| S3 fmt | ${{ steps.s3_fmt.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+          "| S3 build | ${{ steps.s3_build.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+          "| S3 test | ${{ steps.s3_test.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+          "| S3 clippy | ${{ steps.s3_clippy.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+          "| S3 run (bilgi) | ${{ steps.s3_run.outcome }} |" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Çıktıları yükle
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spikes-win-out
+          path: ci-out
+          retention-days: 14
+          if-no-files-found: warn

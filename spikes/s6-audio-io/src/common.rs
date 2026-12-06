@@ -209,9 +209,10 @@ pub fn qpc_100ns() -> u64 {
 // MMCSS
 // ---------------------------------------------------------------------------
 
+/// MMCSS kaydı. Tanıtıcı ham tamsayı olarak tutulur (`HANDLE` `Send` değil; cpal
+/// callback durumu `Send` olmak zorunda). Kayıt ve geri alma aynı thread'de yapılır.
 pub struct Mmcss {
-    handle: Option<windows::Win32::Foundation::HANDLE>,
-    pub task_index: u32,
+    handle_raw: Option<isize>,
     pub result: String,
 }
 
@@ -225,14 +226,16 @@ impl Mmcss {
         // SAFETY: `name` çağrı boyunca yaşar; `idx` geçerli bir yerel değişken.
         match unsafe { AvSetMmThreadCharacteristicsW(&name, &mut idx) } {
             Ok(h) => Self {
-                handle: Some(h),
-                task_index: idx,
+                handle_raw: Some(h.0 as isize),
                 result: format!("OK task='{task}' index={idx}"),
             },
             Err(e) => Self {
-                handle: None,
-                task_index: 0,
-                result: format!("FAILED task='{task}' hr={:#010x} {}", e.code().0, e.message()),
+                handle_raw: None,
+                result: format!(
+                    "FAILED task='{task}' hr={:#010x} {}",
+                    e.code().0,
+                    e.message()
+                ),
             },
         }
     }
@@ -240,10 +243,13 @@ impl Mmcss {
 
 impl Drop for Mmcss {
     fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
+        if let Some(raw) = self.handle_raw.take() {
+            use windows::Win32::Foundation::HANDLE;
             use windows::Win32::System::Threading::AvRevertMmThreadCharacteristics;
-            // SAFETY: `h`, aynı thread'de AvSetMmThreadCharacteristicsW'den alınmış tanıtıcıdır.
-            let _ = unsafe { AvRevertMmThreadCharacteristics(h) };
+            // SAFETY: `raw`, aynı thread'de AvSetMmThreadCharacteristicsW'den alınmış ve henüz
+            // geri alınmamış tanıtıcının değeridir; yalnızca bir kez geri alınır (`take`).
+            let _ =
+                unsafe { AvRevertMmThreadCharacteristics(HANDLE(raw as *mut core::ffi::c_void)) };
         }
     }
 }
@@ -319,7 +325,8 @@ mod tests {
 
     #[test]
     fn hist_percentiles() {
-        let h = Hist::new(100, 100);
+        // 100 µs kova × 1000 = 0–100 ms aralığı
+        let h = Hist::new(100, 1000);
         for _ in 0..99 {
             h.record(10_000);
         }
@@ -336,16 +343,22 @@ mod tests {
     fn detector_finds_onset_and_holds_off() {
         let sr = 48_000u32;
         let amp = dbfs_to_lin(-30.0);
-        let mut d = OnsetDetector::new(amp * 0.3, (sr / 4) as u64);
+        let thr = amp * 0.3;
+        let mut d = OnsetDetector::new(thr, (sr / 4) as u64);
         let mut block = vec![0.0f32; 480];
         // sessizlik
         assert_eq!(d.process(&block), None);
-        // 100. örnekte klik
-        for i in 0..click_len(sr).min(380) {
-            block[100 + i] = click_sample(i, sr, amp);
+        // 100. örnekte klik başlar (Hann pencereli; eşiği ilk aşan örnek pencere başından biraz sonra)
+        for (i, s) in block.iter_mut().skip(100).take(click_len(sr)).enumerate() {
+            *s = click_sample(i, sr, amp);
         }
+        let first_above = (0..click_len(sr))
+            .find(|&i| click_sample(i, sr, amp).abs() >= thr)
+            .expect("klik eşiği aşmalı");
         let on = d.process(&block).expect("onset");
-        assert!((100..110).contains(&on), "onset {on}");
+        assert_eq!(on, 100 + first_above);
+        // eşiği aşan ilk örnek 2 ms'lik klikin ilk yarısında olmalı
+        assert!(first_above < click_len(sr) / 2, "first_above {first_above}");
         // aynı blok tekrar: bekleme süresi içinde -> yok
         assert_eq!(d.process(&block), None);
     }
