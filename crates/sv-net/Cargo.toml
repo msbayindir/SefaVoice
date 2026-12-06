@@ -1,0 +1,25 @@
+[package]
+name = "sv-net"
+description = "QUIC transport, kimlik, davet, Auth, keşif, bozma katmanı (T004, T010)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[dependencies]
+sv-core.workspace = true
+sv-secrets.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-webpki.workspace = true
+ring.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+rtrb.workspace = true
+data-encoding.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+[lints]
+workspace = true

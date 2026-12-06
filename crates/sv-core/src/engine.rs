@@ -1,0 +1,290 @@
+//! Motor sözleşmeleri: oturum durumları, `EngineEvent`, `SessionCommand`
+//! (ARCHITECTURE §1 "Motor denetleyicisi", §5, §8).
+//!
+//! `sv-engine/controller.rs` (T005) bu tipleri yönlendirir. T011 yalnızca olay **yayar**;
+//! işleyici `session.rs`'tedir (T006 iskelet, T010 tam). Böylece T009/T011, T010'un
+//! dosyalarına dokunmaz.
+
+use crate::audio::Direction;
+use crate::pipeline::{NsMode, PipelineThread};
+use crate::redact::SecretString;
+
+/// Oturum durumu (ARCHITECTURE §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SessionState {
+    /// `Boşta`.
+    #[default]
+    Idle,
+    /// `Dinliyor`: oda açık, davet etkin.
+    Listening,
+    /// `Bağlanıyor`: davet yapıştırıldı ya da eşleşmiş kişi aranıyor.
+    Connecting,
+    /// `Doğrulanıyor`: QUIC kuruldu, Auth/sabitleme denetimi sürüyor.
+    Authenticating,
+    /// `BağlıGeçici`: Auth tamam (ilk kez); ses akar, kalıcı sabitleme ve otomatik
+    /// yeniden bağlanma yok; SAS onayı bekleniyor.
+    ConnectedProvisional,
+    /// `Bağlı`: sabitlenmiş eşle görüşme.
+    Connected,
+    /// `YenidenBağlanıyor`: yol öldü / uyku / ağ değişti; eşzamanlı arama penceresi.
+    Reconnecting,
+    /// `YeniDavetGerekli`: yeniden bağlanma penceresi doldu.
+    NewInviteRequired,
+}
+
+impl SessionState {
+    /// Durum makinesinin izin verdiği geçiş mi.
+    ///
+    /// ARCHITECTURE §5 diyagramındaki kenarlar **artı** her durumdan `Idle`'a geçiş
+    /// (kullanıcı iptali, kapatma, hata). Diyagramda gösterilmeyen iptal kenarları T001'de
+    /// eklendi (bkz. rapor "Sapmalar"). Aynı duruma geçiş geçersizdir.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        use SessionState as S;
+        match (self, next) {
+            (S::Idle, S::Idle) => false,
+            (_, S::Idle) => true,
+            (S::Idle, S::Listening | S::Connecting)
+            | (S::Listening | S::Connecting, S::Authenticating)
+            | (S::Authenticating, S::ConnectedProvisional | S::Connected)
+            | (S::ConnectedProvisional, S::Connected)
+            | (S::Connected, S::Reconnecting)
+            | (S::Reconnecting, S::Connected | S::NewInviteRequired) => true,
+            _ => false,
+        }
+    }
+
+    /// Ses akabilir mi (`BağlıGeçici` ya da `Bağlı`). Diğer durumlarda gelen datagramlar
+    /// atılır (ARCHITECTURE §3).
+    pub const fn audio_allowed(self) -> bool {
+        matches!(self, Self::ConnectedProvisional | Self::Connected)
+    }
+}
+
+/// Ses cihazının ağdan bağımsız alt durumu (ARCHITECTURE §5, §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AudioDeviceState {
+    /// Akış çalışıyor.
+    #[default]
+    Ok,
+    /// `CihazYok`: cihaz kayboldu; varsayılana düşülecek.
+    Missing,
+    /// Akış yeniden açılıyor.
+    Reopening,
+}
+
+/// Ses cihazı değişikliği türü (T011 cihaz bildirimleri).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceChange {
+    /// Cihaz eklendi.
+    Added,
+    /// Cihaz çıkarıldı.
+    Removed,
+    /// Windows varsayılan cihazı değişti.
+    DefaultChanged,
+    /// Cihazın karışım biçimi değişti (ör. Bluetooth HFP).
+    FormatChanged,
+}
+
+/// Kullanıcıya gösterilecek bildirim kodu (metin UI'da yerelleştirilir; içerik taşımaz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UserNotice {
+    /// "Davet zaten kullanılmış" (davet hırsızlığının bant dışı işareti).
+    InviteAlreadyUsed,
+    /// "Davet süresi dolmuş".
+    InviteExpired,
+    /// "Davet iptal edilmiş".
+    InviteRevoked,
+    /// "Anahtar uyuşmuyor".
+    KeyMismatch,
+    /// "Güvenlik duvarı engelliyor olabilir".
+    FirewallMayBlock,
+    /// "Karşı tarafın sürümü uyumsuz".
+    VersionMismatch,
+    /// "Karşı taraf meşgul".
+    PeerBusy,
+    /// "Bluetooth mikrofon ses kalitesini düşürebilir" (HFP).
+    BluetoothQuality,
+    /// "Gürültü bastırma hafif kipe düştü" (deadline koruması).
+    NsFellBack,
+}
+
+/// Motor olayı. Kaynakları: platform thread'i (T011), pipeline (T005/T008), ağ (T004),
+/// motorun kendisi (UI'ya). Hiçbir varyant sır, anahtar, IP ya da cihaz adı taşımaz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EngineEvent {
+    /// Platform: ağ arayüzü/adres değişti (aday listesi yenilenir, karşıya bildirilir).
+    NetworkChanged,
+    /// Platform: sistem askıya alınıyor.
+    Suspending,
+    /// Platform: uykudan dönüldü (oturum `Reconnecting`; ses akışları yeniden açılır).
+    ResumedFromSleep,
+    /// Platform: ses cihazı değişikliği.
+    AudioDevice {
+        /// Yön.
+        direction: Direction,
+        /// Değişiklik.
+        change: DeviceChange,
+    },
+    /// Platform: Bluetooth uç noktası algılandı (HFP kalite düşüşü olası).
+    BluetoothEndpoint {
+        /// Yön.
+        direction: Direction,
+    },
+    /// Pipeline: akış cihazı kaybetti (`AUDCLNT_E_DEVICE_INVALIDATED` vb.).
+    AudioStreamLost {
+        /// Yön.
+        direction: Direction,
+    },
+    /// Pipeline: NS deadline koruması kip değiştirdi.
+    NsFallback {
+        /// Önceki kip.
+        from: NsMode,
+        /// Yeni kip.
+        to: NsMode,
+    },
+    /// Pipeline: panikten sonra thread yeniden başlatıldı (ADR-010).
+    PipelineRestarted {
+        /// Hangi thread.
+        thread: PipelineThread,
+        /// Bu görüşmedeki toplam yeniden başlatma.
+        restarts: u32,
+    },
+    /// Ağ: eşin mute/deafen durumu.
+    PeerMediaState {
+        /// Eş susturdu.
+        muted: bool,
+        /// Eş sağırlaştırdı.
+        deafened: bool,
+    },
+    /// Ağ: eşin NS durumu.
+    PeerNsState {
+        /// Eş NS uyguluyor.
+        applied: bool,
+    },
+    /// Motor → UI: oturum durumu değişti.
+    SessionStateChanged(SessionState),
+    /// Motor → UI: ses cihazı alt durumu değişti.
+    AudioDeviceStateChanged {
+        /// Yön.
+        direction: Direction,
+        /// Yeni alt durum.
+        state: AudioDeviceState,
+    },
+    /// Motor → UI: kullanıcı bildirimi.
+    Notice(UserNotice),
+}
+
+/// UI'dan (ve tek-örnek IPC'den değil — o yalnızca "pencereyi göster" taşır) motora komut.
+///
+/// `Debug` davet/yanıt kodu içeriğini basmaz.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SessionCommand {
+    /// Oda oluştur: davet üret, dinlemeye başla.
+    CreateRoom,
+    /// Bekleyen daveti iptal et.
+    CancelInvite,
+    /// Davet metniyle katıl (kullanıcının yapıştırdığı metin; boyut denetimi `sv-net`'te).
+    JoinWithInvite(SecretString),
+    /// İki yönlü akışta katılımcının yanıt kodunu host'a ver (T010).
+    AcceptInviteResponse(SecretString),
+    /// Eşleşmiş kişiyi davetsiz ara.
+    CallPairedPeer,
+    /// SAS onayı: `true` = "kelimeler aynı / bu benim kardeşim".
+    ConfirmSas(bool),
+    /// Şimdi yeniden bağlan.
+    ReconnectNow,
+    /// Görüşmeyi kapat (`Bye`).
+    HangUp,
+    /// "Eşi unut": sabitlemeyi sil, etkin görüşmeyi bitir, yeniden bağlanmayı durdur.
+    ForgetPeer,
+    /// "Kimliğimi yenile": yeni anahtar; yeniden eşleşme gerekir.
+    RenewIdentity,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const ALL: [SessionState; 8] = [
+        SessionState::Idle,
+        SessionState::Listening,
+        SessionState::Connecting,
+        SessionState::Authenticating,
+        SessionState::ConnectedProvisional,
+        SessionState::Connected,
+        SessionState::Reconnecting,
+        SessionState::NewInviteRequired,
+    ];
+
+    #[test]
+    fn diagram_edges_are_allowed() {
+        use SessionState as S;
+        let edges = [
+            (S::Idle, S::Listening),
+            (S::Idle, S::Connecting),
+            (S::Listening, S::Authenticating),
+            (S::Connecting, S::Authenticating),
+            (S::Authenticating, S::ConnectedProvisional),
+            (S::Authenticating, S::Connected),
+            (S::ConnectedProvisional, S::Connected),
+            (S::ConnectedProvisional, S::Idle),
+            (S::Authenticating, S::Idle),
+            (S::Connected, S::Reconnecting),
+            (S::Reconnecting, S::Connected),
+            (S::Reconnecting, S::NewInviteRequired),
+            (S::NewInviteRequired, S::Idle),
+            (S::Connected, S::Idle),
+        ];
+        for (from, to) in edges {
+            assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
+        }
+    }
+
+    #[test]
+    fn forbidden_edges_are_rejected() {
+        use SessionState as S;
+        let forbidden = [
+            (S::Idle, S::Connected),
+            (S::Idle, S::ConnectedProvisional),
+            (S::Listening, S::Connected),
+            (S::Connecting, S::Connected),
+            (S::ConnectedProvisional, S::Reconnecting),
+            (S::NewInviteRequired, S::Connected),
+            (S::Reconnecting, S::ConnectedProvisional),
+            (S::Connected, S::ConnectedProvisional),
+        ];
+        for (from, to) in forbidden {
+            assert!(!from.can_transition_to(to), "{from:?} -> {to:?}");
+        }
+        for s in ALL {
+            assert!(!s.can_transition_to(s), "{s:?} self-loop");
+        }
+    }
+
+    #[test]
+    fn every_state_can_reach_idle_and_audio_gate() {
+        for s in ALL {
+            if s != SessionState::Idle {
+                assert!(s.can_transition_to(SessionState::Idle));
+            }
+            let audio = matches!(
+                s,
+                SessionState::ConnectedProvisional | SessionState::Connected
+            );
+            assert_eq!(s.audio_allowed(), audio);
+        }
+    }
+
+    #[test]
+    fn invite_text_not_in_debug() {
+        let cmd = SessionCommand::JoinWithInvite(SecretString::new(
+            "SV1-AAAA-INVITE-CANARY-BBBB".to_owned(),
+        ));
+        let out = format!("{cmd:?}");
+        assert!(!out.contains("CANARY"), "{out}");
+        assert!(!out.contains("AAAA"), "{out}");
+    }
+}

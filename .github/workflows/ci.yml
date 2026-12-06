@@ -1,0 +1,175 @@
+name: ci
+
+# T001: yedi test kapisi (CLAUDE.md "Test kapilari") + statik CRT dogrulamasi.
+# Dis sunucuya istek yok (cargo indirmeleri ve RustSec veritabani haric).
+
+on:
+  push:
+    branches: [main, "t0*/**"]
+    paths-ignore: ["**/*.md", "spikes/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build:
+    name: build (windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ortam kaydi
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $os = Get-CimInstance Win32_OperatingSystem
+          "donanim: GitHub-hosted windows-latest runner (PC-A degil)"
+          "cpu: $($cpu.Name.Trim()) | cores=$($cpu.NumberOfCores) logical=$($cpu.NumberOfLogicalProcessors)"
+          "ram_gb: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1))"
+          "os: $($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          rustc -Vv
+          rustup show
+          cargo -V
+          cargo clippy -V
+          cargo fmt --version
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ci-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            ci-build-${{ runner.os }}-
+
+      - name: cargo fetch
+        run: cargo fetch --locked
+
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo check --workspace --locked
+        if: success() || failure()
+        run: cargo check --workspace --locked
+
+      - name: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test --workspace --locked
+        if: success() || failure()
+        run: cargo test --workspace --locked
+
+      - name: cargo build --release --locked
+        id: release
+        if: success() || failure()
+        run: cargo build --release --locked
+
+      - name: dumpbin /dependents (VC runtime DLL olmamali)
+        if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin bulunamadi" }
+          $bad = 0
+          $exes = Get-ChildItem target/release -Filter *.exe
+          if ($exes.Count -eq 0) { throw "release exe yok" }
+          foreach ($exe in $exes) {
+            "=== $($exe.Name) ($($exe.Length) bayt)"
+            $out = & $dumpbin /nologo /dependents $exe.FullName
+            $out
+            $hits = $out | Select-String -Pattern '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)'
+            if ($hits) { "HATA: $($exe.Name) VC/UCRT calisma zamanina bagli"; $bad++ }
+          }
+          if ($bad -gt 0) { exit 1 }
+
+  supply-chain:
+    name: supply-chain (cargo-deny, cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_AUDIT_VERSION: "0.23.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ortam kaydi
+        run: |
+          rustc -Vv
+          cargo -V
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-audit
+          key: ci-tools-${{ runner.os }}-deny-${{ env.CARGO_DENY_VERSION }}-audit-${{ env.CARGO_AUDIT_VERSION }}
+
+      - name: Araclari kur (cargo install --locked, sabit surum)
+        run: |
+          if ! cargo deny --version 2>/dev/null | grep -q " ${CARGO_DENY_VERSION}$"; then
+            cargo install --locked --force "cargo-deny@${CARGO_DENY_VERSION}"
+          fi
+          if ! cargo audit --version 2>/dev/null | grep -q " ${CARGO_AUDIT_VERSION}$"; then
+            cargo install --locked --force "cargo-audit@${CARGO_AUDIT_VERSION}"
+          fi
+          cargo deny --version
+          cargo audit --version
+
+      - name: cargo fetch
+        run: cargo fetch --locked
+
+      - name: cargo deny check
+        run: cargo deny check
+
+      - name: cargo audit
+        if: success() || failure()
+        run: cargo audit
+
+      - name: Negatif ornek - bilinmeyen git kaynagi reddedilmeli
+        if: success() || failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/neg"
+          # allow-git listesini bosalt: DeepFilterNet git kaynagi artik "bilinmeyen".
+          sed 's|^allow-git = .*|allow-git = []|' deny.toml > "$RUNNER_TEMP/neg/sources.toml"
+          grep -n '^allow-git' "$RUNNER_TEMP/neg/sources.toml"
+          set +e
+          cargo deny --config "$RUNNER_TEMP/neg/sources.toml" check sources 2>&1 | tee "$RUNNER_TEMP/neg/sources.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "cikis kodu: $rc"
+          if [ "$rc" -eq 0 ]; then echo "HATA: bilinmeyen git kaynagi reddedilmedi"; exit 1; fi
+          grep -q 'Rikorose/DeepFilterNet' "$RUNNER_TEMP/neg/sources.log"
+
+      - name: Negatif ornek - izin listesinde olmayan lisans reddedilmeli
+        if: success() || failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/neg"
+          # MIT'i izin listesinden cikar: yalniz-MIT crate'ler reddedilmeli.
+          sed '/^    "MIT",$/d' deny.toml > "$RUNNER_TEMP/neg/licenses.toml"
+          if grep -q '^    "MIT",$' "$RUNNER_TEMP/neg/licenses.toml"; then echo "sed basarisiz"; exit 1; fi
+          set +e
+          cargo deny --config "$RUNNER_TEMP/neg/licenses.toml" check licenses 2>&1 | tee "$RUNNER_TEMP/neg/licenses.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "cikis kodu: $rc"
+          if [ "$rc" -eq 0 ]; then echo "HATA: izinsiz lisans reddedilmedi"; exit 1; fi
+          grep -q 'rejected' "$RUNNER_TEMP/neg/licenses.log"

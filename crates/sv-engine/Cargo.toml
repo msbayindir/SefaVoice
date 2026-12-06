@@ -1,0 +1,23 @@
+[package]
+name = "sv-engine"
+description = "Pipeline, motor denetleyici, oturum durum makinesi, uyarlama, olaylar (T005, T006, T009, T010, T011)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[dependencies]
+sv-core.workspace = true
+sv-audio-io.workspace = true
+sv-dsp-core.workspace = true
+sv-codec.workspace = true
+sv-jitter.workspace = true
+sv-net.workspace = true
+sv-secrets.workspace = true
+rtrb.workspace = true
+assert_no_alloc.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+[lints]
+workspace = true

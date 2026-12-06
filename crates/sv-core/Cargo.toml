@@ -1,0 +1,20 @@
+[package]
+name = "sv-core"
+description = "SefaVoice ortak sözleşmeleri: frame tipi, trait'ler, tel biçimleri, ayarlar, hata ve metrik tipleri"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# `Settings` ve ilgili tipler için serde türetmesi (ayar dosyasını okuyan/yazan crate'ler açar).
+serde = ["dep:serde"]
+
+[dependencies]
+zeroize.workspace = true
+serde = { workspace = true, optional = true }
+
+[lints]
+workspace = true

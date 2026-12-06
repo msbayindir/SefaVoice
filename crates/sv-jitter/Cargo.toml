@@ -1,0 +1,13 @@
+[package]
+name = "sv-jitter"
+description = "Jitter buffer ve kayma denetleyici (T003, T009)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+[dependencies]
+sv-core.workspace = true
+thiserror.workspace = true
+[lints]
+workspace = true
