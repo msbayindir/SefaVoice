@@ -9,7 +9,7 @@
 //! | [`pipeline`] | Genişleme noktaları: `TxStage`, `RxStage`, `NoiseSuppressor`, `EncoderControl`, `JitterPolicy`, `PipelineCommand` |
 //! | [`net`] | Protokol sürümü, ALPN, exporter etiketleri, kapanış kodları, sınırlar |
 //! | [`net::datagram`] | 8 B ses datagramı başlığı + bayraklar, alıcı raporu |
-//! | [`net::control`] | Kontrol mesajları (`Hello`, `Auth`, `AuthResult`, mute/deafen, NS, aday, bitrate ipucu, `KeepLeg`, `Bye`) |
+//! | [`net::control`] | Kontrol mesajları (`Hello`, `Auth`, `AuthResult` (Auth yanıtı), mute/deafen, NS, aday, bitrate ipucu, `KeepLeg`, `Bye`, `SasConfirmed`); iki yönlü davetin yanıt kodu T010'da eklenir |
 //! | [`net::transport`] | `Transport` + kilitsiz datagram uçları |
 //! | [`engine`] | `SessionState`, `EngineEvent`, `SessionCommand` |
 //! | [`settings`] | Sürümlü `Settings` |

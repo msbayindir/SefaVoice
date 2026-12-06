@@ -23,7 +23,9 @@ use std::net::SocketAddr;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::net::{AUTH_TAG_LEN, LEG_ID_LEN, PUBLIC_KEY_LEN, SESSION_ID_LEN};
+use crate::net::{
+    AUTH_TAG_LEN, LEG_ID_LEN, PUBLIC_KEY_LEN, SAS_MIN_WORDS, SAS_WORDLIST_LEN, SESSION_ID_LEN,
+};
 
 /// Redakte edilmiş alanların yerine yazılan sabit metin.
 pub const REDACTED: &str = "[REDACTED]";
@@ -292,6 +294,52 @@ impl AuthTag {
 impl fmt::Debug for AuthTag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("AuthTag([REDACTED])")
+    }
+}
+
+/// SAS kelimeleri: `EXPORTER-SefaVoice-sas-v1` çıktısından türetilen, 2048 kelimelik
+/// listedeki sıra numaraları (ARCHITECTURE §4 "Eşleşme"). Kelime sayısı sabittir
+/// ([`SasWords::COUNT`] = [`SAS_MIN_WORDS`]); her indeks `< SAS_WORDLIST_LEN`.
+///
+/// Kullanıcıya **gösterilir** ama hiçbir düzeyde **loglanmaz**: `Debug` içerik basmaz,
+/// `Display` yoktur. İndekslere yalnızca [`SasWords::expose`] ile (UI'da kelimeye
+/// çevirmek için) ulaşılır. `Copy`'dir ki [`crate::engine::EngineEvent`] `Copy` kalsın;
+/// kalıcı saklanmaz, onay ya da kapanışla anlamını yitirir. Eşitlik karşılaştırması
+/// yalnızca testler ve UI içindir; güvenlik kararı kullanıcının gözle karşılaştırmasıdır.
+///
+/// ```
+/// use sv_core::redact::SasWords;
+///
+/// let sas = SasWords::new([7, 2047, 0, 1234]).unwrap();
+/// assert_eq!(sas.expose(), &[7, 2047, 0, 1234]);
+/// assert!(!format!("{sas:?}").contains("1234"));
+/// assert!(SasWords::new([0, 0, 0, 2048]).is_none()); // liste dışı indeks
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SasWords([u16; SAS_MIN_WORDS]);
+
+impl SasWords {
+    /// Kelime sayısı.
+    pub const COUNT: usize = SAS_MIN_WORDS;
+
+    /// İndekslerden oluşturur; herhangi biri `>= SAS_WORDLIST_LEN` ise `None`.
+    pub fn new(indices: [u16; SAS_MIN_WORDS]) -> Option<Self> {
+        if indices.iter().all(|i| usize::from(*i) < SAS_WORDLIST_LEN) {
+            Some(Self(indices))
+        } else {
+            None
+        }
+    }
+
+    /// Kelime indeksleri (gösterim sırasıyla). Dönen değer loglanmamalıdır.
+    pub const fn expose(&self) -> &[u16; SAS_MIN_WORDS] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SasWords {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SasWords([REDACTED])")
     }
 }
 

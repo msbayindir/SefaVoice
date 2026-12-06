@@ -167,6 +167,12 @@ pub struct CallMetrics {
     pub jitter_depth_ms: u32,
     /// Etkin encoder bitrate'i (bps).
     pub encoder_bitrate_bps: u32,
+    /// TX üreticisinin dolu gönderim kuyruğunda attığı yeni datagram
+    /// ([`crate::net::transport::SendOutcome::DroppedFull`]; ağ tüketicisi durmuş demektir).
+    pub tx_dropped_queue_full: u64,
+    /// TX pipeline'ının (yakalama halkasının tüketicisi) hedef doluluğun üstünde bulup attığı
+    /// en eski yakalama örnekleri (birikmeyi önleme; [`crate::audio::CaptureSink`]).
+    pub capture_stale_samples_dropped: u64,
     /// TX frame deadline aşımı.
     pub tx_deadline_misses: u64,
     /// RX frame deadline aşımı.

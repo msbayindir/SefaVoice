@@ -217,8 +217,10 @@ impl DeviceFormat {
 
     /// Verilen süredeki aralıklı örnek sayısı (kanal × kare), yukarı yuvarlanmış.
     pub fn interleaved_samples_for_ms(&self, ms: u32) -> usize {
-        let frames = (u64::from(self.sample_rate_hz) * u64::from(ms)).div_ceil(1000);
-        let total = frames * u64::from(self.channels);
+        let frames = u64::from(self.sample_rate_hz)
+            .saturating_mul(u64::from(ms))
+            .div_ceil(1000);
+        let total = frames.saturating_mul(u64::from(self.channels));
         usize::try_from(total).unwrap_or(usize::MAX)
     }
 }
@@ -325,8 +327,14 @@ pub struct CaptureInfo {
 
 /// Yakalama callback'inin yazdığı hedef (ör. `rtrb` SPSC üreticisi; T002).
 ///
-/// **Gerçek zamanlı sözleşme:** allocation, kilit, log, sistem çağrısı yok. Yer yoksa
-/// en eski örnekler atılır; atılan örnek sayısı döndürülür (overrun sayacı).
+/// **Gerçek zamanlı sözleşme:** allocation, kilit, log, sistem çağrısı yok.
+///
+/// **Taşma sözleşmesi:** halka sınırlıdır. Birikme **tüketici** (TX pipeline) tarafında
+/// önlenir: tüketici her çekişte doluluk hedefin üstündeyse fazlalığı **en eskiden**
+/// başlayarak atar ve sayar ([`crate::metrics::CallMetrics::capture_stale_samples_dropped`]).
+/// Üretici (bu uç) beklemez: halka doluysa (yalnızca tüketici durmuşsa olur) sığmayan **yeni**
+/// örnekleri hemen atar ve sayısını döndürür ([`AudioStreamCounters::overrun_samples`]).
+/// Hiçbir tarafta bloklama ya da sınırsız birikme yoktur.
 pub trait CaptureSink: Send {
     /// Cihaz biçiminde aralıklı `f32` örnekleri iletir.
     fn push_interleaved(&mut self, samples: &[f32], info: CaptureInfo) -> usize;
@@ -391,7 +399,7 @@ pub struct AudioStreamCounters {
     pub callbacks: u64,
     /// Render: halka boşken sessizlik yazılan callback.
     pub underruns: u64,
-    /// Yakalama: hedef doluyken atılan örnek.
+    /// Yakalama: halka doluyken (tüketici durmuş) üreticinin attığı yeni örnek.
     pub overrun_samples: u64,
     /// `DATA_DISCONTINUITY` bayrağı sayısı.
     pub discontinuities: u64,
@@ -426,7 +434,8 @@ pub trait AudioStream: Send {
 /// use sv_core::error::AudioError;
 /// use sv_core::redact::Redacted;
 ///
-/// /// Sabit kapasiteli hedef: dolunca yeni örnekleri atar ve sayısını bildirir.
+/// /// Sabit kapasiteli hedef (üretici): dolunca sığmayan yeni örnekleri beklemeden atar
+/// /// ve sayısını bildirir. En eskiyi atmak tüketicinin (TX pipeline) işidir.
 /// struct Sink { buf: [f32; 480], len: usize }
 /// impl CaptureSink for Sink {
 ///     fn push_interleaved(&mut self, samples: &[f32], _info: CaptureInfo) -> usize {
@@ -490,7 +499,8 @@ pub trait AudioStream: Send {
 /// let wiring = CaptureWiring { sink: Box::new(Sink { buf: [0.0; 480], len: 0 }) };
 /// let stream = backend.open_capture(&StreamOptions::default(), wiring).unwrap();
 /// assert_eq!(stream.format(), format);
-/// // 10 ms × 44.1 kHz × 2 kanal = 882 örnek; 480'lik hedef 402'sini atar (biriktirmez).
+/// // 10 ms × 44.1 kHz × 2 kanal = 882 örnek; 480'lik halka (tüketici durmuş) sığmayan
+/// // 402 yeni örneği atar ve sayar; beklemez, biriktirmez.
 /// assert_eq!(stream.counters().overrun_samples, 402);
 /// ```
 pub trait AudioBackend {
@@ -569,6 +579,13 @@ mod tests {
         assert!(f.validate().is_ok());
         assert_eq!(f.interleaved_samples_for_ms(10), 882);
         assert_eq!(f.interleaved_samples_for_ms(1), 90); // 44.1 → 45 kare × 2
+        // Aralık dışı/uç girdide bile taşma paniği yok (doğrulanmamış biçim de çağrılabilir).
+        let huge = DeviceFormat {
+            sample_rate_hz: u32::MAX,
+            channels: u16::MAX,
+            sample_format: SampleFormat::F32,
+        };
+        let _ = huge.interleaved_samples_for_ms(u32::MAX);
         let bad_rate = DeviceFormat {
             sample_rate_hz: 4_000,
             ..f

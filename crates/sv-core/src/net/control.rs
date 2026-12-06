@@ -8,17 +8,29 @@
 //! **Gövde:** ilk bayt mesaj tipi, ardından sabit düzenli alanlar (büyük endian).
 //! Bilinmeyen tip, ayrılmış bit, aralık dışı alan ve fazladan bayt reddedilir.
 //!
+//! **Bilinmeyen tip ve ileri uyumluluk:** ayrıştırıcı bilinmeyen tipi
+//! [`WireError::UnknownKind`] ile reddeder; oturum katmanı bunu tel ihlali sayar ve
+//! bağlantıyı [`super::CloseCode::ProtocolViolation`] ile kapatır (yok sayma yoktur). Bu
+//! yüzden protokol v1'e sonradan eklenen her yeni tip **yalnızca** eş `Hello`'da ilgili
+//! [`Capabilities`] bitini bildirdiyse gönderilir; biti bildirmeyen eşe asla gönderilmez.
+//! Aşağıdaki tablo v1 taban kümesidir ve yetenek biti gerektirmez.
+//!
 //! | Tip | Mesaj | Gövde (tip baytından sonra) |
 //! |---|---|---|
 //! | 0x01 | `Hello` | ana sürüm u8, ikincil sürüm u8, yetenekler u32 |
 //! | 0x02 | `Auth` | HMAC-SHA256 etiketi 32 B |
-//! | 0x03 | `AuthResult` (yanıt kodu) | kod u8 ([`AuthResultCode`]) |
+//! | 0x03 | `AuthResult` (Auth yanıtı) | kod u8 ([`AuthResultCode`]) |
 //! | 0x04 | `MediaState` (mute/deafen) | bit0 susturuldu, bit1 sağırlaştırıldı |
 //! | 0x05 | `NsState` (NS bayrağı) | bit0 NS uygulanıyor |
-//! | 0x06 | `CandidateUpdate` | sayı u8 (≤ [`MAX_CANDIDATES`]) + adaylar (aile 4/6, adres 4/16 B, port u16 ≠ 0) |
+//! | 0x06 | `CandidateUpdate` | sayı u8 (≤ [`MAX_CANDIDATES`]) + adaylar (aile 4/6, adres 4/16 B, port u16 ≠ 0; bkz. [`Candidate::new`]) |
 //! | 0x07 | `BitrateHint` | azami bitrate u32 (bps) |
 //! | 0x08 | `KeepLeg` | bağlantı kimliği 16 B |
 //! | 0x09 | `Bye` | neden u8 ([`ByeReason`]) |
+//! | 0x0A | `SasConfirmed` | gövde yok |
+//!
+//! İki yönlü davet akışındaki **yanıt kodu** (kullanıcının host'a ilettiği kısa metin)
+//! bu tabloda yoktur: biçimi ve tel karşılığı T010'da protokole eklenir. `AuthResult`
+//! yalnızca host'un Auth kararını taşır.
 //!
 //! Alıcı raporu kontrol mesajı değil, datagramdır (bkz. [`super::datagram`]).
 //!
@@ -33,6 +45,9 @@
 //! let back = ControlMessage::decode_body(&frame[2..n]).unwrap();
 //! assert!(matches!(back, ControlMessage::MediaState { muted: true, deafened: false }));
 //! ```
+
+// Tel ayrıştırıcısı: dizin/aritmetik panik yolu yok (D11).
+#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use core::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -108,7 +123,8 @@ impl fmt::Debug for Capabilities {
     }
 }
 
-/// `AuthResult` mesajının yanıt kodu: host'un Auth kararı. Katılımcı, TLS el sıkışmasının
+/// `AuthResult` mesajının (Auth yanıtı) kodu: host'un Auth kararı. İki yönlü davet
+/// akışının "yanıt kodu" bu tip değildir (T010). Katılımcı, TLS el sıkışmasının
 /// bitmesini doğrulama saymaz; bu yanıtı bekler (ADR-001 Ek A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthResultCode {
@@ -202,9 +218,20 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    /// Adresten oluşturur; port 0 reddedilir.
+    /// Adresten oluşturur. Tel ayrıştırıcısı da bunu kullanır; reddedilenler
+    /// ([`WireError::InvalidField`]):
+    /// - port 0;
+    /// - belirtilmemiş adres (`0.0.0.0`, `::`);
+    /// - çok noktaya yayın (IPv4 `224.0.0.0/4`, IPv6 `ff00::/8`) ve IPv4 yayın
+    ///   (`255.255.255.255`);
+    /// - IPv4-eşlemeli IPv6 (`::ffff:a.b.c.d`): IPv4 adres yalnızca 4 ailesiyle taşınır,
+    ///   böylece aynı uç noktanın tek bir tel biçimi olur.
+    ///
+    /// Geri döngü (loopback), özel ve bağlantı-yerel adresler **burada kabul edilir**: hangi
+    /// adayın denenebileceği ayrıştırıcının değil, politika katmanının (T006/T010) kararıdır;
+    /// o katman örneğin karşıdan gelen geri döngü adayını süzer.
     pub fn new(addr: SocketAddr) -> Result<Self, WireError> {
-        if addr.port() == 0 {
+        if addr.port() == 0 || !Self::is_acceptable_ip(addr.ip()) {
             return Err(WireError::InvalidField);
         }
         let mut octets = [0u8; 16];
@@ -247,6 +274,15 @@ impl Candidate {
         self.v6
     }
 
+    fn is_acceptable_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => !(v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()),
+            IpAddr::V6(v6) => {
+                !(v6.is_unspecified() || v6.is_multicast() || v6.to_ipv4_mapped().is_some())
+            }
+        }
+    }
+
     const EMPTY: Self = Self {
         octets: [0u8; 16],
         port: 0,
@@ -286,7 +322,8 @@ impl CandidateList {
             return Err(WireError::TooLong);
         };
         *slot = candidate;
-        self.len += 1;
+        // `get_mut` başarılı → len < MAX_CANDIDATES; taşma yok.
+        self.len = self.len.saturating_add(1);
         Ok(())
     }
 
@@ -344,7 +381,7 @@ pub enum ControlMessage {
         /// `HMAC-SHA256(davet_sırrı, …)` etiketi.
         tag: AuthTag,
     },
-    /// Host'un Auth kararı (yanıt kodu).
+    /// Host'un Auth kararı (Auth yanıtı).
     AuthResult {
         /// Karar.
         code: AuthResultCode,
@@ -381,6 +418,13 @@ pub enum ControlMessage {
         /// Neden.
         reason: ByeReason,
     },
+    /// Yerel kullanıcı SAS kelimelerini onayladı ("kelimeler aynı / bu benim kardeşim";
+    /// ARCHITECTURE §4 "Eşleşme", T006). Gövdesizdir; yalnızca `BağlıGeçici` durumunda ve
+    /// bağlantı başına en çok bir kez gönderilir. Eşin anahtarı **ancak iki taraf da**
+    /// onaylayınca (yerel onay + eşten bu mesaj) sabitlenir ve oturum `Bağlı` olur.
+    /// Başka durumda gelirse ya da tekrarlanırsa oturum katmanı bunu tel ihlali sayar.
+    /// Kullanıcı reddederse onay gönderilmez; bağlantı `Bye` ile kapanır, iz kalmaz.
+    SasConfirmed,
 }
 
 const KIND_HELLO: u8 = 0x01;
@@ -392,6 +436,7 @@ const KIND_CANDIDATE_UPDATE: u8 = 0x06;
 const KIND_BITRATE_HINT: u8 = 0x07;
 const KIND_KEEP_LEG: u8 = 0x08;
 const KIND_BYE: u8 = 0x09;
+const KIND_SAS_CONFIRMED: u8 = 0x0A;
 
 const FAMILY_V4: u8 = 4;
 const FAMILY_V6: u8 = 6;
@@ -409,6 +454,7 @@ impl ControlMessage {
             Self::BitrateHint { .. } => KIND_BITRATE_HINT,
             Self::KeepLeg { .. } => KIND_KEEP_LEG,
             Self::Bye { .. } => KIND_BYE,
+            Self::SasConfirmed => KIND_SAS_CONFIRMED,
         }
     }
 
@@ -454,6 +500,7 @@ impl ControlMessage {
             }
             Self::KeepLeg { leg } => w.put(leg.as_bytes())?,
             Self::Bye { reason } => w.put_u8(reason.code())?,
+            Self::SasConfirmed => {}
         }
         let len = w.position();
         if len > MAX_BODY_LEN {
@@ -470,7 +517,7 @@ impl ControlMessage {
         let body_len = self.encode_body(body)?;
         let len16 = u16::try_from(body_len).map_err(|_| WireError::TooLong)?;
         *prefix = len16.to_be_bytes();
-        Ok(FRAME_PREFIX_LEN + body_len)
+        Ok(FRAME_PREFIX_LEN.saturating_add(body_len))
     }
 
     /// Önekten arındırılmış gövdeyi çözer. Allocation yapmaz, panik üretmez.
@@ -550,6 +597,7 @@ impl ControlMessage {
                 };
                 Self::Bye { reason }
             }
+            KIND_SAS_CONFIRMED => Self::SasConfirmed,
             other => return Err(WireError::UnknownKind(other)),
         };
         r.finish()?;
@@ -623,7 +671,13 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 mod tests {
     use super::*;
     use crate::net::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
@@ -675,6 +729,7 @@ mod tests {
             ControlMessage::Bye {
                 reason: ByeReason::PeerForgotten,
             },
+            ControlMessage::SasConfirmed,
         ]
     }
 
@@ -779,7 +834,7 @@ mod tests {
     #[test]
     fn rejects_unknown_kinds_and_bad_fields() {
         assert_eq!(kind_of(&[0x00]), Err(WireError::UnknownKind(0)));
-        assert_eq!(kind_of(&[0x0A, 0]), Err(WireError::UnknownKind(0x0A)));
+        assert_eq!(kind_of(&[0x0B]), Err(WireError::UnknownKind(0x0B)));
         assert_eq!(kind_of(&[0xFF]), Err(WireError::UnknownKind(0xFF)));
         assert_eq!(kind_of(&[]), Err(WireError::TooShort));
         // Ayrılmış bitler.
@@ -830,6 +885,67 @@ mod tests {
             ControlMessage::BitrateHint { max_bitrate_bps: 1 }.encode_body(&mut buf),
             Err(WireError::InvalidField)
         );
+    }
+
+    #[test]
+    fn sas_confirmed_is_bodyless() {
+        assert_eq!(
+            encode(&ControlMessage::SasConfirmed),
+            vec![KIND_SAS_CONFIRMED]
+        );
+        assert_eq!(kind_of(&[KIND_SAS_CONFIRMED]), Ok(KIND_SAS_CONFIRMED));
+        assert_eq!(
+            kind_of(&[KIND_SAS_CONFIRMED, 0]),
+            Err(WireError::TrailingBytes)
+        );
+        assert_eq!(
+            kind_of(&[KIND_SAS_CONFIRMED, 1]),
+            Err(WireError::TrailingBytes)
+        );
+    }
+
+    #[test]
+    fn candidate_rejects_unroutable_addresses() {
+        for bad in [
+            "0.0.0.0:9",
+            "[::]:9",
+            "224.0.0.251:5353",
+            "239.255.255.250:1900",
+            "255.255.255.255:9",
+            "[ff02::fb]:5353",
+            "[ff0e::1]:9",
+            "[::ffff:192.0.2.1]:9",
+            "[2001:db8::1]:0",
+        ] {
+            let addr: SocketAddr = bad.parse().unwrap();
+            assert_eq!(Candidate::new(addr), Err(WireError::InvalidField), "{bad}");
+        }
+        for good in [
+            "127.0.0.1:9",
+            "[::1]:9",
+            "192.168.1.20:40000",
+            "10.0.0.1:9",
+            "[fe80::1]:9",
+            "198.51.100.23:1",
+            "223.255.255.255:9",
+            "255.255.255.254:9",
+        ] {
+            let addr: SocketAddr = good.parse().unwrap();
+            assert_eq!(Candidate::new(addr).unwrap().socket_addr(), addr, "{good}");
+        }
+        // Tel üzerinden de aynı kural: 0.0.0.0, çok noktaya yayın, eşlemeli IPv6.
+        assert_eq!(
+            kind_of(&[KIND_CANDIDATE_UPDATE, 1, FAMILY_V4, 0, 0, 0, 0, 0, 80]),
+            Err(WireError::InvalidField)
+        );
+        assert_eq!(
+            kind_of(&[KIND_CANDIDATE_UPDATE, 1, FAMILY_V4, 224, 0, 0, 1, 0, 80]),
+            Err(WireError::InvalidField)
+        );
+        let mut mapped = vec![KIND_CANDIDATE_UPDATE, 1, FAMILY_V6];
+        mapped.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 0, 2, 1]);
+        mapped.extend_from_slice(&[0, 80]);
+        assert_eq!(kind_of(&mapped), Err(WireError::InvalidField));
     }
 
     #[test]

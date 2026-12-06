@@ -4,7 +4,8 @@
 //! yükü **hiç okumaz**: yalnızca kaynak konumu ve thread adı raporlanır. Minidump yazılmaz.
 //! Pipeline thread'inin panikten sonra yeniden başlatılması T005'tedir (`catch_unwind`).
 //!
-//! ```
+//! ```standalone_crate
+//! // Süreç genelindeki kancayı değiştirdiği için ayrı süreçte derlenir/koşar.
 //! use sv_core::panic_hook::{install_redacting_panic_hook, PanicReport};
 //!
 //! fn sink(report: &PanicReport) {
@@ -74,37 +75,69 @@ pub fn stderr_sink(report: &PanicReport) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::process::Command;
 
-    static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    const CHILD_ENV: &str = "SV_CORE_PANIC_HOOK_CHILD";
+    const CANARY: &str = "SECRET-CANARY-203.0.113.9";
 
-    fn capture(report: &PanicReport) {
-        if let Ok(mut v) = CAPTURED.lock() {
-            v.push(format!("{report:?}"));
-        }
+    fn child_sink(report: &PanicReport) {
+        use std::io::Write as _;
+        // Test yakalamasını (print! makroları) atlamak için doğrudan stderr.
+        let _ = writeln!(std::io::stderr(), "REPORT:{report:?}");
     }
 
+    /// Alt süreçte koşan yarı: süreç genelindeki kancayı yalnız kendi sürecinde kurar.
+    /// Doğrudan çalıştırılırsa (ortam değişkeni yoksa) hiçbir şey yapmaz.
     #[test]
-    fn hook_never_sees_payload() {
-        install_redacting_panic_hook(capture);
-        let canary = "SECRET-CANARY-203.0.113.9";
+    #[ignore = "yalnız hook_never_sees_payload tarafından alt süreçte çalıştırılır"]
+    fn panic_hook_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        install_redacting_panic_hook(child_sink);
         let joined = std::thread::Builder::new()
             .name("sv-test-panic".to_owned())
-            .spawn(move || {
-                if !canary.is_empty() {
-                    panic!("{canary}");
+            .spawn(|| {
+                if !CANARY.is_empty() {
+                    panic!("{CANARY}");
                 }
             })
             .unwrap()
             .join();
-        let _ = std::panic::take_hook();
         assert!(joined.is_err());
-        let captured = CAPTURED.lock().unwrap().clone();
-        assert_eq!(captured.len(), 1, "{captured:?}");
-        let report = &captured[0];
-        assert!(!report.contains("CANARY"), "{report}");
-        assert!(!report.contains("203.0.113.9"), "{report}");
+    }
+
+    /// Kanca süreç geneli olduğundan bu test, paralel koşan diğer testlerin kancasını
+    /// bozmamak için asıl denetimi aynı test ikilisinin **alt sürecinde** yapar.
+    #[test]
+    fn hook_never_sees_payload() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "panic_hook::tests::panic_hook_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        let reports: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.starts_with("REPORT:"))
+            .collect();
+        assert_eq!(reports.len(), 1, "{stderr}");
+        let report = reports[0];
         assert!(report.contains("panic_hook.rs"), "{report}");
         assert!(report.contains("sv-test-panic"), "{report}");
+        // Yük hiçbir çıktıda görünmez (varsayılan kanca da devre dışı).
+        for text in [&stdout, &stderr] {
+            assert!(!text.contains("CANARY"), "{text}");
+            assert!(!text.contains("203.0.113.9"), "{text}");
+        }
     }
 }

@@ -11,7 +11,8 @@
 //!
 //! Tipler:
 //! - [`DatagramKind::Audio`]: başlık + Opus yükü (≤ [`MAX_OPUS_PAYLOAD`] B).
-//! - [`DatagramKind::ReceiverReport`]: başlık (bayraklar 0, sıra = rapor sayacı) +
+//! - [`DatagramKind::ReceiverReport`]: başlık (bayraklar 0, zaman damgası 0 — ayrılmış,
+//!   sıfır değilse reddedilir; sıra = rapor sayacı) +
 //!   [`RECEIVER_REPORT_LEN`] B sabit gövde ([`ReceiverReport`]); saniyede bir.
 //!
 //! Ayrıştırıcılar saf fonksiyondur (`&[u8] -> Result`), allocation yapmaz, panik üretmez
@@ -40,6 +41,9 @@
 //! buf[0] = 0x20;
 //! assert!(parse_datagram(&buf[..n]).is_err());
 //! ```
+
+// Tel ayrıştırıcısı: dizin/aritmetik panik yolu yok (D11).
+#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use core::fmt;
 
@@ -328,7 +332,10 @@ impl ReceiverReport {
         }
         // `received <= expected` decode'da garanti edilir; elle kurulan değerde de taşmasız.
         let lost = u32::from(self.expected.saturating_sub(self.received));
-        let permille = lost * 1000 / u32::from(self.expected);
+        let permille = lost
+            .saturating_mul(1000)
+            .checked_div(u32::from(self.expected))
+            .unwrap_or(0);
         u16::try_from(permille).unwrap_or(1000)
     }
 }
@@ -367,7 +374,7 @@ pub fn parse_datagram(bytes: &[u8]) -> Result<Datagram<'_>, WireError> {
             }))
         }
         DatagramKind::ReceiverReport => {
-            if header.flags != AudioFlags::empty() {
+            if header.flags != AudioFlags::empty() || header.timestamp != 0 {
                 return Err(WireError::ReservedBitsSet);
             }
             Ok(Datagram::ReceiverReport {
@@ -394,7 +401,7 @@ pub fn encode_audio(
     if payload.is_empty() && !flags.contains(AudioFlags::SILENCE) {
         return Err(WireError::TooShort);
     }
-    let total = HEADER_LEN + payload.len();
+    let total = HEADER_LEN.saturating_add(payload.len());
     let Some(dst) = out.get_mut(..total) else {
         return Err(WireError::BufferTooSmall);
     };
@@ -447,7 +454,13 @@ pub const fn timestamp_delta(newer: u32, older: u32) -> i32 {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 mod tests {
     use super::*;
 
@@ -609,6 +622,16 @@ mod tests {
             parse_datagram(&flagged[..n]),
             Err(WireError::ReservedBitsSet)
         );
+        // Ayrılmış zaman damgası sıfır olmalı (her bayt ayrı ayrı).
+        for i in 4..HEADER_LEN {
+            let mut stamped = buf;
+            stamped[i] = 1;
+            assert_eq!(
+                parse_datagram(&stamped[..n]),
+                Err(WireError::ReservedBitsSet),
+                "timestamp byte {i}"
+            );
+        }
         // received > expected tutarsız.
         let bad = ReceiverReport {
             received: 51,

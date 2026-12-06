@@ -7,7 +7,7 @@
 
 use crate::audio::Direction;
 use crate::pipeline::{NsMode, PipelineThread};
-use crate::redact::SecretString;
+use crate::redact::{SasWords, SecretString};
 
 /// Oturum durumu (ARCHITECTURE §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -109,7 +109,9 @@ pub enum UserNotice {
 }
 
 /// Motor olayı. Kaynakları: platform thread'i (T011), pipeline (T005/T008), ağ (T004),
-/// motorun kendisi (UI'ya). Hiçbir varyant sır, anahtar, IP ya da cihaz adı taşımaz.
+/// motorun kendisi (UI'ya). Hiçbir varyant sır, anahtar, IP ya da cihaz adı taşımaz;
+/// kullanıcıya gösterilen SAS kelimeleri ([`EngineEvent::SasReady`]) redakte eden
+/// [`SasWords`] tipindedir ve `Debug`'da görünmez.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EngineEvent {
@@ -173,11 +175,27 @@ pub enum EngineEvent {
     },
     /// Motor → UI: kullanıcı bildirimi.
     Notice(UserNotice),
+    /// Motor → UI: `BağlıGeçici` durumunda gösterilecek SAS kelimeleri (ARCHITECTURE §4).
+    /// UI kelimeleri gösterir ve kullanıcının kararını [`SessionCommand::ConfirmSas`] ile
+    /// iletir. Loglanmaz (`Debug` redakte).
+    SasReady(SasWords),
+    /// Motor → UI: eş SAS'ı onayladı (`SasConfirmed` alındı); yerel onay bekleniyor ya da
+    /// iki taraf da onayladı ve sabitleme yapılıyor.
+    PeerConfirmedSas,
 }
 
 /// UI'dan (ve tek-örnek IPC'den değil — o yalnızca "pencereyi göster" taşır) motora komut.
 ///
 /// `Debug` davet/yanıt kodu içeriğini basmaz.
+///
+/// **Mute, deafen ve NS kipi bu enum'dan gider** (UI → motor), doğrudan
+/// [`crate::pipeline::PipelineCommand`]'a değil: her biri hem pipeline'ı hem ağı ilgilendirir.
+/// Motor denetleyicisi (T005) bunları tek yerde uygular: pipeline'a
+/// `PipelineCommand::SetMuted`/`SetDeafened`/`ReplaceTxChain` gönderir, eşe `MediaState`/
+/// `NsState` kontrol mesajını yollar ve ayarı kalıcı kılar. Böylece UI, pipeline ve ağ
+/// durumu birbirinden kopamaz. PTT kapısı (`PipelineCommand::PttGate`) istisnadır: gecikmeye
+/// duyarlıdır, ağ mesajı gerektirmez ve T011'in Raw Input thread'inden doğrudan pipeline'a
+/// gider.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SessionCommand {
@@ -201,6 +219,15 @@ pub enum SessionCommand {
     ForgetPeer,
     /// "Kimliğimi yenile": yeni anahtar; yeniden eşleşme gerekir.
     RenewIdentity,
+    /// Mikrofonu sustur (`true`) / aç. Capture ve DSP sürer, ses gönderilmez
+    /// (ARCHITECTURE §6); eşe `MediaState` bildirilir.
+    SetMuted(bool),
+    /// Sağırlaştır (`true`) / aç: yerel oynatma kapanır ve mute uygulanır; eşe `MediaState`
+    /// bildirilir.
+    SetDeafened(bool),
+    /// Gürültü bastırma kipi (ADR-005). Motor yeni TX zincirini RT dışında kurar, pipeline'a
+    /// verir ve eşe `NsState` bildirir.
+    SetNsMode(NsMode),
 }
 
 #[cfg(test)]
@@ -276,6 +303,36 @@ mod tests {
             );
             assert_eq!(s.audio_allowed(), audio);
         }
+    }
+
+    #[test]
+    fn sas_words_not_in_event_debug() {
+        let sas = SasWords::new([1111, 2022, 333, 1444]).unwrap();
+        let ev = EngineEvent::SasReady(sas);
+        let out = format!("{ev:?} {ev:#?}");
+        for needle in ["1111", "2022", "333", "1444"] {
+            assert!(!out.contains(needle), "{out}");
+        }
+        // Copy kalır; UI indekslere açık erişimle ulaşır.
+        let copy = ev;
+        assert_eq!(copy, ev);
+        let EngineEvent::SasReady(words) = copy else {
+            panic!("wrong variant");
+        };
+        assert_eq!(words.expose(), &[1111, 2022, 333, 1444]);
+        assert!(SasWords::new([0, 0, 0, 2048]).is_none());
+        assert!(SasWords::new([2047; SasWords::COUNT]).is_some());
+    }
+
+    #[test]
+    fn media_commands_debug() {
+        let out = format!(
+            "{:?} {:?} {:?}",
+            SessionCommand::SetMuted(true),
+            SessionCommand::SetDeafened(false),
+            SessionCommand::SetNsMode(NsMode::Light)
+        );
+        assert_eq!(out, "SetMuted(true) SetDeafened(false) SetNsMode(Light)");
     }
 
     #[test]

@@ -6,6 +6,9 @@
 //! Datagram başlığı kendi sürüm alanını taşır ([`datagram::DATAGRAM_VERSION`]);
 //! bilinmeyen sürüm/tip ayrıştırıcıda reddedilir.
 
+// Tel biçimleri: dizin/aritmetik panik yolu yok (D11). Alt modüllere de uygulanır.
+#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
 pub mod control;
 pub mod datagram;
 pub mod transport;
@@ -151,7 +154,13 @@ impl CloseCode {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 mod tests {
     use super::*;
 
