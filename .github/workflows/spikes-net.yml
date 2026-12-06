@@ -1,0 +1,120 @@
+name: spikes-net
+
+# T000 S1 (quinn tek soket / esZamanli arama / N7) ve S2 (datagram + tikaniklik).
+# Yalnizca 127.0.0.1 loopback; dis sunucuya istek yok (cargo indirmeleri haric).
+
+on:
+  push:
+    branches: [t000/net]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spikes-net-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  net:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-spikes-net
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ortam kaydi
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $os = Get-CimInstance Win32_OperatingSystem
+          $lines = @(
+            "donanim: GitHub-hosted windows-latest runner (paylasimli vCPU; PC-A degil)",
+            "cpu: $($cpu.Name.Trim()) | cores=$($cpu.NumberOfCores) logical=$($cpu.NumberOfLogicalProcessors)",
+            "ram_gb: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1))",
+            "os: $($os.Caption) $($os.Version) build $($os.BuildNumber)",
+            "rustc: $(rustc -V)",
+            "cargo: $(cargo -V)"
+          )
+          foreach ($s in 's1-quinn-dial', 's2-datagram-cc') {
+            $lock = Get-Content "spikes/$s/Cargo.lock"
+            for ($i = 0; $i -lt $lock.Count; $i++) {
+              if ($lock[$i] -match '^name = "(quinn|quinn-proto|quinn-udp|rustls|rustls-webpki|ring|rcgen|tokio|subtle)"$') {
+                $lines += "${s}: $($Matches[1]) $($lock[$i + 1])"
+              }
+            }
+          }
+          $lines | Set-Content -Encoding utf8 out/env.txt
+          Get-Content out/env.txt
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target-spikes-net/
+          key: spikes-net-${{ runner.os }}-${{ hashFiles('spikes/s1-quinn-dial/Cargo.lock', 'spikes/s2-datagram-cc/Cargo.lock') }}
+          restore-keys: |
+            spikes-net-${{ runner.os }}-
+
+      - name: S1 derle + birim testleri
+        shell: bash
+        working-directory: spikes/s1-quinn-dial
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked 2>&1 | tee ../../out/s1-cargo-test.txt
+
+      - name: S2 derle + birim testleri
+        shell: bash
+        working-directory: spikes/s2-datagram-cc
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked 2>&1 | tee ../../out/s2-cargo-test.txt
+
+      - name: S1 kos (loopback)
+        id: s1
+        continue-on-error: true
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          "$(cygpath -u "$CARGO_TARGET_DIR")/release/s1-quinn-dial.exe" --out out 2>&1 | tee out/s1-stdout.txt
+
+      - name: S2 kos (loopback + surec ici bozma)
+        id: s2
+        continue-on-error: true
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          "$(cygpath -u "$CARGO_TARGET_DIR")/release/s2-datagram-cc.exe" --out out 2>&1 | tee out/s2-stdout.txt
+
+      - name: Ozet
+        if: always()
+        shell: bash
+        run: |
+          cp "$(cygpath -u "$CARGO_TARGET_DIR")/release/s1-quinn-dial.exe" out/ 2>/dev/null || true
+          {
+            echo "## Ortam"
+            echo '```'
+            cat out/env.txt 2>/dev/null || true
+            echo '```'
+            for f in out/s1-summary.md out/s2-summary.md; do
+              if [ -f "$f" ]; then cat "$f"; else echo "($f yok)"; fi
+              echo
+            done
+            echo "Adim sonuclari: S1=${{ steps.s1.outcome }} S2=${{ steps.s2.outcome }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: spikes-net-results
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
