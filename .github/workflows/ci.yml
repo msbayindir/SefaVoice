@@ -5,7 +5,7 @@ name: ci
 
 on:
   push:
-    branches: [main, "t0*/**"]
+    branches: [main, "main-*", "t0*/**"]
     paths-ignore: ["**/*.md", "spikes/**"]
   workflow_dispatch:
 
@@ -147,17 +147,51 @@ jobs:
       - name: Negatif ornek - bilinmeyen git kaynagi reddedilmeli
         if: success() || failure()
         run: |
-          mkdir -p "$RUNNER_TEMP/neg"
-          # allow-git listesini bosalt: DeepFilterNet git kaynagi artik "bilinmeyen".
-          sed 's|^allow-git = .*|allow-git = []|' deny.toml > "$RUNNER_TEMP/neg/sources.toml"
-          grep -n '^allow-git' "$RUNNER_TEMP/neg/sources.toml"
+          # Workspace'te git bagimliligi yok (ADR-005 Ek B). Gercek deny.toml ile, gecici
+          # bir ornek manifest uzerinde denenir; workspace ve Cargo.lock'a dokunulmaz.
+          # Git kaynagi RUNNER_TEMP altindaki yerel bir depodur (file://): ag istegi yok.
+          neg="$RUNNER_TEMP/neg-git"
+          rm -rf "$neg" && mkdir -p "$neg/dep/src" "$neg/probe/src"
+          cat > "$neg/dep/Cargo.toml" <<'TOML'
+          [package]
+          name = "neg-git-dep"
+          version = "0.1.0"
+          edition = "2021"
+          license = "MIT"
+          publish = false
+          TOML
+          : > "$neg/dep/src/lib.rs"
+          git -C "$neg/dep" init -q
+          git -C "$neg/dep" add -A
+          git -C "$neg/dep" -c user.name=ci -c user.email=ci@invalid commit -q -m dep
+          rev=$(git -C "$neg/dep" rev-parse HEAD)
+          cat > "$neg/probe/Cargo.toml" <<TOML
+          [package]
+          name = "neg-git-probe"
+          version = "0.1.0"
+          edition = "2021"
+          license = "MIT"
+          publish = false
+
+          [dependencies]
+          neg-git-dep = { git = "file://$neg/dep", rev = "$rev" }
+
+          [workspace]
+          TOML
+          : > "$neg/probe/src/lib.rs"
+          cargo generate-lockfile --manifest-path "$neg/probe/Cargo.toml"
           set +e
-          cargo deny --config "$RUNNER_TEMP/neg/sources.toml" check sources 2>&1 | tee "$RUNNER_TEMP/neg/sources.log"
+          cargo deny --manifest-path "$neg/probe/Cargo.toml" --config "$GITHUB_WORKSPACE/deny.toml" check sources 2>&1 | tee "$neg/sources.log"
           rc=${PIPESTATUS[0]}
           set -e
           echo "cikis kodu: $rc"
           if [ "$rc" -eq 0 ]; then echo "HATA: bilinmeyen git kaynagi reddedilmedi"; exit 1; fi
-          grep -q 'Rikorose/DeepFilterNet' "$RUNNER_TEMP/neg/sources.log"
+          grep -q 'source not explicitly allowed' "$neg/sources.log" || { echo "HATA: beklenen ret mesaji yok"; exit 1; }
+          grep -q 'neg-git-dep' "$neg/sources.log" || { echo "HATA: ret beklenen crate icin degil"; exit 1; }
+          # Kontrol: yalniz `unknown-git` politikasi gevsetilince kabul edilmeli (ret bu kuraldan gelir).
+          sed 's|^unknown-git = "deny"|unknown-git = "allow"|' "$GITHUB_WORKSPACE/deny.toml" > "$neg/allow.toml"
+          grep -q '^unknown-git = "allow"' "$neg/allow.toml" || { echo "HATA: kontrol yapilandirmasi uretilemedi"; exit 1; }
+          cargo deny --manifest-path "$neg/probe/Cargo.toml" --config "$neg/allow.toml" check sources
 
       - name: Negatif ornek - izin listesinde olmayan lisans reddedilmeli
         if: success() || failure()
