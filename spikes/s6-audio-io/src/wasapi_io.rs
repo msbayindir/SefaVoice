@@ -17,7 +17,9 @@ use wasapi::{
 // ---------------------------------------------------------------------------
 
 fn prop_string(dev: &Device, key: &windows::Win32::Foundation::PROPERTYKEY) -> String {
-    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+    use windows::Win32::System::Com::StructuredStorage::{
+        PropVariantClear, PropVariantToStringAlloc,
+    };
     use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ};
     let imm = dev.as_immdevice();
     // SAFETY: COM bu thread'de başlatıldı; IMMDevice geçerli. PROPVARIANT okunduktan sonra temizlenir,
@@ -172,14 +174,16 @@ pub fn open(dir: Direction, opts: &StreamOpts) -> Result<Opened, String> {
             None
         }
     };
-    let period_frames_nominal;
-    if opts.ac3_min_period {
+    let period_frames_nominal = if opts.ac3_min_period {
         let p = ac3.ok_or_else(|| "GetSharedModeEnginePeriod failed".to_string())?;
         client
             .initialize_shared_audio_stream(&fmt, TimingMode::Events, p.min)
             .map_err(|e| format!("InitializeSharedAudioStream(min={}): {}", p.min, e2s(e)))?;
-        period_frames_nominal = p.min;
-        info.push_str(&format!("init: IAudioClient3::InitializeSharedAudioStream period={} frames\n", p.min));
+        info.push_str(&format!(
+            "init: IAudioClient3::InitializeSharedAudioStream period={} frames\n",
+            p.min
+        ));
+        p.min
     } else {
         client
             .initialize_client(
@@ -192,18 +196,21 @@ pub fn open(dir: Direction, opts: &StreamOpts) -> Result<Opened, String> {
                 None,
             )
             .map_err(|e| format!("Initialize(EventsShared, buf={def_p}hns): {}", e2s(e)))?;
-        period_frames_nominal = ((def_p as u64 * sr as u64 + 5_000_000) / 10_000_000) as u32;
         info.push_str(&format!(
             "init: IAudioClient::Initialize EventsShared buffer_duration={:.3}ms\n",
             def_p as f64 / 1e4
         ));
-    }
+        ((def_p as u64 * sr as u64 + 5_000_000) / 10_000_000) as u32
+    };
     match client.get_current_shared_mode_engine_period() {
         Ok((_f, per)) => info.push_str(&format!(
             "GetCurrentSharedModeEnginePeriod: {per} frames ({:.3}ms)\n",
             per as f64 * 1000.0 / sr as f64
         )),
-        Err(e) => info.push_str(&format!("GetCurrentSharedModeEnginePeriod: ERR {}\n", e2s(e))),
+        Err(e) => info.push_str(&format!(
+            "GetCurrentSharedModeEnginePeriod: ERR {}\n",
+            e2s(e)
+        )),
     }
     let bufsize = client
         .get_buffer_size()
@@ -266,10 +273,13 @@ fn read_ch0(f: Fmt, bytes: &[u8], frames: usize, out: &mut [f32]) {
     for (i, o) in out.iter_mut().enumerate().take(frames) {
         let off = i * f.bpf;
         *o = match (f.float, f.bits) {
-            (true, 32) => f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]),
+            (true, 32) => {
+                f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            }
             (false, 16) => i16::from_le_bytes([bytes[off], bytes[off + 1]]) as f32 / 32768.0,
             (false, 32) => {
-                i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as f32
+                i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    as f32
                     / 2_147_483_648.0
             }
             _ => 0.0,
@@ -373,7 +383,11 @@ pub fn matrix(include_ac3: bool) -> Result<(), String> {
     println!("dir;role;category;raw;open;GetStreamLatency_ms;buffer_frames;events_in_300ms;capture_peak_dBFS;duck_pref_true;note");
     for dir in [Direction::Capture, Direction::Render] {
         for role in [Role::Console, Role::Communications] {
-            for cat in [None, Some(StreamCategory::Other), Some(StreamCategory::Communications)] {
+            for cat in [
+                None,
+                Some(StreamCategory::Other),
+                Some(StreamCategory::Communications),
+            ] {
                 for raw in [false, true] {
                     let opts = StreamOpts {
                         role,
@@ -393,7 +407,7 @@ pub fn matrix(include_ac3: bool) -> Result<(), String> {
                                 .client
                                 .get_stream_latency()
                                 .map(|l| format!("{:.3}", l as f64 / 1e4))
-                                .unwrap_or_else(|e| e2s(e));
+                                .unwrap_or_else(e2s);
                             let duck = if o.info.contains("SetDuckingPreference(true): S_OK") {
                                 "S_OK".to_string()
                             } else {
@@ -431,7 +445,11 @@ pub fn matrix(include_ac3: bool) -> Result<(), String> {
                     let (events, _peak, note) = short_run(dir, &o, 1000);
                     println!(
                         "events in 1000 ms: {events} => mean period {:.3} ms {note}",
-                        if events > 0 { 1000.0 / events as f64 } else { 0.0 }
+                        if events > 0 {
+                            1000.0 / events as f64
+                        } else {
+                            0.0
+                        }
                     );
                 }
                 Err(e) => println!("[{dir}] FAIL {e}"),
@@ -496,7 +514,7 @@ fn short_run(dir: Direction, o: &Opened, ms: u64) -> (u32, f32, String) {
         }
         if let Some(r) = &ren {
             if let Ok(av) = o.client.get_available_space_in_frames() {
-                buf.iter_mut().for_each(|b| *b = 0);
+                buf.fill(0);
                 let _ = r.write_to_device(&buf[..av as usize * f.bpf], None);
             }
         }
@@ -534,9 +552,10 @@ pub fn run_capture_thread(
     log.push_str(&o.info);
     let f = fmt_of(&o.fmt);
     shared.cap_sr.store(f.sr, Ordering::Relaxed);
-    shared
-        .cap_nominal_us
-        .store(o.period_frames_nominal as u64 * 1_000_000 / f.sr as u64, Ordering::Relaxed);
+    shared.cap_nominal_us.store(
+        o.period_frames_nominal as u64 * 1_000_000 / f.sr as u64,
+        Ordering::Relaxed,
+    );
     let cap = match o.client.get_audiocaptureclient() {
         Ok(c) => c,
         Err(e) => {
@@ -577,15 +596,14 @@ pub fn run_capture_thread(
         }
         prev_t = t;
         loop {
-            let n = match cap.get_next_packet_size() {
-                Ok(Some(n)) if n > 0 => n,
+            match cap.get_next_packet_size() {
+                Ok(Some(n)) if n > 0 => {}
                 Ok(_) => break,
                 Err(_) => {
                     shared.cap_errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
-            };
-            let _ = n;
+            }
             let (fr, info) = match cap.read_from_device(&mut buf) {
                 Ok(x) => x,
                 Err(_) => {
@@ -619,7 +637,9 @@ pub fn run_capture_thread(
             for s in &mono[..fr as usize] {
                 pk = pk.max(s.abs());
             }
-            shared.cap_peak_bits.fetch_max(pk.to_bits(), Ordering::Relaxed);
+            shared
+                .cap_peak_bits
+                .fetch_max(pk.to_bits(), Ordering::Relaxed);
             if let Some(j) = det.process(&mono[..fr as usize]) {
                 let k = shared.det_n.fetch_add(1, Ordering::Relaxed);
                 if k < MAX_EVENTS {
@@ -655,9 +675,10 @@ pub fn run_render_thread(
     };
     log.push_str(&o.info);
     let f = fmt_of(&o.fmt);
-    shared
-        .ren_nominal_us
-        .store(o.period_frames_nominal as u64 * 1_000_000 / f.sr as u64, Ordering::Relaxed);
+    shared.ren_nominal_us.store(
+        o.period_frames_nominal as u64 * 1_000_000 / f.sr as u64,
+        Ordering::Relaxed,
+    );
     let ren = match o.client.get_audiorenderclient() {
         Ok(c) => c,
         Err(e) => {
@@ -721,7 +742,7 @@ pub fn run_render_thread(
         }
         let chunk = &mut out[..avail * f.bpf];
         if amp == 0.0 {
-            chunk.iter_mut().for_each(|b| *b = 0);
+            chunk.fill(0);
         } else {
             for fr in 0..avail {
                 if click_phase == usize::MAX && fr == 0 && since_click >= interval_frames {
@@ -731,8 +752,10 @@ pub fn run_render_thread(
                     if k < MAX_EVENTS {
                         let tw = qpc_100ns();
                         shared.click_write[k].store(tw, Ordering::Relaxed);
-                        shared.click_sched[k]
-                            .store(tw + padding as u64 * 10_000_000 / f.sr as u64, Ordering::Relaxed);
+                        shared.click_sched[k].store(
+                            tw + padding as u64 * 10_000_000 / f.sr as u64,
+                            Ordering::Relaxed,
+                        );
                     }
                 }
                 let v = if click_phase != usize::MAX {

@@ -160,23 +160,36 @@ impl Shared {
         let nc = self.click_n.load(Ordering::Relaxed).min(MAX_EVENTS);
         let nd = self.det_n.load(Ordering::Relaxed).min(MAX_EVENTS);
         let mut out = Vec::new();
-        for d in 0..nd {
-            let read = self.det_read[d].load(Ordering::Relaxed);
-            let frame = self.det_frame[d].load(Ordering::Relaxed);
-            let mut best: Option<usize> = None;
-            for c in 0..nc {
-                let w = self.click_write[c].load(Ordering::Relaxed);
+        for (dr, df) in self.det_read.iter().zip(self.det_frame.iter()).take(nd) {
+            let read = dr.load(Ordering::Relaxed);
+            let frame = df.load(Ordering::Relaxed);
+            // Algılamadan önce yazılmış (≤1 s) en son klik.
+            let mut best: Option<(u64, u64)> = None;
+            for (cw, cs) in self
+                .click_write
+                .iter()
+                .zip(self.click_sched.iter())
+                .take(nc)
+            {
+                let w = cw.load(Ordering::Relaxed);
                 if w <= read && read - w < 10_000_000 {
-                    best = Some(c);
+                    best = Some((w, cs.load(Ordering::Relaxed)));
                 }
             }
-            if let Some(c) = best {
-                let w = self.click_write[c].load(Ordering::Relaxed) as f64;
-                let s = self.click_sched[c].load(Ordering::Relaxed) as f64;
-                out.push(((read as f64 - w) / 1e4, (frame as f64 - s) / 1e4));
+            if let Some((w, s)) = best {
+                out.push((
+                    (read as f64 - w as f64) / 1e4,
+                    (frame as f64 - s as f64) / 1e4,
+                ));
             }
         }
         out
+    }
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -206,5 +219,10 @@ pub fn print_latencies(sh: &Shared) {
         med(&b),
         b[b.len() - 1]
     );
-    println!("raw A ms: {:?}", a.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
+    println!(
+        "raw A ms: {:?}",
+        a.iter()
+            .map(|x| (x * 100.0).round() / 100.0)
+            .collect::<Vec<_>>()
+    );
 }

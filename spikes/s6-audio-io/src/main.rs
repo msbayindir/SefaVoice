@@ -125,7 +125,9 @@ fn loopback(a: &Args) -> Result<(), String> {
     let secs: u64 = a.num("--secs", 10);
     let mut level: f32 = a.num("--level-dbfs", -30.0);
     if level > -30.0 && !a.has("--allow-louder") {
-        println!("UYARI: --level-dbfs {level} > -30; --allow-louder verilmedi, -30 dBFS kullanılıyor.");
+        println!(
+            "UYARI: --level-dbfs {level} > -30; --allow-louder verilmedi, -30 dBFS kullanılıyor."
+        );
         level = -30.0;
     }
     if level > -6.0 {
@@ -134,7 +136,11 @@ fn loopback(a: &Args) -> Result<(), String> {
     let thr: f32 = a.num("--threshold-dbfs", -45.0);
     let interval: u32 = a.num("--interval-ms", 500);
     let silent = a.has("--silent");
-    let amp = if silent { 0.0 } else { common::dbfs_to_lin(level) };
+    let amp = if silent {
+        0.0
+    } else {
+        common::dbfs_to_lin(level)
+    };
     println!(
         "loopback-latency: level={level} dBFS (amp={amp:.4}) threshold={thr} dBFS interval={interval} ms silent={silent}"
     );
