@@ -1,0 +1,58 @@
+# T008 — DSP zinciri ve AI gürültü bastırma bake-off'u
+
+**Durum:** PLANNED
+
+## Amaç
+Giden ve gelen ses işleme zincirlerini kurmak; `Ham` / `Hafif` / `Yüksek (AI)` kiplerini sağlamak; AI adayını kontrollü A/B ve ölçümle seçmek.
+
+## Kapsam dışı
+Uyarlamalı ağ (T009). Hoparlörde oyun sesinin yankısı için sistem loopback referansı. Kendi model eğitimi.
+
+## Önkoşullar
+T007 kabul edilmiş (M1). S5 sonucu. Değerlendirme ses kümesi hazır ([TEST_PLAN §5](../TEST_PLAN.md)).
+
+## Bağımlı görevler
+T007. T012 bunu bekler. T009, T010, T011 ile paralel.
+
+## Yetkili dosyalar/modüller
+`crates/sv-dsp/**`, `crates/sv-ai/**`, `models/**`, `crates/sv-tools/src/bin/dsp_eval.rs`. `pipeline.rs`'e **yazılmaz**; `TxStage` / `RxStage` / `NoiseSuppressor` kullanılır.
+
+## İlgili ADR
+[005](../adr/ADR-005-dsp-ve-ai.md), [009](../adr/ADR-009-paketleme.md)
+
+## Beklenen davranış ve arayüz sözleşmesi
+- **Giden zincir (`TxStage`):** DC/HPF → (AEC3, zaman damgalı render referansıyla; varsayılan kapalı, "hoparlör kullanıyorum" anahtarı) → **tek** NS motoru → AGC2 → limiter. Sıra A/B ile kesinleşir.
+- **Gelen zincir (`RxStage`):** isteğe bağlı hafif işlem, **varsayılan kapalı**; gönderen "NS uygulandı" bayrağı gönderdiyse AI çalışmaz.
+- **`NoiseSuppressor` uygulamaları:** geçirgen (`Ham`), sonora NS ve/veya nnnoiseless (`Hafif`), tract tabanlı AI adayları.
+- **AI bake-off sert ölçütleri:** 48 kHz tam bant çıkış (16 kHz model yalnızca alt bant bant-bölme şemasıyla); kod **ve ağırlık** lisansı açıkça dağıtıma uygun; tract'te çalışır; iki PC'de deadline içinde.
+- Model yükleme pipeline dışında; SHA-256 özeti ikilide; uyuşmazlıkta yüklenmez ve `Hafif`e düşülür; boyut sınırı.
+- **Deadline koruması:** NS frame süresi p99 bütçeyi aşarsa histerezisle `Hafif`e düş; `EngineEvent` ile UI'ya bildir.
+- 50 Hz/harmonik uğultu ve impuls/click için hafif filtreler **yalnızca** A/B'de ünsüzleri ve transiyentleri bozmadığı gösterilirse eklenir.
+- `dsp_eval`: dosya kümesi üzerinde kip/zincir karşılaştırması; SI-SDR, STOI, ViSQOL, DNSMOS; frame süre histogramı.
+
+## Güvenlik / gerçek zamanlı sınırlar
+Aşamaların `process` yolunda allocation yok; model durumu önceden ayrılır. Model dosyası güvenilmeyen girdidir (özet + boyut denetimi). `ort` kullanılırsa `default-features = false` ve yalnızca statik bağlama. Ağırlık lisansı belirsiz model depoya ve dağıtıma **girmez**.
+
+## Testler ve ölçüm yöntemi
+[TEST_PLAN §5](../TEST_PLAN.md). Kör A/B: iki dinleyici (iki kardeş), ≥10 klip çifti. Algoritmik gecikme impuls ile ölçülür. Frame süresi p50/p95/p99 iki PC'de, oyun yükü altında da. Çift bastırma testi (gönderen+alıcı AI) dinlemeyle.
+
+## Kabul kriterleri
+- [ ] Üç kip çalışır ve çalışma zamanında değiştirilebilir.
+- [ ] Bake-off raporu: aday × (lisans, gecikme, metrikler, p99 süre iki PC'de, dinleme sonucu). 
+- [ ] AI varsayılan olacaksa geçme kuralı sağlanmış: ≥%70 tercih/eşit, "robotik" işaretli klip yok, SI-SDR `Hafif`ten düşük değil, deadline iki PC'de geçiyor. Sağlanmıyorsa varsayılan `Hafif` kalır ve bu açıkça yazılır.
+- [ ] Frame süresi p99 < frame periyodunun %50'si (seçilen varsayılan kipte, iki PC'de).
+- [ ] Deadline fallback ve model özeti uyuşmazlığı testleri geçer.
+- [ ] Dağıtılacak her modelin lisans dosyası `licenses/` altında.
+- [ ] ADR-005 için değişiklik önerisi (seçilen model, zincir sırası, AEC varsayılanı) teslim edildi.
+
+## Reviewer checklist
+- Karşılaştırmalar aynı kümede mi; farklı veri kümesi puanları yan yana konmuş mu?
+- AI aşamasında gizli allocation ya da thread havuzu (tract/ort iç thread'leri) var mı?
+- Lisans kanıtı (dosya/URL + tarih) her model için var mı?
+- Limiter ve AGC pompalama/kırpma üretiyor mu (ölçüm var mı)?
+
+## Geri alma yöntemi
+[README](README.md). Varsayılan kip `Hafif`e döndürülerek AI devre dışı bırakılabilir.
+
+## Rapor formatı
+[README](README.md) + bake-off tablosu.

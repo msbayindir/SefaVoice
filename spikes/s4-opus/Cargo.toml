@@ -1,0 +1,24 @@
+[package]
+name = "s4-opus"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "T000/S4 spike: libopus mode/FEC/timing measurements (throwaway code, not product)"
+
+# Standalone project: do not join any parent workspace.
+[workspace]
+
+[features]
+default = []
+# Capability detection only: build bundled libopus with DRED / OSCE (and thus Deep PLC) enabled.
+dred = ["opusic-sys/dred"]
+osce = ["opusic-sys/osce"]
+
+[dependencies]
+opus = "=0.4.0"
+# Same crate the `opus` wrapper links; used directly only for raw CTL capability probes.
+opusic-sys = "0.7"
+
+[profile.release]
+opt-level = 3
+debug = false

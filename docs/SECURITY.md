@@ -1,0 +1,77 @@
+# SefaVoice — güvenlik
+
+Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik testleri. Protokolün bayt düzeyindeki tarifi ve test vektörleri T004'te yazılır. El sıkışma ayrıntısı: [ARCHITECTURE §4](ARCHITECTURE.md). Kararlar: [ADR-001](adr/ADR-001-transport.md), [ADR-002](adr/ADR-002-baglanti-ve-davet.md), [ADR-008](adr/ADR-008-guvenlik-ve-kimlik.md), [ADR-009](adr/ADR-009-paketleme.md), [ADR-010](adr/ADR-010-log-ve-hata.md).
+
+> Bu belge bir tasarımdır; hiçbir önlem henüz uygulanmadı veya test edilmedi.
+
+## 1. Güvenlik hedefleri
+- Yalnızca iki yetkili kullanıcı konuşabilir; aynı anda en çok **1 sabitlenmiş eş**.
+- Tüm ses ve kontrol trafiği uçtan uca şifreli ve kimliği doğrulanmış (QUIC / TLS 1.3).
+- Kendi kriptografimiz yok: rustls + ring, HMAC-SHA256, TLS exporter.
+- Varsayılan durumda **sıfır** dış ağ isteği; telemetri ve ses kaydı yok.
+- Uygulama sistem/ağ ayarını (firewall, UPnP, modem) izinsiz değiştirmez.
+
+## 2. Varlıklar ve güven sınırları
+| Varlık | Nerede | Koruma |
+|---|---|---|
+| Ed25519 kimlik özel anahtarı | DPAPI (CurrentUser) korumalı dosya, `sv-secrets` | Kullanıcıya bağlı şifreleme + bütünlük |
+| Sabitlenmiş eş kaydı | Aynı DPAPI dosyası | Elle ekleme yapılamaz |
+| Davet sırrı (16 B) | Yalnızca bellek | 5 dk ömür, tek katılımcı anahtarına bağlanır, yeniden başlatmada yok olur |
+| Ses içeriği | Yalnızca bellek, aktarımda TLS | Diske yazılmaz |
+| Ayarlar | `%APPDATA%\SefaVoice` | Sır içermez |
+
+**Güven çıpası:** davetin paylaşıldığı bant dışı kanal (ör. WhatsApp) ve kardeşlerin birbirinin sesini tanıması. Bu açıkça kullanıcıya söylenir.
+
+## 3. Tehdit modeli
+| # | Tehdit | Saldırgan | Önlem | Artık risk |
+|---|---|---|---|---|
+| 1 | Davet kanalında MITM (host anahtarını değiştirme) | Kanalı değiştirebilen | Zorunlu çift taraflı SAS onayı olmadan sabitleme yok; MITM'de iki bacağın exporter'ı farklı → SAS kelimeleri farklı çıkar | Kullanıcılar kelimeleri karşılaştırmadan onaylarsa |
+| 2 | Daveti ilk okuyan (pano geçmişi, bildirim önizlemesi, ekran paylaşımı) | Daveti gören | Geçici eşleşme; SAS onayı; gerçek katılımcıda "davet zaten kullanılmış" hatası; 5 dk ömür; host iptali; pano hariç tutma bayrakları | Saldırgan SAS'ı eşleşen kelimelerle geçebilir — ele veren sesin tanınmamasıdır |
+| 3 | Sahte / süresi geçmiş / tekrar oynatılan davet | Ağdaki herhangi biri | Son kullanma, tek kullanım, bellekte tutma, oturum kimliği MAC'te | — |
+| 4 | Auth'un başka bağlantıda tekrarı | Ağ gözlemcisi | TLS exporter kanal bağlaması | — |
+| 5 | Üçüncü kişi bağlanması | İnternetteki herhangi biri | Sabitlenmiş kipte iki rolde TLS düzeyinde ret; etkin eş yerinden edilemez | — |
+| 6 | LAN saldırganı / mDNS sahteciliği | Aynı ağdaki cihaz | mDNS yalnızca adres verir, karar anahtarda; yayın yalnızca hosting sırasında ve tanınmaz adla | LAN'da varlık sızıntısı hosting süresince |
+| 7 | Bozuk / aşırı büyük paket | Kimliği doğrulanmış veya doğrulanmamış eş | Uzunluk ve aralık denetimleri; ≤1 KiB kontrol mesajı; ≤1275 B Opus; fuzz | Ayrıştırıcı hataları |
+| 8 | Açık UDP portuna sel, yükseltme, bekleyen yuva işgali | İnternetteki herhangi biri | QUIC Retry, token bucket, IP başına sınır, ≤4 bekleyen el sıkışma, 5 s Auth zaman aşımı, kısa dinleme penceresi | Hacimsel DoS ev bağlantısını doldurabilir |
+| 9 | 0-RTT tekrar saldırısı / oturum sürdürme karışıklığı | Ağ gözlemcisi | 0-RTT, early data ve biletler kapalı | — |
+| 10 | Sürüm düşürme | Aktif ağ saldırganı | Yalnızca TLS 1.3; ALPN zorunlu; ana sürüm uyuşmazlığı ret | — |
+| 11 | Kimlik anahtarının çalınması | Aynı Windows kullanıcısı altında kötü amaçlı yazılım | DPAPI | **Önlenemez**; "Kimliğimi yenile" + karşı tarafta "Eşi unut" |
+| 12 | Eş kaydının kurcalanması | Yerel saldırgan | Kayıt DPAPI blobu içinde | #11 ile aynı |
+| 13 | DLL arama sırası ele geçirme | İndirilenler klasörüne DLL koyan | `/DEPENDENTLOADFLAG:0x800`, `SetDefaultDllDirectories` | — |
+| 14 | Kötü amaçlı model dosyası | Taşınabilir klasörü değiştiren | SHA-256 özeti ikilide; uyuşmazlıkta yüklenmez | — |
+| 15 | Yükseltilmiş süreçte ağ ayrıştırıcıları | — | Ana süreç asla yükseltilmez | Yükseltilmiş oyunda PTT çalışmayabilir |
+| 16 | Tek-örnek IPC'sinin kötüye kullanımı | Yerel süreç | Kullanıcı ACL'li adlandırılmış kanal, uzak istemci reddi, davet metni kabul edilmez, URL işleyici yok | — |
+| 17 | Tedarik zinciri | Bağımlılık yazarı / derleme betiği | `Cargo.lock`, `--locked`, git `rev`, cargo-deny kaynak beyaz listesi, `build.rs` ağ erişimi incelemesi, cargo-audit | Tek bakımcılı crate'ler (`sonora`) |
+| 18 | Loglardan sır sızması | Logları gören | Hiçbir düzeyde sır/anahtar/davet/IP yok; redakte eden tipler; panik kancası; minidump yok | Windows WER döküm ayarları kullanıcıya bağlı |
+| 19 | IP adresi ifşası | Karşı eş, STUN sunucusu | Doğrudan P2P'de eş IP'yi görür (belgelenir); STUN varsayılan kapalı ve açılırken uyarı | P2P'nin doğası |
+
+## 4. Kimlik doğrulama özeti
+1. **TLS:** iki yönde özel doğrulayıcı — SPKI sabit-zamanlı karşılaştırma, imza doğrulaması rustls sağlayıcısına devredilir, yalnızca Ed25519, TLS 1.2 her zaman hata.
+2. **Davet kipinde yetki:** `HMAC-SHA256(davet_sırrı, sürüm ‖ roller ‖ iki açık anahtar ‖ oturum kimliği ‖ exporter)`; sabit-zamanlı doğrulama; bağlantı başına tek deneme; 5 hata daveti yakar.
+3. **Eşleşme:** Auth sonrası eş *geçici*; iki kullanıcı SAS'ı (≥4 kelime, 2048'lik liste, ayrı exporter etiketi) onaylayınca sabitlenir.
+4. **Sonraki bağlantılar:** Auth yok; yalnızca iki yönde sabitlenmiş anahtar eşleşmesi.
+
+## 5. İptal ve kurtarma
+| Durum | Yapılacak |
+|---|---|
+| Davet yanlış kişiye gitti | Host daveti iptal eder; uygulamayı kapatmak da geçersiz kılar |
+| Yanlış kişiyle eşleşildi / cihaz kayboldu | "Eşi unut": sabitleme silinir, etkin görüşme biter, yeniden bağlanma durur |
+| Kendi anahtarından şüphe | "Kimliğimi yenile": yeni anahtar; yeniden eşleşme gerekir |
+| Eş değiştirmek | Tek eş sınırı; değiştirme açık UI onayı ister |
+| Klasör başka PC'ye taşındı | DPAPI blobu açılmaz → yeni kimlik + yeniden eşleşme |
+
+## 6. NAT, STUN, relay ve UPnP riskleri
+- **STUN (isteğe bağlı, kapalı):** sunucu kamu IP'nizi ve kullanım zamanınızı görür; yanıtlar kimliksizdir ama yalnızca aday listesini etkiler, kararı anahtar verir.
+- **Relay (yalnızca belge):** relay trafiği çözemez (uçtan uca TLS) ama meta veriyi (kim, ne zaman, ne kadar) görür ve kullanılabilirliği kontrol eder.
+- **UPnP (isteğe bağlı, her seferinde onay):** tek UDP portu, sınırlı kira süresi, çıkışta silinir. Modemde açık port dış dünyaya dinleyici demektir.
+- **Overlay (Tailscale vb.):** üçüncü taraf koordinasyon sunucusuna bağımlılık getirir; kullanıcının bilinçli tercihidir.
+- **Çift CGNAT:** doğrudan bağlantı garanti edilemez; bunu "çözdüğünü" iddia eden hiçbir varsayılan davranış yok.
+
+## 7. Güvenlik testleri
+Tam liste ve geçme kuralları: [TEST_PLAN §Güvenlik](TEST_PLAN.md). Fuzz hedefleri: datagram başlığı, kontrol çerçevesi, davet/yanıt çözücü — hedef başına ≥1 saat, 0 çökme, derlem CI'da regresyon.
+
+## 8. Bilinen sınırlar (dürüst kayıt)
+- Aynı kullanıcı hesabında çalışan kötü amaçlı yazılıma karşı koruma yok.
+- Davet kanalı ele geçirilmişse ve kullanıcılar SAS'ı karşılaştırmazsa koruma yok.
+- İmzasız EXE: SmartScreen uyarısı ve Smart App Control engeli olabilir; kullanıcı ikiliyi SHA-256 ile ikinci kanaldan doğrulamalıdır.
+- Hacimsel DoS'a karşı ev bağlantısı korunamaz.

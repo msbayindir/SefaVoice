@@ -1,0 +1,20 @@
+[package]
+name = "s5-dsp-ai"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "T000/S5 spike: sonora + DeepFilterNet3 (tract) + nnnoiseless timing (throwaway code, not product)"
+
+# Standalone project: do not join any parent workspace.
+[workspace]
+
+[dependencies]
+sonora = "=0.3.0"
+nnnoiseless = { version = "0.5.2", default-features = false }
+# DeepFilterNet libDF (crate `deep_filter`) from git, pinned to the commit that
+# `branch = "main"` resolved to on 2026-12-06 (see RESULT.md).
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"] }
+
+[profile.release]
+opt-level = 3
+debug = false

@@ -1,0 +1,18 @@
+[package]
+name = "s1-quinn-dial"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "T000/S1 spike: tek soket sunucu+istemci, eszamanli arama, capraz baglanti tekillestirme, HMAC Auth (N7)"
+
+# Bagimsiz spike; ust dizinde workspace aranmasin.
+[workspace]
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+x509-parser = "0.16"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+rand = "0.8"
