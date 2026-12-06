@@ -42,6 +42,13 @@ Tümü; özellikle [001](../adr/ADR-001-transport.md), [006](../adr/ADR-006-jitt
 - `Transport` trait'i: `send_datagram` çağrısının kilit aldığı varsayılır → trait, TX thread'inden çağrılacak kilitsiz bir gönderim ucu (SPSC üretici) ile ağ runtime'ındaki tüketiciyi ayırır.
 - `PipelineCommand`/aşama sözleşmesi, kendi thread'inde çalışan izole bir NS aşamasına izin verir ([ADR-005 Ek A](../adr/ADR-005-dsp-ve-ai.md) ölçüt 5).
 
+## Devir sonrası ekler (2026-12-06, bağlayıcı; öncekilerle çelişirse bu geçerlidir)
+- **Çalışma dalı `main-rqaht3`** (bulut oturumu yalnız bu dala push edebilir); `t001/workspace` bu dala birleştirildi. Geliştirici bu dala commit/push yapar. `ci.yml` `push.branches` listesine `"main-*"` eklenir ki CI bu dalda koşsun.
+- **Yerelde derleme serbest (bulut, Linux):** bulut ortamında SAC yoktur; `cargo fmt/check/clippy/test` Windows'a özgü olmayan crate'lerde ve `cargo deny`/`cargo audit` burada ön denetim olarak koşulabilir. **Kabul kanıtı yine `windows-latest` CI koşusudur.**
+- **DFN3/tract çıkarılır** ([ADR-005 Ek B](../adr/ADR-005-dsp-ve-ai.md)): `deep_filter`, `tract-*`, `ndarray` workspace'ten, `sv-ai` feature'ından, `Cargo.lock`'tan ve `deny.toml` `allow-git`'ten kaldırılır; advisories için `ignore` istisnası yazılmaz. "Sürümler" maddesindeki tract/ndarray/deep_filter satırı geçersizdir.
+- **"Bilinmeyen git kaynağı" olumsuz örneği** artık workspace'te git bağımlılığı olmadığından yeniden kurulur: gerçek `deny.toml` ile, git bağımlılığı içeren geçici bir örnek manifest üzerinde `cargo deny check sources` **reddetmelidir** (workspace'e ve `Cargo.lock`'a dokunmadan).
+- İlk koşudan kalanlar: clippy `suspicious_map` (`sv-core` testi); kullanılmayan `windows-sys` workspace bağımlılığı ve `workspace.package.repository` uyarıları giderilir; kalan bakımsız-crate uyarılarının (`paste`, `anymap2`) kaynağı `cargo tree -i` ile bulunur — tract'le gidiyorsa iş biter, gitmiyorsa **dur ve entegratöre bildir** (istisna kararı Fable'ındır).
+
 ## Güvenlik / gerçek zamanlı sınırlar
 `AudioFrame` ve aşama trait'leri allocation gerektirmeyecek biçimde tasarlanır (sabit boyut, `&mut` dilimler). Sır tipleri `Debug`/`Display`'de içerik basmaz.
 
