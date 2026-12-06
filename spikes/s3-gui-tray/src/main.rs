@@ -2,7 +2,7 @@
 //!
 //! Bir süreç = bir (renderer, mod) ölçümü. Zaman çizelgesi:
 //!   0 s           pencere görünür, request_repaint_after(250 ms) (ADR-007)
-//!   --warm        moda geç: visible | minimized | hidden | destroyed
+//!   --warm        moda geç: visible | minimized | hidden | hidden-quiet | destroyed
 //!   +--settle     ölçüm penceresi başlar (GetProcessTimes + ui/logic sayaçları)
 //!   +--measure    ölçüm biter, sonuç yazılır
 //!   (--restore)   tray tıklaması SİMÜLE edilir (gerçek tıklamayla aynı işleyici) → geri getirme süresi
@@ -28,6 +28,8 @@ enum Mode {
     Visible,
     Minimized,
     Hidden,
+    /// Gizle + uygulama gizliyken kendi yeniden çizim isteğini durdurur (ADR-007 kuralı).
+    HiddenQuiet,
     Destroyed,
 }
 
@@ -163,6 +165,8 @@ struct App {
     sh: Arc<Shared>,
     mode: Mode,
     applied_phase: u8,
+    /// Uygulama pencereyi kendisi gizledi mi (Visible(false) gönderildi, henüz geri getirilmedi).
+    self_hidden: bool,
 }
 
 impl eframe::App for App {
@@ -177,10 +181,14 @@ impl eframe::App for App {
                     Mode::Minimized => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true))
                     }
-                    Mode::Hidden => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
+                    Mode::Hidden | Mode::HiddenQuiet => {
+                        self.self_hidden = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false))
+                    }
                     Mode::Destroyed => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 },
                 PH_RESTORE => {
+                    self.self_hidden = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -206,8 +214,12 @@ impl eframe::App for App {
             self.mode
         ));
         ui.label("Tray ikonuna sol tıklama pencereyi geri getirir.");
-        // ADR-007: görünürken 250 ms'de bir yeniden çizim.
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        // ADR-007: görünürken 250 ms'de bir yeniden çizim. eframe 0.38'de SW_HIDE ile gizlenmiş
+        // pencere "görünür" sayılır (ViewportInfo::visible yalnızca minimized/occluded'a bakar),
+        // bu yüzden HiddenQuiet modunda gizliyken istek uygulama tarafından kesilir.
+        if !(self.mode == Mode::HiddenQuiet && self.self_hidden) {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
     }
 }
 
@@ -292,6 +304,7 @@ fn run_window(
                 sh: sh2.clone(),
                 mode,
                 applied_phase,
+                self_hidden: false,
             }))
         }),
     );
@@ -335,6 +348,7 @@ fn parse_mode(s: &str) -> Mode {
         "visible" => Mode::Visible,
         "minimized" => Mode::Minimized,
         "destroyed" => Mode::Destroyed,
+        "hidden-quiet" => Mode::HiddenQuiet,
         _ => Mode::Hidden,
     }
 }
@@ -569,6 +583,7 @@ mod tests {
         assert_eq!(parse_mode("visible"), Mode::Visible);
         assert_eq!(parse_mode("minimized"), Mode::Minimized);
         assert_eq!(parse_mode("destroyed"), Mode::Destroyed);
+        assert_eq!(parse_mode("hidden-quiet"), Mode::HiddenQuiet);
         assert_eq!(parse_mode("hidden"), Mode::Hidden);
         assert_eq!(parse_mode("bilinmeyen"), Mode::Hidden);
     }

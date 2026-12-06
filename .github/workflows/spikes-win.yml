@@ -166,7 +166,7 @@ jobs:
             spikes/s6-audio-io/target
           key: spikes-win-v1-${{ hashFiles('spikes/s3-gui-tray/Cargo.lock', 'spikes/s6-audio-io/Cargo.lock') }}
 
-      - name: S3 çalıştır (glow/wgpu × 4 mod, her biri ≤30 s bekçili) — bilgi amaçlı
+      - name: S3 çalıştır (glow/wgpu × 5 mod, her biri ≤30 s bekçili) — bilgi amaçlı
         id: s3_run
         if: ${{ !cancelled() && steps.s3_build.outcome == 'success' }}
         continue-on-error: true
@@ -178,7 +178,7 @@ jobs:
           $runs = "$env:OUT\s3-runs"
           "## S3 çalıştırma (GitHub-hosted runner; GPU yok, CPU/GPU sayıları yalnızca bilgi)" >> $env:GITHUB_STEP_SUMMARY
           foreach ($r in 'glow', 'wgpu') {
-            foreach ($m in 'visible', 'minimized', 'hidden', 'destroyed') {
+            foreach ($m in 'visible', 'minimized', 'hidden', 'hidden-quiet', 'destroyed') {
               $log = "$env:OUT\s3-$r-$m.txt"
               & .\measure.ps1 -Exe $exe -RunsDir $runs -Renderer $r -Mode $m `
                   -Warm 2 -Settle 2 -Measure 8 -Restore -Timeout 30 *>&1 |

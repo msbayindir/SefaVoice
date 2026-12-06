@@ -4,7 +4,7 @@
 #
 # Kullanım (PowerShell):
 #   .\measure.ps1 -Renderer glow -Mode hidden -Measure 60 -Restore
-#   Modlar: visible | minimized | hidden | destroyed     Renderer: glow | wgpu
+#   Modlar: visible | minimized | hidden | hidden-quiet | destroyed     Renderer: glow | wgpu
 #   CI: .\measure.ps1 -Exe <yol> -RunsDir <dizin> -Warm 2 -Settle 2 -Measure 8 -Restore -Timeout 30
 param(
     [string]$Renderer = 'glow',
