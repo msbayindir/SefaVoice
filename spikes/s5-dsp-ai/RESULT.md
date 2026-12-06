@@ -33,6 +33,10 @@ Komutlar (CI, `spikes/s5-dsp-ai`): `cargo test --release --locked` (6/6 geçti, 
 
 **Sapma (gerekli):** `^0.21.4` bugün tract 0.21.20'ye çözülüyordu; 0.21.20 ndarray 0.16'ya geçtiği için libDF'in ndarray 0.15 kullanımıyla tip uyuşmazlığı beklenir. tract, DeepFilterNet'in kendi `Cargo.lock`'undaki 0.21.4'e `=` ile sabitlendi ve libDF'in genel API'si için `ndarray =0.15.6` doğrudan eklendi. 0.21.20 ile derleme denenmedi (CI bütçesi).
 
+## Run 3 (47707999138, commit 1d95af6) — inceleme düzeltmeleri sonrası
+- `cargo fmt --all -- --check` ve `cargo clippy --release --all-targets --locked -- -D warnings` S5'te GEÇTİ; test 6/6; ölçüm koşusu exit 0. CPU: AMD EPYC 9V74 (runner).
+- Sayılar run 1–2 ile tutarlı: sonora 4 yapılandırma p99 62.9–166.4 µs, 0 allocation; nnnoiseless p99 75.1 µs, yalnız frame 0'da allocation; DFN3 medyan 582.2 / p99 997.6 / maks 4904.1 µs, RTF 0.061, **2132 allocation/hop (min=maks)**, yükleme 393 ms, gecikme 1440 örnek.
+- Süreç thread sayısı: başlangıç 2 → DFN3 öncesi 3 → DFN3 yükleme/işleme sonrası 3.
 ## Ölçümler — kararlı durum (5500 frame), µs (**runner; PC-A/PC-B DEĞİL**)
 | Motor | Run | medyan | p99 | maks | RTF | alloc/frame (kararlı) | ısınma allocation | ADR-005 (p99 < 5000 µs) |
 |---|---|---|---|---|---|---|---|---|
@@ -75,5 +79,5 @@ ADR-005 ölçütü p99 < frame periyodunun %50'si: runner'da sonora (4 yapıland
 ## Riskler / açık kalanlar
 - Tüm sinyaller sentetik; NS/AEC/DFN kalite yorumu yapılmadı (T008 bake-off gerçek konuşma ister).
 - Süreler paylaşımlı 1 çekirdekli runner'da; PC-A/PC-B değerleri yok. DFN3'ün RTF'i (~0.07–0.08) PC'lerde farklı olacaktır.
-- Allocation sayımı yalnızca çağıran thread'i kapsar; tract/sonora iç thread açmadı (tek thread varsayımı; `available_parallelism`=2, ek thread gözlenmedi ama doğrudan doğrulanmadı).
+- Allocation sayımı yalnızca çağıran thread'i kapsar. Süreç thread sayısı (Toolhelp32, run 3): başlangıçta 2, sonora+nnnoiseless ölçümlerinden sonra 3, DFN3 yükleme ve işleme boyunca 3 (değişmedi). Aradaki +1 thread'in kaynağı (sonora/nnnoiseless mi, Windows thread pool işçisi mi) belirlenmedi; DFN3/tract ek thread açmadı. Başka bir thread'de iş yapılmış olsaydı onun allocation'ları sayılmazdı.
 - DeepFilterNet repo'su 2024-10'dan beri hareketsiz; tract 0.21.4 eski.

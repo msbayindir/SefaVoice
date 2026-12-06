@@ -6,6 +6,7 @@
 //!   * the SILK LBRR flag actually present in the bitstream,
 //!   * indirect LBRR proof: recovered frame via decode(fec=true) vs PLC (SNR),
 //!   * encode / decode wall time per frame (median, p99, max).
+//!
 //! Also probes whether DRED / OSCE CTLs are reachable.
 //!
 //! Throwaway spike code. Inputs are SYNTHETIC (see signals.rs), not speech.
@@ -122,7 +123,7 @@ fn run(sig: &[f32], c: Cfg) -> opus::Result<RunResult> {
     let mut pkts: Vec<Vec<u8>> = Vec::with_capacity(n_frames);
     let mut enc_ns = Vec::with_capacity(n_frames);
     let mut buf = [0u8; 1500];
-    for f in sig.chunks_exact(FRAME) {
+    for f in sig.as_chunks::<FRAME>().0 {
         let t = Instant::now();
         let n = enc.encode_float(f, &mut buf)?;
         let dt = t.elapsed().as_nanos() as u64;
@@ -383,7 +384,7 @@ fn probe_dnn(report: &mut String) {
             let mut buf = [0u8; 1500];
             let mut last_len = 0;
             let mut sizes = Vec::new();
-            for f in sig.chunks_exact(FRAME) {
+            for f in sig.as_chunks::<FRAME>().0 {
                 let n = ffi::opus_encode_float(
                     enc,
                     f.as_ptr(),
