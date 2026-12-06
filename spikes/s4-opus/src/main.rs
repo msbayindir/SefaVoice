@@ -6,6 +6,7 @@
 //!   * the SILK LBRR flag actually present in the bitstream,
 //!   * indirect LBRR proof: recovered frame via decode(fec=true) vs PLC (SNR),
 //!   * encode / decode wall time per frame (median, p99, max).
+//!
 //! Also probes whether DRED / OSCE CTLs are reachable.
 //!
 //! Throwaway spike code. Inputs are SYNTHETIC (see signals.rs), not speech.
@@ -83,6 +84,12 @@ struct RunResult {
     other_dur: usize,
     bytes_total: usize,
     lbrr_pkts: usize,
+    /// Packets for which libopus `opus_packet_has_lbrr()` returned 1.
+    lbrr_lib_pkts: usize,
+    /// Packets for which `opus_packet_has_lbrr()` returned an error.
+    lbrr_lib_err: usize,
+    /// Packets where our parser and libopus disagree.
+    lbrr_mismatch: usize,
     silk_or_hybrid: usize,
     lost_active: usize,
     lost_next_has_lbrr: usize,
@@ -107,6 +114,8 @@ fn snr_db(sig: f64, err: f64) -> f64 {
     10.0 * (sig.max(1e-30) / err).log10()
 }
 
+// The loss loop index drives packet k, packet k+1, LBRR flag k+1 and sample range k.
+#[allow(clippy::needless_range_loop)]
 fn run(sig: &[f32], c: Cfg) -> opus::Result<RunResult> {
     let mut enc = make_encoder(c)?;
     let lookahead = enc.get_lookahead()?;
@@ -114,7 +123,7 @@ fn run(sig: &[f32], c: Cfg) -> opus::Result<RunResult> {
     let mut pkts: Vec<Vec<u8>> = Vec::with_capacity(n_frames);
     let mut enc_ns = Vec::with_capacity(n_frames);
     let mut buf = [0u8; 1500];
-    for f in sig.chunks_exact(FRAME) {
+    for f in sig.as_chunks::<FRAME>().0 {
         let t = Instant::now();
         let n = enc.encode_float(f, &mut buf)?;
         let dt = t.elapsed().as_nanos() as u64;
@@ -129,6 +138,9 @@ fn run(sig: &[f32], c: Cfg) -> opus::Result<RunResult> {
     let mut bytes_total = 0usize;
     let mut lbrr_flag = vec![false; pkts.len()];
     let mut silk_or_hybrid = 0usize;
+    let mut lbrr_lib_pkts = 0usize;
+    let mut lbrr_lib_err = 0usize;
+    let mut lbrr_mismatch = 0usize;
     for (i, p) in pkts.iter().enumerate() {
         bytes_total += p.len();
         let t = parse_toc(p[0]);
@@ -144,7 +156,7 @@ fn run(sig: &[f32], c: Cfg) -> opus::Result<RunResult> {
             Bw::Swb => 3,
             Bw::Fb => 4,
         }] += 1;
-        if t.frame_half_ms != 40 || t.stereo {
+        if t.frame_half_ms != 40 || t.stereo || t.code != 0 {
             other_dur += 1;
         }
         if t.mode != Mode::Celt {
@@ -153,6 +165,19 @@ fn run(sig: &[f32], c: Cfg) -> opus::Result<RunResult> {
             if parsed.frames.len() == 1 {
                 let (_vad, lbrr) = silk_header_flags(parsed.frames[0]);
                 lbrr_flag[i] = lbrr;
+            }
+        }
+        // Cross-check our range-decoder parser against libopus itself.
+        // SAFETY: pointer and length describe the live packet slice `p`.
+        let lib = unsafe { opusic_sys::opus_packet_has_lbrr(p.as_ptr(), p.len() as i32) };
+        if lib < 0 {
+            lbrr_lib_err += 1;
+        } else {
+            if lib == 1 {
+                lbrr_lib_pkts += 1;
+            }
+            if (lib == 1) != lbrr_flag[i] {
+                lbrr_mismatch += 1;
             }
         }
     }
@@ -200,8 +225,16 @@ fn run(sig: &[f32], c: Cfg) -> opus::Result<RunResult> {
             let rms = (es / FRAME as f64).sqrt();
             if rms > active_thr {
                 lost_active += 1;
-                let ef: f64 = r.iter().zip(ofec.iter()).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
-                let ep: f64 = r.iter().zip(oplc.iter()).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+                let ef: f64 = r
+                    .iter()
+                    .zip(ofec.iter())
+                    .map(|(a, b)| ((a - b) as f64).powi(2))
+                    .sum();
+                let ep: f64 = r
+                    .iter()
+                    .zip(oplc.iter())
+                    .map(|(a, b)| ((a - b) as f64).powi(2))
+                    .sum();
                 s_all += es;
                 e_fec += ef;
                 e_plc += ep;
@@ -229,6 +262,9 @@ fn run(sig: &[f32], c: Cfg) -> opus::Result<RunResult> {
         other_dur,
         bytes_total,
         lbrr_pkts,
+        lbrr_lib_pkts,
+        lbrr_lib_err,
+        lbrr_mismatch,
         silk_or_hybrid,
         lost_active,
         lost_next_has_lbrr,
@@ -247,12 +283,12 @@ fn run(sig: &[f32], c: Cfg) -> opus::Result<RunResult> {
     })
 }
 
-const CSV_HEADER: &str = "signal,app,kbps,fec,plp,frames,silk,hybrid,celt,nb,mb,wb,swb,fb,non20ms_or_stereo,actual_kbps,silk_or_hybrid_pkts,lbrr_flag_pkts,lost_active,lost_next_has_lbrr,fec_out_ne_plc,snr_fec_db,snr_plc_db,snr_fec_lbrr_only_db,snr_plc_lbrr_only_db,enc_med_us,enc_p99_us,enc_max_us,dec_med_us,dec_p99_us,dec_max_us,fecdec_med_us,plc_med_us,lookahead_samples";
+const CSV_HEADER: &str = "signal,app,kbps,fec,plp,frames,silk,hybrid,celt,nb,mb,wb,swb,fb,non20ms_or_stereo,actual_kbps,silk_or_hybrid_pkts,lbrr_flag_pkts,lost_active,lost_next_has_lbrr,fec_out_ne_plc,snr_fec_db,snr_plc_db,snr_fec_lbrr_only_db,snr_plc_lbrr_only_db,enc_med_us,enc_p99_us,enc_max_us,dec_med_us,dec_p99_us,dec_max_us,fecdec_med_us,plc_med_us,lookahead_samples,lbrr_lib_pkts,lbrr_lib_err,lbrr_mismatch";
 
 fn csv_row(sig: &str, c: Cfg, r: &RunResult) -> String {
     let kbps_actual = r.bytes_total as f64 * 8.0 / (r.frames as f64 * 0.020) / 1000.0;
     format!(
-        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{}",
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{},{},{},{}",
         sig,
         app_name(c.app),
         c.kbps,
@@ -286,7 +322,10 @@ fn csv_row(sig: &str, c: Cfg, r: &RunResult) -> String {
         r.dec.max_us,
         r.dec_fec.median_us,
         r.dec_plc.median_us,
-        r.lookahead
+        r.lookahead,
+        r.lbrr_lib_pkts,
+        r.lbrr_lib_err,
+        r.lbrr_mismatch
     )
 }
 
@@ -311,24 +350,48 @@ fn probe_dnn(report: &mut String) {
             let _ = writeln!(report, "encoder create failed: {err}");
             return;
         }
-        let rc_dred = ffi::opus_encoder_ctl(enc, ffi::OPUS_SET_DRED_DURATION_REQUEST, 100 as c_int);
-        let _ = writeln!(report, "OPUS_SET_DRED_DURATION(100) -> {rc_dred} (0=OK, -5=UNIMPLEMENTED)");
-        let dec = ffi::opus_decoder_create(SR as c_int, 1, &mut err);
-        let rc_osce = ffi::opus_decoder_ctl(dec, ffi::OPUS_SET_OSCE_BWE_REQUEST, 1 as c_int);
-        let _ = writeln!(report, "decoder OPUS_SET_OSCE_BWE(1) -> {rc_osce}");
-        let rc_cplx = ffi::opus_decoder_ctl(dec, ffi::OPUS_SET_COMPLEXITY_REQUEST, 10 as c_int);
-        let _ = writeln!(report, "decoder OPUS_SET_COMPLEXITY(10) -> {rc_cplx} (OSCE/DeepPLC are gated by decoder complexity in libopus >=1.5)");
+        // Variadic CTL arguments must be exactly `int`.
+        const DRED_DURATION_10MS_UNITS: c_int = 100;
+        const ON: c_int = 1;
+        const COMPLEXITY: c_int = 10;
+        const BITRATE: c_int = 32_000;
+        const PLP: c_int = 20;
+        let rc_dred = ffi::opus_encoder_ctl(
+            enc,
+            ffi::OPUS_SET_DRED_DURATION_REQUEST,
+            DRED_DURATION_10MS_UNITS,
+        );
+        let _ = writeln!(
+            report,
+            "OPUS_SET_DRED_DURATION(100) -> {rc_dred} (0=OK, -5=UNIMPLEMENTED)"
+        );
+        let mut derr: c_int = 0;
+        let dec = ffi::opus_decoder_create(SR as c_int, 1, &mut derr);
+        if dec.is_null() || derr != ffi::OPUS_OK {
+            let _ = writeln!(report, "decoder create failed: {derr}");
+        } else {
+            let rc_osce = ffi::opus_decoder_ctl(dec, ffi::OPUS_SET_OSCE_BWE_REQUEST, ON);
+            let _ = writeln!(report, "decoder OPUS_SET_OSCE_BWE(1) -> {rc_osce}");
+            let rc_cplx = ffi::opus_decoder_ctl(dec, ffi::OPUS_SET_COMPLEXITY_REQUEST, COMPLEXITY);
+            let _ = writeln!(report, "decoder OPUS_SET_COMPLEXITY(10) -> {rc_cplx} (OSCE/DeepPLC are gated by decoder complexity in libopus >=1.5)");
+        }
 
         if rc_dred == ffi::OPUS_OK {
             // Encode 2 s of the speech-like signal and try to parse DRED from the last packet.
-            ffi::opus_encoder_ctl(enc, ffi::OPUS_SET_BITRATE_REQUEST, 32_000 as c_int);
-            ffi::opus_encoder_ctl(enc, ffi::OPUS_SET_PACKET_LOSS_PERC_REQUEST, 20 as c_int);
+            ffi::opus_encoder_ctl(enc, ffi::OPUS_SET_BITRATE_REQUEST, BITRATE);
+            ffi::opus_encoder_ctl(enc, ffi::OPUS_SET_PACKET_LOSS_PERC_REQUEST, PLP);
             let sig = signals::speech_like(SR as usize * 2, 99);
             let mut buf = [0u8; 1500];
             let mut last_len = 0;
             let mut sizes = Vec::new();
-            for f in sig.chunks_exact(FRAME) {
-                let n = ffi::opus_encode_float(enc, f.as_ptr(), FRAME as c_int, buf.as_mut_ptr(), buf.len() as i32);
+            for f in sig.as_chunks::<FRAME>().0 {
+                let n = ffi::opus_encode_float(
+                    enc,
+                    f.as_ptr(),
+                    FRAME as c_int,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                );
                 last_len = n;
                 sizes.push(n);
             }
@@ -338,7 +401,16 @@ fn probe_dnn(report: &mut String) {
             let dred = ffi::opus_dred_alloc(&mut err);
             if !ddec.is_null() && !dred.is_null() && last_len > 0 {
                 let mut dred_end: c_int = 0;
-                let avail = ffi::opus_dred_parse(ddec, dred, buf.as_ptr(), last_len, 48_000, 48_000, &mut dred_end, 0);
+                let avail = ffi::opus_dred_parse(
+                    ddec,
+                    dred,
+                    buf.as_ptr(),
+                    last_len,
+                    48_000,
+                    48_000,
+                    &mut dred_end,
+                    0,
+                );
                 let _ = writeln!(report, "opus_dred_parse(last packet) -> {avail} samples of DRED available (dred_end={dred_end})");
             } else {
                 let _ = writeln!(report, "dred decoder/alloc failed: err={err}");
@@ -358,12 +430,22 @@ fn probe_dnn(report: &mut String) {
 }
 
 fn main() {
-    let outdir = std::env::args().nth(1).unwrap_or_else(|| "results".to_string());
+    let outdir = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "results".to_string());
     let _ = std::fs::create_dir_all(&outdir);
     let mut report = String::new();
     let _ = writeln!(report, "# S4 run");
     let _ = writeln!(report, "libopus version string: {}", opus::version());
-    let _ = writeln!(report, "build profile: {}", if cfg!(debug_assertions) { "debug" } else { "release" });
+    let _ = writeln!(
+        report,
+        "build profile: {}",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    );
 
     probe_dnn(&mut report);
 
@@ -391,18 +473,29 @@ fn main() {
 
     let mut all_enc: Vec<u64> = Vec::new();
     let mut all_dec: Vec<u64> = Vec::new();
-    let _ = writeln!(report, "\n## Matrix on speech_like (60 s, 3000 frames per config)");
+    // (our LBRR flags, libopus opus_packet_has_lbrr()==1, disagreements, libopus errors, packets)
+    let mut lbrr_xcheck = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let _ = writeln!(
+        report,
+        "\n## Matrix on speech_like (60 s, 3000 frames per config)"
+    );
     let _ = writeln!(report, "app kbps fec plp | SILK HYB CELT | NB MB WB SWB FB | kbps_act | LBRR pkts | lost_act lbrr_next fec!=plc | SNR fec / plc dB | enc med/p99/max us | dec med/p99/max us");
     for &app in &apps {
         for &kbps in &rates {
             for &fec in &fecs {
                 for &plp in &plps {
-                    let c = Cfg { app, kbps, fec, plp };
+                    let c = Cfg {
+                        app,
+                        kbps,
+                        fec,
+                        plp,
+                    };
                     match run(&speech, c) {
                         Ok(r) => {
                             csv.push_str(&csv_row("speech_like", c, &r));
                             csv.push('\n');
-                            let kact = r.bytes_total as f64 * 8.0 / (r.frames as f64 * 0.02) / 1000.0;
+                            let kact =
+                                r.bytes_total as f64 * 8.0 / (r.frames as f64 * 0.02) / 1000.0;
                             let _ = writeln!(
                                 report,
                                 "{:5} {:2} {} {:2} | {:4} {:4} {:4} | {:3} {:3} {:3} {:3} {:4} | {:6.2} | {:4} | {:3} {:3} {:3} | {:6.2} / {:6.2} | {:5.1} {:5.1} {:6.1} | {:5.1} {:5.1} {:6.1}",
@@ -416,12 +509,24 @@ fn main() {
                                 r.dec.median_us, r.dec.p99_us, r.dec.max_us
                             );
                             if r.other_dur > 0 {
-                                let _ = writeln!(report, "   WARNING: {} packets not 20 ms mono", r.other_dur);
+                                let _ = writeln!(
+                                    report,
+                                    "   WARNING: {} packets not 20 ms mono",
+                                    r.other_dur
+                                );
                             }
                             all_enc.extend_from_slice(&r.enc_ns);
                             all_dec.extend_from_slice(&r.dec_ns);
+                            lbrr_xcheck.0 += r.lbrr_pkts;
+                            lbrr_xcheck.1 += r.lbrr_lib_pkts;
+                            lbrr_xcheck.2 += r.lbrr_mismatch;
+                            lbrr_xcheck.3 += r.lbrr_lib_err;
+                            lbrr_xcheck.4 += r.frames;
                             if r.silk_or_hybrid == 0 && r.lbrr_pkts > 0 {
-                                let _ = writeln!(report, "   INCONSISTENT: LBRR flags without SILK packets");
+                                let _ = writeln!(
+                                    report,
+                                    "   INCONSISTENT: LBRR flags without SILK packets"
+                                );
                             }
                         }
                         Err(e) => {
@@ -439,6 +544,11 @@ fn main() {
         "\nAggregate speech_like over all 80 configs: encode n={} median={:.1} p99={:.1} max={:.1} mean={:.1} us; decode n={} median={:.1} p99={:.1} max={:.1} mean={:.1} us",
         e.n, e.median_us, e.p99_us, e.max_us, e.mean_us, d.n, d.median_us, d.p99_us, d.max_us, d.mean_us
     );
+    let _ = writeln!(
+        report,
+        "LBRR parser cross-check vs libopus opus_packet_has_lbrr() over all 80 speech_like configs: packets={} ours={} libopus={} disagreements={} libopus_errors={}",
+        lbrr_xcheck.4, lbrr_xcheck.0, lbrr_xcheck.1, lbrr_xcheck.2, lbrr_xcheck.3
+    );
 
     let _ = writeln!(report, "\n## Other synthetic signals (10 s, 500 frames per config): mode histogram SILK/HYB/CELT, LBRR pkts");
     for (name, sig) in &others {
@@ -446,7 +556,12 @@ fn main() {
             for &kbps in &rates {
                 for &fec in &fecs {
                     for &plp in &plps {
-                        let c = Cfg { app, kbps, fec, plp };
+                        let c = Cfg {
+                            app,
+                            kbps,
+                            fec,
+                            plp,
+                        };
                         if let Ok(r) = run(sig, c) {
                             csv.push_str(&csv_row(name, c, &r));
                             csv.push('\n');
@@ -466,11 +581,38 @@ fn main() {
     }
 
     // Repeated timing for the two candidate profiles: 5 x 3000 frames each.
-    let _ = writeln!(report, "\n## Candidate profile timing (5 repetitions x 3000 frames, speech_like, different seeds)");
+    let _ = writeln!(
+        report,
+        "\n## Candidate profile timing (5 repetitions x 3000 frames, speech_like, different seeds)"
+    );
     let profiles = [
-        ("Kalite VOIP 64k FEC0 plp0", Cfg { app: Application::Voip, kbps: 64, fec: false, plp: 0 }),
-        ("Dayanikli VOIP 32k FEC1 plp10", Cfg { app: Application::Voip, kbps: 32, fec: true, plp: 10 }),
-        ("Dayanikli VOIP 40k FEC1 plp10", Cfg { app: Application::Voip, kbps: 40, fec: true, plp: 10 }),
+        (
+            "Kalite VOIP 64k FEC0 plp0",
+            Cfg {
+                app: Application::Voip,
+                kbps: 64,
+                fec: false,
+                plp: 0,
+            },
+        ),
+        (
+            "Dayanikli VOIP 32k FEC1 plp10",
+            Cfg {
+                app: Application::Voip,
+                kbps: 32,
+                fec: true,
+                plp: 10,
+            },
+        ),
+        (
+            "Dayanikli VOIP 40k FEC1 plp10",
+            Cfg {
+                app: Application::Voip,
+                kbps: 40,
+                fec: true,
+                plp: 10,
+            },
+        ),
     ];
     for (label, c) in profiles {
         let mut en = Vec::new();
@@ -513,12 +655,42 @@ mod tests {
     #[test]
     fn lbrr_flag_parser_consistent_with_settings() {
         let sig = signals::speech_like(SR as usize * 10, 5);
-        let off = run(&sig, Cfg { app: Application::Voip, kbps: 24, fec: false, plp: 20 }).unwrap();
+        let off = run(
+            &sig,
+            Cfg {
+                app: Application::Voip,
+                kbps: 24,
+                fec: false,
+                plp: 20,
+            },
+        )
+        .unwrap();
         assert!(off.silk_or_hybrid > 100, "expected SILK/hybrid at 24k VOIP");
-        assert_eq!(off.lbrr_pkts, 0, "LBRR flag set while FEC disabled => parser wrong");
-        let on = run(&sig, Cfg { app: Application::Voip, kbps: 24, fec: true, plp: 20 }).unwrap();
+        assert_eq!(
+            off.lbrr_pkts, 0,
+            "LBRR flag set while FEC disabled => parser wrong"
+        );
+        let on = run(
+            &sig,
+            Cfg {
+                app: Application::Voip,
+                kbps: 24,
+                fec: true,
+                plp: 20,
+            },
+        )
+        .unwrap();
         assert!(on.lbrr_pkts > 50, "lbrr_pkts={}", on.lbrr_pkts);
         assert!(on.fec_ne_plc > 0);
+        // Our range-decoder LBRR parser must agree with libopus packet by packet.
+        for r in [&off, &on] {
+            assert_eq!(r.lbrr_lib_err, 0);
+            assert_eq!(
+                r.lbrr_mismatch, 0,
+                "parser disagrees with opus_packet_has_lbrr"
+            );
+            assert_eq!(r.lbrr_lib_pkts, r.lbrr_pkts);
+        }
     }
 
     #[test]

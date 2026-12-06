@@ -205,14 +205,14 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "deep_filter"
 version = "0.5.7-pre"
-source = "git+https://github.com/Rikorose/DeepFilterNet?branch=main#7b14b895fe7fc42cab72b4a4c1e49c982bd6404b"
+source = "git+https://github.com/Rikorose/DeepFilterNet?rev=7b14b895fe7fc42cab72b4a4c1e49c982bd6404b#7b14b895fe7fc42cab72b4a4c1e49c982bd6404b"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
  "flate2",
  "itertools 0.12.1",
  "log",
- "ndarray 0.15.6",
+ "ndarray",
  "num-complex",
  "realfft",
  "rubato",
@@ -294,12 +294,6 @@ name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
-
-[[package]]
-name = "dyn-hash"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15401da73a9ed8c80e3b2d4dc05fe10e7b72d7243b9f614e516a44fa99986e88"
 
 [[package]]
 name = "easyfft"
@@ -622,21 +616,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ndarray"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "882ed72dce9365842bf196bdeedf5055305f11fc8c03dee7bb0194a6cad34841"
-dependencies = [
- "matrixmultiply",
- "num-complex",
- "num-integer",
- "num-traits",
- "portable-atomic",
- "portable-atomic-util",
- "rawpointer",
-]
-
-[[package]]
 name = "nnnoiseless"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -809,21 +788,6 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
-
-[[package]]
-name = "portable-atomic"
-version = "1.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
-
-[[package]]
-name = "portable-atomic-util"
-version = "0.2.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
-dependencies = [
- "portable-atomic",
-]
 
 [[package]]
 name = "powerfmt"
@@ -1068,8 +1032,13 @@ name = "s5-dsp-ai"
 version = "0.0.0"
 dependencies = [
  "deep_filter",
+ "ndarray",
  "nnnoiseless",
  "sonora",
+ "tract-core",
+ "tract-hir",
+ "tract-onnx",
+ "tract-pulse",
 ]
 
 [[package]]
@@ -1405,12 +1374,11 @@ dependencies = [
 
 [[package]]
 name = "tract-core"
-version = "0.21.20"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66a736993c0ede0b3dc271b8fa97d0ae295df785e6c4875cc2d0477bc0d9f93b"
+checksum = "98ef3e1f2d94e88d007811e78a3dcc9e5734bfd841849416fab09a407488cb7d"
 dependencies = [
  "anyhow",
- "anymap3",
  "bit-set",
  "derive-new",
  "downcast-rs",
@@ -1418,7 +1386,7 @@ dependencies = [
  "lazy_static",
  "log",
  "maplit",
- "ndarray 0.16.1",
+ "ndarray",
  "num-complex",
  "num-integer",
  "num-traits",
@@ -1431,24 +1399,19 @@ dependencies = [
 
 [[package]]
 name = "tract-data"
-version = "0.21.20"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1e15462bcd043ebbf7362c2db340666b5135086f2eee1fd2e13d547c6517c8f"
+checksum = "580103fb6de703d9bff3d64cfe76c26d454cbcb4b84716d3f2936e36c8a88d67"
 dependencies = [
  "anyhow",
- "downcast-rs",
- "dyn-clone",
- "dyn-hash",
  "half",
  "itertools 0.12.1",
  "lazy_static",
- "libm",
  "maplit",
- "ndarray 0.16.1",
+ "ndarray",
  "nom",
  "num-integer",
  "num-traits",
- "parking_lot",
  "scan_fmt",
  "smallvec",
  "string-interner",
@@ -1456,9 +1419,9 @@ dependencies = [
 
 [[package]]
 name = "tract-hir"
-version = "0.21.20"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ced1f297859728d4d1133da7447cd5ba272f896f313288576f6f09c00814eab5"
+checksum = "14a1deb233efc188da3617e66160202ef08247f91f6e12a39940dcb74b5a6af3"
 dependencies = [
  "derive-new",
  "log",
@@ -1467,21 +1430,18 @@ dependencies = [
 
 [[package]]
 name = "tract-linalg"
-version = "0.21.20"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "687f591d3322efc9adb6693e433e112dea8f81c89ef11a0f8337a611b56617a6"
+checksum = "b58f074c94c74ea736a75b7ac6f696add05c62fc4745d1c420cf7d4d42eb7b2b"
 dependencies = [
- "byteorder",
  "cc",
  "derive-new",
  "downcast-rs",
  "dyn-clone",
- "dyn-hash",
  "half",
  "lazy_static",
  "liquid",
  "liquid-core",
- "liquid-derive",
  "log",
  "num-traits",
  "paste",
@@ -1495,9 +1455,9 @@ dependencies = [
 
 [[package]]
 name = "tract-nnef"
-version = "0.21.20"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "991b3754ea806a338735db88ee000ee08a0fa79a9048cab6d08829ac079ef609"
+checksum = "630653ba2da4e55bddf1e7fad9d4e128dcb87200de621d12dc9a48a81bdaedd8"
 dependencies = [
  "byteorder",
  "flate2",
@@ -1510,9 +1470,9 @@ dependencies = [
 
 [[package]]
 name = "tract-onnx"
-version = "0.21.20"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d40ac119c4a15c204f702b545d21797b081946031f8ccb5b975ba6e2b505d97"
+checksum = "3cb5d5898db7dd7d7051d50365aebcb48b075d6f8bb17ce1f9e75e6e452aed2a"
 dependencies = [
  "bytes",
  "derive-new",
@@ -1528,9 +1488,9 @@ dependencies = [
 
 [[package]]
 name = "tract-onnx-opl"
-version = "0.21.20"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37b5784973c71921d1e90fb8a8350dbbec1dcac9835bf8311351ae449dca0fc0"
+checksum = "620e3c0036ad846d62cc44c3b430ba0e1a22afe9d1abf0cc7f0e4caa3e232186"
 dependencies = [
  "getrandom 0.2.17",
  "log",
@@ -1542,9 +1502,9 @@ dependencies = [
 
 [[package]]
 name = "tract-pulse"
-version = "0.21.20"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a56e001e15b4bd376929688dcb77a149bbcafca140e77f1698b8c40d7a92dae6"
+checksum = "5dcd04336e207e760ce1a47f152664f34c14f3a9ead3af7c16ea2d9d520cf8ac"
 dependencies = [
  "downcast-rs",
  "lazy_static",
@@ -1554,9 +1514,9 @@ dependencies = [
 
 [[package]]
 name = "tract-pulse-opl"
-version = "0.21.20"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07bb03ee931852112232b5845df7304ac8555c33a2a0b052a5d18757941a6491"
+checksum = "acc42aebbb6ae3300e2435c3ff67f1520636f1b9196644d0f92edcd8b94c88bc"
 dependencies = [
  "downcast-rs",
  "lazy_static",
