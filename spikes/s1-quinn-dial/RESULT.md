@@ -13,7 +13,7 @@
 ## Yöntem
 - Her denemede iki `quinn::Endpoint` (her biri **tek UDP soketi**, aynı anda sunucu + istemci), iki tarafta da sabitlenmiş Ed25519 anahtarı. Bir `Barrier` sonrası iki taraf birbirini **aynı anda** arar (set A: 0 ms; set B: her taraf 0–30 ms rastgele gecikme, tohumlu). Her deneme yeni anahtar çifti.
 - Çapraz bağlantı kuralı: **sözlükbilimsel olarak küçük açık anahtarın başlattığı bağlantı yaşar**; diğer bacak `DUP_CLOSE` ile kapatılır. Her bacakta Auth hemen başlar (en kötü durum: tekilleştirmeden önce).
-- Rol: host = davet sahibi (`InviteState`), joiner = davet + host anahtarı. Auth: bi-stream üzerinden `HMAC-SHA256(K_invite, "host"‖host_pk‖"joiner"‖joiner_pk‖session_id‖K)`, `K = TLS exporter("EXPORTER-SefaVoice-pair-v1", session_id)`. Eşin anahtarı yalnızca TLS oturumundan alınır.
+- Rol: host = davet sahibi (`InviteState`), joiner = davet + host anahtarı. Auth: bi-stream üzerinden `HMAC-SHA256(K_invite, PROTO_VERSION(1 B, =1)‖"host"‖host_pk‖"joiner"‖joiner_pk‖session_id‖K)` (sıra `src/auth.rs::auth_msg` ile aynı), `K = TLS exporter("EXPORTER-SefaVoice-pair-v1", session_id)`. Eşin anahtarı yalnızca TLS oturumundan alınır.
 - Deneme başına ölçüt: iki tarafta tam 1 canlı bağlantı, ikisi **aynı bağlantı** (ayrı exporter etiketiyle eşitlik), yaşayan bağlantıyı küçük anahtar başlatmış, `binds == 1`, eşleşme == 1, joiner Auth kabul.
 
 ## Sonuçlar (run 2)
@@ -33,7 +33,7 @@ Run 1: aynı iki set 100/100 ve 100/100 (ms ort/maks 425/775 ve 427/530). Her de
 | pinned_server_rejects_unknown_client_key | GEÇTİ | sunucu `invalid peer certificate: ApplicationVerificationFailure`; istemci el sıkışmayı bitirdi, sonra eş tarafından kapatıldı (TLS 1.3'te beklenen) |
 | client_rejects_unexpected_server_key | GEÇTİ | iki taraf hata 49 |
 | alpn_mismatch_rejected | GEÇTİ | hata 120 `no_application_protocol` |
-| non_ed25519_client_rejected_in_invite_mode | GEÇTİ | sunucu hata 116 `peer sent no certificates` (CertificateRequest yalnızca ED25519 şeması ilan ettiği için ECDSA istemci sertifika göndermedi) → kapatıldı |
+| non_ed25519_client_rejected_in_invite_mode | GEÇTİ | sunucu hata 116 `peer sent no certificates` (CertificateRequest yalnızca ED25519 şeması ilan ettiği için ECDSA istemci sertifika göndermedi) → kapatıldı. **Not:** bu denetim gerçekte "istemci sertifika göndermedi" yolunu sınar; doğrulayıcının Ed25519 dışı SPKI'yi reddetmesi yalnızca birim testte (`tlsconf.rs`) sınandı |
 | pinned_both_roles_positive_exporter_alpn | GEÇTİ | exporter eşit, iki taraf da eşin anahtarını TLS'ten doğru görüyor, ALPN `sefavoice/1` |
 | n7_first_auth_binds_invite | GEÇTİ | `accepted-first` |
 | n7_second_auth_same_key_accepted | GEÇTİ | `accepted-same-key` |
@@ -46,6 +46,24 @@ Run 1: aynı iki set 100/100 ve 100/100 (ms ort/maks 425/775 ve 427/530). Her de
 Run 1'de 4 denetim KALDI; ikisi ölçüt hatasıydı, ikisi test koşum kodu hatası (ürün davranışı değil). İkisi de run 2'de düzeltildi:
 1. TLS 1.3'te istemci el sıkışması, sunucu istemci sertifikasını doğrulamadan biter. Bu nedenle "istemci hata vermeli" ölçütü yanlıştı. Yeni ölçüt: sunucu hata verir **ve** istemci bağlantısı 2 s içinde eş tarafından kapanır. **Ürün dersi:** istemci tarafı `Connecting` tamamlandı diye bağlantıyı "doğrulanmış" saymamalı. Eş doğrulaması host tarafında biter; joiner Auth yanıtını (ya da ilk uygulama mesajını) beklemeli.
 2. N7 test sunucusu `host_auth` sonrası son `Connection` tutamacını düşürüyordu. quinn bu durumda bağlantıyı hemen kapatır ve 1 baytlık kabul yanıtı kaybolur (`no-reply`). **Ürün dersi:** kontrol akışında yanıt yazıldıktan sonra tutamaç, eş kapatana kadar tutulmalı.
+
+### Sınırlar (bağımsız inceleme sonrası eklendi)
+- **Yalnızca iki bacaklı yol sınandı.** 200/200 denemenin hepsinde iki tarafta da tam iki bacak oluştu. Hiç çalışmayan, dolayısıyla sınanmayan yollar:
+  - yedek yol (`FALLBACK_WAIT`, tercih edilen bacak gelmeden yedeğin kullanılması);
+  - aynı yönde birden çok bacak (`nat` kipindeki 500 ms yeniden arama).
+- **Bilinen boşluk** (`src/main.rs` 301–335): tercih edilen bacak bir tarafa geç gelirse, iki taraf farklı bacakları kapatıp bağlantısız kalabilir. Örnek akış:
+  - bir taraf yedeği tutar, pencere ya da `FALLBACK_WAIT` dolar;
+  - diğer taraf tercih edileni seçip yedeği `DUP_CLOSE` ile kapatır;
+  - pencereden sonra gelen bacaklar da kapatılır.
+  Ürün kuralı ADR-002'de genişletilecek; bu spike sonucu o durumu kapsamaz.
+- **Sabitlenmiş SPKI + başka anahtarla imza negatif testi YAPILMADI.** SPKI'si beklenen anahtar olan, ama CertificateVerify imzası başka bir anahtarla atılmış el sıkışma sınanmadı. Bu test **T004'te zorunlu**.
+- **Çıkış kodu ve iş sonucu:**
+  - `offset_0_30ms` (kaydırmalı) seti S1 çıkış koduna girmiyor. Çıkış kodu = eşzamanlı set + TLS + N7 denetimleri; kaydırmalı set yalnızca JSON'a ve özete yazılıyor.
+  - Workflow'daki koşu adımları `continue-on-error: true` olduğu için GitHub iş sonucunun "success" görünmesi **kanıt değildir**. Run 1, S1 adımı exit 2 verdiği halde "success" göründü. Kanıt, artifact'taki `s1-result.json`, `s1-summary.md` ve `s1-stdout.txt`'dir.
+- **Spike'a özgü sapmalar (ürüne taşınmaz):**
+  - bacak olay kanalı sınırsız (`tokio::sync::mpsc::unbounded_channel`, `src/main.rs`);
+  - Auth zaman aşımında host bağlantıyı kapatmıyor, yalnızca görevden çıkıyor;
+  - PKCS#8 anahtar baytları bellekte sıfırlanmıyor (zeroize yok).
 
 ### Doğrulanamayanlar
 - **TLS 1.2 yolu (`verify_tls12_signature` → hata) çalışma zamanında sınanamadı:** `DigitallySignedStruct::new` rustls'te `pub(crate)`. Ayrıca rustls QUIC'te TLS 1.2'yi hiç önermez ve `tls12` özelliği kapalı. Kaynakta hata döndürdüğü görülür; test edilmedi.

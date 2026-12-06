@@ -49,7 +49,11 @@ Tüm sayılar **CI runner'da loopback + süreç içi bozma vekili** ile alındı
 ## Telde ek yük ve CID (run 1 ve run 2 aynı)
 - Datagram tampon muhasebesi: frame başına **32 B** (`size_of::<quinn_proto::Datagram>()` ile çalışma zamanında ölçülen `1 MiB − datagram_send_buffer_space()` eşit). Ayar formülü: `N × (yük + 32)`.
 - `max_datagram_size` loopback'te 1414 B. Yol MTU'su `current_mtu` 1452.
-- 168 B yükte en sık 1-RTT UDP yükü **204 B**, yani **36 B QUIC ek yükü**. İki yönlü akışta bazı paketlerde ACK çerçevesi de bulunur; ikinci ve üçüncü en sık boyutlar 203 ve 197 B.
+- 168 B yükte datagram taşıyan 1-RTT UDP yükü **197–204 B**, yani **29–36 B QUIC ek yükü**. ACK eklentisiyle **36 B en sık**:
+  - run 2: 204 B × 887, 203 B × 68, 197 B × 44
+  - run 1: 204 × 844, 203 × 80, 197 × 73
+  - Ayrıca 32–34 B'lık yalnız-ACK paketleri var.
+  - Alt sınır 29 B (197 B), paketin ACK taşımadığı durumdur.
 - Tel hızı (en sık boyutla, 50 paket/s): IPv4+UDP **92.8 kbps**, IPv6+UDP **100.8 kbps**.
 - CID: uzun başlıklarda DCID/SCID = **8/8 B** (quinn varsayılanı). İstemcinin ilk Initial paketinde DCID 20 B (rastgele, sunucu seçene kadar).
 
@@ -77,12 +81,24 @@ Tampon atımı A→B / B→A, payda 50 frame/s × süre:
 - Yön ve tohum bazında 12 ölçümün tamamı %1.33 ile %4.87 arasında, hepsi > %1.
 - Sonuç: **ÖZEL_DENETLEYİCİ_GEREKLİ.**
 
+**Karar sonucunun sınırları:**
+- Ölçüm yalnızca GitHub runner + loopback + süreç içi vekil ile yapıldı. Gerçek ağ, Wi-Fi ve PC-A yok.
+- quinn'in pacer ve kayıp/PTO zamanlayıcıları tokio üzerinde çalışıyor. Runner'da `tokio::time::sleep(1 ms)` p50 15.8 ms (her iki koşuda ~15.8 ms).
+  - Zamanlayıcı kabalığının atıma katkısı, pencere etkisinden **ayrıştırılmadı**.
+  - Gönderici thread'inin uyanma gecikmesinin düşük olması yalnızca uygulama tarafını temize çıkarır, quinn'in iç zamanlayıcılarını değil.
+  - Yüksek çözünürlüklü zamanlayıcılı bir makinede oran farklı olabilir.
+- Taban denemesi tek senaryo ve tek tampon boyutuyla yapıldı (RTT 200 + %5, tampon 5 frame). Tampon 3 frame ve diğer koşullar tabanla denenmedi.
+- Taban 2 s takılmayı çözmüyor (RTT 50, "at" kipi):
+  - tabansız %8.73/%9.27 (run 1), %9.07/%8.47 (run 2);
+  - tabanla %6.47/%6.40 (run 1), %12.07/%12.07 (run 2).
+- 16000 B taban bir **test değeridir**; ürün değeri değildir.
+
 Gürültü denetimi:
 - Run 1'in buf5 senaryosunda gönderici uyanma gecikmesi p95 21 ms idi (runner CPU açlığı).
 - Run 2'nin dört karar senaryosunda bu değer p99 < 1 ms idi; atım oranları yine de %1.33–%4.40.
 - Yani atımın kaynağı zamanlayıcı ya da CPU değil, Cubic penceresidir:
   - pencere ~2.9–3.4 kB'a iniyor;
-  - 60 s'de 100–134 tıkanıklık olayı oluyor.
+  - 60 s'de 97–134 tıkanıklık olayı oluyor (Cubic karar senaryoları; run 1: 114–128, run 2: 97–134).
 - Aynı koşulda Cubic'e 16000 B taban eklenince atım %0–%0.73'e düştü. Bu, ADR-001'deki "tabanı olan denetleyici" çözümünün yönünü doğruluyor. Taban değeri (16000 B) bir test değeridir, ürün ayarı değil.
 
 Ek gözlemler:
@@ -106,7 +122,7 @@ Ek gözlemler:
 
 ## ADR önerileri (karar Fable'ın)
 1. **ADR-001 eki:** karar kuralı ölçüldü; > %1 (runner loopback'te %1.33–%4.87). `congestion_controller_factory` ile ses için tabanı olan denetleyici benimsenmeli. Taban değeri T004'te azami ses bitrate'i + pay olarak belirlenmeli (spike 16000 B ile %0–%0.73 verdi).
-2. **ADR-001 "Zorunlu ayarlar":** `datagram_send_buffer_size`, `N × (yük + 32 B)` olarak hesaplanmalı. Ölçülen ek yük: 36 B QUIC (8 B CID dahil) ve IPv4'te 64 kbps yük için ~93 kbps tel hızı.
+2. **ADR-001 "Zorunlu ayarlar":** `datagram_send_buffer_size`, `N × (yük + 32 B)` olarak hesaplanmalı. Ölçülen ek yük: 29–36 B QUIC (8 B CID dahil; ACK eklentisiyle 36 B en sık) ve IPv4'te 64 kbps yük için ~93 kbps tel hızı (en sık boyutla).
 3. **ADR-001 / bağımlılık:** rustls 0.23.48, `crypto::ring::default_provider`'ı **deprecated** işaretledi ("no support for post-quantum algorithms"). `cargo clippy -D warnings` kapısında hata olur.
    - Seçenekler:
      - 0.23.48 öncesine sabitlemek (hangi sürümün uygun olduğu DOĞRULANMADI);
