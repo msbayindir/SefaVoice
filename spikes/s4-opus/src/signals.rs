@@ -167,7 +167,7 @@ pub fn speech_like(n: usize, seed: u64) -> Vec<f32> {
     normalize_active(&mut out, -23.0);
     let floor = db_to_lin(-65.0);
     for v in out.iter_mut() {
-        *v += floor * rng.white() * 1.73; // ~uniform RMS correction
+        *v = (*v + floor * rng.white() * 1.73).clamp(-1.0, 1.0); // ~uniform RMS correction
     }
     out
 }

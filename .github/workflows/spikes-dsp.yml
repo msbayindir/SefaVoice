@@ -1,0 +1,181 @@
+# T000 spikes S4 (Opus) and S5 (DSP/AI): build + run on a GitHub-hosted
+# Windows runner. Timing numbers from this runner are NOT PC-A / PC-B
+# acceptance measurements (shared vCPU).
+#
+# Network: only cargo dependency resolution (crates.io + the pinned
+# DeepFilterNet git rev). No model / binary download steps.
+name: spikes-dsp
+
+on:
+  push:
+    branches: [t000/dsp]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spikes-dsp-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  s4-opus:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: spikes/s4-opus
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            spikes/s4-opus/target
+          key: s4-${{ runner.os }}-${{ hashFiles('spikes/s4-opus/Cargo.lock') }}-v1
+
+      - name: Environment
+        run: |
+          New-Item -ItemType Directory -Force results | Out-Null
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $os = Get-CimInstance Win32_OperatingSystem
+          $lines = @(
+            "hardware: GitHub-hosted windows-latest runner (shared vCPU; NOT PC-A / PC-B)",
+            "cpu: $($cpu.Name.Trim()) | cores=$($cpu.NumberOfCores) logical=$($cpu.NumberOfLogicalProcessors) | max clock $($cpu.MaxClockSpeed) MHz",
+            "ram: $([math]::Round($os.TotalVisibleMemorySize/1MB,1)) GiB",
+            "os: $($os.Caption) $($os.Version) build $($os.BuildNumber)",
+            "runner image: $env:ImageOS $env:ImageVersion",
+            (rustc -Vv | Out-String).Trim(),
+            (cargo -V),
+            ((cmake --version | Select-Object -First 1)),
+            "ninja: $((Get-Command ninja -ErrorAction SilentlyContinue).Source)"
+          )
+          $lines | Tee-Object -FilePath results/env.txt
+          "## S4 environment`n``````n$($lines -join "`n")`n``````" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Fetch (locked)
+        shell: bash
+        run: cargo fetch --locked
+
+      - name: Build + test (release)
+        shell: bash
+        run: |
+          start=$SECONDS
+          cargo test --release --locked 2>&1 | tee results/test.txt
+          echo "build+test wall time: $((SECONDS-start)) s" | tee -a results/env.txt
+
+      - name: Run matrix (release)
+        shell: bash
+        run: |
+          start=$SECONDS
+          cargo run --release --locked -- results 2>&1 | tee results/run_stdout.txt
+          echo "run wall time: $((SECONDS-start)) s" | tee -a results/env.txt
+          { echo '## S4 report'; echo '```'; cat results/s4_report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: DRED/OSCE probe (features dred,osce; failure tolerated)
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p results-dnn
+          set +e
+          start=$SECONDS
+          cargo run --release --locked --features dred,osce -- results-dnn --probe-only > results-dnn/probe.txt 2>&1
+          code=$?
+          echo "dnn build+run wall time: $((SECONDS-start)) s, exit $code" >> results-dnn/probe.txt
+          { echo "## S4 DRED/OSCE probe (exit $code)"; echo '```'; tail -n 60 results-dnn/probe.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s4-results
+          path: |
+            spikes/s4-opus/results
+            spikes/s4-opus/results-dnn
+          if-no-files-found: warn
+
+  s5-dsp-ai:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: spikes/s5-dsp-ai
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            spikes/s5-dsp-ai/target
+          key: s5-${{ runner.os }}-${{ hashFiles('spikes/s5-dsp-ai/Cargo.lock') }}-v1
+
+      - name: Environment
+        run: |
+          New-Item -ItemType Directory -Force results | Out-Null
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $os = Get-CimInstance Win32_OperatingSystem
+          $lines = @(
+            "hardware: GitHub-hosted windows-latest runner (shared vCPU; NOT PC-A / PC-B)",
+            "cpu: $($cpu.Name.Trim()) | cores=$($cpu.NumberOfCores) logical=$($cpu.NumberOfLogicalProcessors) | max clock $($cpu.MaxClockSpeed) MHz",
+            "ram: $([math]::Round($os.TotalVisibleMemorySize/1MB,1)) GiB",
+            "os: $($os.Caption) $($os.Version) build $($os.BuildNumber)",
+            "runner image: $env:ImageOS $env:ImageVersion",
+            (rustc -Vv | Out-String).Trim(),
+            (cargo -V)
+          )
+          $lines | Tee-Object -FilePath results/env.txt
+          "## S5 environment`n``````n$($lines -join "`n")`n``````" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Fetch (locked)
+        shell: bash
+        run: cargo fetch --locked
+
+      - name: Build + test (release)
+        shell: bash
+        run: |
+          start=$SECONDS
+          cargo test --release --locked 2>&1 | tee results/test.txt
+          echo "build+test wall time: $((SECONDS-start)) s" | tee -a results/env.txt
+
+      - name: Run measurements (release)
+        shell: bash
+        run: |
+          set +e
+          start=$SECONDS
+          cargo run --release --locked -- results 2>&1 | tee results/run_stdout.txt
+          code=${PIPESTATUS[0]}
+          echo "run wall time: $((SECONDS-start)) s, exit $code" | tee -a results/env.txt
+          if [ -f results/s5_report.txt ]; then
+            { echo '## S5 report'; echo '```'; cat results/s5_report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $code
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s5-results
+          path: spikes/s5-dsp-ai/results
+          if-no-files-found: warn

@@ -12,8 +12,19 @@ description = "T000/S5 spike: sonora + DeepFilterNet3 (tract) + nnnoiseless timi
 sonora = "=0.3.0"
 nnnoiseless = { version = "0.5.2", default-features = false }
 # DeepFilterNet libDF (crate `deep_filter`) from git, pinned to the commit that
-# `branch = "main"` resolved to on 2026-12-06 (see RESULT.md).
+# `branch = "main"` resolved to on 2026-12-06 (see RESULT.md). The DFN3 ONNX
+# weights are compiled in via include_bytes! (feature `default-model`); no
+# download step exists.
 deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"] }
+# libDF's public API (`DfTract::process`) takes ndarray 0.15 views.
+ndarray = "=0.15.6"
+# tract pinned to the version in DeepFilterNet's own Cargo.lock at that rev.
+# tract 0.21.20 (what `^0.21.4` resolves to today) moved to ndarray 0.16, which
+# does not type-check against libDF's ndarray 0.15 usage.
+tract-core = "=0.21.4"
+tract-onnx = "=0.21.4"
+tract-pulse = "=0.21.4"
+tract-hir = "=0.21.4"
 
 [profile.release]
 opt-level = 3
