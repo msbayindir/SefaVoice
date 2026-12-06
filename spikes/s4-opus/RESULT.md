@@ -23,6 +23,8 @@ Ham çıktılar: Actions artifact `s4-results` (`s4_report.txt`, `s4_matrix.csv`
 |---|---|
 | `opusic-sys` 0.7.9 `bundled` (cmake) MSVC | GEÇTİ — `CMAKE_POLICY_VERSION_MINIMUM` gerekmedi (libopus `cmake_minimum_required(3.16)`) |
 | Testler | 5/5 geçti (`toc_table`, `lbrr_flag_parser_consistent_with_settings`, `version_is_1_6`, sinyal testleri) |
+| `cargo fmt --check`, `cargo clippy --release --all-targets -- -D warnings` | run 4'te GEÇTİ (run 3'te clippy 3 bulgu verdi: `doc_lazy_continuation`, 2× `chunks_exact_to_as_chunks`; düzeltildi) |
+| `probe_dnn` decoder oluşturma | null/hata denetimi eklendi (inceleme D4) |
 | Çalışma zamanı sürüm dizesi | `libopus 1.6.1` |
 | `--features dred,osce` derlemesi | GEÇTİ (42 s; DNN ağırlıkları kaynakta gömülü, indirme yok) |
 
@@ -58,6 +60,7 @@ Yorum:
 - LBRR, aktif (VAD) frame'lerde üretiliyor: 2304/3000 = %76.8; kalan frame'ler sentetik sinyalin duraklarıdır.
 
 ## LBRR kanıtı (doğrudan + dolaylı)
+- **libopus ile çapraz doğrulama (run 4, 47708415914, commit d658f11):** kendi range-decoder ayrıştırıcımız her pakette libopus `opus_packet_has_lbrr()` ile karşılaştırıldı. 80 speech_like yapılandırması (240000 paket): bizimki 64096, libopus 64096, **uyuşmazlık 0**, libopus hatası 0. Tüm 400 yapılandırmada (diğer sinyaller dahil) uyuşmazlık toplamı 0. Test `lbrr_flag_parser_consistent_with_settings` artık paket bazında uyuşmayı da doğruluyor (geçti). Run 4'ün bit akışı sütunları run 1 ile birebir aynı (deterministik).
 - **Doğrudan:** SILK başlığının range-decoder ile okunan LBRR bayrağı FEC=0 satırlarının hepsinde 0, FEC=1 & plp ≥ 5 satırlarında 2252–2304 paket. Test `lbrr_flag_parser_consistent_with_settings` bunu doğruluyor.
 - **Dolaylı (kurtarma):** her 10. paket düşürüldü (k mod 10 = 5); `decode(pkt[k+1], fec=true)` ile PLC (`decode(&[])`) referans (kayıpsız) çözüme karşı SNR:
 
