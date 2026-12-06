@@ -1,35 +1,97 @@
-# S4 — Opus (T000) — SONUÇ: ÇALIŞTIRILAMADI (ortam engeli)
+# S4 — Opus (T000) — SONUÇ: ÇALIŞTIRILDI (yalnızca GitHub Actions runner'ında)
 
-Tarih: 2026-12-06 · PC-A: Ryzen 7 7800X3D, 31 GB, Windows 11 Pro 10.0.26300 · rustc 1.100.1, cargo 1.100.1, cmake 4.4.4, MSVC 14.50
+**Özet:** `opus` 0.4.0 + `opusic-sys` 0.7.9 (gömülü libopus **1.6.1**) MSVC'de cmake 4.5 ile ek ortam değişkeni olmadan derlendi ve çalıştı. LBRR (in-band FEC) bit akışında gerçekten üretiliyor ve kurtarma PLC'ye göre 15–26 dB SNR kazandırıyor (sentetik sinyal). Önemli bulgu: **FEC=1 ve `packet_loss_perc` ≥ 5 iken libopus 1.6.1 64 kbps'de bile CELT'e geçmiyor, hybrid FB + LBRR üretiyor**; `packet_loss_perc = 0` iken FEC=1 hiç LBRR üretmiyor. ADR-004 geçersiz kılınmıyor; profil gerekçesi güncellenmeli (aşağıda).
 
-## Engel
-PC-A'da **Smart App Control (SAC) zorlama kipinde** (`HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy\VerifiedAndReputablePolicyState = 1`, salt okunarak sorgulandı).
-Yerelde derlenen her imzasız `.exe` engelleniyor:
-
-- `opusic-sys v0.7.9` derleme betiği (`build_script_build.exe`) çalıştırılamadı:
-  `Uygulama Denetimi ilkesi bu dosyayı engelledi. (os error 4551)`.
-  CodeIntegrity/Operational olay 3077/3033/3118, Policy ID `{0283ac0f-fff1-49ae-ada1-8a933130cad6}` (SAC).
-- Bağımlılıksız bir "hello world" (`spikes/s5-dsp-ai`, aynı gün) de aynı hatayla engellendi → sorun opus'a özgü değil; hiçbir Rust test/ikili PC-A'da çalışmıyor.
-- Aynı olay günlüğünde S1'in derleme betikleri de (proc-macro2, libc, getrandom, …) engellenmiş görünüyor.
-
-Sistem ayarı değiştirmek yetkim dışında; durdum.
-
-## Ölçülmeden tespit edilenler (kaynak okuma, çalıştırma yok)
-| Kalem | Bulgu |
+## Ortam (bu sayıların ait olduğu donanım)
+| Kalem | Değer |
 |---|---|
-| `opus` | 0.4.0, MIT/Apache-2.0; `opusic-sys = "0.7.3"`'e bağlı |
-| `opusic-sys` | 0.7.9 çözüldü, BSD-3-Clause; varsayılan `bundled` (cmake) |
-| Gömülü libopus | `opus/package_version` = **1.6.1** (çalışma zamanı sürüm dizesi ÖLÇÜLMEDİ) |
-| cmake uyumu | libopus `cmake_minimum_required(VERSION 3.16)` → cmake 4.x politika sorunu beklenmez (configure hiç çalışmadı, DOĞRULANMADI) |
-| DRED/OSCE/Deep PLC | `opus` 0.4 sarmalayıcıda CTL **yok** (kaynakta `TODO(#5): OPUS_SET/GET_DRED_DURATION`, `OPUS_SET_DNN_BLOB`). `opusic-sys` ham FFI sunuyor: `OPUS_SET_DRED_DURATION_REQUEST`, `opus_dred_*`, `OPUS_SET_OSCE_BWE_REQUEST`; cargo feature'ları `dred`, `osce` (cmake `OPUS_DRED`/`OPUS_OSCE`; ikisi de `ENABLE_DEEP_PLC` açar). DNN ağırlıkları kaynak olarak gömülü (`opus/dnn/*_data.c`: dred_rdovae_enc/dec, fargan, plc, lace, nolace, bbwenet) → derleme zamanı indirme gerekmiyor gibi görünüyor (derlenmedi, DOĞRULANMADI) |
+| Donanım | **GitHub-hosted `windows-latest` runner (paylaşımlı vCPU) — PC-A/PC-B DEĞİL** |
+| CPU | AMD EPYC 7763, 1 çekirdek / 2 mantıksal (runner raporu), 2445 MHz |
+| RAM / OS | 8 GiB / Windows Server 2025 Datacenter 10.0.26100, imaj win25-vs2026 20261129.326.1 |
+| Araç zinciri | rustc 1.100.1, cargo 1.100.1, cmake 4.5.0, Ninja (Chocolatey) var, MSVC (VS 2026 imajı) |
+| Koşular | run 47702753767 (commit 6789f26), run 47704311245 (commit 748a52e, S4 kodu aynı). İki koşunun `s4_matrix.csv` bit akışı sütunları (mod, bant, bitrate, LBRR, SNR; ilk 25 sütun) **birebir aynı** (deterministik). Aşağıdaki süre tablosu run 1'dendir; run 2 aynı CPU'da (EPYC 7763) encode medyan 246.5 / p99 467.9 µs, decode 39.0 / 68.4 µs verdi. |
+| PC-A | **ÇALIŞTIRILAMADI** — Smart App Control yerel imzasız ikilileri engelliyor (`os error 4551`) |
+| PC-B | **ÇALIŞTIRILAMADI** — erişim yok |
 
-## Hazır kod (çalıştırılmadı, derlenmedi)
-`src/main.rs`, `src/toc.rs`, `src/signals.rs`: 2 uygulama × 5 bitrate × FEC{0,1} × plp{0,5,10,20} matrisi; TOC mod/bant histogramı; SILK başlığındaki LBRR bayrağının range-decoder ile doğrudan okunması; her 10. paket düşürülerek `decode(fec=true)` ile PLC'nin SNR karşılaştırması; encode/decode µs (medyan/p99/maks); aday profiller için 5×3000 frame tekrar; `--features dred,osce` ile ham CTL yoklaması. SAC çözülünce:
+Komutlar (CI, `spikes/s4-opus` içinde): `cargo test --release --locked` · `cargo run --release --locked -- results` · `cargo run --release --locked --features dred,osce -- results-dnn --probe-only` (başarısızlığa toleranslı adım).
+Ham çıktılar: Actions artifact `s4-results` (`s4_report.txt`, `s4_matrix.csv`, `env.txt`, `test.txt`, `results-dnn/probe.txt`).
 
-```
-$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\SefaVoice-build\s4"
-cargo test --release
-cargo run --release -- results
-cargo run --release --features dred,osce -- results-dnn --probe-only
-```
-Sinyaller sentetiktir (konuşma DEĞİL).
+**Sinyaller sentetiktir, konuşma DEĞİLDİR** (`src/signals.rs`: kaynak-filtre "speech_like", sessizlik −70 dBFS, beyaz/pembe gürültü −30 dBFS, klavye benzeri tıklar). Mod kararları gerçek konuşmada farklı çıkabilir; T003'te gerçek konuşma kaydıyla tekrar edilmeli.
+
+## Derlenebilirlik (donanımdan bağımsız, bağlayıcı)
+| Kalem | Sonuç |
+|---|---|
+| `opusic-sys` 0.7.9 `bundled` (cmake) MSVC | GEÇTİ — `CMAKE_POLICY_VERSION_MINIMUM` gerekmedi (libopus `cmake_minimum_required(3.16)`) |
+| Testler | 5/5 geçti (`toc_table`, `lbrr_flag_parser_consistent_with_settings`, `version_is_1_6`, sinyal testleri) |
+| Çalışma zamanı sürüm dizesi | `libopus 1.6.1` |
+| `--features dred,osce` derlemesi | GEÇTİ (42 s; DNN ağırlıkları kaynakta gömülü, indirme yok) |
+
+## DRED / OSCE CTL yoklaması (ham `opusic-sys` FFI)
+| Derleme | `OPUS_SET_DRED_DURATION(100)` | dec `OPUS_SET_OSCE_BWE(1)` | dec `SET_COMPLEXITY(10)` | DRED ayrıştırma |
+|---|---|---|---|---|
+| varsayılan | −5 (UNIMPLEMENTED) | −5 | 0 | — |
+| `dred,osce` | 0 (OK) | 0 (OK) | 0 | 32 kbps hedef, plp 20: ortalama paket 74.2 B; son pakette `opus_dred_parse` → 18000 örnek DRED (dred_end=8400) |
+
+`opus` 0.4 sarmalayıcısında DRED/OSCE API'si yok; yalnızca ham FFI ile erişilebilir. Kalite etkisi ölçülmedi (T009 kapsamı).
+
+## Mod histogramı — speech_like, 60 s = 3000 frame / yapılandırma (VBR, complexity 10, DTX kapalı)
+Tüm paketler 20 ms mono (uyarı satırı yok). Bant: FEC=0 satırlarının tamamı FB.
+
+| app | kbps | FEC=0 (plp 0/5/10/20) SILK/HYB/CELT | FEC=1 plp=0 | FEC=1 plp=5 | FEC=1 plp=10 | FEC=1 plp=20 |
+|---|---|---|---|---|---|---|
+| VOIP | 24 | 0/2975/25 … 0/3000/0 | 0/2975/25, LBRR 0 | 0/3000/0, LBRR 0 | **SILK WB 3000**, LBRR 2304 | 14 SILK-WB + 2986 HYB-SWB, LBRR 2304 |
+| VOIP | 32 | 0/2939/61 – 0/2944/56 | LBRR 0 | 0/2946/54, LBRR 2252 | 0/3000/0, LBRR 2304 | 0/3000/0, LBRR 2304 |
+| VOIP | 40 | 0/2932/68 – 0/2933/67 | LBRR 0 | 0/2946/54, LBRR 2252 | 0/3000/0, LBRR 2304 | 0/3000/0, LBRR 2304 |
+| VOIP | 48 | 0/2883/117 – 0/2931/69 | LBRR 0 | 0/2946/54, LBRR 2252 | 0/3000/0, LBRR 2304 | 0/3000/0, LBRR 2304 |
+| VOIP | 64 | 0/2583/417 – 0/2608/392 | LBRR 0 | 0/2946/54, LBRR 2252 | 0/3000/0, LBRR 2304 | 0/3000/0, LBRR 2304 |
+| AUDIO | 24 | 0/2939/61 – 0/2944/56 | LBRR 0 | 0/2946/54, LBRR 0 | SILK WB 3000, LBRR 2304 | 14 SILK + 2986 HYB-SWB, LBRR 2304 |
+| AUDIO | 32–48 | hybrid ağırlıklı (CELT 67–188) | LBRR 0 | 0/2946/54, LBRR 2252 | 0/3000/0, LBRR 2304 | 0/3000/0, LBRR 2304 |
+| AUDIO | 64 | **0/0/3000 (tamamı CELT)** | 0/0/3000, LBRR 0 | 0/2946/54, LBRR 2252 | 0/3000/0, LBRR 2304 | 0/3000/0, LBRR 2304 |
+
+Tam tablo (gerçek bitrate, SNR, süreler dahil 80 satır): `s4_report.txt`. Diğer sinyaller (10 s): sessizlik/gürültü FEC=0'da hybrid FB; klavye tıkları FEC=0'da %90+ CELT, FEC=1 plp=10'da tamamı hybrid (24k'da SILK WB); AUDIO 64k FEC=0 her sinyalde tamamı CELT.
+
+Yorum:
+- `packet_loss_perc = 0` ile FEC=1 **hiç LBRR üretmiyor** → Dayanıklı profilde plp ≥ 5 zorunlu.
+- FEC=1 + plp ≥ 5, 64 kbps VOIP ve AUDIO'da bile kodlayıcıyı hybrid'de tutuyor (ADR-004'teki "64 kbps'de FEC sessizce kapanabilir" varsayımı bu sürüm + sentetik sinyal için gözlenmedi; DOĞRULANMADI → gerçek konuşmada T003'te tekrar).
+- 24 kbps + FEC + plp = 5 **LBRR üretmiyor** (bitrate FEC eşiğinin altında); 24 kbps + FEC + plp ≥ 10 bandı **WB'ye (8 kHz) düşürüyor**; Dayanıklı için alt sınır 32 kbps olmalı.
+- LBRR, aktif (VAD) frame'lerde üretiliyor: 2304/3000 = %76.8; kalan frame'ler sentetik sinyalin duraklarıdır.
+
+## LBRR kanıtı (doğrudan + dolaylı)
+- **Doğrudan:** SILK başlığının range-decoder ile okunan LBRR bayrağı FEC=0 satırlarının hepsinde 0, FEC=1 & plp ≥ 5 satırlarında 2252–2304 paket. Test `lbrr_flag_parser_consistent_with_settings` bunu doğruluyor.
+- **Dolaylı (kurtarma):** her 10. paket düşürüldü (k mod 10 = 5); `decode(pkt[k+1], fec=true)` ile PLC (`decode(&[])`) referans (kayıpsız) çözüme karşı SNR:
+
+| Yapılandırma | düşen aktif frame | sonraki pakette LBRR | FEC SNR | PLC SNR |
+|---|---|---|---|---|
+| VOIP 24k FEC1 plp10 | 209 | 209 | 18.20 dB | 2.10 dB |
+| VOIP 32k FEC1 plp10 | 212 | 212 | 19.60 dB | 2.09 dB |
+| VOIP 40k FEC1 plp10 | 212 | 212 | 22.02 dB | 2.09 dB |
+| VOIP 64k FEC1 plp10 | 213 | 213 | 26.89 dB | 2.16 dB |
+| VOIP 64k FEC1 plp20 | 213 | 213 | 28.59 dB | 2.13 dB |
+| herhangi FEC=0 | ~212 | 0 | = PLC (≈2 dB) | ≈2 dB |
+
+## Süreler (release, complexity 10; **runner donanımı, PC-A/PC-B kabul ölçümü DEĞİL**)
+| Ölçüm | n | medyan | p99 | maks |
+|---|---|---|---|---|
+| Encode, 80 yapılandırma toplamı | 240000 | 246.4 µs | 465.8 µs | 22466.6 µs (tekil, runner gürültüsü) |
+| Decode, 80 yapılandırma toplamı | 240000 | 38.7 µs | 67.0 µs | 980.1 µs |
+| Kalite aday VOIP 64k FEC0 plp0 (5×3000) | 15000 | enc 248.3 / dec 42.2 µs | enc 383.1 / dec 69.1 µs | enc 815.0 / dec 280.5 µs |
+| Dayanıklı aday VOIP 32k FEC1 plp10 (5×3000) | 15000 | enc 320.2 / dec 37.0 µs | enc 486.8 / dec 70.9 µs | enc 1222.0 / dec 193.4 µs |
+| Dayanıklı aday VOIP 40k FEC1 plp10 (5×3000) | 15000 | enc 325.7 / dec 39.3 µs | enc 497.3 / dec 66.7 µs | enc 1237.3 / dec 624.2 µs |
+
+FEC açıkken encode ~%30 daha pahalı. AUDIO 64k (saf CELT) encode medyan 84 µs. Encode p99 20 ms frame periyodunun ~%2.5'i. İlk encode çağrısı 130–690 µs (ısınma etkisi küçük). Kodlayıcı lookahead değeri CSV'de (`lookahead_samples`).
+
+## Karar kuralı sonucu
+"Kalite ve Dayanıklı profillerinin gerçek modları kaydedilir": **kaydedildi (sentetik sinyal, runner)**.
+- Kalite (VOIP 64k, FEC0): %86 hybrid FB + %14 CELT FB; AUDIO 64k seçilirse %100 CELT.
+- Dayanıklı (VOIP 32–40k, FEC1, plp ≥ 5): %98–100 hybrid FB, LBRR aktif frame'lerin tamamında.
+
+## ADR-004 değişiklik önerileri (Fable karar verir)
+1. "64 kbps'de FEC sessizce kapanabilir" ifadesi libopus 1.6.1 için şöyle düzeltilmeli: FEC=1 + plp ≥ 5 iken 64 kbps'de de hybrid + LBRR gözlendi (sentetik); asıl tuzak **plp=0 ile FEC=1'in LBRR üretmemesi**.
+2. Dayanıklı profilde `packet_loss_perc` alt sınırı ≥ 5 (ölçülen kayıp 0 olsa bile), bitrate alt sınırı 32 kbps (24k + FEC → WB).
+3. Kalite profili için `VOIP` korunmalı; `AUDIO` 64k FEC0 saf CELT'e geçiyor (FEC/LBRR imkânı yok).
+4. DRED/OSCE: `opusic-sys` feature'larıyla MSVC'de derleniyor ve CTL'ler OK; sarmalayıcıda API yok → T009'da ham FFI ile değerlendirme mümkün.
+
+## Riskler / açık kalanlar
+- Sinyaller sentetik; mod eşikleri gerçek konuşmada farklı olabilir (T003 gerçek kayıt gerektirir).
+- Süreler paylaşımlı runner vCPU'sunda; PC-A/PC-B ölçümü SAC çözülene ve PC-B erişilene kadar yok.
+- `opus` 0.4 sarmalayıcısının `version()`'ı `unwrap` içeriyor (ürün kodunda dikkat).
