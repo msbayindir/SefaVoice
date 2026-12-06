@@ -6,10 +6,20 @@ PC-A'da SAC (`os error 4551`) nedeniyle yerelde hiçbir şey çalıştırılmad�
 **Karar kuralı (wasapi-rs birincil kalır mı; kategori ve ducking varsayılanı): sonuçsuz.** ADR-003'ü geçersiz kılan bulgu yok.
 
 ## Ortam (CI)
-GitHub-hosted windows-latest runner (PC-A değil): Windows Server 2025 Datacenter 10.0.26100, Intel Xeon Platinum 8573C
-(1 çekirdek / 2 mantıksal), 8 GB, Hyper-V VM. `Audiosrv` ve `AudioEndpointBuilder` servisleri Running; `Win32_SoundDevice`
-boş. Rust 1.100.1. Ses servisi/sanal sürücü kurulmadı, sistem ayarı değiştirilmedi.
-İş akışı: `.github/workflows/spikes-win.yml`; koşular 47702910092, 47704525053, 47704988165, 47705444845.
+GitHub-hosted windows-latest runner (PC-A değil). Tüm koşularda ortak (her koşunun `env.txt` artifact'ından): Windows
+Server 2025 Datacenter 10.0.26100 (build 26100), 1 çekirdek / 2 mantıksal işlemci, 8 584 425 472 bayt RAM, Hyper-V
+"Virtual Machine". `Audiosrv` ve `AudioEndpointBuilder` servisleri Running/Automatic; `Win32_SoundDevice` boş.
+rustc 1.100.1. Ses servisi/sanal sürücü kurulmadı, sistem ayarı değiştirilmedi. **CPU koşuya göre değişti:**
+
+| Koşu | CPU | S6 sonucu |
+|---|---|---|
+| 47702910092 | Intel Xeon Platinum 8573C | build/test/clippy; probe/matrix/jitter uç yok |
+| 47704525053 | AMD EPYC 7763 64-Core | aynı |
+| 47704988165 | AMD EPYC 9V74 80-Core | aynı |
+| 47705444845 | AMD EPYC 9V74 80-Core | aynı (aşağıdaki çıktıların kaynağı) |
+| 47706044205 | AMD EPYC 9V74 80-Core | aynı |
+
+Ses ölçümü olmadığından CPU farkı S6 sonucunu etkilemiyor. İş akışı: `.github/workflows/spikes-win.yml`.
 
 ## Gerçek sürümler (Cargo.lock)
 wasapi 0.28.0, cpal 0.18.2, windows 0.62.2 (wasapi ve cpal ile tek kopya), windows-core 0.62.2, dasp_sample 0.11.0.
@@ -103,6 +113,18 @@ Exe: `$env:CARGO_TARGET_DIR\release\s6-audio-io.exe`. Mikrofon verisi diske yaz�
 3. `s6-audio-io.exe ducking-test --secs 15 --pref default` → kısıldı mı?
 4. `--category other` ile tekrar.
 5. Dört gözlemi tabloya yazın.
+
+## Ürün için (spike kodundan taşınmaması gerekenler)
+- **cpal yolunda ilk callback'te tek seferlik kilit + `format!` + MMCSS kaydı var** (`src/cpal_io.rs`: ilk çağrıda
+  `AvSetMmThreadCharacteristicsW`, `mmcss_log.lock()` ve `format!`). Tek seferlik olsa da sıcak yolda kilit/allocation/
+  sistem çağrısıdır ve ürün kuralını ihlal eder. Üründe MMCSS kaydı ve günlük metni ses thread'i başlatılırken, callback
+  dışında yapılmalı (wasapi yolunda olduğu gibi akış thread'inin başında); cpal ile bu mümkün değilse cpal `realtime`
+  feature'ı/`audio_thread_priority` ya da wasapi-rs yolu kullanılmalı.
+- **`Mmcss` ham `isize` tuttuğu için `Send`.** Bu, cpal callback durumunun `Send` gereksinimini karşılamak için yapıldı;
+  ama MMCSS tanıtıcısı kaydı yapan thread'e aittir ve `AvRevertMmThreadCharacteristics` aynı thread'de çağrılmalıdır.
+  Spike'ta `Drop` callback durumu ile aynı (cpal ses) thread'inde çalıştığı varsayılıyor; bu tür sistemiyle garanti
+  edilmiyor. Üründe `!Send` sarmalayıcı (ör. `PhantomData<*const ()>`) ya da kayıt/geri alma işlemini aynı thread
+  kapsamına bağlayan bir yapı (thread gövdesinde guard) gerekir.
 
 ## ADR-003 değişiklik önerileri
 Yok (ölçüm yok). Not: ADR-003'teki "SetDuckingPreference API sayfası doğrulanmadı" maddesi kaynak açısından kapandı
