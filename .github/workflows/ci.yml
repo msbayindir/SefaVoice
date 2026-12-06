@@ -63,22 +63,24 @@ jobs:
       - name: cargo fmt --all -- --check
         run: cargo fmt --all -- --check
 
-      - name: cargo check --workspace --locked
+      # Kapi komutlari CLAUDE.md'dekiyle ayni; `cargo fetch --locked` sonrasi `--offline`
+      # eklenir: derleme/test sirasinda ag erisimi olmadigi da dogrulanir.
+      - name: cargo check --workspace --locked (--offline)
         if: success() || failure()
-        run: cargo check --workspace --locked
+        run: cargo check --workspace --locked --offline
 
-      - name: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo clippy --workspace --all-targets --locked -- -D warnings (--offline)
         if: success() || failure()
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
-      - name: cargo test --workspace --locked
+      - name: cargo test --workspace --locked (--offline)
         if: success() || failure()
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --offline
 
-      - name: cargo build --release --locked
+      - name: cargo build --release --locked (--offline)
         id: release
         if: success() || failure()
-        run: cargo build --release --locked
+        run: cargo build --release --locked --offline
 
       - name: dumpbin /dependents (VC runtime DLL olmamali)
         if: steps.release.outcome == 'success'
@@ -93,7 +95,12 @@ jobs:
           foreach ($exe in $exes) {
             "=== $($exe.Name) ($($exe.Length) bayt)"
             $out = & $dumpbin /nologo /dependents $exe.FullName
+            $rc = $LASTEXITCODE
             $out
+            if ($rc -ne 0) { "HATA: dumpbin $($exe.Name) icin cikis kodu $rc"; $bad++; continue }
+            if (-not ($out | Select-String -SimpleMatch 'Image has the following dependencies')) {
+              "HATA: $($exe.Name) icin bagimlilik listesi okunamadi"; $bad++; continue
+            }
             $hits = $out | Select-String -Pattern '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)'
             if ($hits) { "HATA: $($exe.Name) VC/UCRT calisma zamanina bagli"; $bad++ }
           }
@@ -138,7 +145,7 @@ jobs:
         run: cargo fetch --locked
 
       - name: cargo deny check
-        run: cargo deny check
+        run: cargo deny --locked check
 
       - name: cargo audit
         if: success() || failure()
@@ -181,7 +188,7 @@ jobs:
           : > "$neg/probe/src/lib.rs"
           cargo generate-lockfile --manifest-path "$neg/probe/Cargo.toml"
           set +e
-          cargo deny --manifest-path "$neg/probe/Cargo.toml" --config "$GITHUB_WORKSPACE/deny.toml" check sources 2>&1 | tee "$neg/sources.log"
+          cargo deny --locked --manifest-path "$neg/probe/Cargo.toml" --config "$GITHUB_WORKSPACE/deny.toml" check sources 2>&1 | tee "$neg/sources.log"
           rc=${PIPESTATUS[0]}
           set -e
           echo "cikis kodu: $rc"
@@ -191,7 +198,7 @@ jobs:
           # Kontrol: yalniz `unknown-git` politikasi gevsetilince kabul edilmeli (ret bu kuraldan gelir).
           sed 's|^unknown-git = "deny"|unknown-git = "allow"|' "$GITHUB_WORKSPACE/deny.toml" > "$neg/allow.toml"
           grep -q '^unknown-git = "allow"' "$neg/allow.toml" || { echo "HATA: kontrol yapilandirmasi uretilemedi"; exit 1; }
-          cargo deny --manifest-path "$neg/probe/Cargo.toml" --config "$neg/allow.toml" check sources
+          cargo deny --locked --manifest-path "$neg/probe/Cargo.toml" --config "$neg/allow.toml" check sources
 
       - name: Negatif ornek - izin listesinde olmayan lisans reddedilmeli
         if: success() || failure()
@@ -201,7 +208,7 @@ jobs:
           sed '/^    "MIT",$/d' deny.toml > "$RUNNER_TEMP/neg/licenses.toml"
           if grep -q '^    "MIT",$' "$RUNNER_TEMP/neg/licenses.toml"; then echo "sed basarisiz"; exit 1; fi
           set +e
-          cargo deny --config "$RUNNER_TEMP/neg/licenses.toml" check licenses 2>&1 | tee "$RUNNER_TEMP/neg/licenses.log"
+          cargo deny --locked --config "$RUNNER_TEMP/neg/licenses.toml" check licenses 2>&1 | tee "$RUNNER_TEMP/neg/licenses.log"
           rc=${PIPESTATUS[0]}
           set -e
           echo "cikis kodu: $rc"

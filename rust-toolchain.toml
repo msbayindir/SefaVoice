@@ -1,6 +1,7 @@
 [toolchain]
-# Rust stable (CLAUDE.md). Gerçek sürüm her CI koşusunun "Environment" adımında kaydedilir.
-channel = "stable"
+# Rust stable (CLAUDE.md), tam sürüme sabit: yeni stable lint'leri kapıyı habersiz
+# kırmasın. Yükseltme bilinçli bir değişikliktir. Sürüm her CI koşusunda kaydedilir.
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 targets = ["x86_64-pc-windows-msvc"]
 profile = "minimal"
