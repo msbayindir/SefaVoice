@@ -4,7 +4,7 @@
 [graph]
 # Yalnızca hedef platform: Windows x64 MSVC.
 targets = ["x86_64-pc-windows-msvc"]
-# İsteğe bağlı bağımlılıklar da (sv-ai `dfn3`, sv-audio-io `cpal-fallback`) denetlensin.
+# İsteğe bağlı bağımlılıklar da (ör. sv-audio-io `cpal-fallback`) denetlensin.
 all-features = true
 
 [output]
@@ -35,8 +35,6 @@ exceptions = [
     { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
     # Debug derlemede RT allocation denetimi (CLAUDE.md "assert_no_alloc").
     { crate = "assert_no_alloc", allow = ["BSD-1-Clause"] },
-    # const-random → tiny-keccak (derleme zamanı); kamu malı.
-    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
 ]
 
 [licenses.private]
@@ -54,5 +52,6 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# DeepFilterNet (yalnız sv-ai `dfn3`; rev ile sabit, ADR-005 Ek A).
-allow-git = ["https://github.com/Rikorose/DeepFilterNet"]
+# Workspace'te git bağımlılığı yok (ADR-005 Ek B). Eklenecek her git kaynağı `rev` ile
+# sabitlenir ve entegratör sırasıyla buraya yazılır.
+allow-git = []

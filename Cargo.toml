@@ -59,7 +59,6 @@ hound = "3.5"
 # --- Windows ---
 # wasapi 0.28 ve cpal 0.18.2 ile aynı sürüm: ek kopya derlenmez (S6).
 windows = { version = "=0.62.2", default-features = false }
-windows-sys = { version = "0.61", default-features = false }
 
 # --- ses G/Ç (ADR-003) ---
 wasapi = "=0.28.0"
@@ -73,14 +72,8 @@ opusic-sys = "=0.7.9"
 rubato = "5.1"
 sonora = "=0.3.0"
 nnnoiseless = { version = "=0.5.2", default-features = false }
-# DFN3 yalnız `sv-ai`'de isteğe bağlı `dfn3` feature'ı arkasında (varsayılan derlemeye girmez).
-# tract/ndarray, DeepFilterNet'in kendi lock'undaki sürümlere sabit (ADR-005 Ek A).
-deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"] }
-tract-core = "=0.21.4"
-tract-onnx = "=0.21.4"
-tract-pulse = "=0.21.4"
-tract-hir = "=0.21.4"
-ndarray = "=0.15.6"
+# AI çıkarım bağımlılıkları (tract vb.) T008 bake-off'undan sonra entegratör sırasıyla
+# eklenir (ADR-005 Ek B: `cargo deny`/`cargo audit` istisnasız geçmeli).
 
 # --- ağ ve güvenlik (ADR-001, ADR-002, ADR-008) ---
 quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

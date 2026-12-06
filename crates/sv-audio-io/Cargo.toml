@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
+repository.workspace = true
 [features]
 default = []
 # ADR-003 fallback'i: kategori/RAW/ducking/IAudioClient3 kaybıyla (ADR-003 Ek A).
