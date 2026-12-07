@@ -499,8 +499,10 @@ fn delay_spike_residence(loss_permille: u64, decay_us: u64, seed: u64) -> (u64, 
     (max_us / 1_000, sum_us / n / 1_000, n)
 }
 
-/// ORTA-A (2. inceleme): taşma kararı açıklığa (sıra farkı) bağlı olduğundan kayıp oranı
-/// gecikme üst sınırını büyütmemeli ("taşmada en eski atılır, ses biriktirilmez").
+/// ORTA-A (2. inceleme): gerileme bekçisi. Taşma kararı açıklığa (sıra farkı) bağlıdır; bu
+/// test yalnız aşağıdaki senaryoda kayıplı gecikme sıçramasından sonra gecikmenin sınırlı
+/// kaldığını denetler ("taşmada en eski atılır, ses biriktirilmez"). Her kayıp oranında
+/// gecikme üst sınırının büyümeyeceğinin genel kanıtı değildir.
 #[test]
 fn lossy_delay_spike_keeps_latency_bounded() {
     // Üst sınır: hedef + fazlalık + bir frame (varış ile pop arasındaki taneciklik).

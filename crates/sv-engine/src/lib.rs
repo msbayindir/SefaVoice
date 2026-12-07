@@ -6,5 +6,6 @@
 pub mod adapt;
 pub mod controller;
 pub mod events;
+pub mod logging;
 pub mod pipeline;
 pub mod session;

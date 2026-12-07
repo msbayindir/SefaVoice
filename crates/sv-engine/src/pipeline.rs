@@ -1,1 +1,1179 @@
-//! TX/RX pipeline thread'leri. Sahibi: T005; sonra yalnız entegratör sırası (`sv-core` genişleme noktaları kullanılır).
+//! TX/RX pipeline thread'leri. Sahibi: T005; sonra yalnız entegratör sırası (`sv-core` genişleme
+//! noktaları kullanılır).
+//!
+//! ## Thread'ler ve kuyruklar (ARCHITECTURE §2)
+//! ```text
+//! capture cihazı ─▶ [yakalama halkası 200 ms] ─wake─▶ sv-tx: TxChain → Opus → datagram
+//!                                                         └─▶ [QUIC TX SPSC 8] ─wake─▶ ağ
+//! ağ ─▶ [QUIC RX SPSC 16] ─▶ sv-rx: jitter → decode/PLC → RxChain → limiter → rubato
+//!                                    ▲                                         │
+//!                               render wake                                    ▼
+//! render cihazı ◀────────────────── [render halkası 200 ms, hedef 20 ms] ◀─────┘
+//! ```
+//! - **TX** yakalama callback'inin uyandırmasıyla çalışır ([`front::WakingCaptureSink`]);
+//!   her frame'de kuyruğa datagram girdiyse ağ pompasını bir kez uyandırır (CLAUDE.md onaylı
+//!   istisna).
+//! - **RX** yalnız render uyandırmasıyla ses üretir (`RenderWiring::wake`); canlılık zaman
+//!   aşımında ([`PipelineConfig::liveness_ms`]) yalnız komut ve ağ kuyruğu işler.
+//! - Denetleyici ↔ pipeline: thread başına komut kuyruğu ([`COMMAND_QUEUE`]), geri dönüş
+//!   kuyruğu ([`RETURN_QUEUE`]; eski zincir/politika/uçlar RT dışında düşürülür), olay kuyruğu
+//!   ([`EVENT_QUEUE`]) ve cihaz yeniden açılışı için devir kuyruğu ([`HANDOVER_QUEUE`]).
+//!   Hepsi sabit boyutlu `rtrb`; dolu kuyrukta üretici yeniyi düşürür ve sayar.
+//!
+//! ## Yeniden başlatma (ADR-010)
+//! Thread gövdesi `catch_unwind` içindedir. Panikte çekirdek (codec, zincir, jitter) yeniden
+//! kurulur; uçlar (halkalar, datagram uçları) ve kalıcı durum (susturma, PTT, sıra/zaman
+//! damgası) korunur. Zincirler boş başlar: denetleyici [`PipelineEvent::Restarted`] alınca
+//! zinciri yeniden kurar (T008). Bütçe ([`RestartPolicy`]) aşılırsa thread durur
+//! ([`PipelineEvent::GaveUp`]); süreç düşmez.
+//!
+//! **Sınırlama:** debug derlemede `AllocDisabler` küresel ayırıcıysa RT bölgesindeki panik
+//! (panik yükü ayırır) süreci durdurur; release'de `assert_no_alloc` kapalıdır.
+
+pub mod front;
+pub mod metrics;
+pub mod rx;
+pub mod tx;
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use sv_audio_io::processor::{MonotonicClock, RtClock, rt_section};
+use sv_audio_io::ring::{CapturePolicy, capture_ring, render_ring};
+use sv_audio_io::stream::FormatProbe;
+use sv_audio_io::wake::ThreadWake;
+use sv_core::audio::{
+    AudioBackend, AudioStream, AudioStreamCounters, CaptureWiring, DeviceFormat, Direction,
+    RenderWiring, StreamOptions,
+};
+use sv_core::error::{AudioError, CodecError};
+use sv_core::net::transport::DatagramChannels;
+use sv_core::pipeline::{EncoderParams, PipelineCommand, PipelineThread, PttConfig, Retired};
+use sv_core::signal::WakeSignal;
+use sv_dsp_core::resample::ResampleError;
+use sv_jitter::buffer::JitterConfig;
+use sv_jitter::drift::DriftConfig;
+use sv_jitter::policy::FixedPolicy;
+
+pub use front::{CaptureFrontEnd, RenderBackEnd, WakingCaptureSink};
+pub use metrics::{MmcssStatus, PipelineMetrics, PipelineSnapshot};
+pub use rx::{RxCore, RxIo, RxState};
+pub use tx::{TxCore, TxIo, TxState};
+
+/// Thread başına komut kuyruğu kapasitesi. Komutlar kullanıcı eylemiyle ya da saniyede
+/// birkaç kez (T009 uyarlaması) gelir; RT thread'i her 10 ms'de boşaltır. 16 = 160 ms'lik
+/// patlama payı; dolarsa denetleyici komutu geri alır.
+pub const COMMAND_QUEUE: usize = 16;
+
+/// Geri dönüş kuyruğu kapasitesi. Değişim komutları ancak burada yer varsa uygulanır
+/// (yer yoksa komut kuyrukta bekler), böylece RT thread'i hiçbir şeyi düşürmez.
+pub const RETURN_QUEUE: usize = 8;
+
+/// Olay kuyruğu kapasitesi (yeniden başlatma olayları; seyrek).
+pub const EVENT_QUEUE: usize = 16;
+
+/// Cihaz yeniden açılışında yeni uçların devir kuyruğu (aynı anda en çok iki bekleyen).
+pub const HANDOVER_QUEUE: usize = 2;
+
+/// Thread başlangıç el sıkışması zaman aşımı.
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Pipeline hatası.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PipelineError {
+    /// Ses G/Ç hatası.
+    #[error("audio: {0}")]
+    Audio(AudioError),
+    /// Codec hatası.
+    #[error("codec: {0}")]
+    Codec(CodecError),
+    /// Resampler hatası.
+    #[error("resampler: {0}")]
+    Resample(ResampleError),
+    /// Cihaz biçimi desteklenmiyor ya da açılışta değişti.
+    #[error("device format unsupported")]
+    FormatUnsupported,
+    /// Geçersiz yapılandırma.
+    #[error("invalid pipeline config: {0}")]
+    Config(&'static str),
+    /// Thread başlatılamadı ya da el sıkışmayı tamamlamadı.
+    #[error("pipeline thread failed to start")]
+    ThreadStart,
+    /// Kuyruk dolu (komut ya da devir).
+    #[error("pipeline queue full")]
+    QueueFull,
+    /// Pipeline durdu.
+    #[error("pipeline stopped")]
+    Stopped,
+    /// İç tutarsızlık.
+    #[error("internal pipeline error")]
+    Internal,
+}
+
+impl From<AudioError> for PipelineError {
+    fn from(e: AudioError) -> Self {
+        Self::Audio(e)
+    }
+}
+
+/// Yeniden başlatma bütçesi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartPolicy {
+    /// `window` içinde izin verilen en çok yeniden başlatma.
+    pub max_restarts: u32,
+    /// Pencere.
+    pub window: Duration,
+    /// Panik sonrası yeniden kurulumdan önce bekleme (RT dışı kurtarma yolu).
+    pub backoff: Duration,
+}
+
+impl Default for RestartPolicy {
+    /// 10 s içinde 5 yeniden başlatma; 20 ms bekleme.
+    fn default() -> Self {
+        Self {
+            max_restarts: 5,
+            window: Duration::from_secs(10),
+            backoff: Duration::from_millis(20),
+        }
+    }
+}
+
+/// Pipeline yapılandırması.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineConfig {
+    /// Yakalama akışı seçenekleri.
+    pub capture: StreamOptions,
+    /// Render akışı seçenekleri.
+    pub render: StreamOptions,
+    /// Yakalama halkası kapasitesi (ms). 200: PTT ön-kaydı (≤ 100 ms) + TX takılması payı;
+    /// tüketici bayat sesi [`CapturePolicy`] ile atar, birikme olmaz.
+    pub capture_ring_ms: u32,
+    /// Yakalama birikme politikası (hedef 40 ms, yaş 60 ms).
+    pub capture_policy: CapturePolicy,
+    /// Render halkası kapasitesi (ms). RX hedefi aşmaz; kapasite yalnız güvenlik payıdır.
+    pub render_ring_ms: u32,
+    /// Render halkası hedef düzeyi (ms) = render uyandırma eşiği (`wake_below_ms`).
+    /// 20 ms: iki 10 ms periyot; gecikme bütçesinde render tamponu.
+    pub render_target_ms: u32,
+    /// Başlangıç encoder parametreleri.
+    pub encoder: EncoderParams,
+    /// PTT ayarı.
+    pub ptt: PttConfig,
+    /// Jitter buffer yapılandırması.
+    pub jitter: JitterConfig,
+    /// Sabit jitter hedefi (ms; T009 uyarlamalı politikayla değiştirir).
+    pub jitter_target_ms: u32,
+    /// Hedefin üstünde izin verilen fazlalık (ms).
+    pub jitter_max_excess_ms: u32,
+    /// Kayma denetleyicisi.
+    pub drift: DriftConfig,
+    /// TX frame hesap süresi sınırı (µs; deadline-miss).
+    pub tx_deadline_us: u32,
+    /// RX frame hesap süresi sınırı (µs).
+    pub rx_deadline_us: u32,
+    /// Pipeline thread'lerini MMCSS "Pro Audio"ya kaydet (yalnız Windows).
+    pub mmcss: bool,
+    /// Canlılık zaman aşımı (ms): uyandırma gelmezse komutlar bu aralıkla işlenir.
+    pub liveness_ms: u32,
+    /// Yeniden başlatma bütçesi.
+    pub restart: RestartPolicy,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            capture: StreamOptions::default(),
+            render: StreamOptions::default(),
+            capture_ring_ms: 200,
+            capture_policy: CapturePolicy::default(),
+            render_ring_ms: 200,
+            render_target_ms: 20,
+            encoder: EncoderParams::default(),
+            ptt: PttConfig::default(),
+            jitter: JitterConfig::default(),
+            jitter_target_ms: FixedPolicy::DEFAULT_TARGET_MS,
+            jitter_max_excess_ms: FixedPolicy::DEFAULT_MAX_EXCESS_MS,
+            drift: DriftConfig::default(),
+            tx_deadline_us: 10_000,
+            rx_deadline_us: 10_000,
+            mmcss: true,
+            liveness_ms: 50,
+            restart: RestartPolicy::default(),
+        }
+    }
+}
+
+impl PipelineConfig {
+    fn validate(&self) -> Result<(), PipelineError> {
+        if self.render_target_ms == 0 || self.render_target_ms >= self.render_ring_ms {
+            return Err(PipelineError::Config(
+                "render target must be below ring capacity",
+            ));
+        }
+        if self.liveness_ms == 0 || self.liveness_ms > 1_000 {
+            return Err(PipelineError::Config("liveness must be 1..=1000 ms"));
+        }
+        if self.encoder.frame != self.jitter.frame {
+            return Err(PipelineError::Config(
+                "encoder and jitter frame durations differ",
+            ));
+        }
+        self.encoder.validate().map_err(PipelineError::Codec)?;
+        Ok(())
+    }
+
+    fn max_drift_ppm(&self) -> u32 {
+        self.drift.max_correction_ppm.clamp(0.0, 1.0e6) as u32
+    }
+}
+
+/// Hem [`AudioBackend`] hem [`FormatProbe`] olan arka uç (wasapi, sahte cihaz).
+pub trait DeviceBackend: AudioBackend + FormatProbe {}
+
+impl<T: AudioBackend + FormatProbe + ?Sized> DeviceBackend for T {}
+
+enum Backends<'a> {
+    One(&'a mut dyn DeviceBackend),
+    Two(&'a mut dyn DeviceBackend, &'a mut dyn DeviceBackend),
+}
+
+impl Backends<'_> {
+    fn capture(&mut self) -> &mut dyn DeviceBackend {
+        match self {
+            Self::One(b) | Self::Two(b, _) => &mut **b,
+        }
+    }
+
+    fn render(&mut self) -> &mut dyn DeviceBackend {
+        match self {
+            Self::One(b) | Self::Two(_, b) => &mut **b,
+        }
+    }
+}
+
+/// Pipeline'dan denetleyiciye olay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineEvent {
+    /// Thread panikten sonra yeniden başladı (zincirler boş başladı).
+    Restarted {
+        /// Hangi thread.
+        thread: PipelineThread,
+        /// Toplam yeniden başlatma.
+        restarts: u32,
+    },
+    /// Bütçe aşıldı; thread durdu (süreç sürer).
+    GaveUp {
+        /// Hangi thread.
+        thread: PipelineThread,
+    },
+    /// Thread çekirdeği kurulamadı (codec/jitter yapılandırması).
+    CoreInitFailed {
+        /// Hangi thread.
+        thread: PipelineThread,
+    },
+}
+
+/// RT dışına geri dönen nesne (denetleyici thread'inde düşürülür).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Returned {
+    /// Değiştirilmiş zincir/politika.
+    Retired(Retired),
+    /// Yanlış thread'e düşen komut (yönlendirme hatası; düşürülmeden geri verilir).
+    Command(PipelineCommand),
+    /// Cihaz yeniden açılışında değiştirilen yakalama ucu.
+    Capture(Box<CaptureFrontEnd>),
+    /// Cihaz yeniden açılışında değiştirilen render ucu.
+    Render(Box<RenderBackEnd>),
+}
+
+struct ThreadLinks<H> {
+    commands: rtrb::Consumer<PipelineCommand>,
+    returned: rtrb::Producer<Returned>,
+    events: rtrb::Producer<PipelineEvent>,
+    handover: rtrb::Consumer<Box<H>>,
+}
+
+struct ControlLinks<H> {
+    commands: rtrb::Producer<PipelineCommand>,
+    returned: rtrb::Consumer<Returned>,
+    events: rtrb::Consumer<PipelineEvent>,
+    handover: rtrb::Producer<Box<H>>,
+}
+
+fn links<H>() -> (ControlLinks<H>, ThreadLinks<H>) {
+    let (cp, cc) = rtrb::RingBuffer::new(COMMAND_QUEUE);
+    let (rp, rc) = rtrb::RingBuffer::new(RETURN_QUEUE);
+    let (ep, ec) = rtrb::RingBuffer::new(EVENT_QUEUE);
+    let (hp, hc) = rtrb::RingBuffer::new(HANDOVER_QUEUE);
+    (
+        ControlLinks {
+            commands: cp,
+            returned: rc,
+            events: ec,
+            handover: hp,
+        },
+        ThreadLinks {
+            commands: cc,
+            returned: rp,
+            events: ep,
+            handover: hc,
+        },
+    )
+}
+
+/// Değişim komutu mu (uygulanınca geri dönüş kuyruğunda yer gerektirir)?
+fn needs_return_slot(cmd: &PipelineCommand) -> bool {
+    !matches!(
+        cmd,
+        PipelineCommand::SetMuted(_)
+            | PipelineCommand::SetDeafened(_)
+            | PipelineCommand::SetPtt(_)
+            | PipelineCommand::PttGate(_)
+            | PipelineCommand::SetEncoderParams(_)
+            | PipelineCommand::Shutdown
+    )
+}
+
+fn push_event(
+    events: &mut rtrb::Producer<PipelineEvent>,
+    metrics: &PipelineMetrics,
+    ev: PipelineEvent,
+) {
+    if events.push(ev).is_err() {
+        PipelineMetrics::inc(&metrics.events_dropped);
+    }
+}
+
+/// Yeniden başlatma sayacı (kayan pencere yerine sabit pencere; RT dışı).
+struct RestartBudget {
+    policy: RestartPolicy,
+    window_start: Option<Instant>,
+    in_window: u32,
+}
+
+impl RestartBudget {
+    const fn new(policy: RestartPolicy) -> Self {
+        Self {
+            policy,
+            window_start: None,
+            in_window: 0,
+        }
+    }
+
+    /// Bir yeniden başlatmayı kaydeder; bütçe içindeyse `true`.
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        match self.window_start {
+            Some(t) if now.duration_since(t) <= self.policy.window => {
+                self.in_window = self.in_window.saturating_add(1);
+            }
+            _ => {
+                self.window_start = Some(now);
+                self.in_window = 1;
+            }
+        }
+        self.in_window <= self.policy.max_restarts
+    }
+}
+
+#[cfg(windows)]
+fn register_mmcss(
+    enabled: bool,
+    metrics: &PipelineMetrics,
+    rx: bool,
+) -> Option<sv_audio_io::mmcss::MmcssGuard> {
+    if !enabled {
+        return None;
+    }
+    match sv_audio_io::mmcss::MmcssGuard::register(sv_audio_io::mmcss::MmcssTask::ProAudio) {
+        Ok(g) => {
+            metrics.set_mmcss(rx, MmcssStatus::Registered);
+            Some(g)
+        }
+        Err(_) => {
+            metrics.set_mmcss(rx, MmcssStatus::Failed);
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn register_mmcss(_enabled: bool, metrics: &PipelineMetrics, rx: bool) -> Option<()> {
+    metrics.set_mmcss(rx, MmcssStatus::NotRequested);
+    None
+}
+
+struct TxThread {
+    links: ThreadLinks<CaptureFrontEnd>,
+    io: TxIo,
+    state: TxState,
+    metrics: Arc<PipelineMetrics>,
+    stop: Arc<AtomicBool>,
+    cfg: PipelineConfig,
+}
+
+enum LoopExit {
+    Stop,
+}
+
+impl TxThread {
+    fn run(mut self, wake_tx: std::sync::mpsc::SyncSender<Arc<ThreadWake>>) {
+        let wake = Arc::new(ThreadWake::for_current_thread());
+        if wake_tx.send(Arc::clone(&wake)).is_err() {
+            return;
+        }
+        drop(wake_tx);
+        let _mmcss = register_mmcss(self.cfg.mmcss, &self.metrics, false);
+        let liveness = Duration::from_millis(u64::from(self.cfg.liveness_ms));
+        let mut budget = RestartBudget::new(self.cfg.restart);
+        let mut restarts = 0u32;
+        loop {
+            let mut core = match TxCore::new(&self.state) {
+                Ok(c) => c,
+                Err(_) => {
+                    push_event(
+                        &mut self.links.events,
+                        &self.metrics,
+                        PipelineEvent::CoreInitFailed {
+                            thread: PipelineThread::Tx,
+                        },
+                    );
+                    return;
+                }
+            };
+            self.metrics
+                .encoder_bitrate_bps
+                .store(self.state.params.bitrate_bps, Ordering::Relaxed);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                Self::rt_loop(
+                    &mut core,
+                    &mut self.io,
+                    &mut self.state,
+                    &mut self.links,
+                    &self.metrics,
+                    &self.stop,
+                    &wake,
+                    liveness,
+                )
+            }));
+            match result {
+                Ok(LoopExit::Stop) => return,
+                Err(payload) => {
+                    // Kurtarma yolu (RT dışı): panik yükü ve bozuk çekirdek burada düşürülür.
+                    drop(payload);
+                    drop(core);
+                    self.io.front.reset();
+                    restarts = restarts.saturating_add(1);
+                    self.metrics.tx_restarts.store(restarts, Ordering::Relaxed);
+                    if !budget.allow() {
+                        push_event(
+                            &mut self.links.events,
+                            &self.metrics,
+                            PipelineEvent::GaveUp {
+                                thread: PipelineThread::Tx,
+                            },
+                        );
+                        return;
+                    }
+                    push_event(
+                        &mut self.links.events,
+                        &self.metrics,
+                        PipelineEvent::Restarted {
+                            thread: PipelineThread::Tx,
+                            restarts,
+                        },
+                    );
+                    std::thread::sleep(self.cfg.restart.backoff);
+                    if self.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rt_loop(
+        core: &mut TxCore,
+        io: &mut TxIo,
+        state: &mut TxState,
+        links: &mut ThreadLinks<CaptureFrontEnd>,
+        metrics: &PipelineMetrics,
+        stop: &AtomicBool,
+        wake: &ThreadWake,
+        liveness: Duration,
+    ) -> LoopExit {
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return LoopExit::Stop;
+            }
+            let woke = wake.wait(liveness);
+            let exit = rt_section(|| {
+                if woke {
+                    PipelineMetrics::inc(&metrics.tx_wakeups);
+                }
+                while links.returned.slots() > 0 {
+                    let Ok(new_front) = links.handover.pop() else {
+                        break;
+                    };
+                    let old = core::mem::replace(&mut io.front, new_front);
+                    let _ = links.returned.push(Returned::Capture(old));
+                }
+                while let Ok(cmd) = links.commands.peek() {
+                    if needs_return_slot(cmd) && links.returned.slots() == 0 {
+                        break;
+                    }
+                    let Ok(cmd) = links.commands.pop() else {
+                        break;
+                    };
+                    match core.apply_command(cmd, state, metrics) {
+                        tx::TxCommandOutcome::Applied => {}
+                        tx::TxCommandOutcome::Retire(r) => {
+                            let _ = links.returned.push(Returned::Retired(r));
+                        }
+                        tx::TxCommandOutcome::NotForTx(c) => {
+                            let _ = links.returned.push(Returned::Command(c));
+                        }
+                        tx::TxCommandOutcome::Shutdown => return true,
+                    }
+                }
+                let _ = core.process(io, state, metrics);
+                false
+            });
+            if exit {
+                return LoopExit::Stop;
+            }
+        }
+    }
+}
+
+struct RxThread {
+    links: ThreadLinks<RenderBackEnd>,
+    io: RxIo,
+    state: RxState,
+    metrics: Arc<PipelineMetrics>,
+    stop: Arc<AtomicBool>,
+    cfg: PipelineConfig,
+}
+
+impl RxThread {
+    fn run(mut self, wake_tx: std::sync::mpsc::SyncSender<Arc<ThreadWake>>) {
+        let wake = Arc::new(ThreadWake::for_current_thread());
+        if wake_tx.send(Arc::clone(&wake)).is_err() {
+            return;
+        }
+        drop(wake_tx);
+        let _mmcss = register_mmcss(self.cfg.mmcss, &self.metrics, true);
+        let liveness = Duration::from_millis(u64::from(self.cfg.liveness_ms));
+        let clock = MonotonicClock::new();
+        let mut budget = RestartBudget::new(self.cfg.restart);
+        let mut restarts = 0u32;
+        loop {
+            let policy = Box::new(FixedPolicy::new(
+                self.cfg.jitter_target_ms,
+                self.cfg.jitter_max_excess_ms,
+            ));
+            let mut core = match RxCore::new(self.cfg.jitter, policy, self.cfg.drift) {
+                Ok(c) => c,
+                Err(_) => {
+                    push_event(
+                        &mut self.links.events,
+                        &self.metrics,
+                        PipelineEvent::CoreInitFailed {
+                            thread: PipelineThread::Rx,
+                        },
+                    );
+                    return;
+                }
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                Self::rt_loop(
+                    &mut core,
+                    &mut self.io,
+                    &mut self.state,
+                    &mut self.links,
+                    &self.metrics,
+                    &self.stop,
+                    &wake,
+                    &clock,
+                    liveness,
+                )
+            }));
+            match result {
+                Ok(LoopExit::Stop) => return,
+                Err(payload) => {
+                    drop(payload);
+                    drop(core);
+                    self.io.back.reset();
+                    restarts = restarts.saturating_add(1);
+                    self.metrics.rx_restarts.store(restarts, Ordering::Relaxed);
+                    if !budget.allow() {
+                        push_event(
+                            &mut self.links.events,
+                            &self.metrics,
+                            PipelineEvent::GaveUp {
+                                thread: PipelineThread::Rx,
+                            },
+                        );
+                        return;
+                    }
+                    push_event(
+                        &mut self.links.events,
+                        &self.metrics,
+                        PipelineEvent::Restarted {
+                            thread: PipelineThread::Rx,
+                            restarts,
+                        },
+                    );
+                    std::thread::sleep(self.cfg.restart.backoff);
+                    if self.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rt_loop(
+        core: &mut RxCore,
+        io: &mut RxIo,
+        state: &mut RxState,
+        links: &mut ThreadLinks<RenderBackEnd>,
+        metrics: &PipelineMetrics,
+        stop: &AtomicBool,
+        wake: &ThreadWake,
+        clock: &MonotonicClock,
+        liveness: Duration,
+    ) -> LoopExit {
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return LoopExit::Stop;
+            }
+            // Yalnız render uyandırması `true` döndürür; durdurma `unpark` ile gelir (bekleyen
+            // bayrak yok) ve ses üretimine yol açmaz.
+            let woke = wake.wait(liveness);
+            let exit = rt_section(|| {
+                while links.returned.slots() > 0 {
+                    let Ok(new_back) = links.handover.pop() else {
+                        break;
+                    };
+                    let old = core::mem::replace(&mut io.back, new_back);
+                    let _ = links.returned.push(Returned::Render(old));
+                }
+                while let Ok(cmd) = links.commands.peek() {
+                    if needs_return_slot(cmd) && links.returned.slots() == 0 {
+                        break;
+                    }
+                    let Ok(cmd) = links.commands.pop() else {
+                        break;
+                    };
+                    match core.apply_command(cmd, state) {
+                        rx::RxCommandOutcome::Applied => {}
+                        rx::RxCommandOutcome::Retire(r) => {
+                            let _ = links.returned.push(Returned::Retired(r));
+                        }
+                        rx::RxCommandOutcome::NotForRx(c) => {
+                            let _ = links.returned.push(Returned::Command(c));
+                        }
+                        rx::RxCommandOutcome::Shutdown => return true,
+                    }
+                }
+                let now_us = clock.now_100ns() / 10;
+                let _ = core.drain_network(io, metrics, now_us);
+                if woke {
+                    PipelineMetrics::inc(&metrics.rx_wakeups);
+                    let _ = core.produce(io, state, metrics, now_us);
+                } else {
+                    PipelineMetrics::inc(&metrics.rx_timeouts);
+                }
+                false
+            });
+            if exit {
+                return LoopExit::Stop;
+            }
+        }
+    }
+}
+
+/// Çalışan pipeline: iki RT thread'i, akışlar ve denetleyici uçları. `Drop` durdurur.
+pub struct Pipeline {
+    tx: ControlLinks<CaptureFrontEnd>,
+    rx: ControlLinks<RenderBackEnd>,
+    tx_wake: Arc<ThreadWake>,
+    rx_wake: Arc<ThreadWake>,
+    tx_thread: Option<JoinHandle<()>>,
+    rx_thread: Option<JoinHandle<()>>,
+    capture_stream: Option<Box<dyn AudioStream>>,
+    render_stream: Option<Box<dyn AudioStream>>,
+    metrics: Arc<PipelineMetrics>,
+    stop: Arc<AtomicBool>,
+    cfg: PipelineConfig,
+}
+
+impl core::fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Pipeline")
+            .field("tx_alive", &self.is_alive(PipelineThread::Tx))
+            .field("rx_alive", &self.is_alive(PipelineThread::Rx))
+            .field("capture_stream", &self.capture_stream.is_some())
+            .field("render_stream", &self.render_stream.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Pipeline {
+    /// Thread'leri verilen uçlarla başlatır; akış açmaz. Cihaz akışlarını çağıran kurar:
+    /// yakalama ucunu [`WakingCaptureSink`] ile [`Self::tx_wake`]'e, render'ı
+    /// [`Self::rx_wake`]'e bağlar ve [`Self::attach_streams`] ile verir. Testler ve araçlar
+    /// sahte cihazı böyle sürer.
+    pub fn spawn(
+        front: CaptureFrontEnd,
+        back: RenderBackEnd,
+        channels: DatagramChannels,
+        net_wake: Option<Arc<dyn WakeSignal>>,
+        cfg: PipelineConfig,
+    ) -> Result<Self, PipelineError> {
+        cfg.validate()?;
+        let metrics = Arc::new(PipelineMetrics::new(cfg.tx_deadline_us, cfg.rx_deadline_us));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx_ctl, tx_links) = links::<CaptureFrontEnd>();
+        let (rx_ctl, rx_links) = links::<RenderBackEnd>();
+        let DatagramChannels { sender, receiver } = channels;
+
+        let tx_thread = TxThread {
+            links: tx_links,
+            io: TxIo {
+                front: Box::new(front),
+                sender,
+                net_wake,
+            },
+            state: TxState::new(cfg.encoder, cfg.ptt),
+            metrics: Arc::clone(&metrics),
+            stop: Arc::clone(&stop),
+            cfg: cfg.clone(),
+        };
+        let rx_thread = RxThread {
+            links: rx_links,
+            io: RxIo {
+                back: Box::new(back),
+                receiver,
+            },
+            state: RxState::default(),
+            metrics: Arc::clone(&metrics),
+            stop: Arc::clone(&stop),
+            cfg: cfg.clone(),
+        };
+
+        let (wtx, wrx) = std::sync::mpsc::sync_channel(1);
+        let tx_handle = std::thread::Builder::new()
+            .name("sv-tx".into())
+            .spawn(move || tx_thread.run(wtx))
+            .map_err(|_| PipelineError::ThreadStart)?;
+        let tx_wake = wrx.recv_timeout(START_TIMEOUT).ok();
+
+        let (wtx, wrx) = std::sync::mpsc::sync_channel(1);
+        let rx_spawn = std::thread::Builder::new()
+            .name("sv-rx".into())
+            .spawn(move || rx_thread.run(wtx));
+        let (rx_handle, rx_wake) = match rx_spawn {
+            Ok(h) => {
+                let w = wrx.recv_timeout(START_TIMEOUT).ok();
+                (Some(h), w)
+            }
+            Err(_) => (None, None),
+        };
+
+        match (tx_wake, rx_wake, rx_handle) {
+            (Some(tx_wake), Some(rx_wake), Some(rx_handle)) => Ok(Self {
+                tx: tx_ctl,
+                rx: rx_ctl,
+                tx_wake,
+                rx_wake,
+                tx_thread: Some(tx_handle),
+                rx_thread: Some(rx_handle),
+                capture_stream: None,
+                render_stream: None,
+                metrics,
+                stop,
+                cfg,
+            }),
+            (_, _, rx_handle) => {
+                stop.store(true, Ordering::Release);
+                tx_handle.thread().unpark();
+                let _ = tx_handle.join();
+                if let Some(h) = rx_handle {
+                    h.thread().unpark();
+                    let _ = h.join();
+                }
+                Err(PipelineError::ThreadStart)
+            }
+        }
+    }
+
+    /// Cihazları açar ve pipeline'ı başlatır: biçim yoklama → halkalar → thread'ler →
+    /// yakalama ve render akışları (render RX'i uyandırır, yakalama TX'i). Hata olursa açılan
+    /// her şey kapatılır.
+    pub fn start(
+        backend: &mut dyn DeviceBackend,
+        channels: DatagramChannels,
+        net_wake: Option<Arc<dyn WakeSignal>>,
+        cfg: PipelineConfig,
+    ) -> Result<Self, PipelineError> {
+        Self::start_inner(Backends::One(backend), channels, net_wake, cfg)
+    }
+
+    /// [`Self::start`]; yakalama ve render ayrı arka uçlardan (ör. gerçek mikrofon + sahte
+    /// render; `call --local`).
+    pub fn start_split(
+        capture_backend: &mut dyn DeviceBackend,
+        render_backend: &mut dyn DeviceBackend,
+        channels: DatagramChannels,
+        net_wake: Option<Arc<dyn WakeSignal>>,
+        cfg: PipelineConfig,
+    ) -> Result<Self, PipelineError> {
+        Self::start_inner(
+            Backends::Two(capture_backend, render_backend),
+            channels,
+            net_wake,
+            cfg,
+        )
+    }
+
+    fn start_inner(
+        mut backends: Backends<'_>,
+        channels: DatagramChannels,
+        net_wake: Option<Arc<dyn WakeSignal>>,
+        cfg: PipelineConfig,
+    ) -> Result<Self, PipelineError> {
+        cfg.validate()?;
+        let (cap_fmt, front, producer) = Self::build_capture(backends.capture(), &cfg)?;
+        let overrun = front.overrun_counter();
+        let (ren_fmt, back, consumer) = Self::build_render(backends.render(), &cfg)?;
+        let mut p = Self::spawn(front, back, channels, net_wake, cfg.clone())?;
+        let sink = WakingCaptureSink::new(producer, p.tx_wake_arc(), overrun);
+        // Hata yolunda `p` düşer: thread'ler durdurulur (Drop).
+        p.capture_stream = Some(Self::open_capture(backends.capture(), &cfg, cap_fmt, sink)?);
+        let wake = p.rx_wake_arc();
+        p.render_stream = Some(Self::open_render(
+            backends.render(),
+            &cfg,
+            ren_fmt,
+            consumer,
+            wake,
+        )?);
+        Ok(p)
+    }
+
+    fn build_capture(
+        backend: &mut dyn DeviceBackend,
+        cfg: &PipelineConfig,
+    ) -> Result<
+        (
+            DeviceFormat,
+            CaptureFrontEnd,
+            sv_audio_io::ring::CaptureProducer,
+        ),
+        PipelineError,
+    > {
+        let fmt = backend.mix_format(Direction::Capture, &cfg.capture.device)?;
+        let (producer, consumer) = capture_ring(&fmt, cfg.capture_ring_ms, cfg.capture_policy)?;
+        let front = CaptureFrontEnd::new(consumer, fmt)?;
+        Ok((fmt, front, producer))
+    }
+
+    fn build_render(
+        backend: &mut dyn DeviceBackend,
+        cfg: &PipelineConfig,
+    ) -> Result<
+        (
+            DeviceFormat,
+            RenderBackEnd,
+            sv_audio_io::ring::RenderConsumer,
+        ),
+        PipelineError,
+    > {
+        let fmt = backend.mix_format(Direction::Render, &cfg.render.device)?;
+        let (producer, consumer) = render_ring(&fmt, cfg.render_ring_ms)?;
+        let back = RenderBackEnd::new(producer, fmt, cfg.render_target_ms, cfg.max_drift_ppm())?;
+        Ok((fmt, back, consumer))
+    }
+
+    fn open_capture(
+        backend: &mut dyn DeviceBackend,
+        cfg: &PipelineConfig,
+        fmt: DeviceFormat,
+        sink: WakingCaptureSink,
+    ) -> Result<Box<dyn AudioStream>, PipelineError> {
+        let stream = backend.open_capture(
+            &cfg.capture,
+            CaptureWiring {
+                sink: Box::new(sink),
+            },
+        )?;
+        if stream.format() != fmt {
+            return Err(PipelineError::FormatUnsupported);
+        }
+        Ok(stream)
+    }
+
+    fn open_render(
+        backend: &mut dyn DeviceBackend,
+        cfg: &PipelineConfig,
+        fmt: DeviceFormat,
+        consumer: sv_audio_io::ring::RenderConsumer,
+        wake: Arc<dyn WakeSignal>,
+    ) -> Result<Box<dyn AudioStream>, PipelineError> {
+        let stream = backend.open_render(
+            &cfg.render,
+            RenderWiring {
+                source: Box::new(consumer),
+                wake,
+                wake_below_ms: cfg.render_target_ms,
+                reference: None,
+            },
+        )?;
+        if stream.format() != fmt {
+            return Err(PipelineError::FormatUnsupported);
+        }
+        Ok(stream)
+    }
+
+    /// Cihaz akışını kapatıp yeniden açar (cihaz kaybı, varsayılan değişimi). Yeni halka ve
+    /// uç devir kuyruğuyla RT thread'ine verilir; eski uç [`Returned`] ile döner.
+    pub fn reopen(
+        &mut self,
+        direction: Direction,
+        backend: &mut dyn DeviceBackend,
+    ) -> Result<(), PipelineError> {
+        self.collect_returned();
+        let cfg = self.cfg.clone();
+        match direction {
+            Direction::Capture => {
+                if self.tx.handover.slots() == 0 {
+                    return Err(PipelineError::QueueFull);
+                }
+                if let Some(mut s) = self.capture_stream.take() {
+                    let _ = s.stop();
+                }
+                let (fmt, front, producer) = Self::build_capture(backend, &cfg)?;
+                let overrun = front.overrun_counter();
+                self.tx
+                    .handover
+                    .push(Box::new(front))
+                    .map_err(|_| PipelineError::QueueFull)?;
+                let sink = WakingCaptureSink::new(producer, self.tx_wake_arc(), overrun);
+                let s = Self::open_capture(backend, &cfg, fmt, sink)?;
+                self.capture_stream = Some(s);
+            }
+            Direction::Render => {
+                if self.rx.handover.slots() == 0 {
+                    return Err(PipelineError::QueueFull);
+                }
+                if let Some(mut s) = self.render_stream.take() {
+                    let _ = s.stop();
+                }
+                let (fmt, back, consumer) = Self::build_render(backend, &cfg)?;
+                self.rx
+                    .handover
+                    .push(Box::new(back))
+                    .map_err(|_| PipelineError::QueueFull)?;
+                let s = Self::open_render(backend, &cfg, fmt, consumer, self.rx_wake_arc())?;
+                self.render_stream = Some(s);
+            }
+        }
+        Ok(())
+    }
+
+    /// Dışarıda kurulan akışları pipeline'a bağlar (bkz. [`Self::spawn`]); kapanışta önce
+    /// akışlar durdurulur.
+    pub fn attach_streams(
+        &mut self,
+        capture: Option<Box<dyn AudioStream>>,
+        render: Option<Box<dyn AudioStream>>,
+    ) {
+        if capture.is_some() {
+            self.capture_stream = capture;
+        }
+        if render.is_some() {
+            self.render_stream = render;
+        }
+    }
+
+    /// Yeni yakalama ucunu TX'e verir (sahte cihaz ve testler için; bkz. [`Self::reopen`]).
+    pub fn hand_over_capture(&mut self, front: CaptureFrontEnd) -> Result<(), PipelineError> {
+        self.tx
+            .handover
+            .push(Box::new(front))
+            .map_err(|_| PipelineError::QueueFull)
+    }
+
+    /// Yeni render ucunu RX'e verir.
+    pub fn hand_over_render(&mut self, back: RenderBackEnd) -> Result<(), PipelineError> {
+        self.rx
+            .handover
+            .push(Box::new(back))
+            .map_err(|_| PipelineError::QueueFull)
+    }
+
+    /// TX thread'inin uyandırma sinyali (yakalama ucu buna bağlanır).
+    pub fn tx_wake(&self) -> Arc<ThreadWake> {
+        Arc::clone(&self.tx_wake)
+    }
+
+    /// RX thread'inin uyandırma sinyali (render akışı buna bağlanır).
+    pub fn rx_wake(&self) -> Arc<ThreadWake> {
+        Arc::clone(&self.rx_wake)
+    }
+
+    fn tx_wake_arc(&self) -> Arc<dyn WakeSignal> {
+        Arc::clone(&self.tx_wake) as Arc<dyn WakeSignal>
+    }
+
+    fn rx_wake_arc(&self) -> Arc<dyn WakeSignal> {
+        Arc::clone(&self.rx_wake) as Arc<dyn WakeSignal>
+    }
+
+    /// Komutu ilgili thread'(ler)e yönlendirir. Dolu kuyrukta komut geri verilir.
+    /// `ReopenDevice` burada işlenmez (arka uç gerekir): [`Self::reopen`].
+    pub fn send(&mut self, cmd: PipelineCommand) -> Result<(), PipelineCommand> {
+        self.collect_returned();
+        match cmd {
+            PipelineCommand::SetDeafened(d) => {
+                // İki thread de bilmeli: TX susar, RX sessiz çalar. Önce yer denetlenir ki
+                // yarım uygulanmasın.
+                if self.tx.commands.slots() == 0 || self.rx.commands.slots() == 0 {
+                    return Err(PipelineCommand::SetDeafened(d));
+                }
+                let _ = self.tx.commands.push(PipelineCommand::SetDeafened(d));
+                let _ = self.rx.commands.push(PipelineCommand::SetDeafened(d));
+                Ok(())
+            }
+            PipelineCommand::Shutdown => {
+                self.stop.store(true, Ordering::Release);
+                self.unpark_threads();
+                Ok(())
+            }
+            c @ (PipelineCommand::ReplaceRxChain(_) | PipelineCommand::ReplaceJitterPolicy(_)) => {
+                self.rx
+                    .commands
+                    .push(c)
+                    .map_err(|rtrb::PushError::Full(c)| c)
+            }
+            c @ PipelineCommand::ReopenDevice(_) => Err(c),
+            c => self
+                .tx
+                .commands
+                .push(c)
+                .map_err(|rtrb::PushError::Full(c)| c),
+        }
+    }
+
+    /// Geri dönen nesneleri toplar ve **burada** (RT dışı) düşürür. Yanlış yönlenen komut
+    /// sayısını döndürür (0 beklenir).
+    pub fn collect_returned(&mut self) -> usize {
+        let mut misrouted = 0usize;
+        for q in [&mut self.tx.returned, &mut self.rx.returned] {
+            while let Ok(r) = q.pop() {
+                if matches!(r, Returned::Command(_)) {
+                    misrouted = misrouted.saturating_add(1);
+                }
+                drop(r);
+            }
+        }
+        misrouted
+    }
+
+    /// Sıradaki pipeline olayı.
+    pub fn poll_event(&mut self) -> Option<PipelineEvent> {
+        self.tx
+            .events
+            .pop()
+            .ok()
+            .or_else(|| self.rx.events.pop().ok())
+    }
+
+    /// Canlı sayaçlar.
+    pub fn metrics(&self) -> &Arc<PipelineMetrics> {
+        &self.metrics
+    }
+
+    /// Sayaçların anlık görüntüsü.
+    pub fn snapshot(&self) -> PipelineSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Cihaz akışı sayaçları (akış yoksa `None`).
+    pub fn stream_counters(&self, direction: Direction) -> Option<AudioStreamCounters> {
+        match direction {
+            Direction::Capture => self.capture_stream.as_ref().map(|s| s.counters()),
+            Direction::Render => self.render_stream.as_ref().map(|s| s.counters()),
+        }
+    }
+
+    /// Cihaz akışı biçimi.
+    pub fn stream_format(&self, direction: Direction) -> Option<DeviceFormat> {
+        match direction {
+            Direction::Capture => self.capture_stream.as_ref().map(|s| s.format()),
+            Direction::Render => self.render_stream.as_ref().map(|s| s.format()),
+        }
+    }
+
+    /// Thread hâlâ çalışıyor mu (bütçe aşımında `false`).
+    pub fn is_alive(&self, thread: PipelineThread) -> bool {
+        let h = match thread {
+            PipelineThread::Tx => self.tx_thread.as_ref(),
+            PipelineThread::Rx => self.rx_thread.as_ref(),
+        };
+        h.is_some_and(|h| !h.is_finished())
+    }
+
+    /// Yapılandırma.
+    pub const fn config(&self) -> &PipelineConfig {
+        &self.cfg
+    }
+
+    fn unpark_threads(&self) {
+        for h in [self.tx_thread.as_ref(), self.rx_thread.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            h.thread().unpark();
+        }
+    }
+
+    /// Akışları ve thread'leri durdurur.
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        // Önce akışlar: ses thread'leri halka uçlarını bıraksın.
+        if let Some(mut s) = self.capture_stream.take() {
+            let _ = s.stop();
+        }
+        if let Some(mut s) = self.render_stream.take() {
+            let _ = s.stop();
+        }
+        self.stop.store(true, Ordering::Release);
+        self.unpark_threads();
+        for h in [self.tx_thread.take(), self.rx_thread.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = h.join();
+        }
+        self.collect_returned();
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
