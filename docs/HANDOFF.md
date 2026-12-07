@@ -98,6 +98,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T007 hazırlık (2026-12-07):** kullanıcı PC-A'da `sefavoice.exe`'nin açıldığını, oda oluşturabildiğini ve davet kodunun üretildiğini bildirdi (elle, tek gözlem). İki kardeş **ayrı evlerde/ağlarda**; kullanıcının gördüğü adres 192.168… (iç adres) — §7.2 kontrolü (modem WAN IP'si ↔ dış IP karşılaştırması) iki ev için hâlâ YAPILMADI. **Bulunan eksik (T007 engelleyici):** davet yalnız LAN adresini taşıyor (`CandidateSource::Auto`); internet görüşmesi için host'un dış adresini davete koymanın yolu UI'da yok. Çözüm: UI'da isteğe bağlı "internet adresi" alanı → davete ek aday (STUN/dış istek yok; kullanıcı elle girer). 30 dk koşusunu kullanıcı yapacak.
 
+**Kullanıcı kararı 2026-12-07 (T006-O3):** kardeşin son bilinen adresi bilgisayarda **şifreli (DPAPI kaydında) saklansın** — onaylandı. Uygulama: `sv-secrets` kayıt v2 (v1 kayıtlar okunur), "eşi unut" adresi de siler, adres hiçbir log düzeyinde yazılmaz; sözleşme değişikliği entegratör sırasıyla, dış adres alanı işinden sonra aynı geliştiriciyle seri.
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
