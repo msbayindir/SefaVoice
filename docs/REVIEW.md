@@ -149,7 +149,7 @@ Kanıt (GitHub `windows-latest`, ses cihazı YOK, PC-A/PC-B değil): CI 47725042
 | ID | Önem | Bulgu | Karar | Durum |
 |---|---|---|---|---|
 | O1 | ORTA | Olay gelmezse cihaz kaybı algılanmıyor, thread sonsuza dek dönüyor; `WAIT_FAILED` zaman aşımı sayılıyor | `supervisor.rs`: zaman aşımında cihaz yoklama, art arda sınır → `DeviceLost`, `WAIT_FAILED` ayrı ve anında çıkış; sahte arka uçta arıza enjeksiyonuyla testli | Kapalı; artığı T002-Y3 |
-| O2 | ORTA | `loopback` yanlış CLEAN verebilir (cihaz hataları, atılan örnekler, akmayan ses sayılmıyor) | `Verdict` sıkılaştırıldı; ısınma penceresi yalnız köprü atmalarını muaf tutar | Kapalı (son ek: yakalama karesi > 0 şartı, entegrasyonda) |
+| O2 | ORTA | `loopback` yanlış CLEAN verebilir (cihaz hataları, atılan örnekler, akmayan ses sayılmıyor) | `Verdict` sıkılaştırıldı; ısınma penceresi yalnız köprü atmalarını muaf tutar | Kapalı (son ek `38f8e8e`: yakalama karesi > 0 ve köprü yazımı şartı; CI 47725688983 yeşil, ayrıca incelenmedi) |
 | O3 | ORTA | Gecikme ölçümü sınanmamış; ≤1 ms sapma | 30/60 ms sahte kablo testi (CI'da koşuyor), belirsizlik çıktıda. **`device_path` ≈ kablo + 1 periyot** (cihaz tamponu dahil) — kabul edilen tanım | Kapalı |
 | D1 | DÜŞÜK | `wasapi` crate'i `log` ile cihaz adı/kimliği ve RT yolunda trace basıyor (arka uç yokken etkisiz) | `deny.toml`'da `tracing-log`, `env_logger` yasak; T013 log kanaryasına sahte cihaz adı eklenecek | Kapalı (kanarya T013) |
 | D3–D6, D8, D9 | DÜŞÜK | Panikte Stop, yazma hatasında underrun, köprü MMCSS, manifest, belge, argüman/çıkış kodları | Düzeltildi | Kapalı |
