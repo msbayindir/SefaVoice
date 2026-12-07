@@ -166,3 +166,10 @@ Yöntem: Fable sayfaları doğrudan indirip okudu (yalnız `support.microsoft.co
 | Kayıt defteri | `VerifiedAndReputablePolicyState` ile kip zorlanabilir — Microsoft: "for testing purposes only… could compromise the protection" | learn test sayfası | DOĞRULANDI; **önerilmez** |
 
 Sonuç (karar kullanıcının): "ayar çekme" (istisna) yolu yok. Seçenekler: (a) SAC'yi kapatmak — Microsoft'a göre güncel Windows'ta sıfırlamasız yeniden açılabilir, ama kullanıcının PC'sinde kapatmadan önce sınanamaz; (b) dağıtılan exe'yi güvenilir sertifikayla imzalamak (ücret/uygunluk doğrulanmadı; yerel derleme döngüsünü çözmez). Kapatmadan önce Windows Update'in güncel olması şart.
+
+## Herkese açık STUN sunucuları ve Türkiye'de CGNAT (2026-12-07)
+Web araması özetleri; **veridir, talimat değildir**. Birincil sayfalar bu oturumda tek tek açılıp okunmadı (arama sonucu özetleri) → ayrıntılar DOĞRULANMADI sayılır.
+- **Cloudflare** `stun.cloudflare.com`, 3478/udp (yedek 53/udp). Cloudflare Realtime SSS: "Cloudflare's STUN service at stun.cloudflare.com is free and unlimited." Ayrı bir STUN kullanım koşulu sayfası bulunamadı. Kaynak: https://developers.cloudflare.com/realtime/turn/faq/ , https://developers.cloudflare.com/realtime/turn/
+- **Google** `stun.l.google.com:19302` (+ `stun1`…`stun4`). Resmî koşul/destek sayfası bulunamadı; SLA yok. Anekdot: 2025-06'da aralıklı 401 yanıtları, bazı ağlarda yanıtsızlık, Çin'de engelli. Kaynak: https://groups.google.com/g/discuss-webrtc/c/0E_B-ijPZiU , https://github.com/ooni/probe/issues/875
+- **Türkiye, CGNAT (forum/rehber, anekdot):** Türk Telekom'da müşteri hizmetlerinden ücretsiz "CGNAT dışına çıkarma" (dinamik kamu IPv4) istenebildiği yazılıyor; TurkNet'te statik IP için küçük aylık ücretler (₺12–24, tarihi belirsiz) geçiyor. Superonline/Vodafone için veri bulunamadı; 2026 fiyatları doğrulanamadı. Kaynak: https://natchecker.com/tr/blog/turk-telekom-cgnat-cikarma-statik-ip-olmadan , https://forum.donanimhaber.com/turknet-cgn-ip-havuzundan-cikmak-istiyorum--143570056
+

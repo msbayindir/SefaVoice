@@ -37,7 +37,8 @@ T007. T012 bunu bekler. T008, T009, T011 ile paralel.
 - **Adaylar (T006-D6):** davet/aday listesi çok kartlı ve VPN'li makinede doğru adresi, varsa IPv6'yı içerir.
 - **T006-O3:** kullanıcı onaylarsa son eş adresi `sv-secrets` kayıt v2'ye (DPAPI) eklenir — sözleşme değişikliği isteği, görev başında entegratör sırasıyla; "eşi unut" adresi de siler; adres loglanmaz.
 - **T004'ten:** T001-O1 (yanıt kodu biçimi), T004-D1 (`MAX_AWAITING_AUTH`), D2, D4, D9, D10; T004-O7 (mDNS) ayrı karar.
-
+- **STUN kararı (2026-12-07; kullanıcı kararı mimara bıraktı — "sen kendin bak"):** STUN **varsayılan kapalı kalır**; açmak tek, açık bir kullanıcı eylemidir (ilk kullanımda sorulan "dış adresimi otomatik bul" anahtarı; metin: "bu sunucu yalnız dış IP adresinizi ve zamanı görür, ses oradan geçmez"). Açılınca önerilen varsayılan sunucu `stun.cloudflare.com:3478` (belgeli, ücretsiz; [RESEARCH](../RESEARCH.md)); kullanıcı değiştirebilir (önceki "kullanıcı adresi kendisi girer" şartı buna gevşetildi). Yalnız oda açarken/ararken tek sorgu; sürekli yoklama yok; DNS çözümlemesi de yalnız bu anahtar açıkken. Yanıt güvenilmeyen girdidir. Sunucu yanıt vermezse elle adres alanına düşülür. Relay yok.
+- **Öncelik:** kullanıcı "başkaları da kullanabilmeli, tak çalıştır" hedefini koydu (2026-12-07) → T007'den sonra paralel görevler içinde T010 ilk başlatılır.
 ## Güvenlik / gerçek zamanlı sınırlar
 Varsayılanda sıfır dış istek korunur; STUN/UPnP yalnızca açık kullanıcı eylemiyle. STUN yanıtı güvenilmeyen girdidir (yalnızca aday üretir). Aday listesi boyut sınırlı; karşıdan gelen aday güncellemeleri hız sınırlı ve özel/geçersiz adres sınıflarına karşı süzülür. Sabitlenmiş kipte yabancı anahtar iki rolde TLS düzeyinde reddedilir; etkin eş yerinden edilemez.
 

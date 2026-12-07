@@ -100,6 +100,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **Kullanıcı kararı 2026-12-07 (T006-O3):** kardeşin son bilinen adresi bilgisayarda **şifreli (DPAPI kaydında) saklansın** — onaylandı. Uygulama: `sv-secrets` kayıt v2 (v1 kayıtlar okunur), "eşi unut" adresi de siler, adres hiçbir log düzeyinde yazılmaz; sözleşme değişikliği entegratör sırasıyla, dış adres alanı işinden sonra aynı geliştiriciyle seri.
 
+**Bağlantı yönü (2026-12-07):** kullanıcı "tak çalıştır, başkaları da kullanabilmeli" hedefini vurguladı; STUN kararını mimara bıraktı. Karar: STUN varsayılan kapalı, tek açık kullanıcı onayıyla açılır, önerilen sunucu `stun.cloudflare.com:3478`, değiştirilebilir (ayrıntı [T010 devir ekleri](tasks/T010-nat-ve-yeniden-baglanma.md)). T007'den sonra T010 önceliklidir. Relay (aktarma sunucusu) kararı yok; çift CGNAT'ta doğrudan bağlantı garanti değil — ölçülünce kullanıcıya getirilecek (maliyet = durma noktası).
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
