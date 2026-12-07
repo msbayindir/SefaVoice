@@ -5,16 +5,34 @@
 //! düzeyin altındayken blok üretir; pipeline thread'i yalnız render uyandırma sinyaliyle
 //! (`RenderWiring::wake`) çağırır. Serbest zamanlayıcı yoktur; canlılık zaman aşımında
 //! yalnız komutlar ve alım kuyruğu işlenir, ses üretilmez.
+//!
+//! ## Frame süresi uyarlaması (REVIEW T005-B5b, T009)
+//! Karşı taraf frame süresini (10 ↔ 20 ms) değiştirebilir. RX, gelen paketin süresini Opus
+//! TOC baytından okur ve iki **önceden kurulmuş** jitter buffer ("şerit": 20 ms ve 10 ms)
+//! arasında allocation'sız geçer:
+//! 1. Yeni süreli ve sıra numarası şimdiye kadarkilerin en yenisi olan ilk paket geçişi
+//!    başlatır: hedef şerit sıfırlanır, etkin jitter politikası (`Box` taşınarak) ona geçer,
+//!    yeni paketler oraya girer (`recv`).
+//! 2. Eski şerit tamponundaki paketler çalınmaya devam eder (`active`); boşalınca çalma yeni
+//!    şeride geçer. Yeni şerit bu sürede hedef derinliğe dolduğundan ses kesintisizdir.
+//! 3. Geçişten sonra gelen eski süreli **geç** paket (sıra numarası en yeniden eski) atılır.
+//!
+//! `SILENCE` (yüksüz) paketler o anki `recv` şeridine girer. 10/20 ms dışındaki süreler
+//! (2,5/5/40/60 ms) `recv` şeridine girer; çözücü fazlasını reddeder → PLC.
 
 use sv_audio_io::processor::{MonotonicClock, RtClock, elapsed_us};
 use sv_codec::decoder::{MAX_OUTPUT_SAMPLES, OpusDecoder};
+use sv_codec::toc::Toc;
 use sv_core::audio::{AudioFrame, BLOCK_10MS, FRAME_20MS, SAMPLES_PER_MS};
-use sv_core::net::datagram::{AudioFlags, Datagram, MAX_DATAGRAM_LEN, parse_datagram};
+use sv_core::net::datagram::{AudioFlags, AudioPacket, Datagram, MAX_DATAGRAM_LEN, parse_datagram};
 use sv_core::net::transport::DatagramReceiver;
-use sv_core::pipeline::{JitterPolicy, PipelineCommand, Retired, RxChain, RxContext};
+use sv_core::pipeline::{
+    FrameDuration, JitterPolicy, PipelineCommand, Retired, RxChain, RxContext,
+};
 use sv_dsp_core::limiter::{LimiterConfig, SoftLimiter};
-use sv_jitter::buffer::{JitterBuffer, JitterConfig, Playout};
+use sv_jitter::buffer::{BufferState, JitterBuffer, JitterConfig, JitterStats, Playout};
 use sv_jitter::drift::{DriftConfig, DriftController};
+use sv_jitter::policy::FixedPolicy;
 
 use super::PipelineError;
 use super::front::RenderBackEnd;
@@ -73,9 +91,126 @@ pub struct RxCycle {
     pub blocks: u32,
 }
 
+/// Şerit indeksi: 0 = 20 ms, 1 = 10 ms.
+const fn lane_of(frame: FrameDuration) -> usize {
+    match frame {
+        FrameDuration::Ms20 => 0,
+        FrameDuration::Ms10 => 1,
+    }
+}
+
+const LANE_FRAMES: [FrameDuration; 2] = [FrameDuration::Ms20, FrameDuration::Ms10];
+
+/// Paketin toplam süresi Opus TOC'tan (RFC 6716 §3.1); yalnız 10 ve 20 ms tanınır.
+pub fn packet_frame_duration(payload: &[u8]) -> Option<FrameDuration> {
+    let toc = Toc::parse(*payload.first()?);
+    let frames: u32 = match toc.frame_count_code {
+        0 => 1,
+        1 | 2 => 2,
+        _ => u32::from(*payload.get(1)? & 0x3F),
+    };
+    match u32::from(toc.frame_samples_48k).saturating_mul(frames) {
+        480 => Some(FrameDuration::Ms10),
+        960 => Some(FrameDuration::Ms20),
+        _ => None,
+    }
+}
+
+fn seq_newer(a: u16, b: u16) -> bool {
+    let d = a.wrapping_sub(b);
+    d != 0 && d < 0x8000
+}
+
+/// İki jitter şeridi ve geçiş durumu (bkz. modül belgesi).
+struct Lanes {
+    /// [20 ms, 10 ms].
+    bufs: [JitterBuffer; 2],
+    /// Çalınan şerit.
+    active: usize,
+    /// Yeni paketlerin girdiği şerit (geçiş sürerken `active`'ten farklı).
+    recv: usize,
+    /// Etkin olmayan şeritte duran yer tutucu politika (geçişte taşınır; allocation yok).
+    spare_policy: Option<Box<dyn JitterPolicy>>,
+    /// Görülen en yeni ses paketi sıra numarası.
+    highest_seq: Option<u16>,
+}
+
+impl Lanes {
+    fn get(&self, i: usize) -> &JitterBuffer {
+        let [a, b] = &self.bufs;
+        if i == 0 { a } else { b }
+    }
+
+    fn get_mut(&mut self, i: usize) -> &mut JitterBuffer {
+        let [a, b] = &mut self.bufs;
+        if i == 0 { a } else { b }
+    }
+
+    fn active(&self) -> &JitterBuffer {
+        self.get(self.active)
+    }
+
+    fn active_mut(&mut self) -> &mut JitterBuffer {
+        self.get_mut(self.active)
+    }
+
+    fn recv(&self) -> &JitterBuffer {
+        self.get(self.recv)
+    }
+
+    fn recv_mut(&mut self) -> &mut JitterBuffer {
+        self.get_mut(self.recv)
+    }
+
+    /// Gelen paketin şeridini seçer ve gerekirse geçişi başlatır. RT güvenli.
+    fn route(&mut self, pkt: &AudioPacket<'_>, metrics: &PipelineMetrics) -> Option<usize> {
+        let newest = self.highest_seq.is_none_or(|h| seq_newer(pkt.seq, h));
+        if newest {
+            self.highest_seq = Some(pkt.seq);
+        }
+        let Some(lane) = packet_frame_duration(pkt.payload).map(lane_of) else {
+            return Some(self.recv);
+        };
+        if lane == self.recv || lane == self.active {
+            return Some(lane);
+        }
+        if !newest {
+            // Geçişten sonra gelen eski süreli geç paket: eski ses çalınmaz.
+            PipelineMetrics::inc(&metrics.rx_frame_switch_stray);
+            return None;
+        }
+        // Geçiş başlat: hedef şerit sıfırlanır (politikası da), etkin politika taşınır.
+        self.get_mut(lane).reset();
+        if let Some(spare) = self.spare_policy.take() {
+            let active_policy = self.recv_mut().replace_policy(spare);
+            let placeholder = self.get_mut(lane).replace_policy(active_policy);
+            self.spare_policy = Some(placeholder);
+        }
+        self.recv = lane;
+        PipelineMetrics::inc(&metrics.rx_frame_switches);
+        Some(lane)
+    }
+
+    /// Geçiş sürüyorsa ve eski şerit boşaldıysa çalmayı yeni şeride geçirir; geçtiyse
+    /// yeni frame süresini (örnek) döndürür.
+    fn maybe_finish_switch(&mut self) -> Option<usize> {
+        if self.active == self.recv {
+            return None;
+        }
+        let old = self.active();
+        let drained = old.depth_frames() == 0 || matches!(old.state(), BufferState::Idle);
+        if !drained {
+            return None;
+        }
+        self.active_mut().reset();
+        self.active = self.recv;
+        Some(self.active().frame_samples() as usize)
+    }
+}
+
 /// RX çekirdeği.
 pub struct RxCore {
-    jitter: JitterBuffer,
+    lanes: Lanes,
     decoder: OpusDecoder,
     drift: DriftController,
     chain: Box<RxChain>,
@@ -111,15 +246,40 @@ impl RxCore {
         drift: DriftConfig,
     ) -> Result<Self, PipelineError> {
         let frame_samples = jitter.frame.samples();
-        let jitter =
-            JitterBuffer::new(jitter, policy).map_err(|_| PipelineError::Config("jitter"))?;
+        let first = lane_of(jitter.frame);
+        let placeholder = || -> Box<dyn JitterPolicy> {
+            Box::new(FixedPolicy::new(
+                FixedPolicy::DEFAULT_TARGET_MS,
+                FixedPolicy::DEFAULT_MAX_EXCESS_MS,
+            ))
+        };
+        let mut policies = [Some(placeholder()), Some(placeholder())];
+        if let Some(slot) = policies.get_mut(first) {
+            *slot = Some(policy);
+        }
+        let mut mk = |i: usize| {
+            let pol = policies
+                .get_mut(i)
+                .and_then(Option::take)
+                .ok_or(PipelineError::Internal)?;
+            let frame = LANE_FRAMES.get(i).copied().ok_or(PipelineError::Internal)?;
+            JitterBuffer::new(JitterConfig { frame, ..jitter }, pol)
+                .map_err(|_| PipelineError::Config("jitter"))
+        };
+        let bufs = [mk(0)?, mk(1)?];
         let decoder = OpusDecoder::new().map_err(PipelineError::Codec)?;
         let drift = DriftController::new(drift).map_err(|_| PipelineError::Config("drift"))?;
         let limiter = SoftLimiter::new(LimiterConfig::default())
             .map_err(|_| PipelineError::Config("limiter"))?;
         let block = AudioFrame::silence(BLOCK_10MS).map_err(|_| PipelineError::Internal)?;
         Ok(Self {
-            jitter,
+            lanes: Lanes {
+                bufs,
+                active: first,
+                recv: first,
+                spare_policy: Some(placeholder()),
+                highest_seq: None,
+            },
             decoder,
             drift,
             chain: Box::new(RxChain::new()),
@@ -143,9 +303,25 @@ impl RxCore {
         self.chain.latency_samples()
     }
 
-    /// Jitter tamponunun anlık derinliği (ms).
+    /// Jitter tamponunun anlık derinliği (ms; çalınan şerit).
     pub fn jitter_depth_ms(&self) -> u32 {
-        self.jitter.depth_ms()
+        self.lanes.active().depth_ms()
+    }
+
+    /// Çalınan şeridin frame süresi.
+    pub fn playout_frame(&self) -> FrameDuration {
+        LANE_FRAMES
+            .get(self.lanes.active)
+            .copied()
+            .unwrap_or(FrameDuration::Ms20)
+    }
+
+    /// Yeni paketlerin girdiği şeridin frame süresi.
+    pub fn receive_frame(&self) -> FrameDuration {
+        LANE_FRAMES
+            .get(self.lanes.recv)
+            .copied()
+            .unwrap_or(FrameDuration::Ms20)
     }
 
     /// Komutu uygular. RT güvenli: kutulu nesneler düşürülmez, geri verilir.
@@ -160,7 +336,8 @@ impl RxCore {
                 RxCommandOutcome::Retire(Retired::RxChain(old))
             }
             PipelineCommand::ReplaceJitterPolicy(p) => {
-                let old = self.jitter.replace_policy(p);
+                // Etkin politika paketlerin girdiği şerittedir.
+                let old = self.lanes.recv_mut().replace_policy(p);
                 RxCommandOutcome::Retire(Retired::JitterPolicy(old))
             }
             PipelineCommand::Shutdown => RxCommandOutcome::Shutdown,
@@ -181,7 +358,9 @@ impl RxCore {
             let bytes = self.recv_buf.get(..len).unwrap_or(&[]);
             match parse_datagram(bytes) {
                 Ok(Datagram::Audio(pkt)) => {
-                    let _ = self.jitter.push(&pkt, now_us);
+                    if let Some(lane) = self.lanes.route(&pkt, metrics) {
+                        let _ = self.lanes.get_mut(lane).push(&pkt, now_us);
+                    }
                 }
                 Ok(Datagram::ReceiverReport { report, .. }) => metrics.store_peer_report(&report),
                 Err(_) => PipelineMetrics::inc(&metrics.rx_bad_datagrams),
@@ -262,6 +441,9 @@ impl RxCore {
 
     /// Jitter buffer'dan bir frame çeker ve `pcm`'e çözer.
     fn next_frame(&mut self, metrics: &PipelineMetrics, now_us: u64) {
+        if let Some(fs) = self.lanes.maybe_finish_switch() {
+            self.frame_samples = fs;
+        }
         let fs = self.frame_samples;
         self.pcm_pos = 0;
         self.pcm_len = fs;
@@ -270,7 +452,7 @@ impl RxCore {
                 self.pcm_len = 0;
                 return;
             };
-            match self.jitter.pop(now_us) {
+            match self.lanes.active_mut().pop(now_us) {
                 Playout::Idle | Playout::Buffering => {
                     out.fill(0.0);
                     (Ok(fs), false, self.pcm_ts.wrapping_add(fs as u32))
@@ -328,13 +510,15 @@ impl RxCore {
     /// ama henüz çalınmamış örnekler; hedef = jitter hedefi + yarım frame (çözülmüş kuyruğun
     /// ortalaması; T003 `drift_sim` modeliyle aynı). Yalnız oynatma sürerken güncellenir.
     fn update_drift(&mut self, io: &mut RxIo) {
-        if !self.jitter.is_playing() {
+        if !self.lanes.active().is_playing() || self.lanes.active != self.lanes.recv {
+            // Geçiş sırasında derinlik iki şeride bölünür; denetleyici bekler.
             return;
         }
         let pending = self.pcm_len.saturating_sub(self.pcm_pos);
-        let depth = f64::from(self.jitter.depth_ms()) + (pending as f64) / (SAMPLES_PER_MS as f64);
+        let depth =
+            f64::from(self.lanes.active().depth_ms()) + (pending as f64) / (SAMPLES_PER_MS as f64);
         let half_frame_ms = (self.frame_samples as f64) / (2.0 * SAMPLES_PER_MS as f64);
-        let target = f64::from(self.jitter.target_delay_ms()) + half_frame_ms;
+        let target = f64::from(self.lanes.active().target_delay_ms()) + half_frame_ms;
         let ratio = self.drift.update(
             depth,
             target,
@@ -358,7 +542,8 @@ impl RxCore {
 
     fn mirror_stats(&self, metrics: &PipelineMetrics) {
         use core::sync::atomic::Ordering::Relaxed;
-        let s = self.jitter.stats();
+        let recv = self.lanes.recv();
+        let s = sum_stats(&self.lanes.get(0).stats(), &self.lanes.get(1).stats());
         metrics.rx_received.store(s.received, Relaxed);
         metrics.rx_rejected.store(s.rejected, Relaxed);
         metrics.rx_played.store(s.played, Relaxed);
@@ -371,14 +556,39 @@ impl RxCore {
             .store(s.overflow_dropped, Relaxed);
         metrics.rx_rebuffers.store(s.rebuffers, Relaxed);
         metrics.rx_resyncs.store(s.resyncs, Relaxed);
-        metrics.jitter_us.store(s.jitter_us, Relaxed);
+        metrics.jitter_us.store(recv.stats().jitter_us, Relaxed);
         metrics
             .jitter_target_ms
-            .store(self.jitter.target_delay_ms(), Relaxed);
+            .store(recv.target_delay_ms(), Relaxed);
         metrics
             .jitter_depth_ms
-            .store(self.jitter.depth_ms(), Relaxed);
+            .store(self.lanes.active().depth_ms(), Relaxed);
+        metrics
+            .rx_frame_ms
+            .store(self.playout_frame().millis(), Relaxed);
         let milli = (self.drift.correction_ppm() * 1000.0) as i64;
         metrics.drift_milli_ppm.store(milli, Relaxed);
+    }
+}
+
+/// İki şeridin birikimli sayaçlarının toplamı.
+fn sum_stats(a: &JitterStats, b: &JitterStats) -> JitterStats {
+    JitterStats {
+        received: a.received.saturating_add(b.received),
+        accepted: a.accepted.saturating_add(b.accepted),
+        rejected: a.rejected.saturating_add(b.rejected),
+        late: a.late.saturating_add(b.late),
+        duplicate: a.duplicate.saturating_add(b.duplicate),
+        out_of_range: a.out_of_range.saturating_add(b.out_of_range),
+        resyncs: a.resyncs.saturating_add(b.resyncs),
+        played: a.played.saturating_add(b.played),
+        fec_recovered: a.fec_recovered.saturating_add(b.fec_recovered),
+        concealed: a.concealed.saturating_add(b.concealed),
+        silence_frames: a.silence_frames.saturating_add(b.silence_frames),
+        overflow_dropped: a.overflow_dropped.saturating_add(b.overflow_dropped),
+        overflow_skipped: a.overflow_skipped.saturating_add(b.overflow_skipped),
+        rebuffers: a.rebuffers.saturating_add(b.rebuffers),
+        max_depth_frames: a.max_depth_frames.max(b.max_depth_frames),
+        jitter_us: a.jitter_us.max(b.jitter_us),
     }
 }

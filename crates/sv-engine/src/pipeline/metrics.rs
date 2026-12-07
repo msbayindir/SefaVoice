@@ -78,6 +78,9 @@ pub struct PipelineMetrics {
     pub(crate) rx_overflow_dropped: AtomicU64,
     pub(crate) rx_rebuffers: AtomicU64,
     pub(crate) rx_resyncs: AtomicU64,
+    pub(crate) rx_frame_switches: AtomicU64,
+    pub(crate) rx_frame_switch_stray: AtomicU64,
+    pub(crate) rx_frame_ms: AtomicU32,
     pub(crate) rx_received: AtomicU64,
     pub(crate) rx_rejected: AtomicU64,
     pub(crate) jitter_target_ms: AtomicU32,
@@ -136,6 +139,9 @@ impl PipelineMetrics {
             rx_overflow_dropped: AtomicU64::new(0),
             rx_rebuffers: AtomicU64::new(0),
             rx_resyncs: AtomicU64::new(0),
+            rx_frame_switches: AtomicU64::new(0),
+            rx_frame_switch_stray: AtomicU64::new(0),
+            rx_frame_ms: AtomicU32::new(0),
             rx_received: AtomicU64::new(0),
             rx_rejected: AtomicU64::new(0),
             jitter_target_ms: AtomicU32::new(0),
@@ -247,6 +253,9 @@ impl PipelineMetrics {
             rx_overflow_dropped: l(&self.rx_overflow_dropped),
             rx_rebuffers: l(&self.rx_rebuffers),
             rx_resyncs: l(&self.rx_resyncs),
+            rx_frame_switches: l(&self.rx_frame_switches),
+            rx_frame_switch_stray: l(&self.rx_frame_switch_stray),
+            rx_frame_ms: self.rx_frame_ms.load(Ordering::Relaxed),
             rx_received: l(&self.rx_received),
             rx_rejected: l(&self.rx_rejected),
             jitter_target_ms: self.jitter_target_ms.load(Ordering::Relaxed),
@@ -335,6 +344,12 @@ pub struct PipelineSnapshot {
     pub rx_rebuffers: u64,
     /// Jitter buffer: yeniden eşleme.
     pub rx_resyncs: u64,
+    /// Gelen frame süresi değişimi (10 ↔ 20 ms şerit geçişi; B5b).
+    pub rx_frame_switches: u64,
+    /// Geçişten sonra gelen eski süreli geç paket (atıldı).
+    pub rx_frame_switch_stray: u64,
+    /// Çalınan şeridin frame süresi (ms; 0: henüz üretim yok).
+    pub rx_frame_ms: u32,
     /// Jitter buffer: biçimi geçerli paket.
     pub rx_received: u64,
     /// Jitter buffer: reddedilen paket.
