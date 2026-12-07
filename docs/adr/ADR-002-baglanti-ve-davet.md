@@ -50,3 +50,12 @@ Kanıt: `spikes/s1-quinn-dial/RESULT.md` (dal `t000/net`), CI koşuları 4770471
   2. Hiçbir taraf bir bacağı tek taraflı zaman aşımıyla "yedek" ilan edip diğerini kapatmaz. Küçük anahtarlı taraf seçtiği bacakta kontrol akışından `KeepLeg` bildirir; diğer taraf yalnızca bu bildirimi aldığı bacağı tutar, kalanları kapatır. Bildirim penceresi dolarsa (ör. 3 s) tüm bacaklar kapatılır ve arama yeniden başlar (bağlantısız kalma yerine yeniden deneme).
   3. Aynı yönde yeniden arama, önceki deneme sonuçlanmadan yeni bacak açmaz (deneme başına tek bekleyen bacak/aday).
   Bayt düzeyi tarif T004 görev dosyasına; kayıp/gecikme enjekte eden tekilleştirme testi T004 (loopback + bozma katmanı) ve T010 (çoklu aday) için zorunlu. `KeepLeg` mesaj tipi T001'de `sv-core` kontrol mesajlarına eklenir.
+
+## Ek B — T004 sonucu: davet kipinde bacak seçimi (2026-12-07)
+Kanıt: `crates/sv-net/src/punch.rs` (`select_leg_invite`), test `invite_two_legs_same_joiner_dedup_under_impairment` (5 tohum, %3 kayıp, 10±10 ms gecikme; loopback), CI 47738840948; bağımsız inceleme 2 tur.
+
+- **Ek A kural 1'e ekleme:** davet kipinde aday küme "küçük anahtarlı tarafın başlattıkları" değil, **tüm bacaklardır**; tutulacak bacak = `leg_id` (exporter `EXPORTER-SefaVoice-leg-v1`) en küçük olan. Gerekçe: tek yönlü davette bütün bacakları katılımcı başlatır; host'un anahtarı küçükse Ek A filtresi boş küme verir. Kural başlatandan bağımsız olduğundan iki yönlü davetle (T010) de uyumludur. Sabitlenmiş (eşleşmiş) kipte Ek A kural 1 aynen geçerlidir.
+- Kural 2 değişmedi: bağlayıcı karar küçük anahtarlı tarafın `KeepLeg` bildirimidir; kümeler kayıp yüzünden farklı görülse de diğer taraf yalnız bildirilen bacağı tutar.
+- Ek A'daki "5 hatalı MAC daveti yakar" davranışı **kaldırıldı** ([SECURITY §4](../SECURITY.md)).
+- Açık kalan (T010): `KeepLeg` penceresi, yeniden arama kuralı (kural 3), çoklu aday; gerçek LAN (T006) ve iki-NAT (T010).
+
