@@ -3207,10 +3207,10 @@ dependencies = [
  "sv-dsp-core",
  "sv-jitter",
  "sv-net",
- "sv-secrets",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3274,12 +3274,10 @@ dependencies = [
  "sv-audio-io",
  "sv-codec",
  "sv-core",
- "sv-dsp",
  "sv-dsp-core",
  "sv-engine",
  "sv-jitter",
  "sv-net",
- "sv-secrets",
  "tokio",
  "tracing",
  "tracing-subscriber",
