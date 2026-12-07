@@ -220,6 +220,18 @@ pub struct SimConfig {
     pub render_target_ms: u32,
     pub jitter_target_ms: u32,
     pub tap_seconds: u32,
+    /// Susturma açılış kesimi (T005-D1) sim saatiyle etkin mi. Sahte yakalama damgası
+    /// `k × 100 000` (100 ns), sim saati `k` adımda aynı değeri verir: taban uyuşur.
+    pub privacy_cut: bool,
+}
+
+/// Sim saatini 100 ns olarak veren kesim saati (sahte yakalama damgasıyla aynı taban).
+pub struct SimCutClock(pub Arc<AtomicU64>);
+
+impl sv_audio_io::processor::RtClock for SimCutClock {
+    fn now_100ns(&self) -> u64 {
+        self.0.load(Ordering::Acquire) * 10
+    }
 }
 
 impl Default for SimConfig {
@@ -239,6 +251,7 @@ impl Default for SimConfig {
             render_target_ms: 20,
             jitter_target_ms: 40,
             tap_seconds: 20,
+            privacy_cut: true,
         }
     }
 }
@@ -277,18 +290,17 @@ impl SimCall {
 
         let tx_wake = Arc::new(FlagWake::default());
         let (cp, cc) = capture_ring(&cfg.cap_fmt, 200, CapturePolicy::default()).unwrap();
-        let front = CaptureFrontEnd::new(cc, cfg.cap_fmt).unwrap();
+        let mut front = CaptureFrontEnd::new(cc, cfg.cap_fmt).unwrap();
+        if cfg.privacy_cut {
+            front.set_cut_clock(Box::new(SimCutClock(Arc::clone(&clock))));
+        }
         let cap = FakeCaptureDevice::new(
             cfg.cap_fmt,
             10,
             cfg.cap_drift_ppm,
             cfg.signal.clone(),
             CaptureWiring {
-                sink: Box::new(WakingCaptureSink::new(
-                    cp,
-                    tx_wake.clone(),
-                    front.overrun_counter(),
-                )),
+                sink: Box::new(WakingCaptureSink::new(cp, tx_wake.clone(), &front)),
             },
             Arc::new(StreamMetrics::new(10_000)),
         )

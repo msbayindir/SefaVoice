@@ -41,7 +41,9 @@ use sv_core::metrics::CallMetrics;
 use sv_core::net::control::{AuthResultCode, ControlMessage};
 use sv_core::net::datagram::ReceiverReport;
 use sv_core::net::transport::{PathStats, Transport, TransportEvent};
-use sv_core::pipeline::{JitterPolicy, NsMode, PipelineCommand, PipelineThread, RxChain, TxChain};
+use sv_core::pipeline::{
+    JitterPolicy, NsMode, PipelineCommand, PipelineThread, PttConfig, RxChain, TxChain,
+};
 use sv_net::error::NetError;
 
 use crate::pipeline::{
@@ -84,10 +86,50 @@ pub struct MediaStatus {
     pub confirmed: bool,
 }
 
+/// UI'nın susturma/sağırlık göstergesi (REVIEW T005-D4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaIndicator {
+    /// Pipeline istenen durumu uyguladı (`confirmed`): "susturuldu"/"açık" gösterilir.
+    Applied,
+    /// Henüz onaylanmadı, süre [`MEDIA_CONFIRM_WARN_AFTER`]'dan kısa: "uygulanıyor".
+    Applying,
+    /// [`MEDIA_CONFIRM_WARN_AFTER`]'dan uzun süredir onaysız: uyarı ("susturma
+    /// doğrulanamadı"). Kapalı-güvenli: kullanıcıya susturulmuş olduğu söylenmez.
+    Unconfirmed,
+}
+
+/// Onaysız medya durumu bu süreyi aşınca UI uyarı gösterir (T005-D4).
+pub const MEDIA_CONFIRM_WARN_AFTER: Duration = Duration::from_secs(1);
+
+/// `media_status().confirmed`'ın zaman içindeki izleyicisi (UI thread'inde, RT dışı).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MediaConfirmWatch {
+    unconfirmed_since: Option<Instant>,
+}
+
+impl MediaConfirmWatch {
+    /// Yeni gözlem; göstergeyi döndürür.
+    pub fn observe(&mut self, confirmed: bool, now: Instant) -> MediaIndicator {
+        if confirmed {
+            self.unconfirmed_since = None;
+            return MediaIndicator::Applied;
+        }
+        let since = *self.unconfirmed_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= MEDIA_CONFIRM_WARN_AFTER {
+            MediaIndicator::Unconfirmed
+        } else {
+            MediaIndicator::Applying
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Dirty {
     media: bool,
     ptt_release: bool,
+    /// PTT yapılandırması henüz pipeline'a ulaşmadı (PTT açma kapalı-güvenlidir: yeniden
+    /// denenir).
+    ptt_config: bool,
     tx_chain: bool,
     rx_chain: bool,
     jitter: bool,
@@ -131,6 +173,11 @@ pub enum ControllerError {
     /// Pipeline hatası (cihaz yeniden açılışı).
     #[error("pipeline: {0}")]
     Pipeline(PipelineError),
+    /// Bağlanmak istenen pipeline'ın başlangıç medya/PTT durumu denetleyicinin istediğiyle
+    /// uyuşmuyor (REVIEW T005-D2); pipeline durduruldu. [`Controller::start_pipeline`]
+    /// kullanılmalı.
+    #[error("pipeline start state differs from requested media/PTT state")]
+    StartStateMismatch,
 }
 
 /// Motor denetleyicisi.
@@ -141,6 +188,8 @@ pub struct Controller {
     peer_muted: bool,
     peer_deafened: bool,
     ns_mode: NsMode,
+    /// PTT yapılandırması (T005-D2): başlangıç durumuna yazılır.
+    ptt: PttConfig,
     outbox: VecDeque<EngineEvent>,
     outbox_dropped: u64,
     restarts_total: u32,
@@ -185,6 +234,7 @@ impl Controller {
             peer_muted: false,
             peer_deafened: false,
             ns_mode: NsMode::default(),
+            ptt: PttConfig::default(),
             outbox: VecDeque::with_capacity(OUTBOX_CAPACITY),
             outbox_dropped: 0,
             restarts_total: 0,
@@ -202,12 +252,29 @@ impl Controller {
     /// Çalışan pipeline'ı bağlar; mevcut medya durumu, zincirler ve jitter politikası hemen
     /// uygulanır. Kuyruk doluysa `Err(PipelineBusy)` döner ama durum kirli kalır ve `poll`
     /// yeniden dener.
+    ///
+    /// **Başlangıç durumu denetimi (REVIEW T005-D2):** pipeline'ın başlangıç medya durumu
+    /// ([`PipelineConfig::media`]) [`Self::media_start`] ile ya da PTT yapılandırması
+    /// denetleyicininkiyle uyuşmuyorsa pipeline durdurulur ve
+    /// [`ControllerError::StartStateMismatch`] döner: aksi hâlde ilk komut ulaşana kadar
+    /// susturulmamış/PTT'siz mikrofon açık kalabilirdi. Oturum kodu [`Self::start_pipeline`]
+    /// kullanır.
     pub fn attach(&mut self, pipeline: Pipeline) -> Result<(), ControllerError> {
+        let matches = {
+            let cfg = pipeline.config();
+            cfg.media == self.media_start() && cfg.ptt.clamped() == self.ptt.clamped()
+        };
+        if !matches {
+            pipeline.shutdown();
+            return Err(ControllerError::StartStateMismatch);
+        }
+        self.stop_pipeline();
         self.pipeline = Some(pipeline);
         self.last_report = None;
         self.dirty = Dirty {
             media: true,
             ptt_release: false,
+            ptt_config: false,
             tx_chain: self.tx_chain_factory.is_some(),
             rx_chain: self.rx_chain_factory.is_some(),
             jitter: self.jitter_factory.is_some(),
@@ -240,6 +307,7 @@ impl Controller {
     ) -> Result<(), ControllerError> {
         self.stop_pipeline();
         cfg.media = self.media_start();
+        cfg.ptt = self.ptt;
         let p =
             Pipeline::start(backend, channels, net_wake, cfg).map_err(ControllerError::Pipeline)?;
         self.attach(p)
@@ -280,7 +348,7 @@ impl Controller {
             .as_ref()
             .map(|p| p.metrics().applied_media())
             .unwrap_or_default();
-        let pending = self.dirty.media || self.dirty.ptt_release;
+        let pending = self.dirty.media || self.dirty.ptt_release || self.dirty.ptt_config;
         let confirmed = self.pipeline.is_some()
             && in_sync
             && !pending
@@ -295,6 +363,20 @@ impl Controller {
             pending,
             confirmed,
         }
+    }
+
+    /// PTT yapılandırması (T005-D2). Denetleyicide tutulur ve [`Self::start_pipeline`]'da
+    /// başlangıç durumuna yazılır (PTT kullanıcısında mikrofon açık başlamaz). Bağlı
+    /// pipeline'a `SetPtt` gönderilir; kuyruk doluysa kirli kalır ve `poll` yeniden dener.
+    pub fn set_ptt_config(&mut self, cfg: PttConfig) -> Result<(), ControllerError> {
+        self.ptt = cfg.clamped();
+        self.dirty.ptt_config = true;
+        self.flush_dirty()
+    }
+
+    /// Geçerli PTT yapılandırması.
+    pub const fn ptt_config(&self) -> PttConfig {
+        self.ptt
     }
 
     /// PTT kapısı (T011'in Raw Input yolu). **Bırakma** kuyruğa giremezse kirli işaretlenir
@@ -480,6 +562,21 @@ impl Controller {
         Ok(())
     }
 
+    fn flush_ptt_config(&mut self) -> Result<(), ControllerError> {
+        if !self.dirty.ptt_config {
+            return Ok(());
+        }
+        let Some(p) = self.pipeline.as_mut() else {
+            // Pipeline yok: `start_pipeline` başlangıç durumuna yazar.
+            self.dirty.ptt_config = false;
+            return Ok(());
+        };
+        p.send(PipelineCommand::SetPtt(self.ptt))
+            .map_err(|_| ControllerError::PipelineBusy)?;
+        self.dirty.ptt_config = false;
+        Ok(())
+    }
+
     fn flush_tx_chain(&mut self) -> Result<(), ControllerError> {
         if !self.dirty.tx_chain {
             return Ok(());
@@ -547,6 +644,7 @@ impl Controller {
     /// sonra zincirler. İlk hata döner; kalanlar kirli kalır.
     fn flush_dirty(&mut self) -> Result<(), ControllerError> {
         let media = self.flush_media();
+        let ptt_cfg = self.flush_ptt_config();
         let ptt = self.flush_ptt_release();
         let tx = self.flush_tx_chain();
         let rx = self.flush_rx_chain();
@@ -554,13 +652,13 @@ impl Controller {
         if !self.dirty.rx_chain && !self.dirty.jitter {
             self.rx_after_restart = false;
         }
-        media.and(ptt).and(tx).and(rx).and(jitter)
+        media.and(ptt_cfg).and(ptt).and(tx).and(rx).and(jitter)
     }
 
     /// Bekleyen (kirli) bir komut var mı.
     pub const fn has_pending(&self) -> bool {
         let d = self.dirty;
-        d.media || d.ptt_release || d.tx_chain || d.rx_chain || d.jitter
+        d.media || d.ptt_release || d.ptt_config || d.tx_chain || d.rx_chain || d.jitter
     }
 
     /// Transport olayı: medya/NS durumu burada işlenir, diğerleri geri verilir.
@@ -836,18 +934,19 @@ pub fn describe_net_error(e: &NetError) -> &'static str {
 }
 
 /// `AuthRejected(Busy)` sonrası otomatik yeniden deneme için sınırlı bekleme (T004-D11):
-/// `attempt` 0'dan başlar; 1 s, 2 s, 4 s, 8 s, sonra 8 s; [`BUSY_MAX_ATTEMPTS`] denemeden
-/// sonra `None` (vazgeç).
+/// `attempt` 0'dan başlar; 300 ms, 600 ms, 1,2 s, 2,4 s, sonra 3 s (karşı tarafın kapı
+/// yuvası başarısız el sıkışmadan sonra en çok ~3 s dolu kalır); [`BUSY_MAX_ATTEMPTS`]
+/// denemeden sonra `None` (vazgeç).
 pub fn busy_retry_delay(attempt: u32) -> Option<Duration> {
     if attempt >= BUSY_MAX_ATTEMPTS {
         return None;
     }
-    let secs = 1u64 << attempt.min(3);
-    Some(Duration::from_secs(secs))
+    let ms = 300u64 << attempt.min(4);
+    Some(Duration::from_millis(ms.min(3_000)))
 }
 
 /// `Busy` için en çok otomatik deneme.
-pub const BUSY_MAX_ATTEMPTS: u32 = 5;
+pub const BUSY_MAX_ATTEMPTS: u32 = 6;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1071,11 +1170,43 @@ mod tests {
     }
 
     #[test]
+    fn media_indicator_warns_after_one_second_unconfirmed() {
+        let t0 = Instant::now();
+        let mut w = MediaConfirmWatch::default();
+        assert_eq!(w.observe(true, t0), MediaIndicator::Applied);
+        assert_eq!(w.observe(false, t0), MediaIndicator::Applying);
+        assert_eq!(
+            w.observe(false, t0 + Duration::from_millis(999)),
+            MediaIndicator::Applying
+        );
+        assert_eq!(
+            w.observe(false, t0 + Duration::from_secs(1)),
+            MediaIndicator::Unconfirmed
+        );
+        assert_eq!(
+            w.observe(true, t0 + Duration::from_secs(2)),
+            MediaIndicator::Applied
+        );
+        // Onaydan sonra süre yeniden başlar.
+        assert_eq!(
+            w.observe(false, t0 + Duration::from_secs(3)),
+            MediaIndicator::Applying
+        );
+    }
+
+    #[test]
     fn busy_retry_is_bounded() {
         let delays: Vec<_> = (0..10).map(busy_retry_delay).collect();
-        assert_eq!(delays[0], Some(Duration::from_secs(1)));
-        assert_eq!(delays[3], Some(Duration::from_secs(8)));
-        assert_eq!(delays[4], Some(Duration::from_secs(8)));
+        assert_eq!(delays[0], Some(Duration::from_millis(300)));
+        assert_eq!(delays[3], Some(Duration::from_millis(2_400)));
+        assert_eq!(delays[4], Some(Duration::from_secs(3)));
+        assert_eq!(delays[5], Some(Duration::from_secs(3)));
+        assert!(
+            delays
+                .iter()
+                .flatten()
+                .all(|d| *d <= Duration::from_secs(3))
+        );
         assert!(
             delays[BUSY_MAX_ATTEMPTS as usize..]
                 .iter()

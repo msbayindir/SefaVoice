@@ -88,6 +88,12 @@ jobs:
         if: success() || failure()
         run: cargo test -p sv-engine --test mmcss --locked --offline -- --nocapture
 
+      # T005-D5: denormal hiz orani (sessizlik/sinus medyan orani) Windows logunda gorunsun
+      # diye ayri, --nocapture ile. (Ayni test yukaridaki `cargo test` adiminda da kosar.)
+      - name: Denormal hiz orani raporu (tests/denormal.rs --nocapture)
+        if: success() || failure()
+        run: cargo test -p sv-engine --test denormal --locked --offline -- --nocapture
+
       # T005-B8/N9: sahte cihazla tam yol (pipeline + QUIC loopback) release'de. Paylasimli
       # runner gurultusune karsi kural: 3 denemede en az 2 CLEAN. DIRTY denemeler
       # ::warning:: ile isaretlenir; her denemenin summary.* satirlari loga basilir.
