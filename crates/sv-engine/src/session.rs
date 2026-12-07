@@ -321,6 +321,8 @@ pub mod text {
     pub const LOCAL_REJECTED_SAS: &str =
         "Kelimeler onaylanmadı. Eşleşme yapılmadı, hiçbir şey kaydedilmedi.";
     /// Geçici bağlantı onaysız kapandı.
+    /// Geçici bağlantıda onay süresi doldu.
+    pub const PROVISIONAL_TIMEOUT: &str = "Güvenlik kelimeleri 2 dakika içinde iki tarafça onaylanmadı; bağlantı kapatıldı. Hiçbir şey kaydedilmedi.";
     pub const PROVISIONAL_CLOSED: &str =
         "Bağlantı eşleşme tamamlanmadan kapandı. Hiçbir şey kaydedilmedi.";
     /// Eşleşme kaydedilemedi.
@@ -405,6 +407,9 @@ pub struct SessionConfig {
     /// `Bye` gönderildikten sonra bağlantıyı kapatmadan önce tanınan süre (mesajın gitmesi
     /// için).
     pub bye_linger: Duration,
+    /// `BağlıGeçici` (SAS onayı bekleniyor) için üst süre: dolunca bağlantı iz bırakmadan
+    /// kapanır.
+    pub provisional_timeout: Duration,
     /// Davetteki geri döngü (loopback) adaylarını dene (yalnız testler; varsayılan kapalı).
     pub allow_loopback_candidates: bool,
     /// Pipeline yapılandırması (`for_transport` ile kuyruk politikası uç noktadan alınmış).
@@ -424,6 +429,7 @@ impl Default for SessionConfig {
             reconnect_window: Duration::from_secs(u64::from(RECONNECT_WINDOW_SECS)),
             reconnect_probe: Duration::from_secs(2),
             bye_linger: Duration::from_millis(300),
+            provisional_timeout: Duration::from_secs(120),
             allow_loopback_candidates: false,
             pipeline: PipelineConfig::default().for_transport(&endpoint),
             endpoint,
@@ -493,6 +499,8 @@ pub struct Session<L: PeerLink> {
     /// `Bye` gönderilmiş, kapanmayı bekleyen bağlantılar.
     closing: Vec<(L, Instant)>,
     room_expires: Option<Instant>,
+    /// `BağlıGeçici` sona erme anı.
+    provisional_deadline: Option<Instant>,
     joining: bool,
     call: Option<CallAttempt>,
     reconnect_deadline: Option<Instant>,
@@ -545,6 +553,7 @@ impl<L: PeerLink> Session<L> {
             active: None,
             closing: Vec::new(),
             room_expires: None,
+            provisional_deadline: None,
             joining: false,
             call: None,
             reconnect_deadline: None,
@@ -925,6 +934,7 @@ impl<L: PeerLink> Session<L> {
 
     /// Oda, arama ve yeniden bağlanma zamanlayıcılarını bırakır.
     fn cancel_all(&mut self) {
+        self.provisional_deadline = None;
         if self.room_expires.is_some() {
             self.close_room();
         }
@@ -1053,12 +1063,12 @@ impl<L: PeerLink> Session<L> {
             return;
         };
         match link.link_kind() {
-            LinkKind::Invited => self.invited_up(link, peer),
+            LinkKind::Invited => self.invited_up(link, peer, now),
             LinkKind::Pinned => self.pinned_up(link, peer, now),
         }
     }
 
-    fn invited_up(&mut self, mut link: L, peer: PublicKey) {
+    fn invited_up(&mut self, mut link: L, peer: PublicKey, now: Instant) {
         let expected = if link.locally_initiated() {
             self.joining && self.state == SessionState::Connecting
         } else {
@@ -1092,6 +1102,7 @@ impl<L: PeerLink> Session<L> {
                 replaces_pinned,
             }),
         });
+        self.provisional_deadline = Some(now + self.cfg.provisional_timeout);
         self.go(SessionState::ConnectedProvisional);
         self.emit(SessionEvent::SasPrompt {
             words: sas_words_text(&words),
@@ -1368,6 +1379,18 @@ impl<L: PeerLink> Session<L> {
     }
 
     fn run_timers(&mut self, now: Instant) {
+        if let Some(t) = self.provisional_deadline
+            && now >= t
+        {
+            self.provisional_deadline = None;
+            if self.state == SessionState::ConnectedProvisional {
+                // Onaysız: depoya dokunulmaz, yeniden bağlanma yok.
+                self.end_active(Some(ByeReason::Hangup), now);
+                self.cancel_all();
+                self.go(SessionState::Idle);
+                self.emit(SessionEvent::Ended(text::PROVISIONAL_TIMEOUT));
+            }
+        }
         if let Some(t) = self.room_expires
             && now >= t
             && self.state == SessionState::Listening

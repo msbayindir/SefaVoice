@@ -79,6 +79,12 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
                 sas(app, ui);
                 ui.separator();
                 media(app, ui);
+                ui.separator();
+                // Yerel onaydan sonra da görünür: onaysız kapanış iz bırakmaz.
+                if ui.button("Kapat (eşleşmeden çık)").clicked() {
+                    app.send(SessionCommand::HangUp);
+                }
+                ui.label("Onay 2 dakika içinde tamamlanmazsa bağlantı kendiliğinden kapanır.");
             }
             SessionState::Connected | SessionState::Reconnecting => {
                 media(app, ui);

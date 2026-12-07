@@ -1065,3 +1065,47 @@ fn event_debug_does_not_leak_invite_or_words() {
     };
     assert!(!format!("{a:?}").contains("192.168"));
 }
+
+/// ORTA-6: SAS onayı bekleyen geçici bağlantı 120 s sonra iz bırakmadan kapanır; yerel
+/// onaydan sonra da kapatılabilir.
+#[test]
+fn provisional_times_out_and_can_be_closed_after_local_confirm() {
+    let st = store(None);
+    let before = blob(&st);
+    let mut r = Rig::new(st.clone());
+    let p = host_to_provisional(&mut r, BIG_PEER);
+    r.cmd(SessionCommand::ConfirmSas(true));
+    r.advance(Duration::from_secs(119));
+    assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
+    r.advance(Duration::from_secs(2));
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert!(r.errors().contains(&text::PROVISIONAL_TIMEOUT));
+    assert!(p.sent_bye(ByeReason::Hangup));
+    r.advance(Duration::from_secs(1));
+    assert!(p.closed().is_some());
+    assert_eq!(blob(&st), before);
+    // Geç gelen eş onayı bir şey değiştirmez.
+    p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+    r.tick();
+    assert_eq!(blob(&st), before);
+
+    // Yerel onaydan sonra kapatma (UI "Kapat").
+    let st = store(None);
+    let before = blob(&st);
+    let mut r = Rig::new(st.clone());
+    let p = host_to_provisional(&mut r, BIG_PEER);
+    r.cmd(SessionCommand::ConfirmSas(true));
+    r.cmd(SessionCommand::HangUp);
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert!(p.sent_bye(ByeReason::Hangup));
+    assert_eq!(blob(&st), before);
+
+    // Eşleşme tamamlanınca zaman aşımı işlemez.
+    let mut r = Rig::new(store(None));
+    let p = host_to_provisional(&mut r, BIG_PEER);
+    r.cmd(SessionCommand::ConfirmSas(true));
+    p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+    r.tick();
+    r.advance(Duration::from_secs(200));
+    assert_eq!(r.s.state(), SessionState::Connected);
+}
