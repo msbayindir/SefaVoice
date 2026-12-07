@@ -46,6 +46,7 @@ use sv_core::pipeline::{
     TxChain, TxContext,
 };
 use sv_core::signal::WakeSignal;
+use sv_net::transport::TxQueuePolicy;
 
 use super::PipelineError;
 use super::front::CaptureFrontEnd;
@@ -56,6 +57,22 @@ pub const SILENCE_REPEATS: u8 = 3;
 
 /// Ön-kayıt halkasındaki en çok frame: [`PttConfig::MAX_PREROLL_MS`] (100 ms) / 20 ms.
 pub const PREROLL_FRAMES: usize = (PttConfig::MAX_PREROLL_MS as usize).div_ceil(20);
+
+/// Ağ pompasının ([`TxQueuePolicy`]) **atmayacağı** en çok ön-kayıt frame'i (REVIEW
+/// T005-B3). PTT basılınca ön-kayıt frame'leri ve güncel frame aynı TX turunda kuyruğa
+/// girer ve pompa tek uyanışta boşaltır; pompa bir uyanışta en çok `target_depth` datagram
+/// gönderir (fazlası **en eskiden** atılır) ve en yeni damgadan `max_age_samples`'tan eski
+/// olanı atar. Bu yüzden:
+/// - derinlik: ön-kayıt + güncel ≤ `target_depth` → ön-kayıt ≤ `target_depth − 1`;
+/// - yaş: en eski ön-kaydın yaşı `n × frame` ≤ `max_age_samples`.
+///
+/// Varsayılan pompa (`target_depth = 3`, 60 ms): 20 ms frame'de 2 frame (40 ms), 10 ms'de
+/// 2 frame (20 ms). [`PttConfig::preroll_ms`] bundan büyükse fazlası kullanılmaz.
+pub fn preroll_cap_frames(policy: &TxQueuePolicy, frame_samples: usize) -> usize {
+    let by_depth = policy.target_depth.max(1) - 1;
+    let by_age = (policy.max_age_samples as usize) / frame_samples.max(1);
+    by_depth.min(by_age).min(PREROLL_FRAMES)
+}
 
 /// TX'in thread yeniden başlatmalarında **korunan** durumu (gizlilik: susturma kaybolmaz;
 /// sıra/zaman damgası sürekliliği).
@@ -75,6 +92,8 @@ pub struct TxState {
     pub next_seq: u16,
     /// Sıradaki 10 ms bloğun 48 kHz zaman damgası (gerçek zamanla ilerler).
     pub clock: u32,
+    /// Ağ pompasının kuyruk politikası (ön-kayıt üst sınırı bundan türetilir; B3).
+    pub tx_queue: TxQueuePolicy,
 }
 
 impl TxState {
@@ -88,7 +107,23 @@ impl TxState {
             params,
             next_seq: 0,
             clock: 0,
+            tx_queue: TxQueuePolicy::default(),
         }
+    }
+
+    /// Ağ pompasının politikasını bildirir (varsayılan: `TxQueuePolicy::default()`).
+    #[must_use]
+    pub const fn with_tx_queue(mut self, tx_queue: TxQueuePolicy) -> Self {
+        self.tx_queue = tx_queue;
+        self
+    }
+
+    /// Etkin ön-kayıt (ms): ayar, pompanın atmayacağı üst sınırla kırpılmış.
+    pub fn effective_preroll_ms(&self) -> u32 {
+        let frame_ms = self.params.frame.millis().max(1);
+        let want = u32::from(self.ptt.preroll_ms).div_ceil(frame_ms);
+        let cap = preroll_cap_frames(&self.tx_queue, self.params.frame.samples()) as u32;
+        want.min(cap).saturating_mul(frame_ms)
     }
 
     fn gate_open(&self, tail_left: u32) -> bool {
@@ -502,7 +537,7 @@ impl TxCore {
         fs: usize,
     ) -> u32 {
         let frame_ms = state.params.frame.millis().max(1);
-        let want = (u32::from(state.ptt.preroll_ms).div_ceil(frame_ms)) as usize;
+        let want = (state.effective_preroll_ms() / frame_ms) as usize;
         let n = want.min(self.preroll_len);
         if n == 0 || self.preroll_frame_samples != fs {
             self.preroll_len = 0;

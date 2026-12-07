@@ -181,6 +181,9 @@ pub struct PipelineConfig {
     pub liveness_ms: u32,
     /// Yeniden başlatma bütçesi.
     pub restart: RestartPolicy,
+    /// Ağ pompasının TX kuyruğu politikası (`EndpointOptions::tx_queue` ile aynı olmalı);
+    /// PTT ön-kaydının üst sınırı bundan türetilir ([`tx::preroll_cap_frames`]).
+    pub tx_queue: sv_net::transport::TxQueuePolicy,
 }
 
 impl Default for PipelineConfig {
@@ -203,6 +206,7 @@ impl Default for PipelineConfig {
             mmcss: true,
             liveness_ms: 50,
             restart: RestartPolicy::default(),
+            tx_queue: sv_net::transport::TxQueuePolicy::default(),
         }
     }
 }
@@ -753,7 +757,7 @@ impl Pipeline {
                 sender,
                 net_wake,
             },
-            state: TxState::new(cfg.encoder, cfg.ptt),
+            state: TxState::new(cfg.encoder, cfg.ptt).with_tx_queue(cfg.tx_queue),
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             cfg: cfg.clone(),
