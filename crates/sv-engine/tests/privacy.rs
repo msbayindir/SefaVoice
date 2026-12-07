@@ -25,7 +25,8 @@ use std::sync::Arc;
 
 use common::*;
 use sv_audio_io::fake::FakeSignal;
-use sv_core::pipeline::{PipelineCommand, PttConfig};
+use sv_core::audio::AudioFrame;
+use sv_core::pipeline::{PipelineCommand, PttConfig, StageStatus, TxChain, TxContext, TxStage};
 use sv_engine::pipeline::tx::TxCore;
 
 #[cfg(debug_assertions)]
@@ -256,4 +257,138 @@ fn restart_during_mute_and_ptt_tail_never_leaks() {
 fn restart_tx(s: &mut SimCall) {
     TxCore::recover_after_panic(&mut s.tx_io);
     s.tx = TxCore::new(&s.tx_state).unwrap();
+}
+
+/// 40 ms gecikme hattı (T008'in gecikmeli aşamalarının yerine): çıkış = 1920 örnek önceki
+/// giriş. Tampon kurulumda ayrılır. `reported`: bildirdiği gecikme (gerçeği bildirmeyen
+/// aşama: pipeline aşamanın beyanına güvenmeden de susturma sesini sızdırmamalı).
+struct DelayLine {
+    buf: Box<[f32]>,
+    pos: usize,
+    reported: u32,
+}
+
+impl DelayLine {
+    const SAMPLES: usize = 1_920;
+
+    fn new(reported: u32) -> Self {
+        Self {
+            buf: vec![0.0; Self::SAMPLES].into_boxed_slice(),
+            pos: 0,
+            reported,
+        }
+    }
+}
+
+impl TxStage for DelayLine {
+    fn name(&self) -> &'static str {
+        "delay-40ms"
+    }
+    fn latency_samples(&self) -> u32 {
+        self.reported
+    }
+    fn process(&mut self, block: &mut AudioFrame, _ctx: &TxContext) -> StageStatus {
+        for s in block.as_mut_slice() {
+            let out = self.buf[self.pos];
+            self.buf[self.pos] = *s;
+            *s = out;
+            self.pos = (self.pos + 1) % Self::SAMPLES;
+        }
+        StageStatus::Processed
+    }
+}
+
+fn with_delay_line(s: &mut SimCall, reported: u32) {
+    let mut chain = TxChain::new();
+    assert!(
+        chain
+            .pre_ns
+            .push(Box::new(DelayLine::new(reported)))
+            .is_ok()
+    );
+    s.tx_cmd(PipelineCommand::ReplaceTxChain(Box::new(chain)));
+}
+
+/// Alıcıda işaret tonu yok (içerik denetimi; gecikmeli zincirde zaman damgası içeriğin
+/// yakalanma anını göstermez).
+fn assert_no_marker_at_receiver(s: &mut SimCall) {
+    let out = s.drain_tap();
+    let worst = out
+        .chunks(960)
+        .map(|w| tone_amplitude(w, RATE as f64, MARK_HZ))
+        .fold(0.0, f64::max);
+    assert!(worst < 0.03, "alıcıda işaret tonu: {worst:.3}");
+}
+
+/// N3: gecikmeli TX aşamasının iç tamponundaki susturma dönemi sesi susturma açılınca
+/// gönderilmez (40 ms gecikme hattı; işaret tonu susturma pencerelerinde). Aşama gecikmesini
+/// 0 bildirse de (beyana güvenilmez): susturma sırasında zincire gerçek ses verilmez.
+#[test]
+fn delayed_stage_does_not_leak_muted_audio_after_unmute() {
+    let cases = [
+        (PttConfig::default(), DelayLine::SAMPLES as u32),
+        (ptt(100, 180), DelayLine::SAMPLES as u32),
+        (PttConfig::default(), 0),
+    ];
+    for (ptt_cfg, reported) in cases {
+        let w: Windows = vec![(150, 200), (260, 266)];
+        let mut s = sim(400, &w, ptt_cfg);
+        with_delay_line(&mut s, reported);
+        if ptt_cfg.enabled {
+            s.tx_cmd(PipelineCommand::PttGate(true));
+        }
+        for k in 0..400usize {
+            for (a, b) in &w {
+                if k == *a {
+                    s.tx_cmd(PipelineCommand::SetMuted(true));
+                }
+                if k == *b {
+                    s.tx_cmd(PipelineCommand::SetMuted(false));
+                }
+            }
+            s.step();
+        }
+        let sent = s.sent();
+        let audio_after = sent
+            .iter()
+            .filter(|p| !p.silence && u64::from(p.ts) >= (300 * BLOCK) as u64)
+            .count();
+        assert!(
+            audio_after > 30,
+            "susturma sonrası konuşma sürmeli: {audio_after}"
+        );
+        assert_no_marker_at_receiver(&mut s);
+    }
+}
+
+/// N3: gecikme hattından kısa susturma (20 ms): susturmadan hemen önce yakalanan ses
+/// (işaretli) gecikme hattında kalır; susturma açılınca zincirin gecikmesi kadar çıkış
+/// gönderilmez (kullanıcı susturduktan sonra gitmesi beklenmez; kapalı-güvenli).
+#[test]
+fn delayed_stage_pre_mute_audio_is_not_sent_after_short_mute() {
+    // Susturma 200..202 (frame sınırında); işaret 196..202 (susturma öncesi 40 ms + susturma).
+    let w: Windows = vec![(196, 202)];
+    let mut s = sim(400, &w, PttConfig::default());
+    with_delay_line(&mut s, DelayLine::SAMPLES as u32);
+    s.run_ms(2_000);
+    s.tx_cmd(PipelineCommand::SetMuted(true));
+    s.run_ms(20);
+    s.tx_cmd(PipelineCommand::SetMuted(false));
+    s.run_ms(1_000);
+    let sent = s.sent();
+    // İçerik 40 ms gecikmelidir: `ts` < 200 paketleri işaretten önceki sesi taşır; susturma
+    // açılışından (202) sonra gecikme (4 blok) kadar ses gitmez.
+    let hold_end = (202 * BLOCK + DelayLine::SAMPLES) as u64;
+    for p in sent.iter().filter(|p| !p.silence) {
+        let a = u64::from(p.ts);
+        assert!(
+            a < (200 * BLOCK) as u64 || a >= hold_end,
+            "gecikme hattındaki susturma öncesi/sırası ses gönderildi: ts {a}"
+        );
+    }
+    assert!(
+        sent.iter()
+            .any(|p| !p.silence && u64::from(p.ts) >= hold_end)
+    );
+    assert_no_marker_at_receiver(&mut s);
 }

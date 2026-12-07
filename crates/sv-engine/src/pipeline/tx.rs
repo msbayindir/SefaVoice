@@ -31,6 +31,15 @@
 //!   yakalanmış olabilir) atılır; atılan süre zaman damgasında ilerler.
 //! - Panik kurtarmada da halka boşaltılır ([`TxCore::recover_after_panic`]); kalıcı
 //!   susturma durumu [`TxState`]'te korunur.
+//! - **Zincir gecikmesi dahil (REVIEW T005-N3):** susturma/sağırlık sırasında `TxChain`'e
+//!   gerçek ses değil **sıfır** verilir (aşamalar çağrılmaya devam eder: zaman, AEC referansı
+//!   tüketimi ve iç durumları kesintisiz kalır; `TxContext::muted` yine `true`). Zinciri hiç
+//!   çağırmamak yerine sıfır seçildi: aşamaların gecikme hatları susturma süresince sessizlikle
+//!   dolar ve AEC referans halkası boşaltılmaya devam eder. Susturmadan çıkışta zincirin
+//!   [`TxChain::latency_samples`] kadar çıkışı gönderilmez (içeren frame'ler kirli); böylece
+//!   gecikme hattında susturma **öncesinden** kalan ses de susturma sonrası gitmez
+//!   (kapalı-güvenli). Aşamanın gecikme beyanı yanlış olsa da susturma sırasında yakalanan ses
+//!   zincire hiç girmez.
 //!
 //! Kalan sınır: cihazın kendi tamponunda (bir cihaz periyodu, ~10 ms) bekleyen ve susturma
 //! açıldıktan sonra halkaya yazılan örnekler bu kuralın dışında kalır; yakalama QPC damgası
@@ -208,6 +217,8 @@ pub struct TxCore {
     frame_muted: bool,
     /// Susturma açıldı: sıradaki turda yakalama birikimi atılır.
     flush_capture: bool,
+    /// Susturmadan çıkışta zincirin gecikmesi kadar (örnek) çıkış gönderilmez (N3).
+    unmute_hold_samples: u32,
     pending_params: Option<EncoderParams>,
     clock: MonotonicClock,
     frame_cost_us: u32,
@@ -252,6 +263,7 @@ impl TxCore {
             tail_left: 0,
             frame_muted: false,
             flush_capture: false,
+            unmute_hold_samples: 0,
             pending_params: None,
             clock: MonotonicClock::new(),
             frame_cost_us: 0,
@@ -347,6 +359,9 @@ impl TxCore {
             self.close_gate_for_privacy();
         } else if was_silenced {
             self.flush_capture = true;
+            // N3: zincirin iç tamponunda susturma öncesinden kalan ses (susturma sırasında
+            // zincire yalnız sıfır verilir) susturma sonrası gönderilmez.
+            self.unmute_hold_samples = self.chain.latency_samples();
             self.close_gate_for_privacy();
         }
     }
@@ -448,13 +463,23 @@ impl TxCore {
             self.frame_ns = true;
             self.frame_muted = false;
         }
-        if state.muted || state.deafened {
+        let silenced = state.muted || state.deafened;
+        if silenced {
             self.frame_muted = true;
+            // N3: susturma/sağırlık sırasında zincire gerçek ses verilmez; aşamalar sıfırla
+            // sürmeye devam eder (zaman ve AEC referansı tüketimi kesintisiz, iç gecikme
+            // hatları susturma süresince sıfırla dolar).
+            self.block.as_mut_slice().fill(0.0);
+        } else if self.unmute_hold_samples > 0 {
+            // Susturmadan çıkış: zincirin gecikmesi kadar çıkış (susturma öncesinden kalan)
+            // gönderilmez; içeren frame kirlidir.
+            self.frame_muted = true;
+            self.unmute_hold_samples = self.unmute_hold_samples.saturating_sub(BLOCK_10MS as u32);
         }
         self.block.set_timestamp(ts);
         let ctx = TxContext {
             timestamp: ts,
-            muted: state.muted || state.deafened,
+            muted: silenced,
         };
         let report = self.chain.process(&mut self.block, &ctx);
         // N1: zincir çıkışı (ve 48 kHz yolunda doğrudan yakalama) sayısal sıfıra yakın
