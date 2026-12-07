@@ -628,14 +628,19 @@ async fn accept_loop(
                 let shared = shared.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let res = tokio::time::timeout(HANDSHAKE_DEADLINE, async {
+                    let hs = tokio::time::timeout(HANDSHAKE_DEADLINE, async {
                         let connecting = incoming.accept().map_err(|_| NetError::ConnectFailed)?;
                         connecting.await.map_err(|_| NetError::ConnectFailed)
-                    })
-                    .await;
+                    });
+                    // Kapı havuz doluyken bu (yaşlı) el sıkışmayı çıkarabilir: `Connecting`
+                    // düşürülür, quinn bağlantıyı kapatır, yuva zaten yeni gelene verilmiştir.
+                    let res = tokio::select! {
+                        r = hs => r.ok(),
+                        () = slot.evicted() => None,
+                    };
                     drop(slot);
                     let conn = match res {
-                        Ok(Ok(conn)) => conn,
+                        Some(Ok(conn)) => conn,
                         _ => {
                             shared
                                 .stats
