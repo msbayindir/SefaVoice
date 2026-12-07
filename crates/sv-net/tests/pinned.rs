@@ -206,7 +206,7 @@ async fn server_impersonation_and_wrong_server_key_are_rejected() {
         }
     });
     let r = a.dial_pinned(fake_addr, b.public_key()).await;
-    assert!(matches!(r, Err(NetError::ConnectFailed)), "{r:?}");
+    assert!(matches!(r, Err(NetError::PeerKeyMismatch)), "{r:?}");
 
     // Dürüst ama başka anahtarlı sunucu (M kendi anahtarıyla) → beklenen B değil → ret.
     let honest_m = endpoint(mallory);
@@ -215,7 +215,7 @@ async fn server_impersonation_and_wrong_server_key_are_rejected() {
     let r = a
         .dial_pinned(honest_m.local_addr().unwrap(), b.public_key())
         .await;
-    assert!(matches!(r, Err(NetError::ConnectFailed)), "{r:?}");
+    assert!(matches!(r, Err(NetError::PeerKeyMismatch)), "{r:?}");
     assert_eq!(honest_m.accept_stats().delivered.load(Ordering::Relaxed), 0);
     fake_task.abort();
 }

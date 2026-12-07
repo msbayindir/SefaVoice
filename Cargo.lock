@@ -3233,10 +3233,10 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "sv-core",
- "sv-secrets",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows",
  "zeroize",
 ]
 

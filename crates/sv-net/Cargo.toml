@@ -9,7 +9,6 @@ license.workspace = true
 repository.workspace = true
 [dependencies]
 sv-core.workspace = true
-sv-secrets.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 rustls-webpki.workspace = true
@@ -22,5 +21,10 @@ data-encoding.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# O5: sunucu alt sürecinin CPU süresi (GetProcessTimes) — yalnızca test.
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [lints]
 workspace = true

@@ -12,6 +12,14 @@
 //! ```
 //! İki taraf aynı bağlantı için aynı `leg_id`'yi görür (aynı TLS oturumu); "ilk görülen" gibi
 //! yerel sıraya dayanılmaz.
+//!
+//! **Davet kipi (Ek A genişletmesi, ADR notu bekliyor):** davet kipinde bütün bacakları
+//! katılımcı başlatır (host katılımcının adresini bilmez). Küçük anahtarlı taraf host ise
+//! "küçük tarafın başlattığı bacak" kümesi hiç dolmaz; bu yüzden davet kipinde
+//! [`select_leg_invite`] kullanılır: tutulan = tüm doğrulanmış bacaklar arasında en küçük
+//! `leg_id`. `KeepLeg`'i yine küçük anahtarlı taraf gönderir; diğer taraf kendi seçimiyle
+//! karşılaştırır. Sabitlenmiş kipte [`select_leg`] değişmeden kalır (orada küçük tarafın
+//! bacağı yolda olabilir; geri düşüş iki tarafı farklı sonuca götürebilirdi).
 
 use core::cmp::Ordering;
 
@@ -46,6 +54,14 @@ pub fn select_leg(local: &PublicKey, peer: &PublicKey, legs: &[LegInfo]) -> Opti
         // Küçük anahtarlı taraf başlattıysa: yerelde küçüksek yerel başlattıklarımız,
         // değilsek eşin başlattıkları (bizde "gelen").
         .filter(|(_, l)| l.initiated_locally == local_is_smaller)
+        .min_by(|(_, a), (_, b)| a.id.cmp(&b.id))
+        .map(|(i, _)| i)
+}
+
+/// Davet kipi: tüm bacaklar arasında en küçük `leg_id`'li bacağın dizini (bacak yoksa `None`).
+pub fn select_leg_invite(legs: &[LegInfo]) -> Option<usize> {
+    legs.iter()
+        .enumerate()
         .min_by(|(_, a), (_, b)| a.id.cmp(&b.id))
         .map(|(i, _)| i)
 }
@@ -95,5 +111,30 @@ mod tests {
             initiated_locally: false,
         }];
         assert_eq!(select_leg(&small, &big, &only_big), None);
+    }
+
+    #[test]
+    fn invite_mode_selects_min_id_regardless_of_initiator() {
+        let ids = [0x30u8, 0x10, 0x20];
+        let joiner: Vec<LegInfo> = ids
+            .iter()
+            .map(|&i| LegInfo {
+                id: LegId::from_bytes([i; 16]),
+                initiated_locally: true,
+            })
+            .collect();
+        let host: Vec<LegInfo> = joiner
+            .iter()
+            .rev()
+            .map(|l| LegInfo {
+                id: l.id,
+                initiated_locally: false,
+            })
+            .collect();
+        let j = select_leg_invite(&joiner).unwrap();
+        let h = select_leg_invite(&host).unwrap();
+        assert_eq!(joiner[j].id, host[h].id);
+        assert_eq!(joiner[j].id, LegId::from_bytes([0x10; 16]));
+        assert_eq!(select_leg_invite(&[]), None);
     }
 }

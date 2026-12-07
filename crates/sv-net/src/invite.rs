@@ -19,7 +19,11 @@
 //! IPv4-eşlenik ret).
 //!
 //! ## Host tarafı yaşam döngüsü ([`HostInvite`], yalnızca bellekte)
-//! Oluştur → (iptal | süre | 5 hatalı Auth → yanar). **İlk başarılı Auth daveti o katılımcı
+//! Oluştur → (iptal | süre | ilk başarılı Auth). Hatalı Auth daveti **yakmaz**: bağlantı başına
+//! tek Auth denemesi vardır, hatalı etiket o bağlantıyı kapatır ve [`HostInvite::failures`]
+//! sayacına eklenir (O4: yakma, yabancının meşru katılımcıyı dışarıda bırakmasına izin
+//! veriyordu). Kaba kuvvet 128 bit sır + 5 s Auth süresi + önek başına tek Auth adayı
+//! ([`crate::limits`]) ile sınırlanır. **İlk başarılı Auth daveti o katılımcı
 //! anahtarına bağlar** (N7); aynı anahtardan ikinci Auth (çapraz bağlantının diğer bacağı) kabul,
 //! başka her anahtar `InviteAlreadyUsed`. Karar tek kilit altında verilir → iki eşzamanlı Auth'ta
 //! yarış yok. Uygulama yeniden başlarsa davet yoktur (TLS düzeyinde ret).
@@ -291,7 +295,6 @@ pub enum AuthDecision {
 enum Status {
     Active,
     Revoked,
-    Burned,
 }
 
 struct State {
@@ -388,7 +391,7 @@ impl HostInvite {
         }
     }
 
-    /// Hatalı Auth sayısı.
+    /// Hatalı Auth sayısı (tanılama; daveti sonlandırmaz).
     pub fn failures(&self) -> u32 {
         self.lock().failures
     }
@@ -408,7 +411,7 @@ impl HostInvite {
     ) -> AuthDecision {
         let mut s = self.lock();
         match s.status {
-            Status::Revoked | Status::Burned => {
+            Status::Revoked => {
                 return AuthDecision::Rejected(AuthResultCode::InviteRevoked);
             }
             Status::Active => {}
@@ -432,9 +435,6 @@ impl HostInvite {
             tag,
         ) {
             s.failures = s.failures.saturating_add(1);
-            if s.failures >= limits::MAX_AUTH_FAILURES {
-                s.status = Status::Burned;
-            }
             return AuthDecision::Rejected(AuthResultCode::AuthFailed);
         }
         if same_key {
@@ -651,23 +651,25 @@ mod tests {
     }
 
     #[test]
-    fn five_failures_burn_and_revoke_and_expiry() {
+    fn failures_do_not_burn_revoke_and_expiry_do() {
         let (h, code, now) = make(300);
         let a = PublicKey::from_bytes([0xA1; 32]);
+        let x = PublicKey::from_bytes([0xEE; 32]);
         let k = PairKey::new([1; 32]);
         let bad = AuthTag::from_bytes([0; 32]);
-        for i in 0..5 {
+        for i in 0..20 {
             assert_eq!(
-                h.authorize(&a, &k, &bad, now),
+                h.authorize(&x, &k, &bad, now),
                 AuthDecision::Rejected(AuthResultCode::AuthFailed),
                 "{i}"
             );
         }
-        assert_eq!(h.failures(), 5);
-        assert!(!h.is_open(now));
+        assert_eq!(h.failures(), 20);
+        assert!(h.is_open(now));
+        assert!(h.bound_key().is_none());
         assert_eq!(
             h.authorize(&a, &k, &tag_for(&code, &a, &k), now),
-            AuthDecision::Rejected(AuthResultCode::InviteRevoked)
+            AuthDecision::Accepted { first: true }
         );
 
         let (h, code, now) = make(300);

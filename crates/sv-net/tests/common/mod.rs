@@ -177,6 +177,25 @@ pub async fn pinned_pair() -> PinnedPair {
     PinnedPair { a, b, ta, tb }
 }
 
+/// Sayıları test geçse de CI loguna yazar (libtest yalnızca `print!`/`eprint!` makrolarını
+/// yakalar; doğrudan `io::stderr()` yazımı yakalanmaz).
+pub fn log_uncaptured(line: &str) {
+    use std::io::Write as _;
+    let mut e = std::io::stderr().lock();
+    let _ = e.write_all(line.as_bytes());
+    let _ = e.write_all(b"\n");
+    let _ = e.flush();
+}
+
+/// Sıralı örneklerden yüzdelik (en yakın sıra).
+pub fn percentile(sorted: &[Duration], q: f64) -> Duration {
+    if sorted.is_empty() {
+        return Duration::ZERO;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * q).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
 /// Anahtar eşitliği (test yardımcıları; ürün kodu `keys_equal` kullanır).
 pub fn same(a: &PublicKey, b: &PublicKey) -> bool {
     a.as_bytes() == b.as_bytes()

@@ -1,6 +1,7 @@
 //! Ses datagram yolu: TX kuyruğunda en eskiyi atma (T001-Y1), kopma sırasında eski sesin
 //! sonradan teslim edilmemesi, bozulmuş yolda uçtan uca akış, çapraz bağlantıda bacak
-//! seçimi (N7, ADR-002 Ek A). Yalnızca loopback.
+//! seçimi (N7, ADR-002 Ek A; davet kipinde bozulmuş yolda Y1), TX gecikme histogramı (O6).
+//! Yalnızca loopback.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -10,12 +11,13 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use sv_core::net::CloseCode;
-use sv_core::net::control::ControlMessage;
+use sv_core::net::control::{AuthResultCode, Candidate, CandidateList, ControlMessage};
 use sv_core::net::datagram::{DatagramHeader, MAX_DATAGRAM_LEN};
 use sv_core::net::transport::{SendOutcome, Transport, TransportEvent};
+use sv_net::error::NetError;
 use sv_net::impair::{GilbertElliott, ImpairConfig, ImpairProxy};
-use sv_net::punch::{LegInfo, select_leg, sends_keep_leg};
-use sv_net::transport::{QuicTransport, SvEndpoint, TxQueuePolicy};
+use sv_net::punch::{LegInfo, select_leg, select_leg_invite, sends_keep_leg};
+use sv_net::transport::{ConnMode, QuicTransport, SvEndpoint, TxQueuePolicy};
 
 const T5: Duration = Duration::from_secs(5);
 
@@ -373,4 +375,340 @@ async fn simultaneous_dial_both_sides_keep_same_leg() {
             "tutulan bacak kapanmamalı"
         );
     }
+}
+
+fn cands(addr: std::net::SocketAddr) -> CandidateList {
+    let mut l = CandidateList::new();
+    l.push(Candidate::new(addr).unwrap()).unwrap();
+    l
+}
+
+/// Y1 (N7, davet kipi, bozulmuş yol): aynı katılımcı anahtarı iki bacakla (doğrudan +
+/// kayıp/gecikmeli vekil) aynı anda bağlanır; aynı sırada **başka bir anahtar** da dener.
+/// Her tohumda:
+/// - `HostInvite::authorize` tam bir kez `first_use = true` döndürür; başka anahtar
+///   `InviteAlreadyUsed` alır;
+/// - iki taraf bağımsız olarak aynı `leg_id`'yi seçer (`select_leg_invite`); küçük anahtarlı
+///   taraf `KeepLeg` gönderir, diğeri doğrular;
+/// - tekilleştirme öncesi (medya kapısı kapalı) host'a hiçbir bacaktan ses teslim edilmez;
+/// - fazla bacak `DuplicateLeg` ile kapanır; ses yalnızca tutulan bacakta akar.
+///
+/// `KeepLeg` penceresi ve yeniden arama T010'dadır.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invite_two_legs_same_joiner_dedup_under_impairment() {
+    const T10: Duration = Duration::from_secs(10);
+    for (round, seed) in [11u64, 23, 37, 41, 59].into_iter().enumerate() {
+        let h = endpoint(ident());
+        let h_addr = h.local_addr().unwrap();
+        let (inv, code) = h
+            .host_invite(cands(h_addr), Duration::from_secs(300))
+            .unwrap();
+        // Doğrudan bacak 127.0.0.5'ten, vekil bacağı vekilin arka soketinden (127.0.0.1)
+        // gelir: farklı kaynak önekleri (önek başına 1 Auth adayı sınırına takılmaz).
+        let j = endpoint_at(lo_ip(5), ident());
+        let imp = |s: u64| ImpairConfig {
+            seed: s,
+            loss: 0.03,
+            delay: Duration::from_millis(10),
+            jitter: Duration::from_millis(10),
+            ..ImpairConfig::default()
+        };
+        let proxy = ImpairProxy::start(lo(), h_addr, imp(seed), imp(seed + 1000))
+            .await
+            .unwrap();
+        let stranger = endpoint_at(lo_ip(7), ident());
+        let (r_direct, r_proxy, r_stranger, (h0, h1)) = tokio::join!(
+            j.dial_invite(h_addr, &code),
+            j.dial_invite(proxy.front_addr(), &code),
+            async {
+                // Başka anahtar, J'nin ilk bacağı daveti bağlayıp teslim edildiği anda dener
+                // (ikinci bacak çoğu turda hâlâ yolda). Teslim, ilk bacağın Auth yuvasını
+                // bırakmasını garanti eder (toplam 2 Auth adayı sınırı).
+                assert!(
+                    wait_until(T10, || h.accept_stats().delivered.load(Ordering::Acquire)
+                        >= 1)
+                    .await
+                );
+                assert!(inv.bound_key().is_some());
+                stranger.dial_invite(h_addr, &code).await
+            },
+            async {
+                let a = tokio::time::timeout(T10, h.accept()).await;
+                let b = tokio::time::timeout(T10, h.accept()).await;
+                (a.unwrap().unwrap().transport, b.unwrap().unwrap().transport)
+            }
+        );
+        let r_direct = r_direct.unwrap_or_else(|e| panic!("tur {round}: doğrudan {e:?}"));
+        let r_proxy = r_proxy.unwrap_or_else(|e| panic!("tur {round}: vekil {e:?}"));
+        assert!(
+            matches!(
+                r_stranger,
+                Err(NetError::AuthRejected(AuthResultCode::InviteAlreadyUsed))
+            ),
+            "tur {round}: {r_stranger:?}"
+        );
+        assert!(same(&inv.bound_key().unwrap(), &j.public_key()));
+        let mut h_legs = vec![h0, h1];
+        let firsts = h_legs
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.mode(),
+                    ConnMode::Invited {
+                        first_use: true,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(firsts, 1, "tur {round}: first_use tam bir kez");
+        for t in &h_legs {
+            assert!(same(&t.peer_public_key().unwrap(), &j.public_key()));
+        }
+        let mut j_legs = vec![r_direct, r_proxy];
+
+        // Tekilleştirme öncesi: katılımcı (kural dışı) medyayı açıp iki bacaktan ses yollar;
+        // host'un medya kapısı kapalı → hiçbir şey teslim edilmez.
+        let mut j_ch: Vec<_> = j_legs
+            .iter_mut()
+            .map(|t| {
+                t.set_media_enabled(true);
+                t.take_datagram_channels().unwrap()
+            })
+            .collect();
+        let mut h_ch: Vec<_> = h_legs
+            .iter_mut()
+            .map(|t| t.take_datagram_channels().unwrap())
+            .collect();
+        for i in 0..10u16 {
+            for ch in &mut j_ch {
+                ch.sender.try_send(&audio(i, u32::from(i) * 960, 1, 40));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        for (k, ch) in h_ch.iter_mut().enumerate() {
+            assert_eq!(
+                ch.receiver.try_recv(&mut buf),
+                None,
+                "tur {round} bacak {k}"
+            );
+        }
+        let media_off: u64 = h_legs
+            .iter()
+            .map(|t| t.counters().rx_media_off.load(Ordering::Relaxed))
+            .sum();
+        assert!(
+            media_off > 0,
+            "tur {round}: kapı kapalıyken gelen ses sayılmalı"
+        );
+        assert!(
+            h_legs
+                .iter()
+                .all(|t| t.counters().rx_delivered.load(Ordering::Relaxed) == 0)
+        );
+
+        // Bacak seçimi: iki taraf bağımsız hesaplar.
+        let info = |legs: &Vec<QuicTransport>| -> Vec<LegInfo> {
+            legs.iter()
+                .map(|t| LegInfo {
+                    id: t.leg_id().unwrap(),
+                    initiated_locally: t.initiated_locally(),
+                })
+                .collect()
+        };
+        let (ij, ih) = (info(&j_legs), info(&h_legs));
+        let mut ids_j: Vec<_> = ij.iter().map(|l| l.id).collect();
+        let mut ids_h: Vec<_> = ih.iter().map(|l| l.id).collect();
+        ids_j.sort();
+        ids_h.sort();
+        assert_eq!(
+            ids_j, ids_h,
+            "tur {round}: iki taraf aynı bacak kümesini görmeli"
+        );
+        let sj = select_leg_invite(&ij).unwrap();
+        let sh = select_leg_invite(&ih).unwrap();
+        assert_eq!(ij[sj].id, ih[sh].id, "tur {round}: farklı bacak seçildi");
+        let (sender_legs, s_idx, other_legs, o_idx) =
+            if sends_keep_leg(&j.public_key(), &h.public_key()) {
+                (&mut j_legs, sj, &mut h_legs, sh)
+            } else {
+                (&mut h_legs, sh, &mut j_legs, sj)
+            };
+        let leg = sender_legs[s_idx].leg_id().unwrap();
+        sender_legs[s_idx]
+            .send_control(&ControlMessage::KeepLeg { leg })
+            .unwrap();
+        match next_event(&mut other_legs[o_idx], T10).await {
+            Some(TransportEvent::Control(ControlMessage::KeepLeg { leg: got })) => {
+                assert_eq!(got, other_legs[o_idx].leg_id().unwrap());
+            }
+            e => panic!("tur {round}: KeepLeg gelmedi: {e:?}"),
+        }
+        // Fazla bacak iki tarafta da DuplicateLeg ile kapanır.
+        let (dj, dh) = (1 - sj, 1 - sh);
+        j_legs[dj].close(CloseCode::DuplicateLeg);
+        h_legs[dh].close(CloseCode::DuplicateLeg);
+        let (code_j, _) = wait_closed(&mut j_legs[dj], T5).await.unwrap();
+        let (code_h, _) = wait_closed(&mut h_legs[dh], T5).await.unwrap();
+        assert_eq!(code_j, Some(CloseCode::DuplicateLeg));
+        assert_eq!(code_h, Some(CloseCode::DuplicateLeg));
+
+        // Tekilleştirme sonrası: host yalnızca tutulan bacakta medyayı açar.
+        h_legs[sh].set_media_enabled(true);
+        let mut got_kept = 0u32;
+        for i in 100..140u16 {
+            for ch in &mut j_ch {
+                ch.sender.try_send(&audio(i, u32::from(i) * 960, 2, 40));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            while h_ch[sh].receiver.try_recv(&mut buf).is_some() {
+                got_kept += 1;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while h_ch[sh].receiver.try_recv(&mut buf).is_some() {
+            got_kept += 1;
+        }
+        assert!(
+            got_kept >= 20,
+            "tur {round}: tutulan bacakta ses akmalı ({got_kept})"
+        );
+        assert_eq!(h_ch[dh].receiver.try_recv(&mut buf), None);
+        assert_eq!(
+            h_legs[dh].counters().rx_delivered.load(Ordering::Relaxed),
+            0,
+            "tur {round}: atılan bacakta ses teslim edilmemeli"
+        );
+        assert!(
+            h_legs[sh].poll_event().is_none(),
+            "tutulan bacak açık kalmalı"
+        );
+        log_uncaptured(&format!(
+            "Y1 tur={round} tohum={seed} tutulan={} first_use_bacak={} tutulan_alınan={got_kept} \
+             vekil_up={:?}",
+            if sh == 0 { "h0" } else { "h1" },
+            if matches!(
+                h_legs[0].mode(),
+                ConnMode::Invited {
+                    first_use: true,
+                    ..
+                }
+            ) {
+                "h0"
+            } else {
+                "h1"
+            },
+            proxy.up_stats()
+        ));
+    }
+}
+
+/// O6 ölçümü: kuyruğa giriş (`try_send`) → alıcı RX kuyruğundan alış gecikmesi, **wake ile**
+/// ve **wake olmadan** (2 ms yoklama), 20 ms aralıklı 500'er frame. Ölçülen, kuyruğa giriş →
+/// `send_datagram` süresinin **üst sınırıdır** (quinn gönderimi + loopback + RX görevi + halka
+/// dahil). Alıcı ayrı bir OS thread'inde meşgul yoklar (yield). Sayılar CI loguna yazılır;
+/// karar (ARCHITECTURE §2 AÇIK KARAR) wake'siz p99'a göre verilecek.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tx_latency_histogram_with_and_without_wake() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    const FRAMES: u16 = 500;
+    let mut p = pinned_pair().await;
+    p.ta.set_media_enabled(true);
+    p.tb.set_media_enabled(true);
+    let ca = p.ta.take_datagram_channels().unwrap();
+    let cb = p.tb.take_datagram_channels().unwrap();
+    let wake = p.ta.tx_wake_signal().unwrap();
+    let origin = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    // Alıcı: yük = gönderim anı (origin'den µs, 8 B BE) + mod baytı.
+    let rx_thread = std::thread::spawn({
+        let stop = stop.clone();
+        let mut cb = cb;
+        move || {
+            let mut out: Vec<(u8, Duration)> = Vec::with_capacity(2 * usize::from(FRAMES));
+            let mut buf = [0u8; MAX_DATAGRAM_LEN];
+            while !stop.load(Ordering::Relaxed) {
+                match cb.receiver.try_recv(&mut buf) {
+                    Some(n) => {
+                        let now = origin.elapsed();
+                        let pl = &buf[8..n];
+                        let sent_us = u64::from_be_bytes(pl[..8].try_into().unwrap());
+                        let lat = now.saturating_sub(Duration::from_micros(sent_us));
+                        out.push((pl[8], lat));
+                    }
+                    None => std::thread::yield_now(),
+                }
+            }
+            out
+        }
+    });
+    let tx_thread = std::thread::spawn({
+        let mut ca = ca;
+        move || {
+            let mut seq = 0u16;
+            for mode in [0u8, 1u8] {
+                for i in 0..FRAMES {
+                    let mut payload = [0u8; 9 + 40];
+                    let sent = origin.elapsed();
+                    payload[..8]
+                        .copy_from_slice(&u64::try_from(sent.as_micros()).unwrap().to_be_bytes());
+                    payload[8] = mode;
+                    let mut dg = [0u8; MAX_DATAGRAM_LEN];
+                    let n = sv_core::net::datagram::encode_audio(
+                        sv_core::net::datagram::AudioFlags::empty(),
+                        seq,
+                        u32::from(i) * 960,
+                        &payload,
+                        &mut dg,
+                    )
+                    .unwrap();
+                    assert_eq!(ca.sender.try_send(&dg[..n]), SendOutcome::Queued);
+                    if mode == 1 {
+                        wake.wake();
+                    }
+                    seq = seq.wrapping_add(1);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+    tokio::task::spawn_blocking(move || tx_thread.join().unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.store(true, Ordering::Relaxed);
+    let samples = tokio::task::spawn_blocking(move || rx_thread.join().unwrap())
+        .await
+        .unwrap();
+    let mut stats = Vec::new();
+    for (mode, name) in [(0u8, "wake_yok"), (1u8, "wake")] {
+        let mut v: Vec<Duration> = samples
+            .iter()
+            .filter(|(m, _)| *m == mode)
+            .map(|(_, d)| *d)
+            .collect();
+        v.sort();
+        let (p50, p99, max) = (percentile(&v, 0.5), percentile(&v, 0.99), v[v.len() - 1]);
+        log_uncaptured(&format!(
+            "TX_LATENCY mod={name} n={} p50={p50:?} p99={p99:?} max={max:?} (kuyruğa giriş → \
+             alıcı; PUMP_POLL={:?}; tx_queue_dropped={})",
+            v.len(),
+            sv_net::transport::PUMP_POLL,
+            p.ta.counters().tx_queue_dropped.load(Ordering::Relaxed)
+        ));
+        stats.push((v.len(), p99));
+    }
+    // Loopback'te kayıp yok: her moddan en az %98 frame alınır.
+    assert!(stats.iter().all(|(n, _)| *n >= 490), "{stats:?}");
+    // Wake'li yol: p99 makul üst sınırın altında. Ölçüm (Linux, 4 vCPU): yüksüz 0,9–2,4 ms,
+    // 4 çekirdek meşgulken 4,5–8,2 ms; sınır bir 20 ms frame (Windows CI yükü için pay).
+    assert!(
+        stats[1].1 < Duration::from_millis(20),
+        "wake p99 {:?}",
+        stats[1].1
+    );
 }
