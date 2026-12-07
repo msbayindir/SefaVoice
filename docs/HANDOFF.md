@@ -86,7 +86,7 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **Kullanıcıdan beklenen iki karar:** (1) T003 commit'i (yukarıda); (2) TX uyandırma istisnası ([ARCHITECTURE §2](ARCHITECTURE.md)) — onaylanırsa `CLAUDE.md` gerçek zamanlı kurallarına dar istisna yazılır ve pipeline `tx_wake_signal` çağırır; onaya kadar çağırmaz.
 
-**Sıradaki iş:** T003 birleştirme → CI → `sv-reviewer` → kabul. Sonra T005; başında entegratör sırasından: `sv-core` toplu sözleşme isteği (REVIEW T004-SC), `pinned.rs` kararsız test düzeltmesi (T004-D3), T005 ikililerinde debug'da `assert_no_alloc::AllocDisabler` küresel ayırıcı, üçüncü taraf log hedefleri en çok DEBUG (T004-O8).
+**Sıradaki iş:** T003 birleştirme → CI → `sv-reviewer` → kabul. `sv-core` toplu sözleşme isteği (T004-SC) ve `pinned.rs` kararsız test düzeltmesi (T004-D3) **yapıldı** (`1868841`, CI 47746774904, ayrı inceleme). Sonra T005; başında: REVIEW T004-D11/D12 notları, T005 ikililerinde debug'da `assert_no_alloc::AllocDisabler` küresel ayırıcı, üçüncü taraf log hedefleri en çok DEBUG (T004-O8).
 
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
