@@ -276,6 +276,12 @@ impl CaptureFrontEnd {
         }
     }
 
+    /// Halkada çekilmemiş yakalama var mı (susturma açılışında takılı yakalamanın tespiti;
+    /// N4). RT güvenli.
+    pub fn has_pending_input(&self) -> bool {
+        self.consumer.available() > 0
+    }
+
     /// Halkada ve iç tamponlarda bekleyen **tüm** yakalamayı atar (susturma açılışı, panik
     /// kurtarma). Atılan süre zaman damgası için bayat sayılır (gerçek zamanla ilerler).
     /// Atılan aralıklı örnek sayısını döndürür. RT güvenli.

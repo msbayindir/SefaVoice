@@ -41,9 +41,21 @@
 //!   (kapalı-güvenli). Aşamanın gecikme beyanı yanlış olsa da susturma sırasında yakalanan ses
 //!   zincire hiç girmez.
 //!
-//! Kalan sınır: cihazın kendi tamponunda (bir cihaz periyodu, ~10 ms) bekleyen ve susturma
-//! açıldıktan sonra halkaya yazılan örnekler bu kuralın dışında kalır; yakalama QPC damgası
-//! halkada tutulmadığından ayırt edilemez (T002-D2 sözleşme notu).
+//! - **Takılı yakalama (REVIEW T005-N4):** yakalama thread'i takılıyken susturma açılırsa
+//!   komut TX'in canlılık zaman aşımı turunda uygulanır ve halka boştur; cihazın biriktirdiği
+//!   ses (susturma sırasında yakalanmış) yakalama dönünce gelir. Açılışta halka boşsa ilk
+//!   gelen birikim ve ardından [`ARRIVAL_FLUSH_HOLD_100NS`] (5 ms) içinde gelen her şey atılır
+//!   (birikim tek callback'te paket paket yazılır; TX araya girse de kalanı bu sürede gelir).
+//!   Bedel: takılmadan sonra ≤ 1 periyot susturma sonrası ses de atılır (kapalı-güvenli).
+//!
+//! **Kalan sınır (N4 belge düzeltmesi):** susturma **açıldığı anda** henüz halkaya ulaşmamış,
+//! cihazın/ses motorunun tamponunda bekleyen ses susturma **sırasında** yakalanmıştır ama
+//! halka boşaltıldıktan sonra yazılır ve ayırt edilemez. (Susturma komutundan önce yakalanıp
+//! henüz gönderilmemiş ses bu sınırın konusu değildir: susturma etkinken o ses de gönderilmez.)
+//! Sınır = cihaz periyodu + motor gecikmesi: WASAPI paylaşımlı kipte tipik 10–20+ ms,
+//! Bluetooth'ta daha fazla. Yakalama QPC damgası halkada tutulmadığından kapatılamaz (T002-D2
+//! sözleşme notu: paket başına QPC halkada taşınırsa açılış anından önce yakalanan her örnek
+//! tam atılabilir).
 
 use sv_audio_io::processor::{MonotonicClock, RtClock, elapsed_us};
 use sv_codec::encoder::OpusEncoder;
@@ -60,6 +72,11 @@ use sv_net::transport::TxQueuePolicy;
 use super::PipelineError;
 use super::front::{CaptureFrontEnd, flush_denormals};
 use super::metrics::PipelineMetrics;
+
+/// Takılı yakalamanın birikimi geldiğinde atma süresi (100 ns; 5 ms). Cihaz birikimi tek
+/// callback'te paket paket yazılır (mikrosaniyeler); TX ilk pakette uyanıp araya girse de
+/// kalan paketler bu sürede gelir ve atılır (N4).
+pub const ARRIVAL_FLUSH_HOLD_100NS: u64 = 50_000;
 
 /// Susmaya girerken `SILENCE` paketinin toplam gönderim sayısı (ilk + tekrarlar).
 pub const SILENCE_REPEATS: u8 = 3;
@@ -217,6 +234,11 @@ pub struct TxCore {
     frame_muted: bool,
     /// Susturma açıldı: sıradaki turda yakalama birikimi atılır.
     flush_capture: bool,
+    /// Susturma açılışında halka boştu (yakalama takılı): sonradan gelen ilk birikim atılır
+    /// (N4).
+    flush_on_arrival: bool,
+    /// Bu saate (100 ns) kadar gelen yakalama da atılır (birikimin geri kalanı; N4).
+    flush_hold_until: u64,
     /// Susturmadan çıkışta zincirin gecikmesi kadar (örnek) çıkış gönderilmez (N3).
     unmute_hold_samples: u32,
     pending_params: Option<EncoderParams>,
@@ -263,6 +285,8 @@ impl TxCore {
             tail_left: 0,
             frame_muted: false,
             flush_capture: false,
+            flush_on_arrival: false,
+            flush_hold_until: 0,
             unmute_hold_samples: 0,
             pending_params: None,
             clock: MonotonicClock::new(),
@@ -377,8 +401,28 @@ impl TxCore {
         let mut cycle = TxCycle::default();
         if self.flush_capture {
             self.flush_capture = false;
+            let had_input = io.front.has_pending_input();
             let n = io.front.discard_all();
             PipelineMetrics::add(&metrics.tx_unmute_flushed_samples, n as u64);
+            // N4: halka boşsa yakalama takılıdır (komut canlılık zaman aşımında uygulandı);
+            // cihazın biriktirdiği (susturma sırasında yakalanmış) ses sonradan gelir.
+            self.flush_on_arrival = !had_input;
+        } else if self.flush_on_arrival && io.front.has_pending_input() {
+            self.flush_on_arrival = false;
+            let n = io.front.discard_all();
+            PipelineMetrics::add(&metrics.tx_unmute_flushed_samples, n as u64);
+            // Birikim paket paket yazılır ve TX araya girebilir: kısa süre gelen her şey atılır.
+            self.flush_hold_until = self
+                .clock
+                .now_100ns()
+                .saturating_add(ARRIVAL_FLUSH_HOLD_100NS);
+        } else if self.flush_hold_until != 0 {
+            if self.clock.now_100ns() < self.flush_hold_until {
+                let n = io.front.discard_all();
+                PipelineMetrics::add(&metrics.tx_unmute_flushed_samples, n as u64);
+            } else {
+                self.flush_hold_until = 0;
+            }
         }
         let stale = io.front.discard_stale();
         if stale > 0 {

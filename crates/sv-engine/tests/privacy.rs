@@ -289,9 +289,7 @@ impl TxStage for DelayLine {
     }
     fn process(&mut self, block: &mut AudioFrame, _ctx: &TxContext) -> StageStatus {
         for s in block.as_mut_slice() {
-            let out = self.buf[self.pos];
-            self.buf[self.pos] = *s;
-            *s = out;
+            std::mem::swap(&mut self.buf[self.pos], s);
             self.pos = (self.pos + 1) % Self::SAMPLES;
         }
         StageStatus::Processed
@@ -391,4 +389,72 @@ fn delayed_stage_pre_mute_audio_is_not_sent_after_short_mute() {
             .any(|p| !p.silence && u64::from(p.ts) >= hold_end)
     );
     assert_no_marker_at_receiver(&mut s);
+}
+
+/// Yakalama callback'i takılmışken bir sim adımı: cihaz periyot üretmez (TX uyanmaz), render
+/// ve RX sürer.
+fn step_capture_stalled(s: &mut SimCall) {
+    let SimCall {
+        rx,
+        rx_io,
+        rx_state,
+        metrics,
+        ren,
+        rx_wake,
+        now_us,
+        clock,
+        ..
+    } = s;
+    sv_audio_io::processor::rt_section(|| {
+        *now_us += 10_000;
+        clock.store(*now_us, std::sync::atomic::Ordering::Release);
+        ren.run_period(*now_us * 10);
+        let _ = rx.drain_network(rx_io, metrics, *now_us);
+        if rx_wake.take() {
+            let _ = rx.produce(rx_io, rx_state, metrics, *now_us);
+        }
+    });
+}
+
+/// N4 (incelemecinin nadir yolu): yakalama thread'i takılmışken susturma açılır; komut TX'in
+/// canlılık zaman aşımı turunda uygulanır (halka boş, atılacak birikim yok). Yakalama
+/// dönünce cihazın biriktirdiği ses (çoğu susturma SIRASINDA yakalanmış) tek seferde gelir;
+/// bayat politikası en yeni 40 ms + bir bloğu tutar. Yakalama susturma açılışından kısa süre
+/// sonra dönerse bu pencere susturma sırasında yakalanmış sesi içerir: sızıntı. Kural:
+/// susturmadan çıkışta atılması gereken birikim, sonradan gelse de atılır.
+#[test]
+fn unmute_while_capture_stalled_does_not_send_backlog_from_mute() {
+    // Susturma 100..177 (işaretli); yakalama 165'te takılır. Susturma 177'de canlılık
+    // turunda açılır; yakalama 178'de 13 periyotluk birikimle döner (açılıştan 10 ms sonra:
+    // en yeni 40 ms'nin yarısı susturma sırasında yakalanmış).
+    let w: Windows = vec![(100, 177)];
+    let mut s = sim(400, &w, PttConfig::default());
+    s.run_ms(1_000);
+    s.tx_cmd(PipelineCommand::SetMuted(true));
+    s.run_ms(650);
+    for _ in 165..177 {
+        step_capture_stalled(&mut s);
+    }
+    s.tx_cmd(PipelineCommand::SetMuted(false));
+    // Canlılık zaman aşımı turu (pipeline: `wake.wait(liveness)` → komutlar → `process`).
+    sv_audio_io::processor::rt_section(|| {
+        let _ = s.tx.process(&mut s.tx_io, &mut s.tx_state, &s.metrics);
+    });
+    step_capture_stalled(&mut s);
+    // Cihaz birikimi (165..178) tek callback'te (WASAPI: `GetNextPacketSize` döngüsü); 178.
+    // periyot `step` içinde.
+    for _ in 165..178 {
+        s.cap.run_period();
+    }
+    s.run_ms(1_500);
+    let sent = s.sent();
+    let after = sent
+        .iter()
+        .filter(|p| !p.silence && u64::from(p.ts) >= (200 * BLOCK) as u64)
+        .count();
+    assert!(
+        after > 30,
+        "susturma açıldıktan sonra konuşma sürmeli: {after}"
+    );
+    assert_nothing_from_mute(&mut s, &sent, &w);
 }
