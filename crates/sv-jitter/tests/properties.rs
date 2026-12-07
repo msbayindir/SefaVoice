@@ -436,3 +436,98 @@ fn lost_silence_packet_never_clips_next_talkspurt_or_replays_audio() {
         );
     }
 }
+
+/// Kayıplı ağda gecikme sıçraması (ORTA-A, 2. inceleme): her 1000 frame'de gecikme 500 ms'ye
+/// sıçrar ve frame başına `decay_us` azalarak tabana döner (paketler sıkışıp yığın halinde
+/// gelir); kayıp rastgele (tohumlu). Çalınan her paketin tamponda kalma süresi (oynatma anı −
+/// varış) ölçülür. Döndürür: (en büyük ms, ortalama ms, çalınan paket).
+fn delay_spike_residence(loss_permille: u64, decay_us: u64, seed: u64) -> (u64, u64, u64) {
+    let mut rng = Rng(seed);
+    let mut jb =
+        JitterBuffer::new(JitterConfig::default(), Box::new(FixedPolicy::new(40, 60))).unwrap();
+    let frames = 4_000u64;
+    // Sıra numarası ve zaman damgası senaryo içinde sarar.
+    let start_seq: u16 = 65_000;
+    let start_ts: u32 = u32::MAX - 100 * 960;
+    let mut arrivals: Vec<(u64, u16, u32)> = Vec::new();
+    let mut arrival_of: BTreeMap<u16, u64> = BTreeMap::new();
+    for k in 0..frames {
+        let seq = start_seq.wrapping_add(k as u16);
+        let ts = start_ts.wrapping_add((k as u32).wrapping_mul(960));
+        let jitter = rng.below(10_000);
+        if rng.chance(loss_permille) {
+            continue;
+        }
+        let phase = k % 1_000;
+        let extra = if phase >= 200 {
+            500_000u64.saturating_sub((phase - 200) * decay_us)
+        } else {
+            0
+        };
+        let t = k * 20_000 + extra + jitter;
+        arrivals.push((t, seq, ts));
+        arrival_of.insert(seq, t);
+    }
+    arrivals.sort_by_key(|a| a.0);
+    let payload = [0xF8u8, 0x01];
+    let mut idx = 0;
+    let mut now = 0u64;
+    let (mut max_us, mut sum_us, mut n) = (0u64, 0u64, 0u64);
+    while now < frames * 20_000 + 1_000_000 {
+        while idx < arrivals.len() && arrivals[idx].0 <= now {
+            let (t, seq, ts) = arrivals[idx];
+            jb.push(
+                &AudioPacket {
+                    flags: AudioFlags::empty(),
+                    seq,
+                    timestamp: ts,
+                    payload: &payload,
+                },
+                t,
+            );
+            idx += 1;
+        }
+        if let Playout::Packet { seq, .. } = jb.pop(now) {
+            let r = now - arrival_of[&seq];
+            max_us = max_us.max(r);
+            sum_us += r;
+            n += 1;
+        }
+        now += 20_000;
+    }
+    assert!(n > 0);
+    (max_us / 1_000, sum_us / n / 1_000, n)
+}
+
+/// ORTA-A (2. inceleme): taşma kararı açıklığa (sıra farkı) bağlı olduğundan kayıp oranı
+/// gecikme üst sınırını büyütmemeli ("taşmada en eski atılır, ses biriktirilmez").
+#[test]
+fn lossy_delay_spike_keeps_latency_bounded() {
+    // Üst sınır: hedef + fazlalık + bir frame (varış ile pop arasındaki taneciklik).
+    const BOUND_MS: u64 = 40 + 60 + 20;
+    let mut report = Vec::new();
+    let mut failed = false;
+    for loss in [0u64, 500, 800] {
+        for decay_us in [10_000u64, 500_000] {
+            for seed in [70u64, 71, 72] {
+                let (max_ms, avg_ms, n) = delay_spike_residence(loss, decay_us, seed);
+                report.push(format!(
+                    "kayip %{} azalma {} ms/frame tohum {seed}: en buyuk {max_ms} ms ort {avg_ms} ms (n {n})",
+                    loss / 10,
+                    decay_us / 1_000
+                ));
+                if loss <= 500 && max_ms > BOUND_MS {
+                    failed = true;
+                }
+                // %80'de atma "bekleyen ≤ hedef" olunca durur; kalan 2 paket arasında büyük
+                // delikler olabilir. İlkesel sınır değil, bu tohumlar için gerileme bekçisi
+                // (dolu-yuva kuralı burada 279–519 ms veriyordu).
+                if loss == 800 && max_ms > 250 {
+                    failed = true;
+                }
+            }
+        }
+    }
+    println!("{}", report.join("\n"));
+    assert!(!failed, "{}", report.join("\n"));
+}
