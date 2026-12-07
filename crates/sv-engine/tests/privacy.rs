@@ -458,3 +458,109 @@ fn unmute_while_capture_stalled_does_not_send_backlog_from_mute() {
     );
     assert_nothing_from_mute(&mut s, &sent, &w);
 }
+
+/// T005-D1 düzeneği: susturma 100..177 (işaretli), yakalama 165'te takılır, susturma
+/// canlılık turunda açılır; cihaz birikimi (165..177) **≥ 7 ms aralıklı** parçalarla gelir
+/// (her parça TX'i uyandırır). 5 ms tutma sezgiseli (N4) bu durumda yetmez.
+fn stalled_unmute_with_spaced_backlog(privacy_cut: bool) -> (SimCall, Vec<SentInfo>, Windows) {
+    let w: Windows = vec![(100, 177)];
+    let mut s = SimCall::new(SimConfig {
+        signal: marked_signal(410, &w),
+        tap_seconds: 5,
+        privacy_cut,
+        ..SimConfig::default()
+    });
+    s.run_ms(1_000);
+    s.tx_cmd(PipelineCommand::SetMuted(true));
+    s.run_ms(650);
+    for _ in 165..177 {
+        step_capture_stalled(&mut s);
+    }
+    s.tx_cmd(PipelineCommand::SetMuted(false));
+    // Canlılık zaman aşımı turu: halka boş (yakalama takılı); açılış kesimi burada yazılır.
+    sv_audio_io::processor::rt_section(|| {
+        let _ = s.tx.process(&mut s.tx_io, &mut s.tx_state, &s.metrics);
+    });
+    step_capture_stalled(&mut s);
+    // Birikim periyot periyot, aralarında 8 ms gerçek zaman (TX'in tutma saati gerçek
+    // zamandır): her parça TX'i uyandırır ve TX işler.
+    for _ in 165..178 {
+        let SimCall {
+            cap,
+            tx,
+            tx_io,
+            tx_state,
+            metrics,
+            tx_wake,
+            ..
+        } = &mut s;
+        sv_audio_io::processor::rt_section(|| {
+            cap.run_period();
+            if tx_wake.take() {
+                let _ = tx.process(tx_io, tx_state, metrics);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    s.run_ms(1_500);
+    let sent = s.sent();
+    (s, sent, w)
+}
+
+/// T005-D1 (gizlilik): yakalama takılıyken açılan susturmadan sonra birikim ≥ 7 ms aralıklı
+/// parçalarla gelse de susturma sırasında yakalanan ses gönderilmez (damgaya dayalı kesim).
+#[test]
+fn spaced_backlog_after_stalled_unmute_is_cut_by_capture_timestamp() {
+    let (mut s, sent, w) = stalled_unmute_with_spaced_backlog(true);
+    let after = sent
+        .iter()
+        .filter(|p| !p.silence && u64::from(p.ts) >= (200 * BLOCK) as u64)
+        .count();
+    assert!(
+        after > 30,
+        "susturma açıldıktan sonra konuşma sürmeli: {after}"
+    );
+    let dropped = s.tx_io.front.privacy_cut().dropped_samples();
+    assert!(
+        dropped >= 12 * BLOCK as u64,
+        "kesim birikimi atmalıydı: {dropped}"
+    );
+    assert_nothing_from_mute(&mut s, &sent, &w);
+}
+
+/// Testin dişi ve kalan sınırın belgesi: kesim yokken (damga tabanı bilinmiyor) yalnız 5 ms
+/// tutma sezgiseli kalır ve aralıklı birikim susturma sesini sızdırır.
+#[test]
+fn spaced_backlog_leaks_without_capture_cut() {
+    let (mut s, sent, w) = stalled_unmute_with_spaced_backlog(false);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_nothing_from_mute(&mut s, &sent, &w);
+    }));
+    assert!(r.is_err(), "kesimsiz düzenekte sızıntı bekleniyordu");
+}
+
+/// Kesim penceresi: tabanı uyuşmayan (çok eski) damga atılmaz; 0 damga atılmaz; kesimden
+/// önceki pencere içi damga atılır.
+#[test]
+fn capture_cut_window_and_unknown_stamps() {
+    use sv_core::audio::CaptureInfo;
+    use sv_engine::pipeline::CaptureCut;
+    use sv_engine::pipeline::front::CUT_WINDOW_100NS;
+    let at = |t: u64| CaptureInfo {
+        qpc_position_100ns: t,
+        discontinuity: false,
+    };
+    let c = CaptureCut::default();
+    assert!(c.admits(at(5)), "kesim yokken her şey geçer");
+    let cut = 50 * CUT_WINDOW_100NS;
+    c.arm(cut);
+    c.arm(cut - 1); // geri gitmez
+    assert_eq!(c.cut_100ns(), cut);
+    assert!(!c.admits(at(cut - 1)));
+    assert!(!c.admits(at(cut - CUT_WINDOW_100NS)));
+    assert!(c.admits(at(cut)));
+    assert!(c.admits(at(cut + 1)));
+    assert!(c.admits(at(0)), "bilinmeyen damga");
+    assert!(c.admits(at(cut - CUT_WINDOW_100NS - 1)), "başka taban");
+    assert!(c.admits(at(3)), "sahte cihaz damgası");
+}

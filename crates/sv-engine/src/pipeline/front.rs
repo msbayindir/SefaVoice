@@ -7,7 +7,8 @@
 //!   kayma düzeltmesini **aynı tek** `rubato` örneği yapar (ADR-006: RX'te seri iki resampler
 //!   yok; cihaz 48 kHz olsa da kayma için bu örnek kullanılır), sonra kanallara açar.
 //! - [`WakingCaptureSink`]: yakalama callback'inde halkaya yazar ve TX thread'ini callback
-//!   (periyot) başına bir kez uyandırır (CLAUDE.md'deki onaylı istisna).
+//!   (periyot) başına bir kez uyandırır (CLAUDE.md'deki onaylı istisna). Susturma açılış
+//!   kesiminden ([`CaptureCut`]) eski damgalı paketleri halkaya hiç yazmaz (T005-D1).
 //!
 //! Kurulum (tampon ayırma, rubato tabloları) RT dışında yapılır; `next_block`/`push_block`
 //! allocation, kilit ve sistem çağrısı yapmaz.
@@ -15,6 +16,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use sv_audio_io::processor::RtClock;
 use sv_audio_io::ring::{CaptureConsumer, CaptureProducer, RenderProducer};
 use sv_core::audio::{BLOCK_10MS, CaptureInfo, CaptureSink, DeviceFormat, SAMPLE_RATE_HZ};
 use sv_core::signal::WakeSignal;
@@ -52,6 +54,134 @@ pub fn flush_denormals(x: &mut [f32]) -> usize {
     n
 }
 
+/// Yakalama paketlerinin zaman damgası tabanı (`CaptureInfo::qpc_position_100ns`).
+/// Susturma açılış kesimi ([`CaptureCut`]) yalnız taban biliniyorsa etkindir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTimebase {
+    /// Damgalar mutlak QPC zamanıdır (100 ns; WASAPI `GetBuffer`'ın `u64QPCPosition`'ı).
+    /// Kesim saati `QueryPerformanceCounter`'dır. Yalnız Windows'ta etkin; başka platformda
+    /// [`Self::Unknown`] gibi davranır.
+    Qpc,
+    /// Damga tabanı bilinmiyor (ör. sahte cihazın konum tabanlı damgaları): kesim yok; yalnız
+    /// susturma açılışındaki boşaltma ve kısa tutma sezgiseli uygulanır (T005-N4).
+    Unknown,
+}
+
+impl Default for CaptureTimebase {
+    /// Windows'ta [`Self::Qpc`] (gerçek WASAPI arka ucu; kapalı-güvenli varsayılan), başka
+    /// platformda [`Self::Unknown`]. Sahte arka uç damgaları QPC değildir (akış başından
+    /// sayar); kesim penceresi ([`CUT_WINDOW_100NS`]) sayesinde atılmazlar, ama sahte arka uçla
+    /// kurulan yapılandırmalar açıkça `Unknown` vermelidir.
+    fn default() -> Self {
+        if cfg!(windows) {
+            Self::Qpc
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+impl CaptureTimebase {
+    /// Kesim saati (RT dışında kurulur). `None`: kesim devre dışı.
+    pub fn cut_clock(self) -> Option<Box<dyn RtClock>> {
+        match self {
+            #[cfg(windows)]
+            Self::Qpc => Some(Box::new(QpcClock::new())),
+            #[cfg(not(windows))]
+            Self::Qpc => None,
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Mutlak QPC saati (100 ns): WASAPI yakalama paketi damgasıyla aynı taban.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub struct QpcClock {
+    freq: u64,
+}
+
+#[cfg(windows)]
+impl QpcClock {
+    /// Frekansı okur (RT dışında).
+    pub fn new() -> Self {
+        let mut f: i64 = 0;
+        // SAFETY: FFI sınırı; geçerli yerel değişkene işaretçi verilir, çağrı yalnız ona
+        // yazar. Windows XP+ üzerinde başarısız olmaz; olursa `f` 0 kalır ve 1'e kırpılır.
+        let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
+        Self {
+            freq: u64::try_from(f).unwrap_or(0).max(1),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Default for QpcClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl RtClock for QpcClock {
+    fn now_100ns(&self) -> u64 {
+        let mut c: i64 = 0;
+        // SAFETY: FFI sınırı; geçerli yerel değişkene işaretçi verilir, çağrı yalnız ona
+        // yazar. Allocation/kilit yok; `Instant::now` ile aynı kullanıcı kipi sayaç okuması.
+        let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut c) };
+        let c = u128::from(u64::try_from(c).unwrap_or(0));
+        u64::try_from(c.saturating_mul(10_000_000) / u128::from(self.freq)).unwrap_or(u64::MAX)
+    }
+}
+
+/// Susturma/sağırlık **açılış kesimi** (REVIEW T005-D1, gizlilik).
+///
+/// TX susturmayı açtığı anın zamanını (yakalama damgasıyla aynı taban) [`Self::arm`] ile
+/// yazar; yakalama ucu ([`WakingCaptureSink`]) damgası bundan **eski** paketleri halkaya hiç
+/// yazmaz ve sayar. Böylece yakalama takılıyken açılan susturmadan sonra cihaz birikimi hangi
+/// aralıklarla gelirse gelsin, susturma sırasında yakalanmış ses gönderilmez. Paket damgası
+/// ilk örneğin zamanıdır: kesimi kapsayan paket bütünüyle atılır (kapalı-güvenli). Damgası 0
+/// (bilinmiyor) olan paket bu denetimden geçemez; onu TX'in sezgiseli kapsar.
+///
+/// RT güvenli: yalnız atomik okuma/karşılaştırma/toplama.
+#[derive(Debug, Default)]
+pub struct CaptureCut {
+    cut_100ns: AtomicU64,
+    dropped_samples: AtomicU64,
+}
+
+impl CaptureCut {
+    /// Kesimi `t_100ns`'e ilerletir (geri gitmez).
+    pub fn arm(&self, t_100ns: u64) {
+        self.cut_100ns.fetch_max(t_100ns, Ordering::AcqRel);
+    }
+
+    /// Geçerli kesim (0: yok).
+    pub fn cut_100ns(&self) -> u64 {
+        self.cut_100ns.load(Ordering::Acquire)
+    }
+
+    /// Kesimle atılan toplam aralıklı örnek.
+    pub fn dropped_samples(&self) -> u64 {
+        self.dropped_samples.load(Ordering::Acquire)
+    }
+
+    /// Paket halkaya yazılabilir mi: damgası `[kesim − WINDOW, kesim)` aralığındaysa hayır.
+    ///
+    /// Pencere ([`CUT_WINDOW_100NS`], 10 s) tabanı uyuşmayan damgalara karşı korumadır: başka
+    /// tabanda (ör. sahte cihazın akış başından sayan damgası) ya da bozuk damga kesimden çok
+    /// geride kalır ve atılmaz; böylece taban yanlış seçilse bile açılıştan sonra ses kalıcı
+    /// kesilmez. Bedel: 10 s'den uzun takılmanın birikimini yalnız TX sezgiseli kapsar.
+    pub fn admits(&self, info: CaptureInfo) -> bool {
+        let cut = self.cut_100ns();
+        let t = info.qpc_position_100ns;
+        cut == 0 || t == 0 || t >= cut || t < cut.saturating_sub(CUT_WINDOW_100NS)
+    }
+}
+
+/// Açılış kesiminin geriye doğru penceresi (100 ns; 10 s). Bkz. [`CaptureCut::admits`].
+pub const CUT_WINDOW_100NS: u64 = 100_000_000;
+
 /// Yakalama callback'inde kullanılan halka ucu: yazar ve TX thread'ini uyandırır.
 ///
 /// Dolu halka yüzünden atılan yeni örnekleri birikimli sayar
@@ -64,15 +194,32 @@ pub struct WakingCaptureSink {
     inner: CaptureProducer,
     wake: Arc<dyn WakeSignal>,
     overrun: Arc<AtomicU64>,
+    cut: Arc<CaptureCut>,
 }
 
 impl WakingCaptureSink {
-    /// Sarmalar. `overrun`: eşlendiği [`CaptureFrontEnd::overrun_counter`].
-    pub fn new(inner: CaptureProducer, wake: Arc<dyn WakeSignal>, overrun: Arc<AtomicU64>) -> Self {
+    /// Sarmalar; sayaç ve susturma açılış kesimini eşlendiği yakalama ucundan
+    /// ([`CaptureFrontEnd::overrun_counter`], [`CaptureFrontEnd::privacy_cut`]) alır.
+    pub fn new(inner: CaptureProducer, wake: Arc<dyn WakeSignal>, front: &CaptureFrontEnd) -> Self {
+        Self {
+            inner,
+            wake,
+            overrun: front.overrun_counter(),
+            cut: front.privacy_cut(),
+        }
+    }
+
+    /// [`Self::new`]; uç başka thread'e taşınmışsa sayaç ve kesim önceden alınır.
+    pub fn from_parts(
+        inner: CaptureProducer,
+        wake: Arc<dyn WakeSignal>,
+        (overrun, cut): (Arc<AtomicU64>, Arc<CaptureCut>),
+    ) -> Self {
         Self {
             inner,
             wake,
             overrun,
+            cut,
         }
     }
 }
@@ -85,6 +232,17 @@ impl core::fmt::Debug for WakingCaptureSink {
 
 impl CaptureSink for WakingCaptureSink {
     fn push_interleaved(&mut self, samples: &[f32], info: CaptureInfo) -> usize {
+        if !self.cut.admits(info) {
+            // T005-D1: susturma açılışından önce (susturma sırasında) yakalanmış paket hiç
+            // yazılmaz. Süre TX'te zaman damgasına eklenir; akış taşması sayılmaz.
+            self.cut
+                .dropped_samples
+                .fetch_add(samples.len() as u64, Ordering::AcqRel);
+            if !samples.is_empty() {
+                self.wake.wake();
+            }
+            return 0;
+        }
         let dropped = self.inner.push_interleaved(samples, info);
         if dropped > 0 {
             self.overrun.fetch_add(dropped as u64, Ordering::Release);
@@ -117,6 +275,12 @@ pub struct CaptureFrontEnd {
     /// Üreticinin (dolu halka) attığı yeni örnekler (birikimli) ve işlenen kısmı.
     overrun: Arc<AtomicU64>,
     overrun_seen: u64,
+    /// Susturma açılış kesimi (T005-D1) ve işlenen/metriğe verilmemiş atma sayıları.
+    cut: Arc<CaptureCut>,
+    cut_seen: u64,
+    cut_pending: u64,
+    /// Kesim saati (yakalama damgasıyla aynı taban); `None`: kesim devre dışı.
+    cut_clock: Option<Box<dyn RtClock>>,
 }
 
 impl core::fmt::Debug for CaptureFrontEnd {
@@ -125,6 +289,7 @@ impl core::fmt::Debug for CaptureFrontEnd {
             .field("channels", &self.channels)
             .field("rate_hz", &self.rate_hz)
             .field("resampling", &self.resampler.is_some())
+            .field("privacy_cut", &self.cut_clock.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -168,7 +333,40 @@ impl CaptureFrontEnd {
             resampler_dropped_total: 0,
             overrun: Arc::new(AtomicU64::new(0)),
             overrun_seen: 0,
+            cut: Arc::new(CaptureCut::default()),
+            cut_seen: 0,
+            cut_pending: 0,
+            cut_clock: None,
         })
+    }
+
+    /// Susturma açılış kesiminin saatini kurar (RT dışında). Saat, yakalama paketlerinin
+    /// damgasıyla **aynı tabanda** olmalıdır ([`CaptureTimebase`]); kurulmazsa kesim kapalıdır.
+    pub fn set_cut_clock(&mut self, clock: Box<dyn RtClock>) {
+        self.cut_clock = Some(clock);
+    }
+
+    /// Susturma açılış kesimi etkin mi (saat kurulu).
+    pub fn privacy_cut_enabled(&self) -> bool {
+        self.cut_clock.is_some()
+    }
+
+    /// Yakalama ucunun ([`WakingCaptureSink`]) uyguladığı kesim.
+    pub fn privacy_cut(&self) -> Arc<CaptureCut> {
+        Arc::clone(&self.cut)
+    }
+
+    /// Susturma açılışı: kesimi şimdiye ilerletir (saat kuruluysa). Damgası bundan eski
+    /// paketler halkaya yazılmaz. RT güvenli (saat okuma + atomik).
+    pub fn arm_privacy_cut(&mut self) {
+        if let Some(c) = self.cut_clock.as_ref() {
+            self.cut.arm(c.now_100ns());
+        }
+    }
+
+    /// Kesimle atılan ve henüz alınmamış aralıklı örnek sayısı (metrik). RT güvenli.
+    pub fn take_privacy_cut_dropped(&mut self) -> u64 {
+        core::mem::take(&mut self.cut_pending)
     }
 
     /// Cihaz örnekleme hızı.
@@ -189,6 +387,17 @@ impl CaptureFrontEnd {
         let produced_lost =
             usize::try_from(total.saturating_sub(self.overrun_seen)).unwrap_or(usize::MAX);
         self.overrun_seen = total;
+        // T005-D1: kesimle atılanlar da gerçek zamandır (zaman damgası ilerler) ama bayat
+        // yakalama metriğine değil susturma açılış metriğine sayılır.
+        let cut_total = self.cut.dropped_samples();
+        let cut_lost = cut_total.saturating_sub(self.cut_seen);
+        self.cut_seen = cut_total;
+        if cut_lost > 0 {
+            self.cut_pending = self.cut_pending.saturating_add(cut_lost);
+            let frames = cut_lost / self.channels as u64;
+            let in48 = frames.saturating_mul(u64::from(SAMPLE_RATE_HZ)) / u64::from(self.rate_hz);
+            self.stale_48k = self.stale_48k.saturating_add(in48);
+        }
         let d = self
             .consumer
             .discard_stale()

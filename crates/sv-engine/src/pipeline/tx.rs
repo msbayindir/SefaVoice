@@ -41,21 +41,20 @@
 //!   (kapalı-güvenli). Aşamanın gecikme beyanı yanlış olsa da susturma sırasında yakalanan ses
 //!   zincire hiç girmez.
 //!
-//! - **Takılı yakalama (REVIEW T005-N4):** yakalama thread'i takılıyken susturma açılırsa
-//!   komut TX'in canlılık zaman aşımı turunda uygulanır ve halka boştur; cihazın biriktirdiği
-//!   ses (susturma sırasında yakalanmış) yakalama dönünce gelir. Açılışta halka boşsa ilk
-//!   gelen birikim ve ardından [`ARRIVAL_FLUSH_HOLD_100NS`] (5 ms) içinde gelen her şey atılır
-//!   (birikim tek callback'te paket paket yazılır; TX araya girse de kalanı bu sürede gelir).
-//!   Bedel: takılmadan sonra ≤ 1 periyot susturma sonrası ses de atılır (kapalı-güvenli).
-//!
-//! **Kalan sınır (N4 belge düzeltmesi):** susturma **açıldığı anda** henüz halkaya ulaşmamış,
-//! cihazın/ses motorunun tamponunda bekleyen ses susturma **sırasında** yakalanmıştır ama
-//! halka boşaltıldıktan sonra yazılır ve ayırt edilemez. (Susturma komutundan önce yakalanıp
-//! henüz gönderilmemiş ses bu sınırın konusu değildir: susturma etkinken o ses de gönderilmez.)
-//! Sınır = cihaz periyodu + motor gecikmesi: WASAPI paylaşımlı kipte tipik 10–20+ ms,
-//! Bluetooth'ta daha fazla. Yakalama QPC damgası halkada tutulmadığından kapatılamaz (T002-D2
-//! sözleşme notu: paket başına QPC halkada taşınırsa açılış anından önce yakalanan her örnek
-//! tam atılabilir).
+//! - **Açılış kesimi (REVIEW T005-D1):** susturma/sağırlık açılınca TX açılış anının zamanını
+//!   (yakalama damgasıyla aynı taban; WASAPI'de mutlak QPC) [`super::front::CaptureCut`]'a
+//!   yazar; yakalama ucu `CaptureInfo::qpc_position_100ns` damgası bundan eski paketleri
+//!   halkaya **hiç yazmaz**. Cihazın/ses motorunun tamponunda bekleyen, susturma sırasında
+//!   yakalanmış ses ne zaman ve hangi aralıklarla gelirse gelsin gönderilmez. Kesim yalnız
+//!   damga tabanı biliniyorsa etkindir ([`super::front::CaptureTimebase`]); atılan süre
+//!   zaman damgasında ilerler.
+//! - **Sezgisel ikinci katman (REVIEW T005-N4):** yakalama thread'i takılıyken susturma
+//!   açılırsa komut TX'in canlılık zaman aşımı turunda uygulanır ve halka boştur. Açılışta
+//!   halka boşsa ilk gelen birikim ve ardından [`ARRIVAL_FLUSH_HOLD_100NS`] (5 ms) içinde
+//!   gelen her şey atılır. Bu katman **garanti değildir**: birikim ≥ 5 ms aralıklı parçalarla
+//!   gelirse kalanı geçer. Damgası olmayan (0) paketlerde ve damga tabanı bilinmeyen
+//!   arka uçlarda (sahte cihaz) tek koruma budur. Bedel: takılmadan sonra ≤ 1 periyot
+//!   susturma sonrası ses de atılır (kapalı-güvenli).
 
 use sv_audio_io::processor::{MonotonicClock, RtClock, elapsed_us};
 use sv_codec::encoder::OpusEncoder;
@@ -73,9 +72,9 @@ use super::PipelineError;
 use super::front::{CaptureFrontEnd, flush_denormals};
 use super::metrics::PipelineMetrics;
 
-/// Takılı yakalamanın birikimi geldiğinde atma süresi (100 ns; 5 ms). Cihaz birikimi tek
-/// callback'te paket paket yazılır (mikrosaniyeler); TX ilk pakette uyanıp araya girse de
-/// kalan paketler bu sürede gelir ve atılır (N4).
+/// Takılı yakalamanın birikimi geldiğinde atma süresi (100 ns; 5 ms). Sezgiseldir (N4):
+/// birikim genellikle tek callback'te paket paket yazılır ama bunun garantisi yoktur; asıl
+/// koruma damgaya dayalı açılış kesimidir (T005-D1, [`super::front::CaptureCut`]).
 pub const ARRIVAL_FLUSH_HOLD_100NS: u64 = 50_000;
 
 /// Susmaya girerken `SILENCE` paketinin toplam gönderim sayısı (ilk + tekrarlar).
@@ -305,8 +304,11 @@ impl TxCore {
 
     /// Panik kurtarma yolu (RT dışı; pipeline thread'i ve testler aynı kodu kullanır).
     /// Yakalama birikimi atılır: yarıda kalan bir susturma açılışının boşaltması kaybolmuş
-    /// olabilir (gizlilik, B1). Zaman damgası atılan süre kadar ilerler.
+    /// olabilir (gizlilik, B1). Zaman damgası atılan süre kadar ilerler. Aynı nedenle
+    /// susturma açılış kesimi de şimdiye ilerletilir (T005-D1): kurtarmadan önce yakalanmış,
+    /// henüz cihazda bekleyen ses sonradan gelse de yazılmaz (bedel: birkaç ms konuşma).
     pub fn recover_after_panic(io: &mut TxIo) {
+        io.front.arm_privacy_cut();
         let _ = io.front.discard_all();
     }
 
@@ -410,6 +412,8 @@ impl TxCore {
         let mut cycle = TxCycle::default();
         if self.flush_capture {
             self.flush_capture = false;
+            // T005-D1: açılış anı kesimi; damgası bundan eski paketi yakalama ucu yazmaz.
+            io.front.arm_privacy_cut();
             let had_input = io.front.has_pending_input();
             let n = io.front.discard_all();
             PipelineMetrics::add(&metrics.tx_unmute_flushed_samples, n as u64);
@@ -436,6 +440,10 @@ impl TxCore {
         let stale = io.front.discard_stale();
         if stale > 0 {
             PipelineMetrics::add(&metrics.capture_stale_samples, stale as u64);
+        }
+        let cut = io.front.take_privacy_cut_dropped();
+        if cut > 0 {
+            PipelineMetrics::add(&metrics.tx_unmute_flushed_samples, cut);
         }
         loop {
             if self.frame_len == 0 {

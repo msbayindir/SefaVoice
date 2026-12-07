@@ -3133,6 +3133,7 @@ dependencies = [
  "assert_no_alloc",
  "eframe",
  "sv-ai",
+ "sv-audio-io",
  "sv-core",
  "sv-dsp",
  "sv-engine",
@@ -3207,10 +3208,12 @@ dependencies = [
  "sv-dsp-core",
  "sv-jitter",
  "sv-net",
+ "sv-secrets",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows",
 ]
 
 [[package]]

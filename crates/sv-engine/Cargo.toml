@@ -14,12 +14,20 @@ sv-dsp-core.workspace = true
 sv-codec.workspace = true
 sv-jitter.workspace = true
 sv-net.workspace = true
+# Oturum: kimlik + sabitlenmiş eş kaydı (T006).
+sv-secrets.workspace = true
+# Oturum sürücüsü: sv-net uç noktası tokio çalışma zamanı ister (T006).
+tokio.workspace = true
 rtrb.workspace = true
 assert_no_alloc.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+# Susturma açılış kesimi için mutlak QPC saati (T005-D1; WASAPI yakalama damgası tabanı).
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Performance"] }
+
 [dev-dependencies]
-tokio.workspace = true
 [lints]
 workspace = true

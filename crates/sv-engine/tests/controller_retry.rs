@@ -246,12 +246,7 @@ fn ptt_release_with_full_queue_is_retried_press_is_not() {
         enabled: true,
         ..PttConfig::default()
     };
-    assert!(
-        c.pipeline_mut()
-            .unwrap()
-            .send(PipelineCommand::SetPtt(ptt))
-            .is_ok()
-    );
+    c.set_ptt_config(ptt).unwrap();
     c.set_ptt_gate(true).unwrap();
     assert!(wait_until(T5, || c.media_status().applied.ptt_pressed));
 

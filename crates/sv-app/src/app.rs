@@ -1,1 +1,319 @@
 //! eframe `App` uygulaması (UI ses yolunda değildir; gizliyken çizim istemez). Sahibi: T006/T012.
+//!
+//! - Motorla yalnız [`SessionHandle`] üzerinden konuşur: komutlar kanala yazılır, olaylar
+//!   kanaldan okunur, durum atomiklerden okunur. Hiçbir çağrı bloke etmez; UI thread'i
+//!   takılsa da görüşme sürer (kontrol ve ses thread'leri ayrıdır).
+//! - Pencere gizli/küçültülmüşken eframe `ui` çağırmaz (çizim yok); `logic` yalnız motor
+//!   yeni olay bildirince (`request_repaint`) çalışır ve olay kuyruğunu boşaltır.
+//! - Varsayılan kip açık mikrofondur (denetleyici susturulmamış başlar; PTT T011).
+//! - Davet metni, SAS kelimeleri ve IP loglanmaz.
+
+use std::sync::Arc;
+
+use eframe::egui;
+use std::time::{Duration, Instant};
+
+use sv_core::engine::{EngineEvent, SessionCommand, SessionState};
+use sv_core::redact::SecretString;
+use sv_engine::controller::MediaConfirmWatch;
+use sv_engine::session::{
+    BackendFactory, RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView,
+};
+use sv_secrets::store::SecretStore;
+
+use crate::clipboard::{Clipboard, Written};
+use crate::ui;
+
+/// Uygulamanın başlangıç girdileri.
+pub struct Startup {
+    /// Oturum yapılandırması.
+    pub runtime: RuntimeConfig,
+    /// Yedek: sabit port kullanılamazsa sistem seçer.
+    pub runtime_fallback: RuntimeConfig,
+    /// Sır deposu.
+    pub store: Arc<dyn SecretStore>,
+    /// Ses arka ucu kurucusu.
+    pub backend: Option<fn() -> BackendFactory>,
+    /// Güvenlik duvarı ön açıklaması daha önce gösterildi mi.
+    pub firewall_note_seen: bool,
+    /// Ön açıklama onaylanınca çağrılır (işaret dosyası).
+    pub mark_firewall_note_seen: fn(),
+}
+
+/// SAS istemi.
+pub struct SasPrompt {
+    pub words: [String; 4],
+    pub replaces_pinned: bool,
+    pub local_confirmed: bool,
+    pub peer_confirmed: bool,
+}
+
+/// UI durumu (motor durumu `StatusView`'dadır).
+pub struct SefaApp {
+    pub startup: Option<Startup>,
+    pub handle: Option<SessionHandle>,
+    pub start_error: Option<&'static str>,
+    pub show_firewall_note: bool,
+    /// Ön açıklamadan sonra yapılacak ilk ağ işlemi.
+    pub pending: Option<SessionCommand>,
+    pub invite: Option<SecretString>,
+    pub invite_copied: Option<Written>,
+    pub invite_input: String,
+    pub peer_addr_input: String,
+    pub sas: Option<SasPrompt>,
+    pub message: Option<(&'static str, bool)>,
+    pub watch: MediaConfirmWatch,
+    pub status: StatusView,
+    pub ctx: egui::Context,
+}
+
+impl SefaApp {
+    pub fn new(ctx: &egui::Context, startup: Startup) -> Self {
+        Self {
+            show_firewall_note: false,
+            startup: Some(startup),
+            handle: None,
+            start_error: None,
+            pending: None,
+            invite: None,
+            invite_copied: None,
+            invite_input: String::new(),
+            peer_addr_input: String::new(),
+            sas: None,
+            message: None,
+            watch: MediaConfirmWatch::default(),
+            status: StatusView::default(),
+            ctx: ctx.clone(),
+        }
+    }
+
+    /// Ağ gerektiren komut: oturum henüz başlamadıysa (ilk dinleme) önce güvenlik duvarı
+    /// ön açıklaması gösterilir; onaydan sonra oturum başlar ve komut gönderilir.
+    pub fn network_command(&mut self, cmd: SessionCommand) {
+        if self.handle.is_some() {
+            self.send(cmd);
+            return;
+        }
+        let seen = self.startup.as_ref().is_some_and(|s| s.firewall_note_seen);
+        self.pending = Some(cmd);
+        if seen {
+            self.start_session();
+        } else {
+            self.show_firewall_note = true;
+        }
+    }
+
+    /// Ön açıklama onaylandı.
+    pub fn firewall_note_accepted(&mut self) {
+        self.show_firewall_note = false;
+        if let Some(s) = self.startup.as_mut() {
+            (s.mark_firewall_note_seen)();
+            s.firewall_note_seen = true;
+        }
+        self.start_session();
+    }
+
+    /// Ön açıklama reddedildi: ağ işlemi yapılmaz.
+    pub fn firewall_note_declined(&mut self) {
+        self.show_firewall_note = false;
+        self.pending = None;
+    }
+
+    /// Oturumu başlatır (uç nokta burada bağlanır: Windows'un güvenlik duvarı istemi bu anda
+    /// çıkabilir). Kayıtlı eşleşme varsa oturum hemen başlar (`ensure_started`).
+    pub fn start_session(&mut self) {
+        if self.handle.is_some() {
+            return;
+        }
+        let Some(s) = self.startup.as_ref() else {
+            return;
+        };
+        let ctx = self.ctx.clone();
+        let notify: sv_engine::session::Notifier = Arc::new(move || ctx.request_repaint());
+        let started = SessionHandle::start(
+            s.runtime.clone(),
+            s.store.clone(),
+            s.backend.map(|f| f()),
+            Some(notify.clone()),
+        )
+        .or_else(|e| match e {
+            // Sabit port doluysa sistem seçsin (eşleşmiş aramada adresi karşı taraf girer).
+            SessionError::Net(_) => SessionHandle::start(
+                s.runtime_fallback.clone(),
+                s.store.clone(),
+                s.backend.map(|f| f()),
+                Some(notify),
+            ),
+            other => Err(other),
+        });
+        match started {
+            Ok(h) => {
+                self.handle = Some(h);
+                self.start_error = None;
+                // Ön açıklamadan önce girilmiş eş adresi (eşleşmiş arama) komuttan önce verilir.
+                let _ = self.apply_peer_address();
+                if let Some(cmd) = self.pending.take() {
+                    self.send(cmd);
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "app: session start failed");
+                self.pending = None;
+                self.start_error = Some(match e {
+                    SessionError::Store(_) => sv_engine::session::text::STORE_FAILED,
+                    SessionError::Net(ref n) => sv_engine::session::net_error_text(n),
+                    _ => "Uygulama başlatılamadı. Yeniden başlatmayı deneyin.",
+                });
+            }
+        }
+    }
+
+    pub fn send(&mut self, cmd: SessionCommand) {
+        if let Some(h) = self.handle.as_ref() {
+            h.command(cmd);
+        }
+    }
+
+    /// Eş adresi girdisini çözer ve oturuma verir (yalnız bellekte).
+    pub fn apply_peer_address(&mut self) -> bool {
+        let text = self.peer_addr_input.trim();
+        if text.is_empty() {
+            return true;
+        }
+        match text.parse::<std::net::SocketAddr>() {
+            Ok(a) => {
+                if let Some(h) = self.handle.as_ref() {
+                    h.set_peer_address(a);
+                }
+                true
+            }
+            Err(_) => {
+                self.message = Some(("Adres biçimi: 192.168.1.20:47820", true));
+                false
+            }
+        }
+    }
+
+    fn on_event(&mut self, e: SessionEvent) {
+        match e {
+            SessionEvent::State(s) => {
+                if !matches!(s, SessionState::Listening) {
+                    self.drop_invite();
+                }
+                if !matches!(s, SessionState::ConnectedProvisional) {
+                    self.sas = None;
+                }
+            }
+            SessionEvent::InviteReady(code) => {
+                self.invite = Some(code);
+                self.invite_copied = None;
+            }
+            SessionEvent::SasPrompt {
+                words,
+                replaces_pinned,
+            } => {
+                self.sas = Some(SasPrompt {
+                    words,
+                    replaces_pinned,
+                    local_confirmed: false,
+                    peer_confirmed: false,
+                });
+            }
+            SessionEvent::PeerConfirmedSas => {
+                if let Some(s) = self.sas.as_mut() {
+                    s.peer_confirmed = true;
+                }
+            }
+            SessionEvent::Paired => {
+                self.message = Some(("Eşleşme tamamlandı. Artık davetsiz arayabilirsiniz.", false));
+            }
+            SessionEvent::Ended(m) | SessionEvent::Notice(m) => self.message = Some((m, false)),
+            SessionEvent::Error(m) => self.message = Some((m, true)),
+            SessionEvent::Engine(EngineEvent::AudioDeviceStateChanged { .. }) => {}
+            SessionEvent::Engine(_) => {}
+        }
+    }
+
+    /// Oda kapanınca davet bellekten atılır; pano hâlâ bizim yazdığımızdaysa temizlenir.
+    fn drop_invite(&mut self) {
+        self.invite = None;
+        if let Some(w) = self.invite_copied.take() {
+            Clipboard::clear_if_unchanged(w);
+        }
+    }
+
+    pub fn copy_invite(&mut self) {
+        let Some(code) = self.invite.as_ref() else {
+            return;
+        };
+        match Clipboard::copy_secret(code.expose()) {
+            Ok(w) => self.invite_copied = Some(w),
+            Err(_) => {
+                self.message = Some(("Pano kullanılamadı; kodu elle seçip kopyalayın.", true));
+            }
+        }
+    }
+
+    pub fn paste_invite(&mut self) {
+        match Clipboard::paste_text() {
+            Ok(t) => self.invite_input = t.trim().to_owned(),
+            Err(_) => self.message = Some(("Panoda metin bulunamadı.", true)),
+        }
+    }
+
+    pub fn join(&mut self) {
+        let text = std::mem::take(&mut self.invite_input);
+        if text.trim().is_empty() {
+            return;
+        }
+        self.message = None;
+        self.network_command(SessionCommand::JoinWithInvite(SecretString::new(text)));
+    }
+
+    pub fn confirm_sas(&mut self, ok: bool) {
+        if let Some(s) = self.sas.as_mut() {
+            s.local_confirmed = ok;
+        }
+        self.send(SessionCommand::ConfirmSas(ok));
+    }
+
+    /// Medya göstergesi (T005-D4: `confirmed` olmadan "uygulandı" denmez).
+    pub fn media_indicator(&mut self, now: Instant) -> sv_engine::controller::MediaIndicator {
+        sv_engine::session::media_indicator(&self.status, &mut self.watch, now)
+    }
+}
+
+impl eframe::App for SefaApp {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Gizliyken de çağrılır (motor bildirince): olay kuyruğu boşaltılır, çizim yapılmaz.
+        let mut events = Vec::new();
+        if let Some(h) = self.handle.as_ref() {
+            while let Some(e) = h.try_event() {
+                events.push(e);
+            }
+            self.status = h.status();
+        }
+        for e in events {
+            self.on_event(e);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui::draw(self, ui);
+        // Onay bekleyen medya durumu ya da süren bağlantı kurulumu: görünürken yavaş yenile.
+        let busy = matches!(
+            self.status.state,
+            SessionState::Connecting | SessionState::Authenticating | SessionState::Reconnecting
+        ) || (self.status.media_on && !self.status.confirmed);
+        if busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.drop_invite();
+        if let Some(h) = self.handle.take() {
+            h.shutdown();
+        }
+    }
+}

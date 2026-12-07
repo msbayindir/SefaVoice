@@ -29,9 +29,11 @@
 //!   ("pompa"); her uyanışta kuyruğu boşaltır, [`TxQueuePolicy`] ile **doluluk ve yaşa göre
 //!   en eskiyi atar** (T001-Y1), kalanı `Connection::send_datagram` ile verir (kilit ve
 //!   `Bytes` ayırması pompa thread'inde, RT thread'inde değil). `send_datagram_wait`
-//!   kullanılmaz. Pompa [`PUMP_POLL`] (2 ms) aralıkla yoklar — **geçerli yol budur**.
-//!   [`QuicTransport::tx_wake_signal`] (`unpark`) CLAUDE.md "sıcak yolda sistem çağrısı yok"
-//!   kuralına istisnadır ve **kullanıcı onayı bekler**; onaylanana dek pipeline çağırmaz.
+//!   kullanılmaz. Pipeline (T005) frame başına en çok bir kez
+//!   [`QuicTransport::tx_wake_signal`] (`unpark`) ile pompayı uyandırır: bu, CLAUDE.md
+//!   "sıcak yolda sistem çağrısı yok" kuralına **kullanıcı onayıyla (2026-12-07) kabul edilen
+//!   istisnadır** (ARCHITECTURE §2). Pompa ayrıca [`PUMP_POLL`] (2 ms) aralıkla yoklar
+//!   (yedek yol).
 //! - Yaş referansı (T001-Y1 / D6): üretici, kuyruk dolu olsa bile **denediği** son ses
 //!   datagramının zaman damgasını bir atomiğe yazar; pompa yaşı bu değere göre de ölçer.
 //!   Böylece pompa takılıp üretici `DroppedFull` alırken kuyrukta kalan eski frame'ler,
@@ -1416,10 +1418,10 @@ impl QuicTransport {
 
     /// TX pompasını hemen uyandıran sinyal (`unpark`).
     ///
-    /// **Kural istisnası, kullanıcı onayı bekliyor; onaylanana dek pipeline varsayılan olarak
-    /// çağırmaz, yoklama yolu geçerlidir.** `unpark` CLAUDE.md "sıcak yolda sistem çağrısı yok"
-    /// kuralını gevşettiği için ARCHITECTURE §2'de "AÇIK KARAR" olarak durur. Geçerli yol:
-    /// pompa [`PUMP_POLL`] aralıkla yoklar. Ölçüm (kuyruğa giriş → alıcı, wake'li/wake'siz):
+    /// **Kural istisnası, kullanıcı onayı 2026-12-07:** `unpark` CLAUDE.md "sıcak yolda sistem
+    /// çağrısı yok" kuralına kabul edilen istisnadır (ARCHITECTURE §2); sınır, frame başına en
+    /// çok bir bloklamayan çağrıdır. Pipeline (T005) bunu kullanır; pompa ayrıca [`PUMP_POLL`]
+    /// aralıkla yoklar (yedek yol). Ölçüm (kuyruğa giriş → alıcı, wake'li/wake'siz):
     /// `tests/media.rs::tx_latency_histogram_with_and_without_wake`.
     pub fn tx_wake_signal(&self) -> Option<Arc<dyn WakeSignal>> {
         self.core

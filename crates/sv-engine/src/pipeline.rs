@@ -61,7 +61,8 @@ use sv_jitter::policy::FixedPolicy;
 
 pub use aec_ref::{AecRefBlock, AecReference, AecReferenceConfig, AecReferenceTap};
 pub use front::{
-    CaptureFrontEnd, DENORMAL_FLUSH_THRESHOLD, RenderBackEnd, WakingCaptureSink, flush_denormals,
+    CaptureCut, CaptureFrontEnd, CaptureTimebase, DENORMAL_FLUSH_THRESHOLD, RenderBackEnd,
+    WakingCaptureSink, flush_denormals,
 };
 pub use metrics::{AppliedMedia, MmcssStatus, PipelineMetrics, PipelineSnapshot};
 pub use rx::{RxCore, RxIo, RxState};
@@ -211,6 +212,11 @@ pub struct PipelineConfig {
     /// Başlangıç medya durumu (N6). Varsayılan: susturulmamış; denetleyiciyle başlatırken
     /// [`crate::controller::Controller::start_pipeline`] istenen durumu yazar.
     pub media: MediaStart,
+    /// Yakalama paketi damgalarının tabanı; susturma açılış kesimi (T005-D1) yalnız taban
+    /// biliniyorsa etkindir. Varsayılan Windows'ta QPC (gerçek WASAPI), başka platformda
+    /// bilinmiyor. Sahte arka uçla kurulan yapılandırmalar [`CaptureTimebase::Unknown`]
+    /// vermelidir.
+    pub capture_timebase: CaptureTimebase,
 }
 
 impl Default for PipelineConfig {
@@ -236,6 +242,7 @@ impl Default for PipelineConfig {
             tx_queue: sv_net::transport::TxQueuePolicy::default(),
             aec_reference: None,
             media: MediaStart::default(),
+            capture_timebase: CaptureTimebase::default(),
         }
     }
 }
@@ -959,10 +966,11 @@ impl Pipeline {
     ) -> Result<Self, PipelineError> {
         cfg.validate()?;
         let (cap_fmt, front, producer) = Self::build_capture(backends.capture(), &cfg)?;
-        let overrun = front.overrun_counter();
         let (ren_fmt, back, consumer) = Self::build_render(backends.render(), &cfg)?;
+        // Uç sayaç ve kesimi `Arc` ile paylaşır; uç TX thread'ine taşınmadan bağlanır.
+        let sink_parts = (front.overrun_counter(), front.privacy_cut());
         let mut p = Self::spawn(front, back, channels, net_wake, cfg.clone())?;
-        let sink = WakingCaptureSink::new(producer, p.tx_wake_arc(), overrun);
+        let sink = WakingCaptureSink::from_parts(producer, p.tx_wake_arc(), sink_parts);
         // Hata yolunda `p` düşer: thread'ler durdurulur (Drop).
         p.capture_stream = Some(Self::open_capture(backends.capture(), &cfg, cap_fmt, sink)?);
         let wake = p.rx_wake_arc();
@@ -991,7 +999,10 @@ impl Pipeline {
     > {
         let fmt = backend.mix_format(Direction::Capture, &cfg.capture.device)?;
         let (producer, consumer) = capture_ring(&fmt, cfg.capture_ring_ms, cfg.capture_policy)?;
-        let front = CaptureFrontEnd::new(consumer, fmt)?;
+        let mut front = CaptureFrontEnd::new(consumer, fmt)?;
+        if let Some(clock) = cfg.capture_timebase.cut_clock() {
+            front.set_cut_clock(clock);
+        }
         Ok((fmt, front, producer))
     }
 
@@ -1071,12 +1082,12 @@ impl Pipeline {
                     let _ = s.stop();
                 }
                 let (fmt, front, producer) = Self::build_capture(backend, &cfg)?;
-                let overrun = front.overrun_counter();
+                let sink_parts = (front.overrun_counter(), front.privacy_cut());
                 self.tx
                     .handover
                     .push(Box::new(front))
                     .map_err(|_| PipelineError::QueueFull)?;
-                let sink = WakingCaptureSink::new(producer, self.tx_wake_arc(), overrun);
+                let sink = WakingCaptureSink::from_parts(producer, self.tx_wake_arc(), sink_parts);
                 let s = Self::open_capture(backend, &cfg, fmt, sink)?;
                 self.capture_stream = Some(s);
             }
