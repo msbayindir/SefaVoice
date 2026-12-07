@@ -9,8 +9,9 @@
 //! - `CanUploadToCloudClipboard`: `DWORD 0` → cihazlar arası buluta yüklenmez.
 //!
 //! Bu bayraklar uyan programlar içindir; panoyu doğrudan okuyan bir program metni yine
-//! görebilir (SECURITY: davet 5 dk geçerli ve tek kullanımlıktır). Oda kapanınca pano hâlâ
-//! bizim yazdığımız içerikteyse ([`Clipboard::clear_if_unchanged`]) temizlenir.
+//! görebilir (SECURITY: davet 5 dk geçerli ve tek kullanımlıktır).
+//! Oda kapanınca pano **temizlenmez** (ADR-002 / REVIEW S-08: kullanıcının panosuna
+//! müdahale reddedildi; bayraklar + kısa ömür + tek kullanım yeterli).
 //!
 //! Hata ayrıntısı loglanmaz (davet metni hiçbir yerde loglanmaz).
 
@@ -18,17 +19,13 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipboardError;
 
-/// Panoya yazdığımız içeriğin pano sıra numarası (değişmediyse temizlenebilir).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Written(u32);
-
 #[cfg(windows)]
 mod imp {
-    use super::{ClipboardError, Written};
+    use super::ClipboardError;
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+        SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -92,7 +89,7 @@ mod imp {
         }
     }
 
-    pub fn copy_secret(text: &str) -> Result<Written, ClipboardError> {
+    pub fn copy_secret(text: &str) -> Result<(), ClipboardError> {
         let mut utf16: Vec<u16> = text.encode_utf16().collect();
         utf16.push(0);
         let bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
@@ -121,9 +118,7 @@ mod imp {
         let mut bytes = bytes;
         bytes.iter_mut().for_each(|b| *b = 0);
         r?;
-        drop(_open);
-        // SAFETY: argümansız salt-okur çağrı.
-        Ok(Written(unsafe { GetClipboardSequenceNumber() }))
+        Ok(())
     }
 
     pub fn paste_text() -> Result<String, ClipboardError> {
@@ -151,33 +146,20 @@ mod imp {
         let _ = unsafe { GlobalUnlock(hg) };
         Ok(text)
     }
-
-    pub fn clear_if_unchanged(w: Written) {
-        // SAFETY: argümansız salt-okur çağrı.
-        if unsafe { GetClipboardSequenceNumber() } != w.0 {
-            return;
-        }
-        if let Ok(_open) = Open::new() {
-            // SAFETY: pano bu thread'de açık.
-            let _ = unsafe { EmptyClipboard() };
-        }
-    }
 }
 
 #[cfg(not(windows))]
 mod imp {
     //! Windows dışı (yalnız geliştirme derlemesi): pano desteklenmez.
-    use super::{ClipboardError, Written};
+    use super::ClipboardError;
 
-    pub fn copy_secret(_text: &str) -> Result<Written, ClipboardError> {
+    pub fn copy_secret(_text: &str) -> Result<(), ClipboardError> {
         Err(ClipboardError)
     }
 
     pub fn paste_text() -> Result<String, ClipboardError> {
         Err(ClipboardError)
     }
-
-    pub fn clear_if_unchanged(_w: Written) {}
 }
 
 /// Pano işlemleri.
@@ -185,17 +167,12 @@ pub struct Clipboard;
 
 impl Clipboard {
     /// Sır metnini hariç tutma bayraklarıyla panoya yazar.
-    pub fn copy_secret(text: &str) -> Result<Written, ClipboardError> {
+    pub fn copy_secret(text: &str) -> Result<(), ClipboardError> {
         imp::copy_secret(text)
     }
 
     /// Panodaki metni okur (≤ 8 KiB).
     pub fn paste_text() -> Result<String, ClipboardError> {
         imp::paste_text()
-    }
-
-    /// Pano hâlâ bizim yazdığımız içerikteyse boşaltır.
-    pub fn clear_if_unchanged(w: Written) {
-        imp::clear_if_unchanged(w);
     }
 }

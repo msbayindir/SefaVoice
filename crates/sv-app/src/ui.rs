@@ -178,7 +178,7 @@ fn listening(app: &mut SefaApp, ui: &mut egui::Ui) {
             if ui.button("Daveti kopyala").clicked() {
                 app.copy_invite();
             }
-            if app.invite_copied.is_some() {
+            if app.invite_copied {
                 ui.label("Kopyalandı (pano geçmişine ve buluta alınmaz).");
             }
         });

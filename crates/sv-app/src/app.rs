@@ -21,7 +21,7 @@ use sv_engine::session::{
 };
 use sv_secrets::store::SecretStore;
 
-use crate::clipboard::{Clipboard, Written};
+use crate::clipboard::Clipboard;
 use crate::ui;
 
 /// Uygulamanın başlangıç girdileri.
@@ -57,7 +57,7 @@ pub struct SefaApp {
     /// Ön açıklamadan sonra yapılacak ilk ağ işlemi.
     pub pending: Option<SessionCommand>,
     pub invite: Option<SecretString>,
-    pub invite_copied: Option<Written>,
+    pub invite_copied: bool,
     pub invite_input: String,
     pub peer_addr_input: String,
     pub sas: Option<SasPrompt>,
@@ -76,7 +76,7 @@ impl SefaApp {
             start_error: None,
             pending: None,
             invite: None,
-            invite_copied: None,
+            invite_copied: false,
             invite_input: String::new(),
             peer_addr_input: String::new(),
             sas: None,
@@ -206,7 +206,7 @@ impl SefaApp {
             }
             SessionEvent::InviteReady(code) => {
                 self.invite = Some(code);
-                self.invite_copied = None;
+                self.invite_copied = false;
             }
             SessionEvent::SasPrompt {
                 words,
@@ -234,12 +234,10 @@ impl SefaApp {
         }
     }
 
-    /// Oda kapanınca davet bellekten atılır; pano hâlâ bizim yazdığımızdaysa temizlenir.
+    /// Oda kapanınca davet bellekten atılır. Pano temizlenmez (ADR-002 / REVIEW S-08).
     fn drop_invite(&mut self) {
         self.invite = None;
-        if let Some(w) = self.invite_copied.take() {
-            Clipboard::clear_if_unchanged(w);
-        }
+        self.invite_copied = false;
     }
 
     pub fn copy_invite(&mut self) {
@@ -247,7 +245,7 @@ impl SefaApp {
             return;
         };
         match Clipboard::copy_secret(code.expose()) {
-            Ok(w) => self.invite_copied = Some(w),
+            Ok(()) => self.invite_copied = true,
             Err(_) => {
                 self.message = Some(("Pano kullanılamadı; kodu elle seçip kopyalayın.", true));
             }
