@@ -35,7 +35,7 @@ use sv_jitter::drift::{DriftConfig, DriftController};
 use sv_jitter::policy::FixedPolicy;
 
 use super::PipelineError;
-use super::front::RenderBackEnd;
+use super::front::{RenderBackEnd, flush_denormals};
 use super::metrics::PipelineMetrics;
 
 /// Bir turda alım kuyruğundan en çok çekilen datagram (ağ RX SPSC kapasitesi 16'nın 4 katı;
@@ -412,6 +412,10 @@ impl RxCore {
                     peer_ns_applied: self.peer_ns,
                 };
                 let _ = self.chain.process(&mut self.block, &ctx);
+                // N1: çözücü/PLC/zincir çıkışındaki ≈1e-34 değerler limiter ve resampler'da
+                // subnormal olur (RX turu ≈ 20× yavaşlar). Tek nokta: limiter ve resampler'a
+                // giren her blok buradan geçer (sağır yolu zaten tam sıfırdır).
+                let _ = flush_denormals(self.block.as_mut_slice());
                 let _ = self.limiter.process(self.block.as_mut_slice());
             }
             match io.back.push_block(self.block.as_slice()) {

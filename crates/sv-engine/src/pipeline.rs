@@ -60,7 +60,9 @@ use sv_jitter::drift::DriftConfig;
 use sv_jitter::policy::FixedPolicy;
 
 pub use aec_ref::{AecRefBlock, AecReference, AecReferenceConfig, AecReferenceTap};
-pub use front::{CaptureFrontEnd, RenderBackEnd, WakingCaptureSink};
+pub use front::{
+    CaptureFrontEnd, DENORMAL_FLUSH_THRESHOLD, RenderBackEnd, WakingCaptureSink, flush_denormals,
+};
 pub use metrics::{AppliedMedia, MmcssStatus, PipelineMetrics, PipelineSnapshot};
 pub use rx::{RxCore, RxIo, RxState};
 pub use tx::{TxCore, TxIo, TxState};

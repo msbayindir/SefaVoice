@@ -49,7 +49,7 @@ use sv_core::signal::WakeSignal;
 use sv_net::transport::TxQueuePolicy;
 
 use super::PipelineError;
-use super::front::CaptureFrontEnd;
+use super::front::{CaptureFrontEnd, flush_denormals};
 use super::metrics::PipelineMetrics;
 
 /// Susmaya girerken `SILENCE` paketinin toplam gönderim sayısı (ilk + tekrarlar).
@@ -457,6 +457,9 @@ impl TxCore {
             muted: state.muted || state.deafened,
         };
         let report = self.chain.process(&mut self.block, &ctx);
+        // N1: zincir çıkışı (ve 48 kHz yolunda doğrudan yakalama) sayısal sıfıra yakın
+        // değer taşıyabilir; kodlayıcıya subnormal girmesin.
+        let _ = flush_denormals(self.block.as_mut_slice());
         let ns_on = self
             .chain
             .noise_suppressor

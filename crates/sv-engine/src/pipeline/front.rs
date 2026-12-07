@@ -25,6 +25,33 @@ use sv_dsp_core::resample::{
 
 use super::PipelineError;
 
+/// Denormal süpürme eşiği: mutlak değeri bunun altındaki örnek tam `0.0` yapılır
+/// ([`flush_denormals`]).
+pub const DENORMAL_FLUSH_THRESHOLD: f32 = 1.0e-20;
+
+/// Denormal süpürme (REVIEW T005-N1): `|x| < 1e-20` olan örnekleri `+0.0` yapar, süpürülen
+/// (sıfırlar dahil) örnek sayısını döndürür. NaN'a dokunmaz.
+///
+/// Neden: Opus çözücü sayısal sessizlikte tam sıfır yerine ≈1e-34 düzeyinde değerler verir;
+/// sinc resampler ve limiter bunları **subnormal** ara değerlere çevirir ve x86'da subnormal
+/// işlem başına yüzlerce çevrim sürer (ölçüm: RX turu ≈ 22× yavaşladı). FTZ/DAZ (MXCSR)
+/// `unsafe` gerektirdiğinden kullanılmaz; resampler/limiter girişleri bu süpürmeden geçer.
+/// Sinc FIR olduğundan girişin temiz olması yeterlidir (iç durum yalnız girişten gelir).
+///
+/// Ses etkisi: 1e-20 ≈ −400 dBFS; 24 bit tam ölçek gürültü tabanı ≈ −144 dBFS'tir, değişim
+/// duyulamaz ve hiçbir çıkış biçiminde temsil edilemez. RT güvenli (dalsız seçim, döngü).
+#[inline]
+pub fn flush_denormals(x: &mut [f32]) -> usize {
+    let mut n = 0usize;
+    for s in x {
+        // `<` NaN'da yanlış döner: NaN korunur.
+        let tiny = s.abs() < DENORMAL_FLUSH_THRESHOLD;
+        n += usize::from(tiny);
+        *s = if tiny { 0.0 } else { *s };
+    }
+    n
+}
+
 /// Yakalama callback'inde kullanılan halka ucu: yazar ve TX thread'ini uyandırır.
 ///
 /// Dolu halka yüzünden atılan yeni örnekleri birikimli sayar
@@ -215,7 +242,11 @@ impl CaptureFrontEnd {
                 }
                 let src = self.interleaved.get(..n).unwrap_or(&[]);
                 let m = downmix_to_mono(src, self.channels, &mut self.mono);
-                let dropped = rs.push(self.mono.get(..m).unwrap_or(&[]));
+                let mono = self.mono.get_mut(..m).unwrap_or(&mut []);
+                // N1: yakalama sayısal sıfıra yakın değer verebilir; sinc resampler'da
+                // subnormal ara değer olmasın.
+                let _ = flush_denormals(mono);
+                let dropped = rs.push(mono);
                 self.resampler_dropped_total =
                     self.resampler_dropped_total.saturating_add(dropped as u64);
             }
