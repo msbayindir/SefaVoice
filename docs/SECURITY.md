@@ -60,7 +60,7 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 | Eş değiştirmek | Tek eş sınırı; değiştirme açık UI onayı ister |
 | Klasör başka PC'ye taşındı | DPAPI blobu açılmaz → yeni kimlik + yeniden eşleşme |
 
-- **Tek taraflı sabitleme (T006 incelemesi, 2026-12-07):** eşleşmede bir taraf onaylayıp anahtarı sabitler, karşı tarafın onay iletisi bağlantı koptuğu için ulaşmazsa diğer taraf sabitlemez. Sonuç: sabitleyen taraf sonraki aramada bağlanamaz, 60 s sonra "yeni davet gerekli" görür; yeni davetle eşleşme durumu toparlar. Güven düşmesi ya da kalıcı kilitlenme yoktur; kullanıcıya etkisi bir kez daha davet göndermektir.
+- **Tek taraflı sabitleme (T006 incelemesi, 2026-12-07):** eşleşmede bir taraf onaylayıp anahtarı sabitler, karşı tarafın onay iletisi bağlantı koptuğu için ya da 120 s'lik eşleşme zaman aşımı tam o anda dolduğu için ulaşmazsa diğer taraf sabitlemez. Sonuç: sabitleyen taraf sonraki aramada bağlanamaz, 60 s sonra "yeni davet gerekli" görür; yeni davetle eşleşme durumu toparlar. Güven düşmesi ya da kalıcı kilitlenme yoktur; kullanıcıya etkisi bir kez daha davet göndermektir.
 
 ## 6. NAT, STUN, relay ve UPnP riskleri
 - **STUN (isteğe bağlı, kapalı):** sunucu kamu IP'nizi ve kullanım zamanınızı görür; yanıtlar kimliksizdir ama yalnızca aday listesini etkiler, kararı anahtar verir.
