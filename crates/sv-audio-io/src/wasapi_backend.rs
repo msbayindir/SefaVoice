@@ -162,8 +162,9 @@ impl FormatProbe for WasapiBackend {
 // COM, hata eşleme, saat
 // ---------------------------------------------------------------------------
 
-/// Bu thread'in COM (MTA) başlatması; `Drop`'ta aynı thread'de `CoUninitialize`.
-/// Başlatılmış akışı düşerken durdurur (temiz çıkış, hata ve panik/unwind).
+/// Başlatılmış akışı (`IAudioClient::Start` sonrası) düşerken `Stop` ile durdurur: temiz
+/// çıkışta, hata dönüşünde ve panik/unwind'da. MMCSS ve COM koruyucularından sonra
+/// bildirilir ki önce o düşsün.
 struct StopGuard<'a>(&'a AudioClient);
 
 impl Drop for StopGuard<'_> {
@@ -172,6 +173,7 @@ impl Drop for StopGuard<'_> {
     }
 }
 
+/// Bu thread'in COM (MTA) başlatması; `Drop`'ta aynı thread'de `CoUninitialize`.
 struct ComGuard {
     _not_send: PhantomData<*const ()>,
 }

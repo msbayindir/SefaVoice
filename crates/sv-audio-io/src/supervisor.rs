@@ -4,7 +4,8 @@
 //!
 //! Kurallar (T002-O1):
 //! - Olay geldi → `Process` (RT gövdesi çalışır); art arda zaman aşımı sayacı sıfırlanır.
-//! - Zaman aşımı → sayaç + hafif bir cihaz yoklaması (WASAPI: `GetCurrentPadding`).
+//! - Zaman aşımı → sayaç + hafif bir cihaz yoklaması (WASAPI yakalama: `GetNextPacketSize`,
+//!   render: `GetCurrentPadding`).
 //!   Yoklama hatası normal hata yolundan geçer (`DEVICE_INVALIDATED` → [`AudioError::DeviceLost`]).
 //!   Art arda `max_consecutive_timeouts` zaman aşımında akış [`AudioError::DeviceLost`] ile
 //!   biter: motor olay üretmiyorsa akış yeniden açılmalıdır (T011).
