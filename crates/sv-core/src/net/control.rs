@@ -187,6 +187,10 @@ pub enum ByeReason {
     PeerForgotten,
     /// Kullanıcı "Kimliğimi yenile" dedi.
     IdentityRenewed,
+    /// Kullanıcı SAS kelimelerini reddetti ("kelimeler farklı"); geçici bağlantı iz
+    /// bırakmadan kapanır (ARCHITECTURE §4 "Eşleşme", T006). Karşı taraf UI'da
+    /// "kardeşin kelimeleri onaylamadı" gösterebilir.
+    SasRejected,
 }
 
 impl ByeReason {
@@ -197,6 +201,7 @@ impl ByeReason {
             Self::Shutdown => 1,
             Self::PeerForgotten => 2,
             Self::IdentityRenewed => 3,
+            Self::SasRejected => 4,
         }
     }
 
@@ -207,6 +212,7 @@ impl ByeReason {
             1 => Self::Shutdown,
             2 => Self::PeerForgotten,
             3 => Self::IdentityRenewed,
+            4 => Self::SasRejected,
             _ => return None,
         })
     }
@@ -773,6 +779,27 @@ mod tests {
         assert_eq!(AuthResultCode::from_code(7), None);
     }
 
+    /// `Bye` neden kodlarının tel değerleri sabittir; `SasRejected` (T006) yeni koddur ve
+    /// var olan kodların baytları değişmez.
+    #[test]
+    fn bye_reason_codes_are_pinned() {
+        let pinned = [
+            (ByeReason::Hangup, 0u8),
+            (ByeReason::Shutdown, 1),
+            (ByeReason::PeerForgotten, 2),
+            (ByeReason::IdentityRenewed, 3),
+            (ByeReason::SasRejected, 4),
+        ];
+        for (reason, byte) in pinned {
+            assert_eq!(reason.code(), byte);
+            assert_eq!(ByeReason::from_code(byte), Some(reason));
+            let body = encode(&ControlMessage::Bye { reason });
+            assert_eq!(body, vec![KIND_BYE, byte], "{reason:?}");
+        }
+        assert_eq!(ByeReason::from_code(5), None);
+        assert_eq!(ByeReason::from_code(0xFF), None);
+    }
+
     #[test]
     fn candidate_content_survives_roundtrip() {
         let body = encode(&ControlMessage::CandidateUpdate {
@@ -875,7 +902,7 @@ mod tests {
             kind_of(&[KIND_AUTH_RESULT, 7]),
             Err(WireError::InvalidField)
         );
-        assert_eq!(kind_of(&[KIND_BYE, 4]), Err(WireError::InvalidField));
+        assert_eq!(kind_of(&[KIND_BYE, 5]), Err(WireError::InvalidField));
         // Aday: fazla sayı, bilinmeyen aile, port 0.
         assert_eq!(
             kind_of(&[KIND_CANDIDATE_UPDATE, (MAX_CANDIDATES + 1) as u8]),

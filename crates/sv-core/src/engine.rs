@@ -193,9 +193,11 @@ pub enum EngineEvent {
 /// Motor denetleyicisi (T005) bunları tek yerde uygular: pipeline'a
 /// `PipelineCommand::SetMuted`/`SetDeafened`/`ReplaceTxChain` gönderir, eşe `MediaState`/
 /// `NsState` kontrol mesajını yollar ve ayarı kalıcı kılar. Böylece UI, pipeline ve ağ
-/// durumu birbirinden kopamaz. PTT kapısı (`PipelineCommand::PttGate`) istisnadır: gecikmeye
-/// duyarlıdır, ağ mesajı gerektirmez ve T011'in Raw Input thread'inden doğrudan pipeline'a
-/// gider.
+/// durumu birbirinden kopamaz. PTT kapısı bu enum'da yoktur: gecikmeye duyarlıdır ve ağ
+/// mesajı gerektirmez. T011'in Raw Input yolu onu denetleyicinin `Controller::set_ptt_gate`
+/// yöntemiyle verir (`sv-engine`); denetleyici bırakmayı kuyruk doluysa yeniden dener ve PTT
+/// yapılandırmasını pipeline'ın başlangıç durumuna yazar. `PipelineCommand::PttGate`
+/// doğrudan gönderilmez.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SessionCommand {
