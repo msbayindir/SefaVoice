@@ -66,6 +66,12 @@ const SAS_VOWELS: [char; 8] = ['a', 'e', 'ı', 'i', 'o', 'ö', 'u', 'ü'];
 /// Kelime listesi uzunluğu (11 bit; `sv-core` `SasWords` indeks sınırıyla aynı).
 pub const SAS_WORDLIST_LEN: usize = 1 << 11;
 
+// Derleme zamanı eşitlik denetimi (REVIEW T006 DÜŞÜK-8): liste, sv-core'un SAS indeks
+// sınırını ve ünsüz–ünlü–ünsüz düzeninin ürettiği kelime sayısını tam kapsar.
+const _: () = assert!(SAS_WORDLIST_LEN == sv_core::net::SAS_WORDLIST_LEN);
+const _: () =
+    assert!(SAS_CONSONANTS.len() * SAS_VOWELS.len() * SAS_CONSONANTS.len() == SAS_WORDLIST_LEN);
+
 /// SAS kelimesi (indeks `0..2048`): ünsüz–ünlü–ünsüz–ünlü (16 × 8 × 16 = 2048, birebir
 /// eşleme). Son ünlü büyük ünlü uyumuyla `a`/`e`'dir; kelimeler Türkçe okunan
 /// sözde-kelimelerdir (ör. "baza", "köme"). Dört kelime × 11 bit = 44 bit (sv-net SAS).
