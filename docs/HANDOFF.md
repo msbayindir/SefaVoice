@@ -102,6 +102,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **Bağlantı yönü (2026-12-07):** kullanıcı "tak çalıştır, başkaları da kullanabilmeli" hedefini vurguladı; STUN kararını mimara bıraktı. Karar: STUN varsayılan kapalı, tek açık kullanıcı onayıyla açılır, önerilen sunucu `stun.cloudflare.com:3478`, değiştirilebilir (ayrıntı [T010 devir ekleri](tasks/T010-nat-ve-yeniden-baglanma.md)). T007'den sonra T010 önceliklidir. Relay (aktarma sunucusu) kararı yok; çift CGNAT'ta doğrudan bağlantı garanti değil — ölçülünce kullanıcıya getirilecek (maliyet = durma noktası).
 
+**30 dk gerçek cihaz koşusu (kullanıcı, PC-A, 2026-12-07; elle, tek koşu):** `call.exe --local --secs 1800 --expect-clean` → `CLEAN`. 90 002 frame; deadline_miss 0, capture_overrun 0, capture_discontinuities 0, render_underruns 0, concealed 0, late 0, overflow 0, rebuffers 0, queue_full 0, stale 0, restarts 0; MMCSS TX/RX Registered. TX p50 ≤128 µs, p99 ≤256 µs, en çok 420 µs; RX p99 ≤128 µs, en çok 398 µs. Jitter hedefi/derinlik 40 ms; kayma 12 / −9 ppm; opus 62,6 kbps, tahmini IPv4 88,2 kbps; liveness_timeouts 2 / 1 (30 dk'da; etkisi görülmedi — sayaçlar temiz; nedeni incelenmedi). Ortam bilgisi (işlemci, Windows yapısı, ses cihazı türü) hâlâ kaydedilmedi; oyun yükü yoktu. **T005 "30 dk'da underrun/overrun 0" kriteri bu koşuda KARŞILANDI** (yerel loopback, tek PC). Ağızdan-kulağa gecikme ölçümü hâlâ ÇALIŞTIRILMADI.
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
