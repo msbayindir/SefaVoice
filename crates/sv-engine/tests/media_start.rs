@@ -49,6 +49,13 @@ fn attach_rejects_pipeline_with_mismatched_start_state() {
     let mut c = Controller::new();
     c.handle_session(SessionCommand::SetMuted(true), None)
         .unwrap();
+    // DÜŞÜK-3: uyuşmazlık cihaz açılmadan önce yakalanabilir; uyuşan yapılandırma geçer.
+    assert_eq!(
+        c.check_start_config(&cfg(MediaStart::default()))
+            .unwrap_err(),
+        ControllerError::StartStateMismatch
+    );
+    c.check_start_config(&cfg(c.media_start())).unwrap();
     let mut b = backend();
     let p = Pipeline::start(&mut b, mem_loop(), None, cfg(MediaStart::default())).unwrap();
     assert_eq!(
