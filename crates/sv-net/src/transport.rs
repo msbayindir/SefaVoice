@@ -2,8 +2,13 @@
 //!
 //! ## Yapı
 //! - [`SvEndpoint`]: tek UDP soketi; aynı anda sunucu (dinleme isteğe bağlı) ve istemci.
-//!   Dinlerken her `Incoming` [`HandshakeGate`]'ten geçer (token bucket, Retry, ≤4 bekleyen,
-//!   IP başına sınır), TLS [`HANDSHAKE_DEADLINE`] içinde bitmelidir.
+//!   Dinlerken her `Incoming` [`HandshakeGate`]'ten geçer (doğrulanmamış adres → durumsuz
+//!   Retry, kovadan bağımsız; doğrulanmış adres → token bucket, ≤4 bekleyen, kaynak öneki
+//!   başına 1), TLS [`HANDSHAKE_DEADLINE`] içinde bitmelidir.
+//! - Ön-yetki aşamasında bağlantı başına **thread ya da halka ayrılmaz** (D8): Hello [+ Auth]
+//!   bitene kadar gelen datagramlar küçük bir boşaltma göreviyle sayılıp atılır; TX pompası
+//!   ve SPSC halkaları yalnızca başarılı el sıkışmadan sonra kurulur.
+//! - Arayan tarafta ret nedenleri ayrıştırılır (D3, [`classify_conn_error`]).
 //! - TLS sonrası eşin anahtarı **yalnızca TLS oturumundan** alınır ve sınıflandırılır:
 //!   sabitlenmiş → Hello; davet adayı → Hello + **Auth** (5 s, bağlantı başına tek deneme).
 //! - [`QuicTransport`]: `sv_core::net::transport::Transport` uygulaması.
@@ -24,8 +29,13 @@
 //!   ("pompa"); her uyanışta kuyruğu boşaltır, [`TxQueuePolicy`] ile **doluluk ve yaşa göre
 //!   en eskiyi atar** (T001-Y1), kalanı `Connection::send_datagram` ile verir (kilit ve
 //!   `Bytes` ayırması pompa thread'inde, RT thread'inde değil). `send_datagram_wait`
-//!   kullanılmaz. Pompa 2 ms aralıkla yoklar; pipeline isterse [`QuicTransport::tx_wake_signal`]
-//!   ile hemen uyandırır (izin verilen tek sistem çağrısı: `unpark`).
+//!   kullanılmaz. Pompa [`PUMP_POLL`] (2 ms) aralıkla yoklar — **geçerli yol budur**.
+//!   [`QuicTransport::tx_wake_signal`] (`unpark`) CLAUDE.md "sıcak yolda sistem çağrısı yok"
+//!   kuralına istisnadır ve **kullanıcı onayı bekler**; onaylanana dek pipeline çağırmaz.
+//! - Yaş referansı (T001-Y1 / D6): üretici, kuyruk dolu olsa bile **denediği** son ses
+//!   datagramının zaman damgasını bir atomiğe yazar; pompa yaşı bu değere göre de ölçer.
+//!   Böylece pompa takılıp üretici `DroppedFull` alırken kuyrukta kalan eski frame'ler,
+//!   pompa geri geldiğinde gönderilmez.
 //! - RX: tokio görevi `read_datagram` → boyut/biçim denetimi → **medya kapısı kapalıysa at**
 //!   (Auth/`Bağlı` öncesi) → `rtrb` SPSC (dolu → yeni datagram atılır, sayılır).
 
@@ -62,6 +72,98 @@ use crate::invite::{AuthDecision, HostInvite, InviteCode};
 use crate::limits::{
     Admission, GateStats, HANDSHAKE_DEADLINE, HandshakeGate, control_rate_limiter,
 };
+
+/// Arayan tarafın ret nedenlerini ayırır (D3). TLS düzeyindeki ret nedeni ayırt **edilemez**:
+/// host bilinmeyen anahtarı daveti değerlendirmeden reddeder (bkz. [`NetError::RejectedByPeer`]).
+///
+/// | quinn | Sonuç |
+/// |---|---|
+/// | yerel TLS hatası (doğrulayıcımız host anahtarını reddetti) | [`NetError::PeerKeyMismatch`] |
+/// | eşten TLS alarmı (`0x100..=0x1ff`) | [`NetError::RejectedByPeer`] |
+/// | `CONNECTION_REFUSED` (bekleyen el sıkışma sınırı) | `AuthRejected(Busy)` |
+/// | uygulama kapanışı `Busy` | `AuthRejected(Busy)` |
+/// | uygulama kapanışı `AuthFailed` (TLS sonrası sınıflandırma reddi) | [`NetError::RejectedByPeer`] |
+/// | uygulama kapanışı `AuthTimeout` vb. | `Closed(Some(kod))` |
+/// | `TimedOut` (yanıt yok / ulaşılamıyor) | [`NetError::Timeout`] |
+/// | QUIC sürüm uyuşmazlığı | [`NetError::VersionMismatch`] |
+/// | diğer | [`NetError::ConnectFailed`] |
+pub fn classify_conn_error(e: &quinn::ConnectionError) -> NetError {
+    use quinn::ConnectionError as E;
+    match e {
+        E::ApplicationClosed(ac) => {
+            let code = u32::try_from(ac.error_code.into_inner())
+                .ok()
+                .and_then(CloseCode::from_code);
+            match code {
+                Some(CloseCode::Busy) => NetError::AuthRejected(AuthResultCode::Busy),
+                Some(CloseCode::AuthFailed) => NetError::RejectedByPeer,
+                c => NetError::Closed(c),
+            }
+        }
+        E::ConnectionClosed(cc) => {
+            let c = u64::from(cc.error_code);
+            if is_tls_alert(c) {
+                NetError::RejectedByPeer
+            } else if c == u64::from(quinn::TransportErrorCode::CONNECTION_REFUSED) {
+                NetError::AuthRejected(AuthResultCode::Busy)
+            } else {
+                NetError::ConnectFailed
+            }
+        }
+        E::TransportError(te) if is_tls_alert(u64::from(te.code)) => NetError::PeerKeyMismatch,
+        E::TimedOut => NetError::Timeout,
+        E::VersionMismatch => NetError::VersionMismatch,
+        _ => NetError::ConnectFailed,
+    }
+}
+
+/// QUIC'te TLS alarmları `0x100 + alarm` koduyla taşınır (RFC 9001 §4.8).
+fn is_tls_alert(code: u64) -> bool {
+    (0x100..=0x1ff).contains(&code)
+}
+
+/// El sıkışma sonrası genel hatayı (stream kapandı vb.) bağlantının kapanış nedeniyle
+/// netleştirir. Yerel kapanıştan **önce** çağrılmalıdır.
+fn refine_error(conn: &quinn::Connection, e: NetError) -> NetError {
+    match e {
+        NetError::Closed(None) | NetError::ConnectFailed => match conn.close_reason() {
+            Some(r) => classify_conn_error(&r),
+            None => e,
+        },
+        other => other,
+    }
+}
+
+/// Ön-yetki datagram boşaltıcısı (D8): halka/thread ayırmadan sayar ve atar.
+struct PreAuthDrain {
+    task: tokio::task::JoinHandle<()>,
+    count: Arc<AtomicU64>,
+}
+
+impl PreAuthDrain {
+    fn start(conn: &quinn::Connection) -> Self {
+        let count = Arc::new(AtomicU64::new(0));
+        let c = count.clone();
+        let conn = conn.clone();
+        let task = tokio::spawn(async move {
+            while conn.read_datagram().await.is_ok() {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        Self { task, count }
+    }
+
+    fn finish(self) -> u64 {
+        self.task.abort();
+        self.count.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for PreAuthDrain {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 use crate::tls;
 use crate::verifier::{PeerClass, ServerTrust, keys_equal};
 
@@ -93,9 +195,32 @@ impl TxQueuePolicy {
     /// Yaş, kuyruktaki en yeni ses damgasına göre sarmalı (wrapping) farkla ölçülür; böylece
     /// RT üreticisi saat okumaz.
     pub fn drop_count(&self, timestamps: &[Option<u32>]) -> usize {
+        self.drop_count_with_reference(timestamps, None)
+    }
+
+    /// [`Self::drop_count`]; `reference` üreticinin **denediği** son ses damgasıdır (kuyruk
+    /// dolu olduğu için atılmış olsa da). Kuyruktakilerden daha yeniyse yaş ona göre ölçülür.
+    /// Kuyruktaki en yeniden [`MAX_REFERENCE_LEAD_SAMPLES`]'ten fazla ilerideki referans
+    /// süreksizlik sayılır ve yok sayılır (yanlışlıkla bütün kuyruğu atmamak için).
+    pub fn drop_count_with_reference(
+        &self,
+        timestamps: &[Option<u32>],
+        reference: Option<u32>,
+    ) -> usize {
         let n = timestamps.len();
         let by_depth = n.saturating_sub(self.target_depth.max(1));
-        let newest = timestamps.iter().rev().find_map(|t| *t);
+        let queued_newest = timestamps.iter().rev().find_map(|t| *t);
+        let newest = match (queued_newest, reference) {
+            (Some(q), Some(r)) => {
+                let lead = r.wrapping_sub(q);
+                if i32::try_from(lead).is_ok_and(|l| l > 0) && lead <= MAX_REFERENCE_LEAD_SAMPLES {
+                    Some(r)
+                } else {
+                    Some(q)
+                }
+            }
+            (q, _) => q,
+        };
         let by_age = match newest {
             None => 0,
             Some(newest) => timestamps
@@ -113,6 +238,9 @@ impl TxQueuePolicy {
         by_depth.max(by_age)
     }
 }
+
+/// Yaş referansının kuyruktaki en yeni damgadan en çok önde olabileceği süre (5 s, 48 kHz).
+pub const MAX_REFERENCE_LEAD_SAMPLES: u32 = 48_000 * 5;
 
 /// Uç nokta seçenekleri.
 #[derive(Debug, Clone, Copy)]
@@ -355,19 +483,76 @@ impl SvEndpoint {
             .endpoint
             .connect_with(cfg, addr, tls::SERVER_NAME)
             .map_err(|_| NetError::ConnectFailed)?;
-        let conn = tokio::time::timeout(
+        let conn = match tokio::time::timeout(
             Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
             connecting,
         )
         .await
-        .map_err(|_| NetError::Timeout)?
-        .map_err(|_| NetError::ConnectFailed)?;
+        {
+            Err(_) => return Err(NetError::Timeout),
+            Ok(Err(e)) => return Err(classify_conn_error(&e)),
+            Ok(Ok(c)) => c,
+        };
         // Savunma derinliği: doğrulayıcı zaten sabitledi.
         match peer_key_from_tls(&conn) {
             Some(k) if keys_equal(&k, &expected) => Ok(conn),
             _ => {
                 conn.close(varint(CloseCode::ProtocolViolation), b"");
-                Err(NetError::ConnectFailed)
+                Err(NetError::PeerKeyMismatch)
+            }
+        }
+    }
+
+    /// Ortak arama: TLS → Hello [+ Auth] → (yalnızca başarıda) bağlantı çekirdeği.
+    async fn dial(
+        &self,
+        addr: SocketAddr,
+        peer: PublicKey,
+        invite: Option<&InviteCode>,
+    ) -> Result<QuicTransport, NetError> {
+        let conn = self.connect(addr, peer).await?;
+        let drain = PreAuthDrain::start(&conn);
+        let fut = client_handshake(&conn, &self.shared, invite);
+        let hs = tokio::time::timeout(
+            Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
+            fut,
+        )
+        .await
+        .map_err(|_| NetError::Timeout)
+        .and_then(|r| r);
+        match hs {
+            Ok((send, recv, caps)) => {
+                let pre = drain.finish();
+                let core = match ConnCore::start(conn.clone(), &self.shared.opts, pre) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        conn.close(varint(CloseCode::ProtocolViolation), b"");
+                        return Err(e);
+                    }
+                };
+                let mode = match invite {
+                    Some(i) => ConnMode::Invited {
+                        session_id: *i.session_id(),
+                        first_use: true,
+                    },
+                    None => ConnMode::Pinned,
+                };
+                Ok(QuicTransport::finish(
+                    core, peer, mode, send, recv, caps, true,
+                ))
+            }
+            Err(e) => {
+                drop(drain);
+                // TLS 1.3'te istemci, host istemci anahtarını reddetmeden önce "bağlandı"
+                // görebilir (S1); ret ilk stream işleminde görünür → kapanış nedeninden ayır.
+                let e = refine_error(&conn, e);
+                let code = match e {
+                    NetError::AuthRejected(_) => CloseCode::AuthFailed,
+                    NetError::VersionMismatch => CloseCode::VersionMismatch,
+                    _ => CloseCode::ProtocolViolation,
+                };
+                conn.close(varint(code), b"");
+                Err(e)
             }
         }
     }
@@ -379,85 +564,29 @@ impl SvEndpoint {
         addr: SocketAddr,
         peer: PublicKey,
     ) -> Result<QuicTransport, NetError> {
-        let conn = self.connect(addr, peer).await?;
-        let core = ConnCore::start(conn, &self.shared.opts)?;
-        let fut = client_handshake(&core.conn, &self.shared, None);
-        let hs = tokio::time::timeout(
-            Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
-            fut,
-        )
-        .await
-        .map_err(|_| NetError::Timeout)
-        .and_then(|r| r);
-        match hs {
-            Ok((send, recv, caps)) => Ok(QuicTransport::finish(
-                core,
-                peer,
-                ConnMode::Pinned,
-                send,
-                recv,
-                caps,
-                true,
-            )),
-            Err(e) => {
-                core.close(CloseCode::ProtocolViolation);
-                Err(e)
-            }
-        }
+        self.dial(addr, peer, None).await
     }
 
     /// Davetle katılır: host anahtarı davetten sabitlenir, `Auth` gönderilir, `AuthResult`
-    /// beklenir. Ret kodu (ör. davet zaten kullanılmış) [`NetError::AuthRejected`] olarak döner.
+    /// beklenir. Hatalar (D3):
+    /// - yerel süre dolmuş → [`NetError::InviteExpired`] (ağa çıkılmaz);
+    /// - adreste başka anahtar → [`NetError::PeerKeyMismatch`];
+    /// - yanıt yok → [`NetError::Timeout`];
+    /// - host meşgul (yuva/kuyruk dolu) → `AuthRejected(Busy)`;
+    /// - Auth süresinde bitmedi → `Closed(Some(AuthTimeout))` ya da [`NetError::Timeout`];
+    /// - host daveti değerlendirdi ve reddetti → `AuthRejected(InviteAlreadyUsed |
+    ///   InviteExpired | InviteRevoked | AuthFailed)`;
+    /// - host anahtarımızı TLS'te reddetti → [`NetError::RejectedByPeer`]: davet host'ta artık
+    ///   açık değil; kullanılmış (+ pencere dolmuş) / süresi dolmuş / iptal / yeniden başlatma
+    ///   **ayırt edilemez**.
     pub async fn dial_invite(
         &self,
         addr: SocketAddr,
         invite: &InviteCode,
     ) -> Result<QuicTransport, NetError> {
         invite.check_expiry(unix_now())?;
-        let host = invite.host_public_key();
-        let conn = match self.connect(addr, host).await {
-            Ok(c) => c,
-            // Host bilinmeyen anahtarı TLS'te reddetti: davet artık yok (iptal/süre/yeniden başlatma).
-            Err(NetError::ConnectFailed) => {
-                return Err(NetError::AuthRejected(AuthResultCode::InviteRevoked));
-            }
-            Err(e) => return Err(e),
-        };
-        let core = ConnCore::start(conn, &self.shared.opts)?;
-        let fut = client_handshake(&core.conn, &self.shared, Some(invite));
-        let hs = tokio::time::timeout(
-            Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
-            fut,
-        )
-        .await
-        .map_err(|_| NetError::Timeout)
-        .and_then(|r| r);
-        match hs {
-            Ok((send, recv, caps)) => {
-                let mode = ConnMode::Invited {
-                    session_id: *invite.session_id(),
-                    first_use: true,
-                };
-                Ok(QuicTransport::finish(
-                    core, host, mode, send, recv, caps, true,
-                ))
-            }
-            Err(e) => {
-                let code = match e {
-                    NetError::AuthRejected(_) => CloseCode::AuthFailed,
-                    NetError::VersionMismatch => CloseCode::VersionMismatch,
-                    _ => CloseCode::ProtocolViolation,
-                };
-                core.close(code);
-                // TLS 1.3'te istemci, host istemci anahtarını reddetmeden önce "bağlandı"
-                // görebilir (S1); ret ilk stream işleminde `ConnectFailed`/`Closed` olarak
-                // görünür. Host bilinmeyen anahtarı yalnızca davet artık açık değilken reddeder.
-                if matches!(e, NetError::Closed(_) | NetError::ConnectFailed) {
-                    return Err(NetError::AuthRejected(AuthResultCode::InviteRevoked));
-                }
-                Err(e)
-            }
-        }
+        self.dial(addr, invite.host_public_key(), Some(invite))
+            .await
     }
 
     /// Ham quinn uç noktası (yalnızca testler/tanılama).
@@ -516,11 +645,12 @@ async fn accept_loop(
                         }
                     };
                     match server_session(conn, &shared).await {
-                        Ok(transport) => match tx.try_send(transport) {
-                            Ok(()) => {
-                                shared.stats.delivered.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(e) => {
+                        // O1: sayaç teslimden **önce** artar (alıcı `accept()` dönünce sayacı
+                        // görür); teslim başarısızsa geri alınır.
+                        Ok(transport) => {
+                            shared.stats.delivered.fetch_add(1, Ordering::AcqRel);
+                            if let Err(e) = tx.try_send(transport) {
+                                shared.stats.delivered.fetch_sub(1, Ordering::AcqRel);
                                 shared.stats.busy.fetch_add(1, Ordering::Relaxed);
                                 let mut t = match e {
                                     mpsc::error::TrySendError::Full(t)
@@ -528,7 +658,7 @@ async fn accept_loop(
                                 };
                                 Transport::close(&mut t, CloseCode::Busy);
                             }
-                        },
+                        }
                         Err(_) => {
                             shared.stats.auth_failed.fetch_add(1, Ordering::Relaxed);
                         }
@@ -555,7 +685,8 @@ async fn server_session(
             return Err(NetError::ProtocolViolation);
         }
         PeerClass::Pinned => None,
-        PeerClass::InviteCandidate => match shared.gate.try_auth_slot() {
+        // Kaynak öneki yalnızca kapı sayacı için kullanılır; hiçbir yerde yazılmaz.
+        PeerClass::InviteCandidate => match shared.gate.try_auth_slot(conn.remote_address().ip()) {
             Some(s) => Some(s),
             None => {
                 conn.close(varint(CloseCode::Busy), b"");
@@ -563,9 +694,9 @@ async fn server_session(
             }
         },
     };
-    // Medya kapısı kapalı RX görevi TLS'ten hemen sonra başlar: Auth öncesi datagramlar atılır.
-    let core = ConnCore::start(conn, &shared.opts)?;
-    let fut = server_handshake(&core.conn, shared, &peer, class);
+    // D8: Auth öncesi halka/thread yok; gelen datagramlar sayılıp atılır.
+    let drain = PreAuthDrain::start(&conn);
+    let fut = server_handshake(&conn, shared, &peer, class);
     let res = tokio::time::timeout(
         Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
         fut,
@@ -573,17 +704,28 @@ async fn server_session(
     .await
     .unwrap_or(Err(NetError::Timeout));
     match res {
-        Ok((send, recv, caps, mode)) => Ok(QuicTransport::finish(
-            core, peer, mode, send, recv, caps, false,
-        )),
+        Ok((send, recv, caps, mode)) => {
+            let pre = drain.finish();
+            let core = match ConnCore::start(conn.clone(), &shared.opts, pre) {
+                Ok(c) => c,
+                Err(e) => {
+                    conn.close(varint(CloseCode::Busy), b"");
+                    return Err(e);
+                }
+            };
+            Ok(QuicTransport::finish(
+                core, peer, mode, send, recv, caps, false,
+            ))
+        }
         Err(e) => {
+            drop(drain);
             let code = match e {
                 NetError::Timeout => CloseCode::AuthTimeout,
                 NetError::AuthRejected(_) => CloseCode::AuthFailed,
                 NetError::VersionMismatch => CloseCode::VersionMismatch,
                 _ => CloseCode::ProtocolViolation,
             };
-            core.close(code);
+            conn.close(varint(code), b"");
             Err(e)
         }
     }
@@ -828,11 +970,24 @@ struct ConnCore {
 }
 
 impl ConnCore {
-    fn start(conn: quinn::Connection, opts: &EndpointOptions) -> Result<Self, NetError> {
+    /// `pre_auth_dropped`: el sıkışma sırasında boşaltıcının attığı datagramlar (sayaçlara
+    /// medya kapısı kapalı ret olarak eklenir).
+    fn start(
+        conn: quinn::Connection,
+        opts: &EndpointOptions,
+        pre_auth_dropped: u64,
+    ) -> Result<Self, NetError> {
+        let counters = Counters::default();
+        counters
+            .rx_media_off
+            .store(pre_auth_dropped, Ordering::Relaxed);
+        counters
+            .rx_dropped
+            .store(pre_auth_dropped, Ordering::Relaxed);
         let shared = Arc::new(Shared {
             media_enabled: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            counters: Counters::default(),
+            counters,
             closed: Mutex::new(None),
             signal: Mutex::new(None),
         });
@@ -843,13 +998,25 @@ impl ConnCore {
         let pump_conn = conn.clone();
         let pump_shared = shared.clone();
         let policy = opts.tx_queue;
-        let handle = std::thread::Builder::new()
+        let last_ts = Arc::new(AtomicU64::new(0));
+        let pump_last = last_ts.clone();
+        let spawned = std::thread::Builder::new()
             .name("sv-net-tx".into())
-            .spawn(move || tx_pump(pump_conn, pump_shared, tx_cons, policy))
-            .map_err(|e| io_err(&e))?;
+            .spawn(move || tx_pump(pump_conn, pump_shared, tx_cons, policy, pump_last));
+        let handle = match spawned {
+            Ok(h) => h,
+            Err(e) => {
+                rx_task.abort();
+                watch_task.abort();
+                return Err(io_err(&e));
+            }
+        };
         let thread = handle.thread().clone();
         let channels = DatagramChannels {
-            sender: Box::new(TxProducer { prod: tx_prod }),
+            sender: Box::new(TxProducer {
+                prod: tx_prod,
+                last_ts,
+            }),
             receiver: Box::new(RxConsumer { cons: rx_cons }),
         };
         Ok(Self {
@@ -937,64 +1104,117 @@ async fn rx_loop(conn: quinn::Connection, shared: Arc<Shared>, mut prod: rtrb::P
 /// Pompa yoklama aralığı.
 pub const PUMP_POLL: Duration = Duration::from_millis(2);
 
+/// `last_ts` atomiğinde "geçerli" biti (alt 32 bit = 48 kHz zaman damgası).
+const LAST_TS_VALID: u64 = 1 << 32;
+
+fn audio_ts(bytes: &[u8]) -> Option<u32> {
+    match DatagramHeader::decode(bytes) {
+        Ok(h) if h.kind == DatagramKind::Audio => Some(h.timestamp),
+        _ => None,
+    }
+}
+
+/// Pompa çalışma alanı: pompa thread'inde bir kez ayrılır.
+struct PumpBatch {
+    slots: Vec<Slot>,
+    stamps: Vec<Option<u32>>,
+}
+
+impl PumpBatch {
+    fn new(cap: usize) -> Self {
+        Self {
+            slots: vec![Slot::default(); cap],
+            stamps: vec![None; cap],
+        }
+    }
+}
+
+/// Pompanın bir uyanışı: kuyruğu boşaltır, doluluk/yaş politikasıyla en eskileri atar, kalanı
+/// `send` ile verir (medya kapısı kapalıysa sayar ve atar). Gönderilen sayısını döndürür.
+fn pump_once(
+    cons: &mut rtrb::Consumer<Slot>,
+    work: &mut PumpBatch,
+    policy: &TxQueuePolicy,
+    last_ts: &AtomicU64,
+    counters: &Counters,
+    media: bool,
+    mut send: impl FnMut(&[u8]) -> bool,
+) -> usize {
+    let cap = work.slots.len().min(work.stamps.len());
+    let mut n = 0usize;
+    while n < cap {
+        let Ok(slot) = cons.pop() else { break };
+        let ts = audio_ts(slot.bytes());
+        if let (Some(b), Some(s)) = (work.slots.get_mut(n), work.stamps.get_mut(n)) {
+            *b = slot;
+            *s = ts;
+        }
+        n = n.saturating_add(1);
+    }
+    if n == 0 {
+        return 0;
+    }
+    let raw = last_ts.load(Ordering::Acquire);
+    let reference =
+        (raw & LAST_TS_VALID != 0).then(|| u32::try_from(raw & 0xFFFF_FFFF).unwrap_or(0));
+    let drop_k = policy.drop_count_with_reference(work.stamps.get(..n).unwrap_or(&[]), reference);
+    counters
+        .tx_queue_dropped
+        .fetch_add(u64::try_from(drop_k).unwrap_or(0), Ordering::Relaxed);
+    let mut sent = 0usize;
+    for slot in work.slots.get(drop_k..n).unwrap_or(&[]) {
+        if !media {
+            counters.tx_media_off.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if send(slot.bytes()) {
+            counters.tx_given.fetch_add(1, Ordering::Relaxed);
+            sent = sent.saturating_add(1);
+        } else {
+            counters.tx_send_error.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    sent
+}
+
 fn tx_pump(
     conn: quinn::Connection,
     shared: Arc<Shared>,
     mut cons: rtrb::Consumer<Slot>,
     policy: TxQueuePolicy,
+    last_ts: Arc<AtomicU64>,
 ) {
-    let cap = policy.capacity.max(1);
-    // Pompa thread'ine ait yerel tampon: bir kez ayrılır.
-    let mut batch: Vec<Slot> = vec![Slot::default(); cap];
-    let mut stamps: Vec<Option<u32>> = vec![None; cap];
-    let c = &shared.counters;
+    let mut work = PumpBatch::new(policy.capacity.max(1));
     while !shared.stop.load(Ordering::Acquire) {
         std::thread::park_timeout(PUMP_POLL);
-        let mut n = 0usize;
-        while n < cap {
-            let Ok(slot) = cons.pop() else { break };
-            let ts = match DatagramHeader::decode(slot.bytes()) {
-                Ok(h) if h.kind == DatagramKind::Audio => Some(h.timestamp),
-                _ => None,
-            };
-            if let (Some(b), Some(s)) = (batch.get_mut(n), stamps.get_mut(n)) {
-                *b = slot;
-                *s = ts;
-            }
-            n = n.saturating_add(1);
-        }
-        if n == 0 {
-            continue;
-        }
-        let drop_k = policy.drop_count(stamps.get(..n).unwrap_or(&[]));
-        c.tx_queue_dropped
-            .fetch_add(u64::try_from(drop_k).unwrap_or(0), Ordering::Relaxed);
         let media = shared.media_enabled.load(Ordering::Acquire);
-        for slot in batch.get(drop_k..n).unwrap_or(&[]) {
-            if !media {
-                c.tx_media_off.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            match conn.send_datagram(Bytes::copy_from_slice(slot.bytes())) {
-                Ok(()) => {
-                    c.tx_given.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(_) => {
-                    c.tx_send_error.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
+        pump_once(
+            &mut cons,
+            &mut work,
+            &policy,
+            &last_ts,
+            &shared.counters,
+            media,
+            |b| conn.send_datagram(Bytes::copy_from_slice(b)).is_ok(),
+        );
     }
 }
 
 struct TxProducer {
     prod: rtrb::Producer<Slot>,
+    /// Denenen son ses datagramının damgası (D6); kuyruk dolu olsa da yazılır.
+    last_ts: Arc<AtomicU64>,
 }
 
 impl DatagramSender for TxProducer {
     fn try_send(&mut self, datagram: &[u8]) -> SendOutcome {
         if datagram.is_empty() || datagram.len() > MAX_DATAGRAM_LEN || self.prod.is_abandoned() {
             return SendOutcome::Rejected;
+        }
+        // Ayırma/kilit yok: 8 baytlık başlık çözümü + atomik yazım.
+        if let Some(ts) = audio_ts(datagram) {
+            self.last_ts
+                .store(LAST_TS_VALID | u64::from(ts), Ordering::Release);
         }
         let Ok(mut chunk) = self.prod.write_chunk(1) else {
             return SendOutcome::DroppedFull;
@@ -1142,7 +1362,13 @@ impl QuicTransport {
         self.core.shared.media_enabled.store(on, Ordering::Release);
     }
 
-    /// TX pompasını hemen uyandıran sinyal (pipeline `try_send` sonrası çağırabilir).
+    /// TX pompasını hemen uyandıran sinyal (`unpark`).
+    ///
+    /// **Kural istisnası, kullanıcı onayı bekliyor; onaylanana dek pipeline varsayılan olarak
+    /// çağırmaz, yoklama yolu geçerlidir.** `unpark` CLAUDE.md "sıcak yolda sistem çağrısı yok"
+    /// kuralını gevşettiği için ARCHITECTURE §2'de "AÇIK KARAR" olarak durur. Geçerli yol:
+    /// pompa [`PUMP_POLL`] aralıkla yoklar. Ölçüm (kuyruğa giriş → alıcı, wake'li/wake'siz):
+    /// `tests/media.rs::tx_latency_histogram_with_and_without_wake`.
     pub fn tx_wake_signal(&self) -> Option<Arc<dyn WakeSignal>> {
         self.core
             .pump
@@ -1357,10 +1583,101 @@ mod tests {
         assert_eq!(p.drop_count(&[]), 0);
     }
 
+    fn audio_dg(seq: u16, ts: u32) -> Vec<u8> {
+        let mut out = [0u8; MAX_DATAGRAM_LEN];
+        let n = sv_core::net::datagram::encode_audio(
+            sv_core::net::datagram::AudioFlags::empty(),
+            seq,
+            ts,
+            &[7u8; 40],
+            &mut out,
+        )
+        .unwrap();
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn tx_policy_reference_lead_is_bounded() {
+        let p = TxQueuePolicy::default();
+        let q = [Some(0), Some(960), Some(1920)];
+        // Referans yoksa/geride ise kuyruk kendi içinde ölçülür.
+        assert_eq!(p.drop_count_with_reference(&q, None), 0);
+        assert_eq!(p.drop_count_with_reference(&q, Some(0)), 0);
+        // Referans 100 ms önde → üçü de 60 ms'den eski.
+        assert_eq!(p.drop_count_with_reference(&q, Some(1920 + 4800)), 3);
+        // Referans 40 ms önde → yalnızca en eski (ts 0, 80 ms) atılır.
+        assert_eq!(p.drop_count_with_reference(&q, Some(1920 + 1920)), 1);
+        // Süreksizlik (> 5 s önde) yok sayılır.
+        assert_eq!(
+            p.drop_count_with_reference(&q, Some(1920 + MAX_REFERENCE_LEAD_SAMPLES + 1)),
+            0
+        );
+    }
+
+    /// D6: pompa takılıyken üretici `DroppedFull` alır; pompa geri geldiğinde kuyrukta kalan
+    /// eski frame'ler gönderilmez (yaş, denenen son damgaya göre ölçülür).
+    #[test]
+    fn stuck_pump_does_not_send_stale_frames_after_dropped_full() {
+        let policy = TxQueuePolicy::default();
+        let (prod, mut cons) = rtrb::RingBuffer::<Slot>::new(policy.capacity);
+        let last_ts = Arc::new(AtomicU64::new(0));
+        let mut tx = TxProducer {
+            prod,
+            last_ts: last_ts.clone(),
+        };
+        let counters = Counters::default();
+        let mut work = PumpBatch::new(policy.capacity);
+        // Pompa takılı: 20 ms aralıklı 30 frame üretilir; ilk 8'i kuyruğa girer, gerisi düşer.
+        let mut outcomes = Vec::new();
+        for i in 0..30u16 {
+            outcomes.push(tx.try_send(&audio_dg(i, u32::from(i) * 960)));
+        }
+        assert!(outcomes[..8].iter().all(|o| *o == SendOutcome::Queued));
+        assert!(outcomes[8..].iter().all(|o| *o == SendOutcome::DroppedFull));
+        // Pompa geri gelir: kuyruktaki 8 frame (≥ 420 ms eski) gönderilmez.
+        let mut sent = Vec::new();
+        let n = pump_once(
+            &mut cons,
+            &mut work,
+            &policy,
+            &last_ts,
+            &counters,
+            true,
+            |b| {
+                sent.push(DatagramHeader::decode(b).unwrap().seq);
+                true
+            },
+        );
+        assert_eq!(n, 0, "bayat frame gönderildi: {sent:?}");
+        assert_eq!(counters.tx_queue_dropped.load(Ordering::Relaxed), 8);
+        // Sonraki taze frame normal gider.
+        assert_eq!(tx.try_send(&audio_dg(30, 30 * 960)), SendOutcome::Queued);
+        let n = pump_once(
+            &mut cons,
+            &mut work,
+            &policy,
+            &last_ts,
+            &counters,
+            true,
+            |b| {
+                sent.push(DatagramHeader::decode(b).unwrap().seq);
+                true
+            },
+        );
+        assert_eq!(n, 1);
+        assert_eq!(sent, vec![30]);
+        // Referanssız (eski davranış) olsaydı derinlik sınırı en yeni 3 bayat frame'i gönderirdi.
+        let stale: Vec<Option<u32>> = (0..8).map(|i| Some(i * 960)).collect();
+        assert_eq!(policy.drop_count(&stale), 5);
+    }
+
     #[test]
     fn tx_producer_drops_new_when_full_and_rejects_bad_sizes() {
         let (prod, mut cons) = rtrb::RingBuffer::<Slot>::new(4);
-        let mut tx = TxProducer { prod };
+        let mut tx = TxProducer {
+            prod,
+            last_ts: Arc::new(AtomicU64::new(0)),
+        };
         assert_eq!(tx.try_send(&[]), SendOutcome::Rejected);
         assert_eq!(
             tx.try_send(&[0u8; MAX_DATAGRAM_LEN + 1]),

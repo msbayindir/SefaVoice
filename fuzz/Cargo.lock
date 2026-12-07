@@ -425,7 +425,6 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "sv-core",
- "sv-secrets",
  "thiserror",
  "tokio",
  "tracing",

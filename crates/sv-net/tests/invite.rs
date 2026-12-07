@@ -1,12 +1,15 @@
 //! Davet kipi: Auth, tek kullanım, yarış, süre/iptal/yeniden başlatma, tekrar oynatma,
-//! Auth öncesi datagram, Auth yuvaları, SAS (TEST_PLAN §7). Yalnızca loopback.
+//! Auth öncesi datagram, Auth yuvaları, SAS, katılımcı tarafı hata ayrımı (TEST_PLAN §7).
+//! Yalnızca loopback. Kapı kaynak öneki başına 1 bekleyen el sıkışma / 1 Auth adayı
+//! tuttuğundan eşzamanlı katılımcılar farklı 127.0.0.x adreslerinden bağlanır.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use sv_core::net::CloseCode;
@@ -18,7 +21,7 @@ use sv_core::redact::{AuthTag, PublicKey};
 use sv_net::auth::{compute_tag, pair_key};
 use sv_net::error::NetError;
 use sv_net::identity::Identity;
-use sv_net::invite::InviteCode;
+use sv_net::invite::{HostInvite, InviteCode};
 use sv_net::tls;
 use sv_net::transport::{ConnMode, SvEndpoint, read_msg, write_msg};
 
@@ -32,24 +35,30 @@ fn cands(addr: SocketAddr) -> CandidateList {
 }
 
 fn host() -> (SvEndpoint, InviteCode, SocketAddr) {
+    let (h, code, addr, _inv) = host_with_invite();
+    (h, code, addr)
+}
+
+fn host_with_invite() -> (SvEndpoint, InviteCode, SocketAddr, Arc<HostInvite>) {
     let h = endpoint(ident());
     let addr = h.local_addr().unwrap();
-    let (_inv, code) = h.host_invite(cands(addr), TTL).unwrap();
+    let (inv, code) = h.host_invite(cands(addr), TTL).unwrap();
     // Paylaşılan metin üzerinden geçir (gerçek akış).
     let text = code.encode();
     let decoded = InviteCode::decode(text.expose()).unwrap();
-    (h, decoded, addr)
+    (h, decoded, addr, inv)
 }
 
 /// Ham katılımcı: TLS (host anahtarı sabit), Hello, Auth (etiket verilmezse doğru etiket),
 /// Hello ve AuthResult okur.
-async fn raw_join(
+async fn raw_join_from(
+    from: SocketAddr,
     addr: SocketAddr,
     code: &InviteCode,
     joiner: &Identity,
     tag: Option<AuthTag>,
 ) -> Result<(quinn::Endpoint, quinn::Connection, AuthResultCode), &'static str> {
-    let ep = raw_client(lo());
+    let ep = raw_client(from);
     let crypto = tls::client_crypto(joiner, code.host_public_key()).unwrap();
     let conn = raw_connect(&ep, crypto, addr).await.ok_or("tls")?;
     let (mut send, mut recv) = conn.open_bi().await.map_err(|_| "open_bi")?;
@@ -149,8 +158,8 @@ async fn used_invite_rejects_second_key() {
 async fn concurrent_joiners_exactly_one_wins() {
     for round in 0..10 {
         let (h, code, addr) = host();
-        let j1 = endpoint(ident());
-        let j2 = endpoint(ident());
+        let j1 = endpoint_at(lo_ip(2), ident());
+        let j2 = endpoint_at(lo_ip(3), ident());
         let (r1, r2) = tokio::join!(j1.dial_invite(addr, &code), j2.dial_invite(addr, &code));
         let ok = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
         assert_eq!(ok, 1, "tur {round}: {r1:?} / {r2:?}");
@@ -175,19 +184,13 @@ async fn expired_revoked_and_restarted_host_reject() {
     let (_i, code) = h.host_invite(cands(addr), Duration::from_secs(1)).unwrap();
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let r = endpoint(ident()).dial_invite(addr, &code).await;
-    assert!(matches!(r, Err(NetError::AuthRejected(_))), "{r:?}");
+    assert!(matches!(r, Err(NetError::RejectedByPeer)), "{r:?}");
 
-    // İptal.
+    // İptal: TLS düzeyinde ret; süre dolmasından ayırt edilemez (D3, belgelenmiş).
     let (h, code, addr) = host();
     h.revoke_invite();
     let r = endpoint(ident()).dial_invite(addr, &code).await;
-    assert!(
-        matches!(
-            r,
-            Err(NetError::AuthRejected(AuthResultCode::InviteRevoked))
-        ),
-        "{r:?}"
-    );
+    assert!(matches!(r, Err(NetError::RejectedByPeer)), "{r:?}");
 
     // Host yeniden başladı (aynı kimlik, bellekte davet yok).
     let seed = Identity::from_seed(sv_core::redact::SecretBytes::new([7; 32])).unwrap();
@@ -210,36 +213,121 @@ async fn expired_revoked_and_restarted_host_reject() {
     let h2 = h2.expect("aynı porta yeniden bağlanılamadı");
     h2.set_listening(true);
     let r = endpoint(ident()).dial_invite(addr1, &code1).await;
-    assert!(
-        matches!(
-            r,
-            Err(NetError::AuthRejected(AuthResultCode::InviteRevoked))
-        ),
-        "{r:?}"
-    );
+    assert!(matches!(r, Err(NetError::RejectedByPeer)), "{r:?}");
     assert_eq!(h2.accept_stats().delivered.load(Ordering::Relaxed), 0);
 }
 
+/// D3: katılımcı tarafı ret nedenleri ayrışır: adreste başka anahtar, yanıt yok, host meşgul,
+/// Auth süresi, davet kullanılmış (host değerlendirdi), yerel süre dolmuş.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wrong_tags_burn_invite_after_five() {
+async fn joiner_errors_are_distinguished() {
     let (h, code, addr) = host();
-    for i in 0..5u8 {
-        let joiner = ident();
-        let (_ep, conn, res) = raw_join(addr, &code, &joiner, Some(AuthTag::from_bytes([i; 32])))
-            .await
-            .unwrap();
-        assert_eq!(res, AuthResultCode::AuthFailed, "deneme {i}");
-        assert_eq!(
-            app_close_code(&conn, T5).await,
-            Some(u64::from(CloseCode::AuthFailed.code()))
-        );
+
+    // Adreste başka anahtarlı (dinleyen) uç nokta → PeerKeyMismatch.
+    let other = endpoint(ident());
+    other.set_listening(true);
+    let r = endpoint(ident())
+        .dial_invite(other.local_addr().unwrap(), &code)
+        .await;
+    assert!(matches!(r, Err(NetError::PeerKeyMismatch)), "{r:?}");
+
+    // Yanıt vermeyen adres (bağlı ama okunmayan UDP soketi) → Timeout.
+    let silent = std::net::UdpSocket::bind(lo()).unwrap();
+    let t0 = Instant::now();
+    let r = endpoint(ident())
+        .dial_invite(silent.local_addr().unwrap(), &code)
+        .await;
+    assert!(matches!(r, Err(NetError::Timeout)), "{r:?}");
+    assert!(t0.elapsed() < Duration::from_secs(7));
+    drop(silent);
+
+    // Host meşgul: aynı önekten Auth bekleyen aday varken ikinci aday → AuthRejected(Busy).
+    let holder = ident();
+    let ep_hold = raw_client(lo_ip(4));
+    let c_hold = raw_connect(
+        &ep_hold,
+        tls::client_crypto(&holder, code.host_public_key()).unwrap(),
+        addr,
+    )
+    .await
+    .unwrap();
+    let (mut s_hold, _r_hold) = c_hold.open_bi().await.unwrap();
+    write_msg(&mut s_hold, &hello()).await.unwrap();
+    assert!(wait_until(T5, || h.gate_stats().max_awaiting_auth >= 1).await);
+    let r = endpoint_at(lo_ip(4), ident())
+        .dial_invite(addr, &code)
+        .await;
+    assert!(
+        matches!(r, Err(NetError::AuthRejected(AuthResultCode::Busy))),
+        "{r:?}"
+    );
+    // Auth göndermeyen aday → host AuthTimeout ile kapatır (ham istemci kodu görür).
+    assert_eq!(
+        app_close_code(&c_hold, Duration::from_secs(8)).await,
+        Some(u64::from(CloseCode::AuthTimeout.code()))
+    );
+
+    // Davet kullanıldı → host değerlendirir → InviteAlreadyUsed (TLS reddinden ayrı).
+    let j = endpoint_at(lo_ip(5), ident());
+    let _tj = j.dial_invite(addr, &code).await.unwrap();
+    let _a = tokio::time::timeout(T5, h.accept()).await.unwrap().unwrap();
+    let r = endpoint_at(lo_ip(6), ident())
+        .dial_invite(addr, &code)
+        .await;
+    assert!(
+        matches!(
+            r,
+            Err(NetError::AuthRejected(AuthResultCode::InviteAlreadyUsed))
+        ),
+        "{r:?}"
+    );
+    // Yerel saatle süresi dolmuş davet ağa çıkmadan `InviteExpired` döner: birim testi
+    // `src/invite.rs` (`check_expiry`).
+}
+
+/// O4: hatalı etiket daveti yakmaz. Bir yabancının 20 hatalı denemesinden (her biri ayrı
+/// bağlantı; bağlantı başına tek Auth, hatalı etiket bağlantıyı kapatır ve sayılır) sonra
+/// meşru katılımcı yine girer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_bad_attempts_do_not_lock_out_legit_joiner() {
+    let (h, code, addr, inv) = host_with_invite();
+    let stranger = ident();
+    let mut done = 0u32;
+    let t0 = Instant::now();
+    while done < 20 {
+        assert!(t0.elapsed() < Duration::from_secs(30), "denemeler bitmedi");
+        let tag = AuthTag::from_bytes([u8::try_from(done).unwrap(); 32]);
+        match raw_join_from(lo_ip(2), addr, &code, &stranger, Some(tag)).await {
+            Ok((_ep, conn, res)) => {
+                assert_eq!(res, AuthResultCode::AuthFailed, "deneme {done}");
+                // Bağlantı başına tek deneme: aynı bağlantıda ikinci Auth yok, host kapatır.
+                conn.close(0u32.into(), b"");
+                done += 1;
+            }
+            // Önceki bağlantının yuvası henüz bırakılmadıysa (önek başına 1) ya da kova
+            // boşsa: kısa bekle, yeniden dene.
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Yakıldı: doğru etiketli katılımcı da reddedilir. (Kapı jeton kovası dolsun: her
-    // bağlantı Retry + doğrulanmış Initial = 2 jeton harcar.)
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let r = endpoint(ident()).dial_invite(addr, &code).await;
-    assert!(matches!(r, Err(NetError::AuthRejected(_))), "{r:?}");
+    assert_eq!(inv.failures(), 20);
+    assert!(h.accept_stats().auth_failed.load(Ordering::Relaxed) >= 20);
     assert_eq!(h.accept_stats().delivered.load(Ordering::Relaxed), 0);
+    // Davet hâlâ açık: meşru katılımcı girer.
+    let j = endpoint_at(lo_ip(3), ident());
+    let (tj, acc) = tokio::join!(j.dial_invite(addr, &code), async {
+        tokio::time::timeout(T5, h.accept()).await
+    });
+    assert!(tj.is_ok(), "{tj:?}");
+    let th = acc.unwrap().unwrap().transport;
+    assert!(matches!(
+        th.mode(),
+        ConnMode::Invited {
+            first_use: true,
+            ..
+        }
+    ));
+    assert_eq!(inv.failures(), 20);
 }
 
 /// Bir bağlantıdan alınan etiket başka bağlantıda geçmez (TLS exporter bağlaması).
@@ -247,8 +335,9 @@ async fn wrong_tags_burn_invite_after_five() {
 async fn auth_tag_replay_on_other_connection_fails() {
     let (h, code, addr) = host();
     let joiner = ident();
-    // Bağlantı 1: doğru etiketi hesapla ama gönderme.
-    let ep1 = raw_client(lo());
+    // Bağlantı 1: doğru etiketi hesapla ama gönderme. Her bağlantı ayrı kaynak adresten
+    // (önek başına tek Auth adayı; kapanış host'a ulaşmadan sonraki bağlantı `Busy` almasın).
+    let ep1 = raw_client(lo_ip(2));
     let c1 = raw_connect(
         &ep1,
         tls::client_crypto(&joiner, code.host_public_key()).unwrap(),
@@ -267,11 +356,15 @@ async fn auth_tag_replay_on_other_connection_fails() {
     // Bağlantı 1'i kapat (Auth yuvası bırakılsın; aynı anda en çok 2 aday).
     c1.close(0u32.into(), b"");
     // Bağlantı 2: aynı anahtar, aynı davet, bağlantı 1'in etiketi → ret.
-    let (_ep2, c2, res) = raw_join(addr, &code, &joiner, Some(tag1)).await.unwrap();
+    let (_ep2, c2, res) = raw_join_from(lo_ip(3), addr, &code, &joiner, Some(tag1))
+        .await
+        .unwrap();
     assert_eq!(res, AuthResultCode::AuthFailed);
     c2.close(0u32.into(), b"");
-    // Bağlantı 3: kendi exporter'ıyla doğru etiket → kabul (1 hata < 5).
-    let (_ep3, _c3, res) = raw_join(addr, &code, &joiner, None).await.unwrap();
+    // Bağlantı 3: kendi exporter'ıyla doğru etiket → kabul (hatalı deneme daveti yakmaz).
+    let (_ep3, _c3, res) = raw_join_from(lo_ip(4), addr, &code, &joiner, None)
+        .await
+        .unwrap();
     assert_eq!(res, AuthResultCode::Accepted);
     let _a = tokio::time::timeout(T5, h.accept()).await.unwrap().unwrap();
 }
@@ -340,15 +433,16 @@ async fn datagrams_before_auth_are_dropped() {
     drop(send);
 }
 
-/// Auth göndermeyen aday 5 s sonra kapatılır; aynı anda en çok 2 aday Auth bekler.
+/// Auth göndermeyen aday 5 s sonra kapatılır; aynı anda en çok 2 aday ve önek başına 1 aday
+/// Auth bekler (.2, .2 → ikincisi Busy; .3 → yuva; .4 → toplam sınır, Busy).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auth_timeout_and_auth_slots() {
     let (h, code, addr) = host();
     let mut conns = Vec::new();
     let mut eps = Vec::new();
-    for _ in 0..3 {
+    for ip in [2u8, 2, 3, 4] {
         let joiner = ident();
-        let ep = raw_client(lo());
+        let ep = raw_client(lo_ip(ip));
         let conn = raw_connect(
             &ep,
             tls::client_crypto(&joiner, code.host_public_key()).unwrap(),
@@ -356,7 +450,7 @@ async fn auth_timeout_and_auth_slots() {
         )
         .await
         .unwrap();
-        // Üçüncü aday TLS'ten hemen sonra `Busy` ile kapatılabilir: stream hatası beklenir.
+        // Fazla aday TLS'ten hemen sonra `Busy` ile kapatılabilir: stream hatası beklenir.
         let send = match conn.open_bi().await {
             Ok((mut send, recv)) => {
                 let _ = write_msg(&mut send, &hello()).await;
@@ -366,7 +460,7 @@ async fn auth_timeout_and_auth_slots() {
         };
         conns.push((conn, send));
         eps.push(ep);
-        // Kapının IP başına bekleyen sınırını (2) aşmamak için sırayla.
+        // Kapının önek başına bekleyen el sıkışma sınırını (1) aşmamak için sırayla.
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let mut codes = Vec::new();
@@ -381,10 +475,19 @@ async fn auth_timeout_and_auth_slots() {
         .iter()
         .filter(|c| **c == Some(u64::from(CloseCode::AuthTimeout.code())))
         .count();
-    assert_eq!((busy, timeout), (1, 2), "{codes:?}");
+    assert_eq!(
+        codes,
+        vec![
+            Some(u64::from(CloseCode::AuthTimeout.code())),
+            Some(u64::from(CloseCode::Busy.code())),
+            Some(u64::from(CloseCode::AuthTimeout.code())),
+            Some(u64::from(CloseCode::Busy.code())),
+        ]
+    );
+    assert_eq!((busy, timeout), (2, 2), "{codes:?}");
     let s = h.gate_stats();
     assert_eq!(s.max_awaiting_auth, 2);
-    assert_eq!(s.auth_slots_exhausted, 1);
+    assert_eq!(s.auth_slots_exhausted, 2);
     // Yuvalar bırakıldı: meşru katılımcı geçer.
     let j = endpoint(ident());
     let r = j.dial_invite(addr, &code).await;

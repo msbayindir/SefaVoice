@@ -9,6 +9,17 @@
 //!   bozma uygular (ağsız pipeline testleri, T005), gönderim ucuna kayıp/kopma uygular.
 //!
 //! Vekil yalnızca verilen adreslere (testlerde loopback) paket gönderir.
+//!
+//! **Vekil varsayımı — "ilk gönderen = istemci":** [`ImpairProxy`] ön sokete ilk paket
+//! gönderen adresi tek istemci olarak sabitler; sonraki başka kaynaklı paketler sessizce
+//! atılır, hedeften gelen yanıtlar yalnızca bu istemciye iletilir. Bu nedenle vekil tek bir
+//! istemci–hedef akışı içindir; ön adresi istemci bağlanmadan başka bir sürece/teste
+//! açılmamalıdır (ör. bir saldırgan istemciden önce paket gönderirse vekili "kaçırır" — test
+//! aracı olduğu için kabul edilen sınırlama). Hedef, vekilin arka soketini (loopback, geçici
+//! port) görür; istemcinin gerçek adresini görmez.
+//!
+//! Zaman hesapları taşmaz: `Instant`/`Duration` toplamaları `checked_add`/`saturating_*` ile
+//! yapılır (D11).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -187,12 +198,12 @@ impl Impairment {
             let dt = now.saturating_duration_since(self.rate_last).as_secs_f64();
             self.rate_last = now;
             // Kova kapasitesi 100 ms'lik hız.
-            self.rate_tokens = (self.rate_tokens + dt * rate_f).min(rate_f / 10.0);
+            self.rate_tokens = (self.rate_tokens + dt * rate_f).clamp(0.0, rate_f / 10.0);
             if self.rate_tokens < len_f {
                 self.stats.rate_dropped = self.stats.rate_dropped.saturating_add(1);
                 return Verdict::Drop;
             }
-            self.rate_tokens -= len_f;
+            self.rate_tokens = (self.rate_tokens - len_f).max(0.0);
         }
         let mut lost = self.rng.unit() < self.cfg.loss;
         if let Some(ge) = self.cfg.burst {
@@ -253,7 +264,8 @@ impl Drop for ImpairProxy {
 pub const PROXY_MAX_IN_FLIGHT: u64 = 4096;
 
 impl ImpairProxy {
-    /// `front` adresinde dinler; ilk göndereni istemci sayar; `target`'a iletir.
+    /// `front` adresinde dinler; **ilk göndereni istemci sayar** (bkz. modül belgesi); `target`'a
+    /// iletir.
     /// `up` = istemci → hedef, `down` = hedef → istemci.
     pub async fn start(
         front: SocketAddr,
@@ -457,9 +469,9 @@ impl DatagramReceiver for ImpairedReceiver {
         while let Some(n) = self.inner.try_recv(&mut tmp) {
             let data = tmp.get(..n).unwrap_or(&[]);
             if let Verdict::Deliver(d, dup) = self.imp.decide(n, now) {
-                self.push(now + d, data);
+                self.push(now.checked_add(d).unwrap_or(now), data);
                 if let Some(d2) = dup {
-                    self.push(now + d2, data);
+                    self.push(now.checked_add(d2).unwrap_or(now), data);
                 }
             }
         }

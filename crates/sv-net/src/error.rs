@@ -47,6 +47,17 @@ pub enum NetError {
     /// Endpoint kapalı.
     #[error("net: endpoint closed")]
     EndpointClosed,
+    /// Karşı uç beklenen (sabitlenmiş ya da davetteki host) anahtarı sunmadı: **yerel**
+    /// doğrulayıcı TLS'i reddetti. Yanlış adres, başka bir uygulama ya da araya giren.
+    #[error("net: peer key mismatch")]
+    PeerKeyMismatch,
+    /// Eş **bizim** anahtarımızı TLS düzeyinde reddetti (ya da TLS sonrası sınıflandırmada
+    /// tanımadı). Davet kipinde bu, davetin artık açık olmadığı anlamına gelir; host bu
+    /// noktada daveti hiç değerlendirmediğinden şu nedenler **ayırt edilemez**: kullanılmış ve
+    /// aynı-anahtar penceresi dolmuş, süresi dolmuş, iptal edilmiş, host uygulaması yeniden
+    /// başlamış (davet yalnızca bellekte). Sabitlenmiş kipte: eş bizi sabitlememiş/unutmuş.
+    #[error("net: rejected by peer")]
+    RejectedByPeer,
 }
 
 impl From<WireError> for NetError {
