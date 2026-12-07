@@ -82,6 +82,25 @@ jobs:
         if: success() || failure()
         run: cargo build --release --locked --offline
 
+      # T005-B8: sahte cihazla tam yol (pipeline + QUIC loopback) release'de CLEAN olmali.
+      # Paylasimli runner gurultusune karsi en cok 3 deneme; biri CLEAN ise gecer. Her
+      # denemenin summary.* satirlari loga basilir (DIRTY nedeni gorulsun).
+      - name: call --local --backend fake --expect-clean (en cok 3 deneme)
+        if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          for ($i = 1; $i -le 3; $i++) {
+            "=== deneme $i/3"
+            $out = & cargo run --release --locked --offline -p sv-tools --bin call -- --local --backend fake --secs 10 --expect-clean 2>&1
+            $rc = $LASTEXITCODE
+            $out | ForEach-Object { "$_" } | Where-Object { $_ -like 'summary.*' }
+            "cikis kodu: $rc"
+            if ($rc -eq 0) { "CLEAN (deneme $i/3)"; exit 0 }
+          }
+          "HATA: 3 denemenin hicbiri CLEAN degil"
+          exit 1
+
       - name: dumpbin /dependents (VC runtime DLL olmamali)
         if: steps.release.outcome == 'success'
         shell: pwsh
