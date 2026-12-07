@@ -321,6 +321,11 @@ impl eframe::App for SefaApp {
         for e in events {
             self.on_event(e);
         }
+        // Atılmış bir `State` olayı eski SAS kelimelerini yeni bağlantıda bırakamaz: yoklanan
+        // durum `BağlıGeçici` değilse istem (yerel onay bayrağıyla birlikte) silinir (DÜŞÜK-B).
+        if self.status.state != SessionState::ConnectedProvisional {
+            self.sas = None;
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
