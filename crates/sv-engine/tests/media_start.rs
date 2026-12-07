@@ -190,3 +190,43 @@ fn controller_starts_and_restarts_pipeline_with_requested_state() {
         > 10));
     c.stop_pipeline();
 }
+
+/// REVIEW T006 DÜŞÜK-1: pipeline tek bir susturma açılış kesimi tutar; yakalama yeniden
+/// açılınca yeni yakalama ucu aynı kesimi uygular (devir sırasında kurulan kesim kaybolmaz),
+/// yeniden açılıştan sonra susturma/açma ses akışını bozmaz.
+#[test]
+fn capture_reopen_keeps_the_single_privacy_cut_and_unmute_works() {
+    use std::sync::Arc;
+    use sv_core::audio::Direction;
+    use sv_core::pipeline::PipelineCommand;
+
+    let mut b = backend();
+    let mut p = Pipeline::start(&mut b, mem_loop(), None, cfg(MediaStart::default())).unwrap();
+    let cut = p.privacy_cut();
+    assert!(wait_until(T5, || p.snapshot().tx_frames > 10));
+
+    p.reopen(Direction::Capture, &mut b).unwrap();
+    assert!(
+        Arc::ptr_eq(&cut, &p.privacy_cut()),
+        "yeniden açılışta kesim değişti"
+    );
+
+    // Susturma → açma (yeniden açılıştan sonra): ses yine gider.
+    p.send(PipelineCommand::SetMuted(true)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    p.send(PipelineCommand::SetMuted(false)).unwrap();
+    let f0 = p.snapshot().tx_frames;
+    assert!(wait_until(T5, || p.snapshot().tx_frames > f0 + 20));
+
+    // Kesim pipeline'ın tuttuğu nesneden kurulur (TX'in açılışta yaptığı gibi): yeni
+    // yakalama ucu bunu uygular. Sahte cihazın damgası akış başından sayar (100 ns); kesim
+    // 10 s'ye kurulunca yeni akışın ilk 10 s'lik paketleri halkaya yazılmaz.
+    let dropped0 = cut.dropped_samples();
+    cut.arm(100_000_000);
+    assert!(
+        wait_until(T5, || cut.dropped_samples() > dropped0 + 4_800),
+        "yeni yakalama ucu paylaşılan kesimi uygulamıyor"
+    );
+    assert_eq!(p.collect_returned(), 0);
+    p.shutdown();
+}

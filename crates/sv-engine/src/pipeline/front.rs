@@ -356,6 +356,16 @@ impl CaptureFrontEnd {
         Arc::clone(&self.cut)
     }
 
+    /// Kesimi başka bir uçla paylaşır (RT dışında; yakalama ucu kurulmadan **önce**).
+    /// Pipeline yeniden açılışta yeni uca kendi tek kesimini verir: devir sırasında eski uca
+    /// kurulan kesim yeni yakalama ucunda da geçerlidir (REVIEW T006 DÜŞÜK-1). Daha önce
+    /// atılmış örnekler bu ucun metriğine yeniden sayılmaz.
+    pub fn share_privacy_cut(&mut self, cut: Arc<CaptureCut>) {
+        self.cut_seen = cut.dropped_samples();
+        self.cut_pending = 0;
+        self.cut = cut;
+    }
+
     /// Susturma açılışı: kesimi şimdiye ilerletir (saat kuruluysa). Damgası bundan eski
     /// paketler halkaya yazılmaz. RT güvenli (saat okuma + atomik).
     pub fn arm_privacy_cut(&mut self) {
