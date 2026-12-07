@@ -224,7 +224,9 @@ impl SefaApp {
         self.network_command(SessionCommand::CreateRoom);
     }
 
-    /// Eş adresi girdisini çözer ve oturuma verir (yalnız bellekte).
+    /// Eş adresi girdisini çözer ve oturuma verir. Boşsa oturum depodaki (kayıtlı) adresi
+    /// kullanır; girilen adres önceliklidir. Girilen metin diske yazılmaz; yalnız bu adresle
+    /// eşleşmiş eşe bağlanılırsa bağlantının uzak adresi DPAPI kaydına girer (T006-O3).
     pub fn apply_peer_address(&mut self) -> bool {
         let text = self.peer_addr_input.trim();
         if text.is_empty() {

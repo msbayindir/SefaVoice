@@ -91,6 +91,10 @@ impl FakeLink {
     fn pinned(peer: PublicKey, local_init: bool) -> (Self, Probe) {
         Self::new(LinkKind::Pinned, peer, local_init, None)
     }
+    fn at(mut self, a: SocketAddr) -> Self {
+        self.addr = Some(PeerAddr::new(a));
+        self
+    }
     fn new(
         kind: LinkKind,
         peer: PublicKey,
@@ -246,6 +250,9 @@ impl Rig {
         Self::keyed(store, cfg, LOCAL)
     }
     fn keyed(store: Arc<MemoryStore>, cfg: SessionConfig, local: u8) -> Self {
+        Self::on(store, cfg, local)
+    }
+    fn on(store: Arc<dyn SecretStore>, cfg: SessionConfig, local: u8) -> Self {
         let s = Session::new(cfg, store, key(local), None).unwrap();
         Self {
             s,
@@ -1604,4 +1611,331 @@ fn one_sided_pin_leads_to_new_invite_and_re_pairing_recovers() {
     d.cmd(a, SessionCommand::CallPairedPeer);
     d.cmd(b, SessionCommand::CallPairedPeer);
     d.assert_converges(Duration::from_secs(20), "yeniden eşleşme sonrası arama", 7);
+}
+
+// ---------------------------------------------------------------------------
+// Testler: eşin son bilinen adresi depoda (T006-O3)
+// ---------------------------------------------------------------------------
+
+fn sock(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+/// Sabitlenmiş eş + kayıtlı adresler.
+fn store_with_addrs(pinned: u8, addrs: &[&str]) -> Arc<MemoryStore> {
+    let s = MemoryStore::new();
+    let mut r = SecretRecord::new(SecretBytes::new([7u8; 32]));
+    r.pin_peer(key(pinned), 1, PinPolicy::OnlyIfEmpty).unwrap();
+    let list: Vec<PeerAddr> = addrs.iter().map(|a| PeerAddr::new(sock(a))).collect();
+    assert!(r.set_peer_addrs(&list).unwrap());
+    s.save(&r).unwrap();
+    Arc::new(s)
+}
+
+fn stored(s: &dyn SecretStore) -> Vec<SocketAddr> {
+    s.load()
+        .unwrap()
+        .unwrap()
+        .peer_addrs()
+        .map(|a| a.expose())
+        .collect()
+}
+
+/// Yükleme/kaydetme sayan depo ("değişmediyse yazma yok" kanıtı).
+#[derive(Default)]
+struct CountingStore {
+    inner: MemoryStore,
+    loads: std::sync::atomic::AtomicUsize,
+    saves: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingStore {
+    fn counts(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.loads.load(SeqCst), self.saves.load(SeqCst))
+    }
+}
+
+impl SecretStore for CountingStore {
+    fn load(&self) -> Result<Option<SecretRecord>, SecretsError> {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.load()
+    }
+    fn save(&self, r: &SecretRecord) -> Result<(), SecretsError> {
+        self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.save(r)
+    }
+    fn erase(&self) -> Result<(), SecretsError> {
+        self.inner.erase()
+    }
+}
+
+/// Son `DialPinned` eyleminin adresi.
+fn last_pinned_dial(r: &Rig) -> Option<(u64, SocketAddr)> {
+    r.actions.iter().rev().find_map(|a| match a {
+        NetAction::DialPinned {
+            generation, addr, ..
+        } => Some((*generation, addr.expose())),
+        _ => None,
+    })
+}
+
+/// Yeni bir `DialPinned` görünene kadar saati ilerletir.
+fn next_pinned_dial(r: &mut Rig) -> (u64, SocketAddr) {
+    r.take_actions();
+    for _ in 0..200 {
+        if let Some(d) = last_pinned_dial(r) {
+            return d;
+        }
+        r.advance(Duration::from_millis(100));
+    }
+    panic!("yeni arama yok");
+}
+
+#[test]
+fn pinned_connect_stores_address_once_and_restart_dials_it_without_input() {
+    let st = Arc::new(CountingStore::default());
+    st.inner
+        .save(&{
+            let mut r = SecretRecord::new(SecretBytes::new([7u8; 32]));
+            r.pin_peer(key(BIG_PEER), 1, PinPolicy::OnlyIfEmpty)
+                .unwrap();
+            r
+        })
+        .unwrap();
+    let dyn_st: Arc<dyn SecretStore> = st.clone();
+
+    // İlk çalışma: adres yok; elle girilen adresle bağlanılır, bağlanılan adres saklanır.
+    let mut r = Rig::on(dyn_st.clone(), cfg(), LOCAL);
+    assert!(!r.s.has_stored_peer_address() && !r.s.knows_peer_address());
+    let (_, saves0) = st.counts();
+    let p = connected(&mut r, BIG_PEER, true);
+    assert_eq!(stored(&st.inner), vec![addr()]);
+    assert!(r.s.has_stored_peer_address());
+    let (loads1, saves1) = st.counts();
+    assert_eq!(saves1, saves0 + 1, "bağlantıda tek yazım");
+
+    // Aynı adresle yeniden bağlantı: depoya dokunulmaz (okuma da yok).
+    r.cmd(SessionCommand::HangUp);
+    assert!(p.sent_bye(ByeReason::Hangup));
+    r.advance(Duration::from_secs(2));
+    let _p = connected(&mut r, BIG_PEER, true);
+    assert_eq!(
+        st.counts(),
+        (loads1, saves1),
+        "değişmeyen adres yeniden yazıldı"
+    );
+
+    // Gizlilik: oturum, olay ve durum çıktılarında adres yok.
+    let dbg = format!("{:?} {:?} {:?}", r.s, r.events, r.actions);
+    assert!(!dbg.contains("192.168") && !dbg.contains("47000"), "{dbg}");
+    r.cmd(SessionCommand::HangUp);
+
+    // "Yeniden başlatma": adres verilmeden arama depodaki adrese gider.
+    let mut r = Rig::on(dyn_st.clone(), cfg(), LOCAL);
+    assert!(r.s.has_stored_peer_address() && r.s.knows_peer_address());
+    r.cmd(SessionCommand::CallPairedPeer);
+    assert!(!r.errors().contains(&text::WAITING_FOR_PEER));
+    let (g, a) = last_pinned_dial(&r).expect("depodaki adres aranmadı");
+    assert_eq!(a, addr());
+    let (l, p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(st.counts().1, saves1, "değişmeyen adres yeniden yazıldı");
+
+    // Yol değişti: eş yeni adresten bağlanır → yeni adres başa, eskisi ikinci (tek yazım).
+    p.push(TransportEvent::Closed {
+        code: None,
+        by_peer: false,
+    });
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Reconnecting);
+    let (l, _p2) = FakeLink::pinned(key(BIG_PEER), false);
+    r.incoming(l.at(sock("203.0.113.9:47001")));
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(stored(&st.inner), vec![sock("203.0.113.9:47001"), addr()]);
+    assert_eq!(st.counts().1, saves1 + 1);
+}
+
+#[test]
+fn manual_address_has_priority_and_failed_dials_rotate_stored_addresses() {
+    let list = [
+        "192.168.1.21:47000",
+        "192.168.1.22:47000",
+        "192.168.1.23:47000",
+    ];
+    // Yerel 0x50 < eş 0x90: hemen arar; başarısız aramada sıradaki kayıtlı adres.
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let mut seen = Vec::new();
+    let (mut g, a) = last_pinned_dial(&r).unwrap();
+    seen.push(a);
+    for _ in 0..3 {
+        r.s.dial_result(g, Err(NetError::Timeout), r.now);
+        r.pump();
+        let (g2, a) = next_pinned_dial(&mut r);
+        g = g2;
+        seen.push(a);
+    }
+    let want: Vec<SocketAddr> = list.iter().chain(&list[..1]).map(|a| sock(a)).collect();
+    assert_eq!(seen, want, "kayıtlı adresler sırayla, döngüsel");
+    assert_eq!(r.s.state(), SessionState::Connecting);
+
+    // Elle girilen adres öncelikli ve başarısızlıkta değiştirilmez.
+    let manual = sock("198.51.100.5:47000");
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.s.set_peer_address(PeerAddr::new(manual));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, a) = last_pinned_dial(&r).unwrap();
+    assert_eq!(a, manual);
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    assert_eq!(next_pinned_dial(&mut r).1, manual);
+
+    // Büyük anahtarlı taraf da kayıtlı adresi kullanır (bekleme süresinden sonra).
+    let mut r = Rig::new(store_with_addrs(SMALL_PEER, &list));
+    r.cmd(SessionCommand::CallPairedPeer);
+    assert!(last_pinned_dial(&r).is_none());
+    assert_eq!(next_pinned_dial(&mut r).1, sock(list[0]));
+
+    // Geri döngü adresi politika kapalıyken kullanılmaz.
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &["127.0.0.1:47000"]));
+    assert!(!r.s.has_stored_peer_address() && !r.s.knows_peer_address());
+    r.cmd(SessionCommand::CallPairedPeer);
+    assert!(r.errors().contains(&text::WAITING_FOR_PEER));
+    let r = Rig::with(
+        store_with_addrs(BIG_PEER, &["127.0.0.1:47000"]),
+        loopback_cfg(),
+    );
+    assert!(r.s.has_stored_peer_address());
+}
+
+#[test]
+fn forget_renew_and_peer_replacement_erase_stored_addresses() {
+    // Eşi unut.
+    let st = store_with_addrs(BIG_PEER, &["192.168.1.21:47000"]);
+    let mut r = Rig::new(st.clone());
+    assert!(r.s.has_stored_peer_address());
+    r.cmd(SessionCommand::ForgetPeer);
+    assert!(!r.s.has_stored_peer_address() && !r.s.knows_peer_address());
+    let rec = st.load().unwrap().unwrap();
+    assert!(rec.peer().is_none());
+    assert_eq!(rec.peer_addr_count(), 0);
+
+    // Unut, görüşme sırasında: adresler de gider; yeniden arama adres bilmez.
+    let st = store(Some(BIG_PEER));
+    let mut r = Rig::new(st.clone());
+    let _p = connected(&mut r, BIG_PEER, true);
+    assert_eq!(stored(st.as_ref()), vec![addr()]);
+    r.cmd(SessionCommand::ForgetPeer);
+    assert_eq!(st.load().unwrap().unwrap().peer_addr_count(), 0);
+    assert!(!r.s.knows_peer_address());
+
+    // Kimliği yenile.
+    let st = store_with_addrs(BIG_PEER, &["192.168.1.21:47000"]);
+    let mut r = Rig::new(st.clone());
+    r.cmd(SessionCommand::RenewIdentity);
+    assert_eq!(st.load().unwrap().unwrap().peer_addr_count(), 0);
+    assert!(!r.s.has_stored_peer_address());
+
+    // Eş değişimi (iki onayla): eski eşin adresleri silinir, yalnız yeni eşin adresi kalır.
+    let st = store_with_addrs(SMALL_PEER, &["192.168.1.21:47000", "192.168.1.22:47000"]);
+    let mut r = Rig::new(st.clone());
+    let p = host_to_provisional(&mut r, BIG_PEER);
+    r.cmd(SessionCommand::ConfirmSas(true));
+    p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+    r.tick();
+    assert_eq!(pinned_in(&st), Some([BIG_PEER; 32]));
+    assert_eq!(stored(st.as_ref()), vec![addr()]);
+}
+
+#[test]
+fn unconfirmed_pairing_never_stores_addresses_and_confirmed_joiner_stores_candidates() {
+    let cand = sock("192.168.1.30:47000");
+    // (a) Katılımcı, yalnız yerel onay, eş kapatır: depo baytları aynı.
+    for close in [true, false] {
+        let st = store_with_addrs(SMALL_PEER, &["192.168.1.21:47000"]);
+        let before = blob(&st);
+        let mut r = Rig::new(st.clone());
+        let code = invite_text(key(BIG_PEER), cand, Duration::from_secs(300), unix_now());
+        r.cmd(SessionCommand::JoinWithInvite(code));
+        let g = r.last_dial_generation().unwrap();
+        let (l, p) = FakeLink::invited(key(BIG_PEER), true, [1, 2, 3, 4]);
+        r.s.dial_result(g, Ok(l.at(sock("10.1.2.3:47002"))), r.now);
+        r.pump();
+        assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
+        if close {
+            r.cmd(SessionCommand::ConfirmSas(true));
+            p.push(TransportEvent::Closed {
+                code: Some(CloseCode::Normal),
+                by_peer: true,
+            });
+            r.tick();
+        } else {
+            // Süre aşımı.
+            r.advance(Duration::from_secs(600));
+        }
+        assert_eq!(r.s.state(), SessionState::Idle);
+        assert_eq!(blob(&st), before, "onaysız eşleşme depoyu değiştirdi");
+    }
+
+    // (b) Host tarafında yerel ret: iz yok.
+    let st = store(None);
+    let before = blob(&st);
+    let mut r = Rig::new(st.clone());
+    let _p = host_to_provisional(&mut r, BIG_PEER);
+    r.cmd(SessionCommand::ConfirmSas(false));
+    assert_eq!(blob(&st), before);
+    assert!(!r.s.has_stored_peer_address());
+
+    // (c) Katılımcı, iki onay: bağlanılan uzak adres önce, davet adayları sonra.
+    let st = store(None);
+    let mut r = Rig::new(st.clone());
+    let code = invite_text(key(BIG_PEER), cand, Duration::from_secs(300), unix_now());
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    let g = r.last_dial_generation().unwrap();
+    let (l, p) = FakeLink::invited(key(BIG_PEER), true, [1, 2, 3, 4]);
+    r.s.dial_result(g, Ok(l.at(sock("10.1.2.3:47002"))), r.now);
+    r.pump();
+    r.cmd(SessionCommand::ConfirmSas(true));
+    p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(stored(st.as_ref()), vec![sock("10.1.2.3:47002"), cand]);
+    assert!(r.s.has_stored_peer_address());
+
+    // (d) Host, iki onay: yalnız bağlantının uzak adresi (kendi davet adayları değil).
+    let st = store(None);
+    let mut r = Rig::new(st.clone());
+    let p = host_to_provisional(&mut r, BIG_PEER);
+    r.cmd(SessionCommand::ConfirmSas(true));
+    p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+    r.tick();
+    assert_eq!(stored(st.as_ref()), vec![addr()]);
+}
+
+/// v1 kayıtla başlayan kurulum: eşleşmiş arama çalışır, ilk adres yazımı kaydı v2'ye
+/// yükseltir (kimlik ve eş korunur).
+#[test]
+fn v1_record_is_upgraded_on_first_address_write() {
+    let mut v1 = Vec::new();
+    v1.extend_from_slice(b"SVSR");
+    v1.push(1);
+    v1.push(1);
+    v1.extend_from_slice(&[7u8; 32]);
+    v1.extend_from_slice(&[BIG_PEER; 32]);
+    v1.extend_from_slice(&5u64.to_be_bytes());
+    let st = Arc::new(MemoryStore::new());
+    st.set_raw_blob(Some(&v1));
+    let mut r = Rig::new(st.clone());
+    assert!(r.s.is_paired() && !r.s.has_stored_peer_address());
+    let _p = connected(&mut r, BIG_PEER, true);
+    let b = blob(&st);
+    assert_eq!(b.len(), sv_secrets::store::RECORD_LEN);
+    assert_eq!(b[4], 2);
+    let rec = st.load().unwrap().unwrap();
+    assert_eq!(rec.identity_seed().expose(), &[7u8; 32]);
+    assert_eq!(rec.peer().unwrap().public_key.as_bytes(), &[BIG_PEER; 32]);
+    assert_eq!(stored(st.as_ref()), vec![addr()]);
 }

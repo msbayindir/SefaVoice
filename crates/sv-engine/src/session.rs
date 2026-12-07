@@ -46,7 +46,7 @@ use sv_net::identity::Identity;
 use sv_net::invite::InviteCode;
 use sv_net::transport::{ConnMode, EndpointOptions, QuicTransport, SvEndpoint, unix_now};
 use sv_net::verifier::keys_equal;
-use sv_secrets::store::{PinPolicy, SecretRecord, SecretStore, SecretsError};
+use sv_secrets::store::{MAX_PEER_ADDRS, PinPolicy, SecretRecord, SecretStore, SecretsError};
 
 use crate::controller::{
     Controller, MediaConfirmWatch, MediaIndicator, busy_retry_delay, describe_net_error,
@@ -631,8 +631,17 @@ pub struct Session<L: PeerLink> {
     reconnect_probe_at: Option<Instant>,
     /// `YenidenBağlanıyor`da sıradaki arama.
     redial_at: Option<Instant>,
-    /// Eşin son bilinen adresi (yalnız bellekte; ADR-002 adaylar T010).
+    /// Aranacak eş adresi: elle girilen, son bağlanılan ya da depodaki (T006-O3).
     peer_addr: Option<PeerAddr>,
+    /// `peer_addr` kullanıcı tarafından girildi: depodaki adreslerden önceliklidir,
+    /// başarısız aramada depodakiyle değiştirilmez.
+    addr_manual: bool,
+    /// Depodaki (DPAPI kaydı) eş adreslerinin bellekteki kopyası, en son bağlanılan önce;
+    /// en çok [`MAX_PEER_ADDRS`]. Yalnız sabitlenmiş eş varken dolu.
+    stored_addrs: Vec<PeerAddr>,
+    /// Katılımcı: süren davet aramasının adayları. Yalnız eşleşme iki taraflı onaylanırsa
+    /// depoya yazılır; geçici eşin adresi hiçbir zaman yazılmaz.
+    invite_addrs: Vec<PeerAddr>,
     generation: u64,
     /// Sonucu henüz gelmemiş sabit-kip aramanın kuşağı. Aynı anda en çok bir sabit-kip
     /// arama: küçük anahtarlı taraf iki bacak açarsa iki uç farklı bacağı tutabilirdi.
@@ -665,10 +674,19 @@ impl<L: PeerLink> Session<L> {
         cfg.pipeline
             .check_transport(&cfg.endpoint)
             .map_err(|_| SessionError::Config)?;
-        let pinned = store
-            .load()
-            .map_err(SessionError::Store)?
-            .and_then(|r| r.peer().map(|p| p.public_key));
+        let rec = store.load().map_err(SessionError::Store)?;
+        let pinned = rec.as_ref().and_then(|r| r.peer().map(|p| p.public_key));
+        // Depodaki adresler arama adayıdır; politika süzgecinden geçer (geri döngü).
+        let stored_addrs: Vec<PeerAddr> = match (&rec, pinned) {
+            (Some(r), Some(_)) => r
+                .peer_addrs()
+                .filter(|a| storable_addr(&cfg, a))
+                .take(MAX_PEER_ADDRS)
+                .collect(),
+            _ => Vec::new(),
+        };
+        drop(rec);
+        let peer_addr = stored_addrs.first().copied();
         Ok(Self {
             cfg,
             state: SessionState::Idle,
@@ -686,7 +704,10 @@ impl<L: PeerLink> Session<L> {
             reconnect_deadline: None,
             reconnect_probe_at: None,
             redial_at: None,
-            peer_addr: None,
+            peer_addr,
+            addr_manual: false,
+            stored_addrs,
+            invite_addrs: Vec::new(),
             generation: 0,
             dial_pending: None,
             identity_stale: false,
@@ -724,6 +745,11 @@ impl<L: PeerLink> Session<L> {
     /// Eşin bilinen adresi var mı.
     pub const fn knows_peer_address(&self) -> bool {
         self.peer_addr.is_some()
+    }
+
+    /// Depoda (DPAPI kaydı) eşin kayıtlı adresi var mı. Adresin kendisi dışarı verilmez.
+    pub fn has_stored_peer_address(&self) -> bool {
+        !self.stored_addrs.is_empty()
     }
 
     /// Ağ sürücüsüne sıradaki eylem.
@@ -824,10 +850,12 @@ impl<L: PeerLink> Session<L> {
         }
     }
 
-    /// Kullanıcının girdiği ya da bilinen eş adresi (yalnız bellekte). Eşleşmiş arama
-    /// sürüyorsa hemen aranır.
+    /// Kullanıcının girdiği eş adresi (bellekte; depodaki adreslerden önceliklidir). Depoya
+    /// yalnız sabitlenmiş eşe bu adresle bağlanılınca (bağlantının uzak adresi olarak)
+    /// yazılır. Eşleşmiş arama sürüyorsa hemen aranır.
     pub fn set_peer_address(&mut self, addr: PeerAddr) {
         self.peer_addr = Some(addr);
+        self.addr_manual = true;
         if self.state == SessionState::Connecting && self.active.is_none() {
             let smaller = self.pinned.is_some_and(|p| self.local_is_smaller(&p));
             let (window, grace) = (self.cfg.call_window, self.cfg.dial_grace);
@@ -922,6 +950,9 @@ impl<L: PeerLink> Session<L> {
         }
         self.go(SessionState::Idle);
         self.joining = true;
+        self.invite_addrs.clear();
+        self.invite_addrs
+            .extend(addrs.iter().copied().take(MAX_PEER_ADDRS));
         let generation = self.next_generation();
         self.actions.push_back(NetAction::DialInvite {
             generation,
@@ -1067,9 +1098,21 @@ impl<L: PeerLink> Session<L> {
         } else {
             PinPolicy::OnlyIfEmpty
         };
+        // Eşleşme anındaki adresler: bağlanılan uzak adres, katılımcıysak davetin adayları;
+        // aynı eş yeniden eşleşiyorsa eski adresleri sonra gelir. Sabitlemeyle tek yazımda.
+        let remote = active.link.remote_addr();
+        let same_peer = self.pinned.is_some_and(|k| keys_equal(&k, &key));
+        let invite: &[PeerAddr] = if active.link.locally_initiated() {
+            &self.invite_addrs
+        } else {
+            &[]
+        };
+        let base: &[PeerAddr] = if same_peer { &self.stored_addrs } else { &[] };
+        let addrs = self.merged_addrs(remote.iter().chain(invite).chain(base));
         let saved = self.store.load().and_then(|rec| {
             let mut rec = rec.ok_or(SecretsError::Corrupt)?;
             rec.pin_peer(key, unix_now(), policy)?;
+            let _ = rec.set_peer_addrs(&addrs)?;
             self.store.save(&rec)
         });
         if let Err(e) = saved {
@@ -1080,9 +1123,18 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         self.pinned = Some(key);
+        self.stored_addrs = addrs;
+        self.invite_addrs.clear();
         if let Some(a) = self.active.as_mut() {
             a.pairing = None;
-            self.peer_addr = a.link.remote_addr().or(self.peer_addr);
+            if let Some(r) = a.link.remote_addr() {
+                self.peer_addr = Some(r);
+                self.addr_manual = false;
+            } else if !same_peer {
+                // Eski eşin adresi yeni eş için aranmaz.
+                self.peer_addr = self.stored_addrs.first().copied();
+                self.addr_manual = false;
+            }
         }
         self.actions.push_back(NetAction::SetPinnedPeer(Some(key)));
         self.go(SessionState::Connected);
@@ -1142,7 +1194,7 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         self.pinned = None;
-        self.peer_addr = None;
+        self.clear_addrs();
         self.actions.push_back(NetAction::SetPinnedPeer(None));
         self.emit(SessionEvent::Notice(text::PEER_FORGOTTEN));
     }
@@ -1168,7 +1220,7 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         self.pinned = None;
-        self.peer_addr = None;
+        self.clear_addrs();
         self.identity_stale = true;
         self.actions.push_back(NetAction::SetPinnedPeer(None));
         self.emit(SessionEvent::Notice(text::IDENTITY_RENEWED));
@@ -1208,6 +1260,10 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         let fatal = matches!(e, NetError::PeerKeyMismatch | NetError::RejectedByPeer);
+        if !fatal {
+            // Sıradaki deneme depodaki bir sonraki adrese (elle girilen adres korunur).
+            self.rotate_stored_addr();
+        }
         // Eş de bizi arayabilir; pencere içinde yeniden dene (büyük anahtarlı taraf ayrıca
         // bekler).
         let retry_at = now + self.dial_delay(self.cfg.redial_interval);
@@ -1269,6 +1325,10 @@ impl<L: PeerLink> Session<L> {
             return;
         };
         self.joining = false;
+        if !link.locally_initiated() {
+            // Host: eşin adresi yalnız bağlantının uzak adresidir (iki onaydan sonra).
+            self.invite_addrs.clear();
+        }
         if self.room_expires.is_some() {
             // Davet tek kullanımlık: geçici bağlantı kurulunca oda kapanır.
             self.close_room();
@@ -1338,7 +1398,11 @@ impl<L: PeerLink> Session<L> {
         // Süren aramalar iptal edilmez (yarıda kesilen bir bağlantı karşı tarafta `Normal`
         // kapanış gibi görünebilir); kuşak ilerler, geç gelen bacak tekilleştirilir.
         let _ = self.next_generation();
-        self.peer_addr = link.remote_addr().or(self.peer_addr);
+        let remote = link.remote_addr();
+        if let Some(r) = remote {
+            self.peer_addr = Some(r);
+            self.addr_manual = false;
+        }
         self.active = Some(Active {
             link,
             peer,
@@ -1348,8 +1412,80 @@ impl<L: PeerLink> Session<L> {
             self.go(SessionState::Authenticating);
         }
         self.go(SessionState::Connected);
+        // Yalnız sabitlenmiş eşle `Bağlı`: gerçekten bağlanılan adres depoya (değiştiyse).
+        if let Some(r) = remote {
+            self.remember_peer_addr(r, peer);
+        }
         self.start_media();
         let _ = now;
+    }
+
+    /// Adres listesi: verilen sırayla, politika süzgecinden geçen, yinelenmeyen, en çok
+    /// [`MAX_PEER_ADDRS`] adres (IPv6 akış etiketi atılır; kayıt biçimiyle aynı).
+    fn merged_addrs<'a>(&self, it: impl Iterator<Item = &'a PeerAddr>) -> Vec<PeerAddr> {
+        let mut out = Vec::with_capacity(MAX_PEER_ADDRS);
+        for a in it {
+            if out.len() >= MAX_PEER_ADDRS {
+                break;
+            }
+            let a = normalized(a);
+            if storable_addr(&self.cfg, &a) && !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        out
+    }
+
+    /// Sabitlenmiş eşle bağlanılan adresi listenin başına koyar. Liste değişmediyse depoya
+    /// dokunulmaz (her bağlantıda DPAPI okuma/yazma yok). Yazım hatası görüşmeyi bozmaz.
+    fn remember_peer_addr(&mut self, addr: PeerAddr, peer: PublicKey) {
+        if !self.pinned.is_some_and(|k| keys_equal(&k, &peer)) {
+            return;
+        }
+        let list = self.merged_addrs(core::iter::once(&addr).chain(self.stored_addrs.iter()));
+        if list == self.stored_addrs {
+            return;
+        }
+        let r = self.store.load().and_then(|rec| {
+            let mut rec = rec.ok_or(SecretsError::Corrupt)?;
+            if !rec.peer().is_some_and(|p| keys_equal(&p.public_key, &peer)) {
+                return Err(SecretsError::NoPinnedPeer);
+            }
+            if rec.set_peer_addrs(&list)? {
+                self.store.save(&rec)?;
+            }
+            Ok(())
+        });
+        match r {
+            Ok(()) => self.stored_addrs = list,
+            // Adres yazılmaz; yalnız hata türü.
+            Err(e) => tracing::warn!(error = %e, "session: peer address not stored"),
+        }
+    }
+
+    /// Başarısız aramadan sonra depodaki bir sonraki adres (döngüsel). Elle girilen adres
+    /// ya da tek adres varsa değişmez.
+    fn rotate_stored_addr(&mut self) {
+        let n = self.stored_addrs.len();
+        if self.addr_manual || n < 2 {
+            return;
+        }
+        let next = self
+            .peer_addr
+            .and_then(|a| {
+                let a = normalized(&a);
+                self.stored_addrs.iter().position(|s| *s == a)
+            })
+            .map_or(0, |i| (i + 1) % n);
+        self.peer_addr = self.stored_addrs.get(next).copied();
+    }
+
+    /// Eş unutulunca/kimlik yenilenince bellekteki tüm eş adresleri silinir.
+    fn clear_addrs(&mut self) {
+        self.peer_addr = None;
+        self.addr_manual = false;
+        self.stored_addrs.clear();
+        self.invite_addrs.clear();
     }
 
     fn is_preferred_leg(&self, link: &L, peer: &PublicKey) -> bool {
@@ -1650,6 +1786,27 @@ impl<L: PeerLink> Session<L> {
 // Gerçek sürücü
 // ---------------------------------------------------------------------------
 
+/// Eş adresi depoya yazılabilir/depodan aranabilir mi: aranabilir (kapı ≠ 0, belirtilmemiş
+/// ya da çok noktaya yayın değil) ve geri döngü politikasına uygun.
+fn storable_addr(cfg: &SessionConfig, a: &PeerAddr) -> bool {
+    let a = a.expose();
+    a.port() != 0
+        && !a.ip().is_unspecified()
+        && !a.ip().is_multicast()
+        && (cfg.allow_loopback_candidates || !a.ip().is_loopback())
+}
+
+/// Kayıt biçimiyle aynı biçim: IPv6 akış etiketi saklanmaz (karşılaştırma tutarlı olsun).
+fn normalized(a: &PeerAddr) -> PeerAddr {
+    match a.expose() {
+        SocketAddr::V6(mut v6) => {
+            v6.set_flowinfo(0);
+            PeerAddr::new(SocketAddr::V6(v6))
+        }
+        v4 @ SocketAddr::V4(_) => PeerAddr::new(v4),
+    }
+}
+
 /// UI için atomik durum (kilitsiz okuma).
 #[derive(Debug, Default)]
 pub struct SharedStatus {
@@ -1663,6 +1820,7 @@ pub struct SharedStatus {
     peer_muted: AtomicBool,
     peer_deafened: AtomicBool,
     knows_peer_address: AtomicBool,
+    has_stored_peer_address: AtomicBool,
     local_port: AtomicU16,
 }
 
@@ -1689,6 +1847,8 @@ pub struct StatusView {
     pub peer_deafened: bool,
     /// Eşin adresi bu çalışmada biliniyor.
     pub knows_peer_address: bool,
+    /// Depoda eşin kayıtlı adresi var (adresin kendisi UI'ya verilmez).
+    pub has_stored_peer_address: bool,
     /// Yerel UDP portu.
     pub local_port: u16,
 }
@@ -1730,6 +1890,7 @@ impl SharedStatus {
             peer_muted: r(&self.peer_muted),
             peer_deafened: r(&self.peer_deafened),
             knows_peer_address: r(&self.knows_peer_address),
+            has_stored_peer_address: r(&self.has_stored_peer_address),
             local_port: self.local_port.load(Ordering::Acquire),
         }
     }
@@ -1748,6 +1909,7 @@ impl SharedStatus {
         w(&self.peer_muted, pm);
         w(&self.peer_deafened, pd);
         w(&self.knows_peer_address, s.knows_peer_address());
+        w(&self.has_stored_peer_address, s.has_stored_peer_address());
     }
 }
 

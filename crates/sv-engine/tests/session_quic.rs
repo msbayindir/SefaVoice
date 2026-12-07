@@ -114,8 +114,30 @@ fn runtime_cfg(last: u8) -> RuntimeConfig {
 }
 
 fn start(last: u8, store: &Arc<MemoryStore>) -> SessionHandle {
+    start_at(last, 0, store)
+}
+
+/// Sabit portla başlatır (uygulama da sabit port kullanır; yeniden başlatmada aynı port).
+fn start_at(last: u8, port: u16, store: &Arc<MemoryStore>) -> SessionHandle {
     let s: Arc<dyn SecretStore> = store.clone();
-    SessionHandle::start(runtime_cfg(last), s, None, None).unwrap()
+    let mut cfg = runtime_cfg(last);
+    cfg.bind.set_port(port);
+    SessionHandle::start(cfg, s, None, None).unwrap()
+}
+
+/// Depodaki eş adresleri (yalnız testte açılır).
+fn stored_addrs(store: &MemoryStore) -> Vec<SocketAddr> {
+    store
+        .load()
+        .unwrap()
+        .unwrap()
+        .peer_addrs()
+        .map(|a| a.expose())
+        .collect()
+}
+
+fn loopback(last: u8, port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)), port)
 }
 
 /// `pred` tutan olayı bekler; arada gelenleri `seen`'e ekler.
@@ -186,10 +208,12 @@ fn invite_to_prompts(
 
 #[test]
 fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
+    let logs = global_logs();
     let sa = Arc::new(MemoryStore::new());
     let sb = Arc::new(MemoryStore::new());
     let a = start(11, &sa);
     let b = start(12, &sb);
+    let (pa, pb) = (a.status().local_port, b.status().local_port);
     let (wa, wb, used_code) = invite_to_prompts(&a, &b);
     assert_eq!(wa, wb, "iki taraf aynı kelimeleri görmeli");
     assert_eq!(a.status().state, SessionState::ConnectedProvisional);
@@ -205,6 +229,8 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(pinned(&sa).is_none() && pinned(&sb).is_none());
     assert_eq!(a.status().state, SessionState::ConnectedProvisional);
+    // Geçici eşin adresi yazılmaz.
+    assert!(!a.status().has_stored_peer_address && !b.status().has_stored_peer_address);
 
     // B de onaylar: iki taraf da sabitler ve Bağlı.
     assert!(b.command(SessionCommand::ConfirmSas(true)));
@@ -214,6 +240,11 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     wait_state(&b, SessionState::Connected);
     assert!(pinned(&sa).is_some() && pinned(&sb).is_some());
     assert!(a.status().media_on && b.status().media_on);
+    // Eşleşmeyle birlikte eşin bağlanılan adresi (tek uç noktası: dinleme portu) saklanır;
+    // katılımcının davet adayı aynı adres olduğundan bir kez.
+    assert_eq!(stored_addrs(&sa), vec![loopback(12, pb)]);
+    assert_eq!(stored_addrs(&sb), vec![loopback(11, pa)]);
+    assert!(a.status().has_stored_peer_address && b.status().has_stored_peer_address);
 
     // Kullanılmış davetle üçüncü kişi: açık hata, etkin görüşme etkilenmez.
     let sc = Arc::new(MemoryStore::new());
@@ -244,22 +275,26 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     wait_state(&a, SessionState::Idle);
     wait_state(&b, SessionState::Idle);
 
-    // "Yeniden başlatma": tutamaçlar kapanır, aynı depolarla yenileri açılır (yeni port).
+    // "Yeniden başlatma": tutamaçlar kapanır, aynı depolarla ve aynı (uygulamadaki gibi
+    // sabit) portlarla yenileri açılır. Hiçbir tarafa adres verilmez: depodaki adres kullanılır.
     a.shutdown();
     b.shutdown();
-    let a = start(11, &sa);
-    let b = start(12, &sb);
-    assert!(a.status().paired && b.status().paired);
+    let blob_a = sa.raw_blob().unwrap().to_vec();
+    let blob_b = sb.raw_blob().unwrap().to_vec();
+    let a = start_at(11, pa, &sa);
+    let b = start_at(12, pb, &sb);
+    for h in [&a, &b] {
+        let st = h.status();
+        assert!(st.paired && st.has_stored_peer_address && st.knows_peer_address);
+    }
     assert!(a.command(SessionCommand::CallPairedPeer));
-    wait_state(&a, SessionState::Connecting);
-    let a_addr = SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11)),
-        a.status().local_port,
-    );
-    assert!(b.set_peer_address(a_addr));
     assert!(b.command(SessionCommand::CallPairedPeer));
     wait_state(&a, SessionState::Connected);
     wait_state(&b, SessionState::Connected);
+    // Adres değişmedi: depo yeniden yazılmadı.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(sa.raw_blob().unwrap().to_vec(), blob_a, "gereksiz yazım");
+    assert_eq!(sb.raw_blob().unwrap().to_vec(), blob_b, "gereksiz yazım");
     // Davetsiz bağlantıda SAS istemi yok.
     let mut late = Vec::new();
     while let Some(e) = a.try_event() {
@@ -272,8 +307,30 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     );
     assert!(a.command(SessionCommand::HangUp));
     wait_state(&b, SessionState::Idle);
+
+    // "Eşi unut": sabitleme ve kayıtlı adres birlikte silinir.
+    assert!(b.command(SessionCommand::ForgetPeer));
+    let end = Instant::now() + T10;
+    while b.status().paired && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!b.status().paired && !b.status().has_stored_peer_address);
+    assert!(pinned(&sb).is_none());
+    assert!(stored_addrs(&sb).is_empty());
     a.shutdown();
     b.shutdown();
+
+    // Saklanan adresler hiçbir log düzeyinde yazılmaz (ürün süzgeci, TRACE).
+    let out = logs.text();
+    assert!(
+        out.contains("log-yakalama-kanaryasi"),
+        "yakalama çalışmıyor"
+    );
+    for (last, port) in [(11, pa), (12, pb)] {
+        let ip = loopback(last, port).ip().to_string();
+        assert!(!out.contains(&ip), "eş adresi logda");
+        assert!(!out.contains(&format!(":{port}")), "eş portu logda");
+    }
 }
 
 #[test]
@@ -522,9 +579,39 @@ fn bounded_control_queues_reject_without_blocking() {
     assert!(t0.elapsed() < Duration::from_secs(5));
 }
 
-/// Log yakalayıcı (testin global aboneliği için).
+/// Log yakalayıcı (bu ikilideki tek global abonelik için).
 #[derive(Clone, Default)]
 struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// Süreç genelindeki log yakalayıcı: ilk çağrıda global abone kurulur (ürün süzgeci, kendi
+/// hedeflerimiz TRACE). Bu ikilideki tüm testlerin logları aynı tampona düşer; kontroller
+/// "hiçbir adres yazılmaz" olduğundan bu yalnız kapsamı genişletir.
+fn global_logs() -> LogBuf {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    static LOGS: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs = LogBuf::default();
+        let w = logs.clone();
+        let fmt = tracing_subscriber::fmt::layer()
+            .with_writer(move || w.clone())
+            .with_ansi(false);
+        let sub = tracing_subscriber::registry()
+            .with(fmt)
+            .with(sv_engine::logging::targets(
+                tracing::level_filters::LevelFilter::TRACE,
+            ));
+        tracing::subscriber::set_global_default(sub).unwrap();
+        tracing::info!(target: "sv_engine", "log-yakalama-kanaryasi");
+        logs
+    })
+    .clone()
+}
 
 impl std::io::Write for LogBuf {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -542,21 +629,9 @@ impl std::io::Write for LogBuf {
 #[test]
 fn extra_internet_candidate_is_first_and_unreachable_first_candidate_falls_back() {
     use sv_core::redact::PeerAddr;
-    use tracing_subscriber::layer::SubscriberExt as _;
 
     // Ürün süzgeci, kendi hedeflerimiz TRACE: bu ikili süreçteki tüm loglar yakalanır.
-    let logs = LogBuf::default();
-    let w = logs.clone();
-    let fmt = tracing_subscriber::fmt::layer()
-        .with_writer(move || w.clone())
-        .with_ansi(false);
-    let sub = tracing_subscriber::registry()
-        .with(fmt)
-        .with(sv_engine::logging::targets(
-            tracing::level_filters::LevelFilter::TRACE,
-        ));
-    tracing::subscriber::set_global_default(sub).unwrap();
-    tracing::info!(target: "sv_engine", "log-yakalama-kanaryasi");
+    let logs = global_logs();
 
     // Ulaşılamayan ilk aday: bağlanıp bırakılan (kapalı) UDP portu, ayrı bir geri döngü IP'si.
     let closed = {
@@ -617,7 +692,7 @@ fn extra_internet_candidate_is_first_and_unreachable_first_candidate_falls_back(
     a.shutdown();
     b.shutdown();
 
-    let out = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    let out = logs.text();
     assert!(
         out.contains("log-yakalama-kanaryasi"),
         "yakalama çalışmıyor"
