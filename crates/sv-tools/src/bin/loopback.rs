@@ -8,10 +8,21 @@
 //! loopback --secs 600 --expect-clean           # 10 dk mikrofon→kulaklık; glitch varsa çıkış 2
 //! loopback --mode latency --secs 15            # klik ile gidiş-dönüş gecikmesi (kablo/akustik)
 //! loopback --stress-threads 8 --secs 120       # CPU yükü altında glitch sayımı
-//! loopback --backend fake --mode latency       # sahte cihaz + kablo (CI/Linux'ta da koşar)
+//! loopback --backend fake --mode latency       # sahte cihaz + 30 ms sahte kablo (araç sınaması)
 //! ```
 //! Ayrıntılı seçenekler: `loopback --help`. Çıktının sonundaki `summary` satırları
 //! PERFORMANCE.md'ye girilecek biçimdedir (donanım/Windows sürümü/cihaz elle eklenir).
+//!
+//! Platform: `sv-tools` crate'i bütünüyle yalnız Windows'ta derlenir (bağımlılıklarından
+//! bazıları Windows'a özgü); bu ikilinin `#[test]`'leri Windows CI'da koşar. Sahte arka uç
+//! Windows'ta da kullanılabilir (gerçek cihaz gerekmez).
+//!
+//! `summary.result CLEAN` koşulları: yakalama ve render callback > 0, render kare > 0;
+//! underrun, overrun, discontinuity, olay zaman aşımı ve cihaz hatası toplamı 0; iki akış da
+//! hatasız durdu. `summary.drops` (köprüde eski yakalama atma + render halkası taşması) ısınma
+//! penceresinden (`--warmup-ms`, varsayılan 500 ms: akışlar açılırken birikenler) **sonra**
+//! sıfır olmalıdır; `--expect-clean` bunların herhangi biri bozulursa çıkış kodu 2 verir.
+//! Latency kipinde `--expect-clean` ayrıca en az bir eşleşmiş klik ister.
 //!
 //! Gerçek zamanlı kurallar: köprü thread'inin döngü gövdesi debug'da `assert_no_alloc`
 //! içinde çalışır (bu ikili `AllocDisabler` kullanır); tüm tamponlar önceden ayrılır.
@@ -19,7 +30,7 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sv_audio_io::fake::{FakeBackend, FakeConfig, FakePacing, FakeSignal};
@@ -49,7 +60,7 @@ KULLANIM: loopback [SECENEKLER]
 
   --backend wasapi|fake      arka uc (varsayilan: Windows'ta wasapi, digerlerinde fake)
   --mode loop|latency|list   loop: mikrofon->kulaklik; latency: klik gecikmesi; list: cihazlar
-  --secs N                   sure (varsayilan 10)
+  --secs N                   sure, >= 1 (varsayilan 10)
   --period-ms N              istenen periyot/tampon (varsayilan 10)
   --category other|communications|gamechat   akis kategorisi (varsayilan other)
   --raw                      RAW kip (sinyal isleme atlamali) iste
@@ -58,9 +69,11 @@ KULLANIM: loopback [SECENEKLER]
   --capture-device N         --mode list indeksiyle yakalama cihazi
   --render-device N          --mode list indeksiyle render cihazi
   --show-names               list'te cihaz adlarini yerel konsola bas (log degil)
-  --target-ms N              render halkasi hedef dolulugu (varsayilan 20)
+  --target-ms N              render halkasi hedef dolulugu, < 200 (varsayilan 20)
   --gain-db X                loop kazanci (varsayilan 0)
-  --expect-clean             underrun/overrun/discontinuity/zaman asimi varsa cikis kodu 2
+  --expect-clean             CLEAN degilse (underrun/overrun/discontinuity/zaman asimi/cihaz
+                             hatasi/isinma sonrasi atma; latency'de eslesme yok) cikis kodu 2
+  --warmup-ms N              atma sayimi icin isinma penceresi (varsayilan 500)
   --stress-threads N         normal oncelikli N mesgul thread (CPU stresi)
   --poll-ms N                kopru thread'i yoklama araligi (varsayilan 2)
   --click-interval-ms N      latency: klik araligi (varsayilan 500)
@@ -106,6 +119,7 @@ struct Args {
     target_ms: u32,
     gain_db: f32,
     expect_clean: bool,
+    warmup_ms: u64,
     stress_threads: usize,
     poll_ms: u32,
     click_interval_ms: u32,
@@ -139,6 +153,7 @@ impl Default for Args {
             target_ms: 20,
             gain_db: 0.0,
             expect_clean: false,
+            warmup_ms: 500,
             stress_threads: 0,
             poll_ms: 2,
             click_interval_ms: 500,
@@ -204,6 +219,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, Stri
             "--target-ms" => a.target_ms = parse_num(&flag, it.next())?,
             "--gain-db" => a.gain_db = parse_num(&flag, it.next())?,
             "--expect-clean" => a.expect_clean = true,
+            "--warmup-ms" => a.warmup_ms = parse_num(&flag, it.next())?,
             "--stress-threads" => a.stress_threads = parse_num(&flag, it.next())?,
             "--poll-ms" => a.poll_ms = parse_num(&flag, it.next())?,
             "--click-interval-ms" => a.click_interval_ms = parse_num(&flag, it.next())?,
@@ -217,8 +233,16 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, Stri
             other => return Err(format!("bilinmeyen secenek '{other}' (--help)")),
         }
     }
-    if !(1..=1_000).contains(&a.target_ms) || !(1..=100).contains(&a.poll_ms) {
-        return Err("--target-ms 1..=1000, --poll-ms 1..=100 olmali".into());
+    if a.secs < 1 {
+        return Err("--secs en az 1 olmali".into());
+    }
+    if a.target_ms < 1 || a.target_ms >= DEFAULT_RENDER_RING_MS || !(1..=100).contains(&a.poll_ms) {
+        return Err(format!(
+            "--target-ms 1..{DEFAULT_RENDER_RING_MS} (render halkasindan kucuk), --poll-ms 1..=100 olmali"
+        ));
+    }
+    if a.warmup_ms >= a.secs.saturating_mul(1_000) {
+        return Err("--warmup-ms --secs suresinden kisa olmali".into());
     }
     if a.click_interval_ms < 100 || a.stress_threads > 256 || !(-60.0..=24.0).contains(&a.gain_db) {
         return Err(
@@ -347,6 +371,7 @@ fn make_backend(a: &Args) -> Result<Backend, String> {
                 render_drift_ppm: 0,
                 signal,
                 pacing: FakePacing::RealTime,
+                ..FakeConfig::default()
             };
             FakeBackend::new(cfg)
                 .map(Backend::Fake)
@@ -385,6 +410,7 @@ fn fmt_str(f: &DeviceFormat) -> String {
 }
 
 fn list_mode(backend: &Backend, show_names: bool) -> ExitCode {
+    let mut ok = true;
     for dir in [Direction::Capture, Direction::Render] {
         match backend.list(dir) {
             Ok(list) => {
@@ -401,10 +427,17 @@ fn list_mode(backend: &Backend, show_names: bool) -> ExitCode {
                     }
                 }
             }
-            Err(e) => println!("== {dir:?}: listelenemedi: {e}"),
+            Err(e) => {
+                ok = false;
+                println!("== {dir:?}: listelenemedi: {e}");
+            }
         }
     }
-    ExitCode::SUCCESS
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +459,8 @@ struct Shared {
     lat_count: AtomicU64,
     lat_us: [AtomicU32; MAX_LAT],
     resid_us: [AtomicU32; MAX_LAT],
+    /// Köprü thread'inin MMCSS durumu: 0 = yok/uygulanmaz, 1 = kayıtlı, 2 = başarısız.
+    bridge_mmcss: AtomicU8,
 }
 
 impl Shared {
@@ -443,7 +478,37 @@ impl Shared {
             lat_count: AtomicU64::new(0),
             lat_us: core::array::from_fn(|_| AtomicU32::new(0)),
             resid_us: core::array::from_fn(|_| AtomicU32::new(0)),
+            bridge_mmcss: AtomicU8::new(0),
         }
+    }
+
+    fn drops(&self) -> (u64, u64) {
+        (
+            self.stale_dropped.load(Ordering::Relaxed),
+            self.render_dropped.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Eşleşmiş ölçümler: (roundtrip_us, device_path_us), ikisi de sıralı.
+    fn latency_samples(&self) -> (Vec<u32>, Vec<u32>) {
+        let n = usize::try_from(self.lat_count.load(Ordering::Relaxed))
+            .unwrap_or(MAX_LAT)
+            .min(MAX_LAT);
+        let mut lat: Vec<u32> = self.lat_us[..n]
+            .iter()
+            .map(|x| x.load(Ordering::Relaxed))
+            .collect();
+        let mut dev: Vec<u32> = self.lat_us[..n]
+            .iter()
+            .zip(&self.resid_us[..n])
+            .map(|(l, r)| {
+                l.load(Ordering::Relaxed)
+                    .saturating_sub(r.load(Ordering::Relaxed))
+            })
+            .collect();
+        lat.sort_unstable();
+        dev.sort_unstable();
+        (lat, dev)
     }
 }
 
@@ -530,7 +595,6 @@ struct Bridge {
     cap: CaptureConsumer,
     ren: RenderProducer,
     shared: Arc<Shared>,
-    origin: Instant,
     cap_buf: Box<[f32]>,
     mono_in: Box<[f32]>,
     mono_out: Box<[f32]>,
@@ -542,6 +606,8 @@ struct Bridge {
     since_click: u64,
     click_phase: Option<usize>,
     pending: Option<(u64, u32)>,
+    /// Loop kipi: render halkası ön dolgusu yapıldı mı.
+    primed: bool,
 }
 
 impl Bridge {
@@ -561,7 +627,6 @@ impl Bridge {
             cap,
             ren,
             shared,
-            origin: Instant::now(),
             cap_buf: vec![0.0; chunk_frames * cch].into_boxed_slice(),
             mono_in: vec![0.0; chunk_frames].into_boxed_slice(),
             mono_out: vec![0.0; out_frames].into_boxed_slice(),
@@ -582,22 +647,25 @@ impl Bridge {
             since_click: interval_frames,
             click_phase: None,
             pending: None,
+            primed: false,
         }
     }
 
-    fn now_100ns(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_nanos() / 100).unwrap_or(u64::MAX)
-    }
-
-    /// Bir döngü adımı. RT gövdesi: allocation/kilit/log yok.
-    fn step(&mut self) {
+    /// Bir döngü adımı; `now`: adımın zamanı (100 ns). RT gövdesi: allocation/kilit/log yok.
+    ///
+    /// Gecikme yöntemi: klik bloğu render halkasına `t_push = now` anında yazılır ve
+    /// önünde halkada `resid` kadar ses vardır. Yakalamada klik başlangıcı bulununca,
+    /// halkaya girdiği an `t_onset = now − (başlangıçtan sonra halkada biriken kare / hız)`
+    /// ile tahmin edilir (paket içi konum düzeltmesi). `roundtrip = t_onset − t_push`,
+    /// `device_path = roundtrip − resid`. Belirsizlik: yakalama paketi ve render tüketimi
+    /// periyot taneli olduğundan ±1 periyot, artı köprü yoklama aralığı (`--poll-ms`).
+    fn step(&mut self, now: u64) {
         let cch = usize::from(self.cfg.cf.channels);
         let rch = usize::from(self.cfg.rf.channels);
         let d = self.cap.discard_stale();
         self.shared
             .stale_dropped
             .fetch_add(d.total() as u64, Ordering::Relaxed);
-        let now = self.now_100ns();
         let avail_frames = (self.cap.available() / cch) as u64;
         let mut popped_frames = 0u64;
         let target = self.cfg.rf.interleaved_samples_for_ms(self.cfg.target_ms);
@@ -617,6 +685,21 @@ impl Bridge {
             let mono = &self.mono_in[..frames];
             match self.cfg.mode {
                 Mode::Loop => {
+                    // Ön dolgu: ilk sesten önce render halkası hedefe kadar sessizlikle
+                    // doldurulur; yoksa ilk yoklama aralığında render underrun olur.
+                    if !self.primed {
+                        self.primed = true;
+                        self.ren_buf.fill(0.0);
+                        let mut need = target.saturating_sub(self.ren.level());
+                        need -= need % rch;
+                        while need > 0 {
+                            let n = need.min(self.ren_buf.len() - self.ren_buf.len() % rch);
+                            if n == 0 || self.ren.push_interleaved(&self.ren_buf[..n]) > 0 {
+                                break;
+                            }
+                            need -= n;
+                        }
+                    }
                     // Kayma denetimi: render halkası hedefin üstündeyse daha az çıktı üret.
                     let level = self.ren.level() as f64;
                     self.level_ema = if self.level_ema == 0.0 {
@@ -676,7 +759,7 @@ impl Bridge {
             popped_frames += frames as u64;
         }
         if self.cfg.mode == Mode::Latency {
-            self.generate_clicks(target);
+            self.generate_clicks(target, now);
         }
         self.shared
             .render_level
@@ -685,7 +768,7 @@ impl Bridge {
     }
 
     /// Render halkasını hedefe kadar klik/sessizlikle doldurur; klik itme zamanını kaydeder.
-    fn generate_clicks(&mut self, target: usize) {
+    fn generate_clicks(&mut self, target: usize, now: u64) {
         let rch = usize::from(self.cfg.rf.channels);
         let rate = self.cfg.rf.sample_rate_hz;
         let interval = u64::from(self.cfg.click_interval_ms) * u64::from(rate) / 1_000;
@@ -693,14 +776,14 @@ impl Bridge {
         let block_frames = (self.cfg.rf.interleaved_samples_for_ms(1) / rch).max(1);
         while self.ren.level() < target {
             let level_frames = (self.ren.level() / rch) as u64;
-            let now = self.now_100ns();
             for i in 0..block_frames {
                 if self.click_phase.is_none() && self.since_click >= interval {
                     self.click_phase = Some(0);
                     self.since_click = 0;
                     self.shared.clicks.fetch_add(1, Ordering::Relaxed);
-                    // Klik örneği i kare sonra halkaya girer; halkadaki `level` kare önce çalınır.
-                    let t_push = now + i as u64 * 10_000_000 / u64::from(rate);
+                    // Blok `now` anında tek seferde itilir: klik örneği o an halkaya girer;
+                    // önünde halkadaki `level` kare + bloktaki `i` kare çalınacak.
+                    let t_push = now;
                     let resid = (level_frames + i as u64) * 1_000_000 / u64::from(rate);
                     self.pending = Some((t_push, u32::try_from(resid).unwrap_or(u32::MAX)));
                 }
@@ -741,15 +824,28 @@ fn spawn_bridge(
     let h = std::thread::Builder::new()
         .name("sv-loopback-bridge".into())
         .spawn(move || {
+            // Köprü ses yolundadır: Windows'ta ses thread'leri gibi MMCSS "Pro Audio" (D5).
+            #[cfg(windows)]
+            let _mmcss = {
+                use sv_audio_io::mmcss::{MmcssGuard, MmcssTask};
+                let g = MmcssGuard::register(MmcssTask::ProAudio).ok();
+                sh.bridge_mmcss
+                    .store(if g.is_some() { 1 } else { 2 }, Ordering::Relaxed);
+                g
+            };
             let wake = Arc::new(ThreadWake::for_current_thread());
             let mut b = Bridge::new(cfg, cap, ren, Arc::clone(&sh));
             let _ = tx.send(Arc::clone(&wake));
             while !sh.started.load(Ordering::Acquire) && !sh.stop.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));
             }
+            let origin = Instant::now();
             while !sh.stop.load(Ordering::Acquire) {
                 wake.wait(cfg.poll);
-                rt_section(|| b.step());
+                rt_section(|| {
+                    let now = u64::try_from(origin.elapsed().as_nanos() / 100).unwrap_or(u64::MAX);
+                    b.step(now);
+                });
             }
         })
         .map_err(|e| format!("kopru thread'i: {e}"))?;
@@ -875,7 +971,7 @@ fn run(a: &Args) -> Result<ExitCode, String> {
     let stress_stop = Arc::new(AtomicBool::new(false));
     let stress = spawn_stress(a.stress_threads, &stress_stop);
     println!(
-        "mode={:?} backend={:?} secs={} period_ms={} category={:?} raw={} duck_optout={} stress_threads={} capture_mmcss={:?} render_mmcss={:?}",
+        "mode={:?} backend={:?} secs={} period_ms={} category={:?} raw={} duck_optout={} stress_threads={} capture_mmcss={:?} render_mmcss={:?} bridge_mmcss={}",
         a.mode,
         a.backend,
         a.secs,
@@ -885,12 +981,26 @@ fn run(a: &Args) -> Result<ExitCode, String> {
         a.duck_optout,
         stress.len(),
         cap.metrics().mmcss(),
-        ren.metrics().mmcss()
+        ren.metrics().mmcss(),
+        mmcss_str(shared.bridge_mmcss.load(Ordering::Relaxed))
     );
     let start = Instant::now();
+    let warmup = Duration::from_millis(a.warmup_ms);
+    let mut warm_drops: Option<(u64, u64)> = None;
     let mut next = start + Duration::from_secs(1);
     while start.elapsed() < Duration::from_secs(a.secs) {
-        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        let wake_at = if warm_drops.is_none() {
+            next.min(start + warmup)
+        } else {
+            next
+        };
+        std::thread::sleep(wake_at.saturating_duration_since(Instant::now()));
+        if warm_drops.is_none() && start.elapsed() >= warmup {
+            warm_drops = Some(shared.drops());
+        }
+        if Instant::now() < next {
+            continue;
+        }
         next += Duration::from_secs(1);
         let (ck, rk) = (cap.counters(), ren.counters());
         println!(
@@ -929,6 +1039,7 @@ fn run(a: &Args) -> Result<ExitCode, String> {
         ren.metrics().event_timeouts(),
     );
     let (c_err, r_err) = (cap.metrics().device_errors(), ren.metrics().device_errors());
+    let ren_frames = ren.metrics().frames();
     let cap_res = cap.stop();
     let ren_res = ren.stop();
     stop_all(&shared, bridge);
@@ -961,8 +1072,9 @@ fn run(a: &Args) -> Result<ExitCode, String> {
         cap_res
     );
     println!(
-        "summary.render callbacks={} underruns={} deadline_misses={} event_timeouts={} device_errors={} last_hr={:#010x} {} stop={:?}",
+        "summary.render callbacks={} frames={} underruns={} deadline_misses={} event_timeouts={} device_errors={} last_hr={:#010x} {} stop={:?}",
         rk.callbacks,
+        ren_frames,
         rk.underruns,
         rk.deadline_misses,
         r_to,
@@ -971,52 +1083,57 @@ fn run(a: &Args) -> Result<ExitCode, String> {
         hist_str(&rh),
         ren_res
     );
+    let (stale, rdrop) = shared.drops();
+    let (w_stale, w_rdrop) = warm_drops.unwrap_or((stale, rdrop));
+    let (stale_after, rdrop_after) = (stale - w_stale.min(stale), rdrop - w_rdrop.min(rdrop));
     println!(
-        "summary.bridge stale_dropped_samples={} render_dropped_samples={} iterations={}",
-        shared.stale_dropped.load(Ordering::Relaxed),
-        shared.render_dropped.load(Ordering::Relaxed),
-        shared.iterations.load(Ordering::Relaxed)
+        "summary.bridge iterations={} bridge_mmcss={}",
+        shared.iterations.load(Ordering::Relaxed),
+        mmcss_str(shared.bridge_mmcss.load(Ordering::Relaxed))
     );
+    println!(
+        "summary.drops warmup_ms={} stale_dropped_samples={} render_dropped_samples={} after_warmup_stale={} after_warmup_render={}",
+        a.warmup_ms, stale, rdrop, stale_after, rdrop_after
+    );
+    let mut paired = 0usize;
     if a.mode == Mode::Latency {
-        let n = (shared.lat_count.load(Ordering::Relaxed) as usize).min(MAX_LAT);
-        let mut lat: Vec<u32> = shared.lat_us[..n]
-            .iter()
-            .map(|x| x.load(Ordering::Relaxed))
-            .collect();
-        let mut dev: Vec<u32> = shared.lat_us[..n]
-            .iter()
-            .zip(&shared.resid_us[..n])
-            .map(|(l, r)| {
-                l.load(Ordering::Relaxed)
-                    .saturating_sub(r.load(Ordering::Relaxed))
-            })
-            .collect();
-        lat.sort_unstable();
-        dev.sort_unstable();
-        let ms = |v: &[u32], q: usize| v.get(q).map_or(f64::NAN, |x| f64::from(*x) / 1000.0);
+        let (lat, dev) = shared.latency_samples();
+        paired = lat.len();
+        let unc_ms = a.period_ms + a.poll_ms;
         println!(
-            "summary.latency clicks={} paired={} unpaired_onsets={} roundtrip_ms(min/median/max)={:.2}/{:.2}/{:.2} device_path_ms(min/median/max)={:.2}/{:.2}/{:.2}",
+            "summary.latency clicks={} paired={} unpaired_onsets={} roundtrip_ms(min/median/max)={} device_path_ms(min/median/max)={} uncertainty_ms=+-{}",
             shared.clicks.load(Ordering::Relaxed),
-            n,
+            paired,
             shared.onsets_unpaired.load(Ordering::Relaxed),
-            ms(&lat, 0),
-            ms(&lat, n / 2),
-            ms(&lat, n.saturating_sub(1)),
-            ms(&dev, 0),
-            ms(&dev, n / 2),
-            ms(&dev, n.saturating_sub(1)),
+            triple_ms(&lat),
+            triple_ms(&dev),
+            unc_ms,
         );
         println!(
-            "summary.latency_note roundtrip = render halkasina yazma -> yakalama halkasindan okuma (uygulama yolu); device_path = roundtrip - klik itildiginde render halkasinda bekleyen sure"
+            "summary.latency_method roundtrip = klik blogunun render halkasina yazildigi an -> klik baslangicinin yakalama halkasina girdigi tahmini an (okuma ani - baslangictan sonra halkada biriken kare / hiz); device_path = roundtrip - klik yazildiginda render halkasinda onunde bekleyen ses (cihaz/motor tamponlari + DAC/ADC + kablo/akustik yol; sahte cihazda kablo + 1 periyot); belirsizlik +-(periyot + poll) ms; akustik yolda hoparlor-mikrofon mesafesi (~3 ms/m) dahildir"
         );
-        if n == 0 {
+        if paired == 0 {
             println!(
                 "UYARI: klik eslesmedi; --threshold-dbfs dusurun ya da --click-dbfs yukseltin (kulakligi cikarin)"
             );
         }
     }
-    let glitches = ck.overrun_samples + ck.discontinuities + rk.underruns + c_to + r_to;
-    let clean = glitches == 0 && cap_res.is_ok() && ren_res.is_ok();
+    let v = Verdict {
+        capture_callbacks: ck.callbacks,
+        render_callbacks: rk.callbacks,
+        render_frames: ren_frames,
+        glitches: ck.overrun_samples
+            + ck.discontinuities
+            + rk.underruns
+            + c_to
+            + r_to
+            + c_err.0
+            + r_err.0,
+        drops_after_warmup: stale_after + rdrop_after,
+        streams_ok: cap_res.is_ok() && ren_res.is_ok(),
+        latency_paired: (a.mode == Mode::Latency).then_some(paired),
+    };
+    let clean = v.clean();
     println!(
         "summary.result {}",
         if clean { "CLEAN" } else { "GLITCHES" }
@@ -1026,6 +1143,51 @@ fn run(a: &Args) -> Result<ExitCode, String> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// `CLEAN` hükmünün girdileri (bkz. modül belgesi).
+#[derive(Debug, Clone, Copy)]
+struct Verdict {
+    capture_callbacks: u64,
+    render_callbacks: u64,
+    render_frames: u64,
+    /// underrun + overrun + discontinuity + olay zaman aşımı + cihaz hatası (iki akış).
+    glitches: u64,
+    drops_after_warmup: u64,
+    streams_ok: bool,
+    /// Latency kipinde eşleşmiş klik sayısı.
+    latency_paired: Option<usize>,
+}
+
+impl Verdict {
+    fn clean(&self) -> bool {
+        self.capture_callbacks > 0
+            && self.render_callbacks > 0
+            && self.render_frames > 0
+            && self.glitches == 0
+            && self.drops_after_warmup == 0
+            && self.streams_ok
+            && self.latency_paired != Some(0)
+    }
+}
+
+fn mmcss_str(v: u8) -> &'static str {
+    match v {
+        1 => "Registered",
+        2 => "Failed",
+        _ => "NotApplicable",
+    }
+}
+
+fn triple_ms(sorted: &[u32]) -> String {
+    let ms = |q: usize| sorted.get(q).map_or(f64::NAN, |x| f64::from(*x) / 1000.0);
+    let n = sorted.len();
+    format!(
+        "{:.2}/{:.2}/{:.2}",
+        ms(0),
+        ms(n / 2),
+        ms(n.saturating_sub(1))
+    )
 }
 
 fn main() -> ExitCode {
@@ -1050,5 +1212,269 @@ fn main() -> ExitCode {
             eprintln!("hata: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use sv_audio_io::fake::FakeTicker;
+
+    fn args(v: &[&str]) -> Result<Option<Args>, String> {
+        parse_args(v.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn args_validation() {
+        assert!(args(&[]).unwrap().is_some());
+        assert!(args(&["--secs", "0"]).is_err());
+        assert!(args(&["--target-ms", "200"]).is_err());
+        assert!(args(&["--target-ms", "199"]).is_ok());
+        assert!(args(&["--secs", "1", "--warmup-ms", "1000"]).is_err());
+        assert!(args(&["--click-dbfs", "-3"]).is_err());
+        assert!(args(&["--bogus"]).is_err());
+        assert!(args(&["--help"]).unwrap().is_none());
+    }
+
+    fn verdict() -> Verdict {
+        Verdict {
+            capture_callbacks: 10,
+            render_callbacks: 10,
+            render_frames: 4_800,
+            glitches: 0,
+            drops_after_warmup: 0,
+            streams_ok: true,
+            latency_paired: None,
+        }
+    }
+
+    #[test]
+    fn verdict_rules() {
+        assert!(verdict().clean());
+        assert!(
+            !Verdict {
+                capture_callbacks: 0,
+                ..verdict()
+            }
+            .clean()
+        );
+        assert!(
+            !Verdict {
+                render_callbacks: 0,
+                ..verdict()
+            }
+            .clean()
+        );
+        assert!(
+            !Verdict {
+                render_frames: 0,
+                ..verdict()
+            }
+            .clean()
+        );
+        assert!(
+            !Verdict {
+                glitches: 1,
+                ..verdict()
+            }
+            .clean()
+        );
+        assert!(
+            !Verdict {
+                drops_after_warmup: 1,
+                ..verdict()
+            }
+            .clean()
+        );
+        assert!(
+            !Verdict {
+                streams_ok: false,
+                ..verdict()
+            }
+            .clean()
+        );
+        assert!(
+            !Verdict {
+                latency_paired: Some(0),
+                ..verdict()
+            }
+            .clean()
+        );
+        assert!(
+            Verdict {
+                latency_paired: Some(3),
+                ..verdict()
+            }
+            .clean()
+        );
+    }
+
+    const PERIOD_MS: u32 = 10;
+    const TARGET_MS: u32 = 20;
+
+    /// Sahte arka uç + elle tempo + `Cable{cable_ms}`: köprü simülasyon saatiyle adımlanır
+    /// (tık k → `now = k × periyot`). Dönüş: (roundtrip medyanı, device_path medyanı) ms.
+    fn simulate_latency(cable_ms: u32) -> (f64, f64, usize) {
+        let ticker = FakeTicker::new();
+        let f = DeviceFormat {
+            sample_rate_hz: 48_000,
+            channels: 2,
+            sample_format: SampleFormat::F32,
+        };
+        let mut backend = FakeBackend::new(FakeConfig {
+            capture_format: f,
+            render_format: f,
+            period_ms: PERIOD_MS,
+            signal: FakeSignal::Cable { delay_ms: cable_ms },
+            pacing: FakePacing::Manual(ticker.clone()),
+            ..FakeConfig::default()
+        })
+        .unwrap();
+        let (cp, cc) = capture_ring(&f, DEFAULT_CAPTURE_RING_MS, CapturePolicy::default()).unwrap();
+        let (rp, rc) = render_ring(&f, DEFAULT_RENDER_RING_MS).unwrap();
+        let shared = Arc::new(Shared::new());
+        let cfg = BridgeCfg {
+            mode: Mode::Latency,
+            cf: f,
+            rf: f,
+            target_ms: TARGET_MS,
+            gain: 1.0,
+            poll: Duration::from_millis(1),
+            click_interval_ms: 200,
+            click_amp: db_to_lin(-30.0),
+            threshold: db_to_lin(-45.0),
+        };
+        let mut bridge = Bridge::new(cfg, cc, rp, Arc::clone(&shared));
+        let wake = Arc::new(ThreadWake::for_current_thread());
+        let opts = StreamOptions::default();
+        let mut cap = backend
+            .open_capture_stream(&opts, CaptureWiring { sink: Box::new(cp) })
+            .unwrap();
+        let mut ren = backend
+            .open_render_stream(
+                &opts,
+                RenderWiring {
+                    source: Box::new(rc),
+                    wake: wake as Arc<dyn WakeSignal>,
+                    wake_below_ms: TARGET_MS / 2,
+                    reference: None,
+                },
+            )
+            .unwrap();
+        let period_100ns = u64::from(PERIOD_MS) * 10_000;
+        rt_section(|| bridge.step(0));
+        for k in 1..=400u64 {
+            ticker.tick(1);
+            assert!(ticker.wait_idle(Duration::from_secs(10)));
+            rt_section(|| bridge.step(k * period_100ns));
+        }
+        assert_eq!(ren.counters().underruns, 0);
+        assert_eq!(cap.counters().overrun_samples, 0);
+        cap.stop().unwrap();
+        ren.stop().unwrap();
+        let (lat, dev) = shared.latency_samples();
+        assert!(lat.len() >= 15, "eslesen klik az: {}", lat.len());
+        let med = |v: &[u32]| f64::from(v[v.len() / 2]) / 1000.0;
+        // Tüm ölçümler medyandan en fazla bir periyot sapar (kararlı yöntem).
+        for x in &lat {
+            assert!(
+                (f64::from(*x) / 1000.0 - med(&lat)).abs() <= f64::from(PERIOD_MS),
+                "{lat:?}"
+            );
+        }
+        (med(&lat), med(&dev), lat.len())
+    }
+
+    /// Loop kipi, elle tempo, +2000 ppm hızlı yakalama (10 s simülasyon): underrun ve atma
+    /// yok, kayma denetimi render halkasını sınırlı tutar. (Ön dolgunun gerçek zamanlı
+    /// başlangıç yarışını önlediği bu testte değil, gerçek zamanlı `--expect-clean`
+    /// koşularında gözlenir; elle tempoda o yarış oluşmaz.)
+    #[test]
+    fn loop_mode_prerolls_and_bounds_drift() {
+        let ticker = FakeTicker::new();
+        let f = DeviceFormat {
+            sample_rate_hz: 48_000,
+            channels: 2,
+            sample_format: SampleFormat::F32,
+        };
+        let mut backend = FakeBackend::new(FakeConfig {
+            capture_format: f,
+            render_format: f,
+            period_ms: PERIOD_MS,
+            capture_drift_ppm: 2_000,
+            pacing: FakePacing::Manual(ticker.clone()),
+            ..FakeConfig::default()
+        })
+        .unwrap();
+        let (cp, cc) = capture_ring(&f, DEFAULT_CAPTURE_RING_MS, CapturePolicy::default()).unwrap();
+        let (rp, rc) = render_ring(&f, DEFAULT_RENDER_RING_MS).unwrap();
+        let shared = Arc::new(Shared::new());
+        let cfg = BridgeCfg {
+            mode: Mode::Loop,
+            cf: f,
+            rf: f,
+            target_ms: TARGET_MS,
+            gain: 1.0,
+            poll: Duration::from_millis(1),
+            click_interval_ms: 500,
+            click_amp: 0.0,
+            threshold: 1.0,
+        };
+        let mut bridge = Bridge::new(cfg, cc, rp, Arc::clone(&shared));
+        let opts = StreamOptions::default();
+        let mut cap = backend
+            .open_capture_stream(&opts, CaptureWiring { sink: Box::new(cp) })
+            .unwrap();
+        let mut ren = backend
+            .open_render_stream(
+                &opts,
+                RenderWiring {
+                    source: Box::new(rc),
+                    wake: Arc::new(ThreadWake::for_current_thread()) as Arc<dyn WakeSignal>,
+                    wake_below_ms: TARGET_MS / 2,
+                    reference: None,
+                },
+            )
+            .unwrap();
+        // İlk tıkta yalnız yakalama veri üretir; köprü ön dolguyla render'ı hazırlar.
+        for k in 1..=1_000u64 {
+            ticker.tick(1);
+            assert!(ticker.wait_idle(Duration::from_secs(10)));
+            rt_section(|| bridge.step(k * 100_000));
+        }
+        let level_ms = shared.render_level.load(Ordering::Relaxed) as f64 * 1000.0 / 96_000.0;
+        assert_eq!(ren.counters().underruns, 0);
+        assert_eq!(shared.drops(), (0, 0));
+        assert!(level_ms < 40.0, "render halkasi {level_ms} ms");
+        assert!(ren.metrics().frames() > 0);
+        cap.stop().unwrap();
+        ren.stop().unwrap();
+    }
+
+    /// O3: gecikme ölçümü, bilinen 30 ms kabloyla: roundtrip ≈ kablo + render halkası hedefi,
+    /// device_path ≈ kablo + 1 periyot (sahte render cihazının periyot tamponu) ± 1 periyot;
+    /// kablo 60 ms yapılınca iki değer de 30 ms (± 1 periyot) artar.
+    #[test]
+    fn latency_measurement_tracks_fake_cable() {
+        let p = f64::from(PERIOD_MS);
+        let (rt30, dp30, n30) = simulate_latency(30);
+        println!("cable=30: roundtrip={rt30} device_path={dp30} n={n30}");
+        assert!(
+            (rt30 - (30.0 + f64::from(TARGET_MS))).abs() <= p,
+            "roundtrip {rt30}"
+        );
+        // device_path cihazın çektiği ama henüz çalmadığı bir periyodu (render tamponu) içerir.
+        assert!((dp30 - (30.0 + p)).abs() <= p, "device_path {dp30}");
+        let (rt60, dp60, n60) = simulate_latency(60);
+        println!("cable=60: roundtrip={rt60} device_path={dp60} n={n60}");
+        assert!(
+            (rt60 - rt30 - 30.0).abs() <= p,
+            "duyarlilik {rt30} -> {rt60}"
+        );
+        assert!(
+            (dp60 - dp30 - 30.0).abs() <= p,
+            "duyarlilik {dp30} -> {dp60}"
+        );
     }
 }
