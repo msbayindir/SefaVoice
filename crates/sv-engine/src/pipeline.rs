@@ -30,6 +30,7 @@
 //! **Sınırlama:** debug derlemede `AllocDisabler` küresel ayırıcıysa RT bölgesindeki panik
 //! (panik yükü ayırır) süreci durdurur; release'de `assert_no_alloc` kapalıdır.
 
+pub mod aec_ref;
 pub mod front;
 pub mod metrics;
 pub mod rx;
@@ -47,7 +48,7 @@ use sv_audio_io::stream::FormatProbe;
 use sv_audio_io::wake::ThreadWake;
 use sv_core::audio::{
     AudioBackend, AudioStream, AudioStreamCounters, CaptureWiring, DeviceFormat, Direction,
-    RenderWiring, StreamOptions,
+    ReferenceSink, RenderWiring, StreamOptions,
 };
 use sv_core::error::{AudioError, CodecError};
 use sv_core::net::transport::DatagramChannels;
@@ -58,6 +59,7 @@ use sv_jitter::buffer::JitterConfig;
 use sv_jitter::drift::DriftConfig;
 use sv_jitter::policy::FixedPolicy;
 
+pub use aec_ref::{AecRefBlock, AecReference, AecReferenceConfig, AecReferenceTap};
 pub use front::{CaptureFrontEnd, RenderBackEnd, WakingCaptureSink};
 pub use metrics::{MmcssStatus, PipelineMetrics, PipelineSnapshot};
 pub use rx::{RxCore, RxIo, RxState};
@@ -184,6 +186,10 @@ pub struct PipelineConfig {
     /// Ağ pompasının TX kuyruğu politikası (`EndpointOptions::tx_queue` ile aynı olmalı);
     /// PTT ön-kaydının üst sınırı bundan türetilir ([`tx::preroll_cap_frames`]).
     pub tx_queue: sv_net::transport::TxQueuePolicy,
+    /// AEC referans tesisatı ([`aec_ref`]). `None` (varsayılan): render'a referans ucu
+    /// verilmez, maliyet sıfır. T008 açar ve okuyucuyu [`Pipeline::take_aec_reference`] ile
+    /// TX zincirine verir.
+    pub aec_reference: Option<AecReferenceConfig>,
 }
 
 impl Default for PipelineConfig {
@@ -207,6 +213,7 @@ impl Default for PipelineConfig {
             liveness_ms: 50,
             restart: RestartPolicy::default(),
             tx_queue: sv_net::transport::TxQueuePolicy::default(),
+            aec_reference: None,
         }
     }
 }
@@ -718,6 +725,7 @@ pub struct Pipeline {
     metrics: Arc<PipelineMetrics>,
     stop: Arc<AtomicBool>,
     cfg: PipelineConfig,
+    aec: Option<aec_ref::AecReferenceControl>,
 }
 
 impl core::fmt::Debug for Pipeline {
@@ -806,6 +814,7 @@ impl Pipeline {
                 metrics,
                 stop,
                 cfg,
+                aec: None,
             }),
             (_, _, rx_handle) => {
                 stop.store(true, Ordering::Release);
@@ -864,12 +873,14 @@ impl Pipeline {
         // Hata yolunda `p` düşer: thread'ler durdurulur (Drop).
         p.capture_stream = Some(Self::open_capture(backends.capture(), &cfg, cap_fmt, sink)?);
         let wake = p.rx_wake_arc();
+        let reference = p.new_aec_tap(&ren_fmt)?;
         p.render_stream = Some(Self::open_render(
             backends.render(),
             &cfg,
             ren_fmt,
             consumer,
             wake,
+            reference,
         )?);
         Ok(p)
     }
@@ -932,6 +943,7 @@ impl Pipeline {
         fmt: DeviceFormat,
         consumer: sv_audio_io::ring::RenderConsumer,
         wake: Arc<dyn WakeSignal>,
+        reference: Option<AecReferenceTap>,
     ) -> Result<Box<dyn AudioStream>, PipelineError> {
         let stream = backend.open_render(
             &cfg.render,
@@ -939,7 +951,7 @@ impl Pipeline {
                 source: Box::new(consumer),
                 wake,
                 wake_below_ms: cfg.render_target_ms,
-                reference: None,
+                reference: reference.map(|r| Box::new(r) as Box<dyn ReferenceSink>),
             },
         )?;
         if stream.format() != fmt {
@@ -987,11 +999,61 @@ impl Pipeline {
                     .handover
                     .push(Box::new(back))
                     .map_err(|_| PipelineError::QueueFull)?;
-                let s = Self::open_render(backend, &cfg, fmt, consumer, self.rx_wake_arc())?;
+                // Yeni render biçimi için yeni referans halkası; eski okuyucu (TX zincirinde)
+                // artık blok almaz, yenisi [`Self::take_aec_reference`] ile alınır.
+                let reference = self.new_aec_tap(&fmt)?;
+                let s =
+                    Self::open_render(backend, &cfg, fmt, consumer, self.rx_wake_arc(), reference)?;
                 self.render_stream = Some(s);
             }
         }
         Ok(())
+    }
+
+    /// AEC referansı açıksa render akışına verilecek ucu kurar (RT dışı).
+    fn new_aec_tap(
+        &mut self,
+        fmt: &DeviceFormat,
+    ) -> Result<Option<AecReferenceTap>, PipelineError> {
+        let Some(rcfg) = self.cfg.aec_reference else {
+            self.aec = None;
+            return Ok(None);
+        };
+        let (tap, control) = aec_ref::AecReferenceControl::new(fmt, rcfg)?;
+        self.aec = Some(control);
+        Ok(Some(tap))
+    }
+
+    /// Dışarıda kurulan render akışı için AEC referans ucu ([`Self::spawn`] yolu; sahte
+    /// cihaz, testler). Yapılandırmada kapalıysa `None`.
+    pub fn aec_reference_tap(
+        &mut self,
+        render_format: &DeviceFormat,
+    ) -> Result<Option<AecReferenceTap>, PipelineError> {
+        self.new_aec_tap(render_format)
+    }
+
+    /// Bekleyen AEC referans okuyucusunu verir (açılışta ve her yenilemeden sonra bir kez).
+    /// T008'in TX aşaması sahiplenir.
+    pub fn take_aec_reference(&mut self) -> Option<AecReference> {
+        self.aec
+            .as_mut()
+            .and_then(aec_ref::AecReferenceControl::take_reader)
+    }
+
+    /// Render akışını yeniden açmadan yeni bir referans halkası kurar (TX zinciri panikte
+    /// düştükten sonra; denetleyici `PipelineRestarted{Tx}`'te çağırır). Kapalıysa
+    /// `Config` hatası.
+    pub fn renew_aec_reference(&mut self) -> Result<(), PipelineError> {
+        match self.aec.as_mut() {
+            Some(c) => c.renew(),
+            None => Err(PipelineError::Config("aec reference disabled")),
+        }
+    }
+
+    /// AEC referansı açık mı.
+    pub const fn aec_reference_enabled(&self) -> bool {
+        self.aec.is_some()
     }
 
     /// Dışarıda kurulan akışları pipeline'a bağlar (bkz. [`Self::spawn`]); kapanışta önce
@@ -1081,6 +1143,9 @@ impl Pipeline {
     /// Geri dönen nesneleri toplar ve **burada** (RT dışı) düşürür. Yanlış yönlenen komut
     /// sayısını döndürür (0 beklenir).
     pub fn collect_returned(&mut self) -> usize {
+        if let Some(a) = self.aec.as_mut() {
+            a.collect();
+        }
         let mut misrouted = 0usize;
         for q in [&mut self.tx.returned, &mut self.rx.returned] {
             while let Ok(r) = q.pop() {
