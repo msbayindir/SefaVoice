@@ -16,11 +16,10 @@ cpal-fallback = ["dep:cpal"]
 sv-core.workspace = true
 rtrb.workspace = true
 assert_no_alloc.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
 
 # Windows'a özgü arka uçlar: Linux'ta `cargo test -p sv-audio-io` derlenebilsin diye hedefe bağlı.
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
 wasapi.workspace = true
 cpal = { workspace = true, optional = true }
 windows = { workspace = true, features = [

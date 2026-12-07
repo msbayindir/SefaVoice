@@ -9,9 +9,12 @@
 //!   tamponlara kopya, [`crate::processor`] işlemcileri ve atomik sayaçlardır. Debug'da
 //!   [`rt_section`] (`assert_no_alloc`) içinde çalışır. `read_from_device_to_deque` gibi
 //!   tampon büyütebilen yollar kullanılmaz.
-//! - Çıkışta (temiz durma, hata, panik/unwind) sıra: `Stop` → MMCSS geri alma → COM
-//!   nesneleri → `CoUninitialize`. Tümü thread'in yerel değişkenleridir; aynı thread'de
-//!   geri alınır.
+//! - Çıkışta (temiz durma, hata, panik/unwind) sıra: `Stop` (`StopGuard`) → MMCSS geri
+//!   alma (`MmcssGuard`) → COM nesneleri → `CoUninitialize` (`ComGuard`). Tümü thread'in
+//!   yerel koruyucularıdır; bildirim sırasının tersiyle aynı thread'de düşer.
+//! - Olay döngüsü [`crate::supervisor`] kurallarıyla sınırlıdır: zaman aşımında cihaz
+//!   yoklanır, art arda zaman aşımı/hata sınırında ve `WAIT_FAILED`'da akış `AudioError`
+//!   ile biter.
 //! - Cihaz adı/kimliği hiçbir düzeyde loglanmaz (yalnız biçim, periyot, HRESULT).
 //!
 //! Gerçek cihaz gerektiren testler `tests/wasapi_device.rs`'te `#[ignore]`'dur.
@@ -33,7 +36,9 @@ use wasapi::{
     AudioCaptureClient, AudioClient, AudioClientProperties, AudioRenderClient, Device,
     DeviceEnumerator, Handle, Role, SampleType, StreamMode, StreamOption, WasapiError, WaveFormat,
 };
+use windows::Win32::Foundation::{GetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 use crate::convert::{RawMixFormat, bytes_per_frame, classify_mix_format};
 use crate::hresult::{audio_error_from_hresult, codes};
@@ -41,6 +46,7 @@ use crate::mmcss::{MmcssGuard, MmcssTask};
 use crate::processor::{CaptureProcessor, RenderProcessor, RtClock, elapsed_us, rt_section};
 use crate::stats::StreamMetrics;
 use crate::stream::{FormatProbe, StreamThreadResult, ThreadStream};
+use crate::supervisor::{LoopPolicy, LoopSupervisor, Step, WaitOutcome};
 
 /// `E_FAIL`: crate'in `HRESULT` taşımayan hataları için.
 #[allow(clippy::cast_possible_wrap)]
@@ -57,21 +63,19 @@ const PERIOD_MS_RANGE: core::ops::RangeInclusive<u32> = 3..=100;
 pub struct WasapiConfig {
     /// Ses thread'lerinin MMCSS görevi; `None` = MMCSS kaydı yok (yalnız tanı için).
     pub mmcss_task: Option<MmcssTask>,
-    /// Olay bekleme zaman aşımı (ms): durdurma gecikmesinin ve takılma sayacının birimi.
-    pub event_timeout_ms: u32,
     /// Akış thread'inin açılışı tamamlaması için süre.
     pub open_timeout: Duration,
-    /// Art arda bu kadar cihaz çağrısı hatasından sonra akış biter (`AudioError`).
-    pub max_consecutive_errors: u32,
+    /// Olay döngüsü sınırları: bekleme zaman aşımı, art arda hata ve art arda zaman aşımı
+    /// (aşılırsa akış `AudioError` ile biter; [`crate::supervisor`]).
+    pub loop_policy: LoopPolicy,
 }
 
 impl Default for WasapiConfig {
     fn default() -> Self {
         Self {
             mmcss_task: Some(MmcssTask::ProAudio),
-            event_timeout_ms: 100,
             open_timeout: Duration::from_secs(5),
-            max_consecutive_errors: 20,
+            loop_policy: LoopPolicy::default(),
         }
     }
 }
@@ -159,6 +163,15 @@ impl FormatProbe for WasapiBackend {
 // ---------------------------------------------------------------------------
 
 /// Bu thread'in COM (MTA) başlatması; `Drop`'ta aynı thread'de `CoUninitialize`.
+/// Başlatılmış akışı düşerken durdurur (temiz çıkış, hata ve panik/unwind).
+struct StopGuard<'a>(&'a AudioClient);
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.stop_stream();
+    }
+}
+
 struct ComGuard {
     _not_send: PhantomData<*const ()>,
 }
@@ -511,14 +524,25 @@ fn register_mmcss(
     }
 }
 
-/// Olay döngüsünün ortak sonu: art arda hata sayısı ya da cihaz kaybı akışı bitirir.
-fn handle_cycle_error(hr: i32, consecutive: &mut u32, max: u32) -> Option<AudioError> {
-    *consecutive += 1;
-    let err = audio_error_from_hresult(hr);
-    if err == AudioError::DeviceLost || *consecutive >= max {
-        Some(err)
+/// Olay beklemesi: zaman aşımı ile başarısızlığı ayırır (`wasapi::Handle::wait_for_event`
+/// ikisini de `EventTimeout` döndürür; `WAIT_FAILED` ayırt edilmezse döngü beklemeden döner).
+fn wait_event(handle: &Handle, timeout_ms: u32) -> WaitOutcome {
+    // SAFETY: `as_handle` `handle`'ın sahip olduğu geçerli olay tutamacını ödünç verir;
+    // `handle` bu çağrı boyunca yaşar ve tutamaç kapatılmaz. `WaitForSingleObject`
+    // bellek yazmaz.
+    let r = unsafe { WaitForSingleObject(handle.as_handle(), timeout_ms) };
+    if r == WAIT_OBJECT_0 {
+        WaitOutcome::Signaled
+    } else if r == WAIT_TIMEOUT {
+        WaitOutcome::TimedOut
+    } else if r == WAIT_FAILED {
+        // SAFETY: `GetLastError` yalnız thread'in son hata kodunu okur.
+        let code = unsafe { GetLastError() };
+        let hr = code.to_hresult().0;
+        WaitOutcome::Failed(if hr == 0 { E_FAIL } else { hr })
     } else {
-        None
+        // WAIT_ABANDONED olaylar için tanımsız; başarısızlık sayılır.
+        WaitOutcome::Failed(E_FAIL)
     }
 }
 
@@ -573,32 +597,36 @@ fn capture_loop(
     if let Err(e) = p.client.start_stream() {
         return fail(ready, map_err(&e));
     }
+    // `_mmcss`'ten sonra bildirilir: her çıkışta (panik/unwind dahil) önce `Stop`.
+    let _stop = StopGuard(&p.client);
     let _ = ready.try_send(Ok((p.format, Arc::clone(&metrics))));
 
-    let mut consecutive = 0u32;
+    let mut sup = LoopSupervisor::new(config.loop_policy);
+    let timeout_ms = sup.policy().event_timeout_ms;
     let mut result = Ok(());
     while !stop.load(Ordering::Acquire) {
-        if p.handle.wait_for_event(config.event_timeout_ms).is_err() {
-            metrics.add_event_timeout();
-            continue;
+        let outcome = wait_event(&p.handle, timeout_ms);
+        // Zaman aşımında hafif yoklama: cihaz geçersizleştiyse `DEVICE_INVALIDATED` döner.
+        match sup.after_wait(outcome, &metrics, || {
+            cc.get_next_packet_size()
+                .map(|_| ())
+                .map_err(|e| wasapi_code(&e))
+        }) {
+            Step::Process => {}
+            Step::Continue => continue,
+            Step::End(e) => {
+                result = Err(e);
+                break;
+            }
         }
         let t0 = clock.now_100ns();
         let r = rt_section(|| capture_cycle(&cc, &mut bytes, bpf, &mut processor));
         metrics.record_callback(elapsed_us(t0, clock.now_100ns()));
-        match r {
-            Ok(()) => consecutive = 0,
-            Err(hr) => {
-                metrics.add_device_error(hr);
-                if let Some(e) =
-                    handle_cycle_error(hr, &mut consecutive, config.max_consecutive_errors)
-                {
-                    result = Err(e);
-                    break;
-                }
-            }
+        if let Some(e) = sup.after_cycle(r, &metrics) {
+            result = Err(e);
+            break;
         }
     }
-    let _ = p.client.stop_stream();
     result
 }
 
@@ -695,14 +723,27 @@ fn render_loop(
     if let Err(e) = p.client.start_stream() {
         return fail(ready, map_err(&e));
     }
+    // `_mmcss`'ten sonra bildirilir: her çıkışta (panik/unwind dahil) önce `Stop`.
+    let _stop = StopGuard(&p.client);
     let _ = ready.try_send(Ok((p.format, Arc::clone(&metrics))));
 
-    let mut consecutive = 0u32;
+    let mut sup = LoopSupervisor::new(config.loop_policy);
+    let timeout_ms = sup.policy().event_timeout_ms;
     let mut result = Ok(());
     while !stop.load(Ordering::Acquire) {
-        if p.handle.wait_for_event(config.event_timeout_ms).is_err() {
-            metrics.add_event_timeout();
-            continue;
+        let outcome = wait_event(&p.handle, timeout_ms);
+        match sup.after_wait(outcome, &metrics, || {
+            p.client
+                .get_current_padding()
+                .map(|_| ())
+                .map_err(|e| wasapi_code(&e))
+        }) {
+            Step::Process => {}
+            Step::Continue => continue,
+            Step::End(e) => {
+                result = Err(e);
+                break;
+            }
         }
         let t0 = clock.now_100ns();
         let r = rt_section(|| {
@@ -717,20 +758,11 @@ fn render_loop(
             )
         });
         metrics.record_callback(elapsed_us(t0, clock.now_100ns()));
-        match r {
-            Ok(()) => consecutive = 0,
-            Err(hr) => {
-                metrics.add_device_error(hr);
-                if let Some(e) =
-                    handle_cycle_error(hr, &mut consecutive, config.max_consecutive_errors)
-                {
-                    result = Err(e);
-                    break;
-                }
-            }
+        if let Some(e) = sup.after_cycle(r, &metrics) {
+            result = Err(e);
+            break;
         }
     }
-    let _ = p.client.stop_stream();
     result
 }
 
@@ -753,5 +785,9 @@ fn render_cycle(
         return Err(E_FAIL);
     };
     processor.render(buf, qpc_100ns);
-    rc.write_to_device(buf, None).map_err(|e| wasapi_code(&e))
+    rc.write_to_device(buf, None).map_err(|e| {
+        // Kaynaktan çekilen örnekler cihaza ulaşmadı: kayıp underrun olarak sayılır (D4).
+        processor.on_write_failed();
+        wasapi_code(&e)
+    })
 }

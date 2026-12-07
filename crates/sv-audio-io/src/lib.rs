@@ -13,5 +13,6 @@ pub mod processor;
 pub mod ring;
 pub mod stats;
 pub mod stream;
+pub mod supervisor;
 pub mod wake;
 pub mod wasapi_backend;

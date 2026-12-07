@@ -9,10 +9,13 @@
 //! - **Arka uç** ([`FakeBackend`], `AudioBackend`): her akış kendi thread'inde; gerçek zamanlı
 //!   ([`FakePacing::RealTime`]) ya da testin verdiği tıklarla ([`FakePacing::Manual`]).
 //!
+//! Olay döngüsü WASAPI arka ucuyla aynı [`LoopSupervisor`] kurallarını izler; [`FakeFaults`]
+//! ile olayların kesilmesi, bekleme hatası ve cihaz yoklama hatası enjekte edilebilir.
+//!
 //! Saat kayması ppm cinsindendir: `+1000` ppm cihaz periyot başına %0.1 fazla kare üretir/tüketir
 //! (kesirli birikimle; uzun vadede tam).
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -31,6 +34,7 @@ use crate::processor::{
 };
 use crate::stats::StreamMetrics;
 use crate::stream::{FormatProbe, StreamThreadResult, ThreadStream};
+use crate::supervisor::{LoopPolicy, LoopSupervisor, Step, WaitOutcome};
 
 /// Sahte yakalama cihazının kimliği.
 pub const FAKE_CAPTURE_ID: &str = "sv-fake-capture";
@@ -496,6 +500,52 @@ pub struct FakeConfig {
     pub signal: FakeSignal,
     /// Zamanlama.
     pub pacing: FakePacing,
+    /// Olay döngüsü sınırları (WASAPI ile aynı kurallar).
+    pub loop_policy: LoopPolicy,
+}
+
+/// Arka uç akışlarına enjekte edilen arızalar (testler için; tüm akışlar paylaşır).
+#[derive(Debug, Default)]
+pub struct FakeFaults {
+    stalled: AtomicBool,
+    wait_fail_hr: AtomicI32,
+    probe_hr: AtomicI32,
+}
+
+impl FakeFaults {
+    /// `true`: olaylar gelmez; her bekleme zaman aşımıyla biter (motor takıldı).
+    pub fn set_stalled(&self, stalled: bool) {
+        self.stalled.store(stalled, Ordering::Release);
+    }
+
+    /// Sıfırdan farklı `hr`: bekleme başarısız olur (`WAIT_FAILED` benzeri). 0 = temizle.
+    pub fn fail_wait(&self, hr: i32) {
+        self.wait_fail_hr.store(hr, Ordering::Release);
+    }
+
+    /// Sıfırdan farklı `hr`: zaman aşımındaki cihaz yoklaması bu kodu döndürür
+    /// (ör. `AUDCLNT_E_DEVICE_INVALIDATED`). 0 = temizle.
+    pub fn fail_probe(&self, hr: i32) {
+        self.probe_hr.store(hr, Ordering::Release);
+    }
+
+    fn outcome_override(&self) -> Option<WaitOutcome> {
+        let hr = self.wait_fail_hr.load(Ordering::Acquire);
+        if hr != 0 {
+            Some(WaitOutcome::Failed(hr))
+        } else if self.stalled.load(Ordering::Acquire) {
+            Some(WaitOutcome::TimedOut)
+        } else {
+            None
+        }
+    }
+
+    fn probe(&self) -> Result<(), i32> {
+        match self.probe_hr.load(Ordering::Acquire) {
+            0 => Ok(()),
+            hr => Err(hr),
+        }
+    }
 }
 
 impl Default for FakeConfig {
@@ -516,6 +566,7 @@ impl Default for FakeConfig {
                 amplitude: 0.1,
             },
             pacing: FakePacing::RealTime,
+            loop_policy: LoopPolicy::default(),
         }
     }
 }
@@ -529,6 +580,7 @@ pub struct FakeBackend {
     cable_delay: usize,
     tap_capacity: Option<usize>,
     tap: Option<RenderTap>,
+    faults: Arc<FakeFaults>,
 }
 
 impl FakeBackend {
@@ -570,7 +622,13 @@ impl FakeBackend {
             cable_delay,
             tap_capacity: None,
             tap: None,
+            faults: Arc::new(FakeFaults::default()),
         })
+    }
+
+    /// Bu arka ucun açtığı (ve açacağı) akışlara arıza enjeksiyonu.
+    pub fn faults(&self) -> Arc<FakeFaults> {
+        Arc::clone(&self.faults)
     }
 
     /// Bir sonraki `open_render`'da çıkışın kopyasını `capacity` örneklik halkaya yaz.
@@ -629,18 +687,15 @@ impl FakeBackend {
             wiring,
             Arc::clone(&metrics),
         )?;
-        let pacing = cfg.pacing.clone();
-        let period = Duration::from_millis(u64::from(cfg.period_ms));
-        spawn_fake(
-            Direction::Capture,
-            format,
-            metrics,
-            pacing,
-            period,
-            move |_now| {
-                dev.run_period();
-            },
-        )
+        let ctl = FakeLoop {
+            pacing: cfg.pacing.clone(),
+            period: Duration::from_millis(u64::from(cfg.period_ms)),
+            policy: cfg.loop_policy,
+            faults: Arc::clone(&self.faults),
+        };
+        spawn_fake(Direction::Capture, format, metrics, ctl, move |_now| {
+            dev.run_period();
+        })
     }
 
     /// Render akışı açar ve somut tutamacı döndürür.
@@ -669,18 +724,15 @@ impl FakeBackend {
                 None => return Err(AudioError::DeviceBusy),
             }
         }
-        let pacing = cfg.pacing.clone();
-        let period = Duration::from_millis(u64::from(cfg.period_ms));
-        spawn_fake(
-            Direction::Render,
-            format,
-            metrics,
-            pacing,
-            period,
-            move |now| {
-                dev.run_period(now);
-            },
-        )
+        let ctl = FakeLoop {
+            pacing: cfg.pacing.clone(),
+            period: Duration::from_millis(u64::from(cfg.period_ms)),
+            policy: cfg.loop_policy,
+            faults: Arc::clone(&self.faults),
+        };
+        spawn_fake(Direction::Render, format, metrics, ctl, move |now| {
+            dev.run_period(now);
+        })
     }
 }
 
@@ -688,13 +740,23 @@ fn period_us(period_ms: u32) -> u32 {
     period_ms.saturating_mul(1_000)
 }
 
-/// Sahte akış thread'i: zamanlama (RT gövdesi dışında) + her periyotta `body` RT bölgesinde.
+/// Sahte akış thread'inin zamanlama ve denetim ayarları.
+struct FakeLoop {
+    pacing: FakePacing,
+    period: Duration,
+    policy: LoopPolicy,
+    faults: Arc<FakeFaults>,
+}
+
+/// Sahte akış thread'i: zamanlama (RT gövdesi dışında) + her olayda `body` RT bölgesinde.
+/// Bekleme sonuçları [`LoopSupervisor`]'dan geçer: olay kesilirse (zaman aşımı) cihaz
+/// yoklanır ve art arda zaman aşımı sınırında akış hata ile biter (WASAPI ile aynı).
+/// [`FakePacing::Manual`]'da olay = tık; olaylar kesikken her tık bir zaman aşımıdır.
 fn spawn_fake(
     direction: Direction,
     format: DeviceFormat,
     metrics: Arc<StreamMetrics>,
-    pacing: FakePacing,
-    period: Duration,
+    ctl: FakeLoop,
     mut body: impl FnMut(u64) + Send + 'static,
 ) -> Result<ThreadStream, AudioError> {
     let stop = Arc::new(AtomicBool::new(false));
@@ -709,25 +771,58 @@ fn spawn_fake(
     let handle = std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || -> StreamThreadResult {
+            let FakeLoop {
+                pacing,
+                period,
+                policy,
+                faults,
+            } = ctl;
             let clock = MonotonicClock::new();
-            let mut tick = |metrics: &StreamMetrics| {
-                let t0 = clock.now_100ns();
-                rt_section(|| body(t0));
-                metrics.record_callback(elapsed_us(t0, clock.now_100ns()));
+            let mut sup = LoopSupervisor::new(policy);
+            let timeout = Duration::from_millis(u64::from(sup.policy().event_timeout_ms));
+            let metrics = metrics_t;
+            // Bir bekleme sonucunu işler; `Err` → akış biter.
+            let mut handle_outcome = |outcome: WaitOutcome| -> StreamThreadResult {
+                match sup.after_wait(outcome, &metrics, || faults.probe()) {
+                    Step::Process => {
+                        let t0 = clock.now_100ns();
+                        rt_section(|| body(t0));
+                        metrics.record_callback(elapsed_us(t0, clock.now_100ns()));
+                        let _ = sup.after_cycle(Ok(()), &metrics);
+                        Ok(())
+                    }
+                    Step::Continue => Ok(()),
+                    Step::End(e) => Err(e),
+                }
             };
+            let mut result = Ok(());
             match pacing {
                 FakePacing::RealTime => {
                     let _ = ready_tx.send(());
                     let mut next = Instant::now() + period;
                     while !stop_t.load(Ordering::Acquire) {
-                        let now = Instant::now();
-                        if next > now {
-                            std::thread::sleep(next - now);
-                        } else if now - next > period * 10 {
-                            next = now; // uzun askıdan sonra yakalamaya çalışma
+                        let outcome = match faults.outcome_override() {
+                            Some(WaitOutcome::TimedOut) => {
+                                std::thread::sleep(timeout);
+                                next = Instant::now() + period;
+                                WaitOutcome::TimedOut
+                            }
+                            Some(o) => o,
+                            None => {
+                                let now = Instant::now();
+                                if next > now {
+                                    std::thread::sleep(next - now);
+                                } else if now - next > period * 10 {
+                                    next = now; // uzun askıdan sonra yakalamaya çalışma
+                                }
+                                next += period;
+                                WaitOutcome::Signaled
+                            }
+                        };
+                        if let Err(e) = handle_outcome(outcome) {
+                            result = Err(e);
+                            break;
                         }
-                        next += period;
-                        tick(&metrics_t);
                     }
                 }
                 FakePacing::Manual(ticker) => {
@@ -737,8 +832,14 @@ fn spawn_fake(
                         if done.load(Ordering::Acquire)
                             < ticker.inner.granted.load(Ordering::Acquire)
                         {
-                            tick(&metrics_t);
+                            let outcome =
+                                faults.outcome_override().unwrap_or(WaitOutcome::Signaled);
+                            let r = handle_outcome(outcome);
                             done.fetch_add(1, Ordering::AcqRel);
+                            if let Err(e) = r {
+                                result = Err(e);
+                                break;
+                            }
                         } else {
                             std::thread::park_timeout(Duration::from_millis(5));
                         }
@@ -746,7 +847,7 @@ fn spawn_fake(
                     ticker.unregister(&done);
                 }
             }
-            Ok(())
+            result
         })
         .map_err(|_| AudioError::Backend(crate::hresult::codes::E_INVALIDARG))?;
     let _ = ready_rx.recv();
@@ -846,7 +947,7 @@ mod tests {
         assert!(FrameClock::new(48_000, 10, MAX_DRIFT_PPM + 1).is_err());
     }
 
-    /// CI kabul: sahte cihazla uçtan uca örnek bütünlüğü (yakalama yolu), i16 biçiminde.
+    /// CI kabul: sahte cihazla uçtan uca örnek bütünlüğü (yakalama yolu), 44.1 kHz stereo F32.
     #[test]
     fn capture_end_to_end_integrity() {
         let f = fmt(44_100, 2, SampleFormat::F32);
@@ -1077,6 +1178,7 @@ mod tests {
             render_drift_ppm: 0,
             signal: FakeSignal::Samples(Arc::clone(&data)),
             pacing: FakePacing::Manual(ticker.clone()),
+            loop_policy: LoopPolicy::default(),
         })
         .unwrap();
         assert_eq!(backend.list_devices(Direction::Capture).unwrap().len(), 1);
@@ -1264,6 +1366,111 @@ mod tests {
         assert!(k.callbacks >= 5 && k.callbacks <= 40, "{k:?}");
         assert_eq!(c.available() as u64, k.callbacks * 480 * 2);
         let _ = c;
+    }
+
+    fn open_sink_capture(backend: &mut FakeBackend) -> ThreadStream {
+        let f = backend
+            .mix_format(Direction::Capture, &DeviceSelector::Default)
+            .unwrap();
+        let (p, _c) = capture_ring(&f, 100, CapturePolicy::default()).unwrap();
+        backend
+            .open_capture_stream(
+                &StreamOptions::default(),
+                CaptureWiring { sink: Box::new(p) },
+            )
+            .unwrap()
+    }
+
+    /// O1: olaylar kesilir (motor takıldı), yoklama başarılı → art arda zaman aşımı sınırında
+    /// akış `DeviceLost` ile biter; olay gelince sayaç sıfırlanır.
+    #[test]
+    fn backend_stalled_events_end_stream_after_bounded_timeouts() {
+        let ticker = FakeTicker::new();
+        let mut backend = FakeBackend::new(FakeConfig {
+            pacing: FakePacing::Manual(ticker.clone()),
+            loop_policy: LoopPolicy {
+                event_timeout_ms: 10,
+                max_consecutive_errors: 20,
+                max_consecutive_timeouts: 4,
+            },
+            ..FakeConfig::default()
+        })
+        .unwrap();
+        let faults = backend.faults();
+        let mut s = open_sink_capture(&mut backend);
+        ticker.tick(2);
+        assert!(ticker.wait_idle(Duration::from_secs(10)));
+        faults.set_stalled(true);
+        ticker.tick(3); // 3 zaman aşımı < 4
+        assert!(ticker.wait_idle(Duration::from_secs(10)));
+        assert!(s.is_running());
+        faults.set_stalled(false);
+        ticker.tick(1); // olay: sayaç sıfırlanır
+        assert!(ticker.wait_idle(Duration::from_secs(10)));
+        faults.set_stalled(true);
+        ticker.tick(3);
+        assert!(ticker.wait_idle(Duration::from_secs(10)));
+        assert!(s.is_running(), "sayaç olayla sıfırlanmalıydı");
+        ticker.tick(1); // 4. art arda zaman aşımı → biter
+        let t0 = Instant::now();
+        while s.is_running() && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!s.is_running());
+        assert_eq!(s.counters().callbacks, 3);
+        assert_eq!(s.metrics().event_timeouts(), 7);
+        assert_eq!(
+            s.metrics().device_errors(),
+            (1, crate::supervisor::HR_WAIT_TIMEOUT)
+        );
+        assert_eq!(s.stop(), Err(AudioError::DeviceLost));
+        assert_eq!(ticker.registered(), 0);
+    }
+
+    /// O1: olay gelmezken cihaz yoklaması `DEVICE_INVALIDATED` döndürür → ilk zaman
+    /// aşımında `DeviceLost` (gerçek zamanlı tempo: sınırlı sürede biter).
+    #[test]
+    fn backend_probe_detects_device_loss_in_bounded_time() {
+        let mut backend = FakeBackend::new(FakeConfig {
+            loop_policy: LoopPolicy {
+                event_timeout_ms: 20,
+                max_consecutive_errors: 20,
+                max_consecutive_timeouts: 1_000,
+            },
+            ..FakeConfig::default()
+        })
+        .unwrap();
+        let faults = backend.faults();
+        let mut s = open_sink_capture(&mut backend);
+        std::thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        faults.fail_probe(crate::hresult::codes::AUDCLNT_E_DEVICE_INVALIDATED);
+        faults.set_stalled(true);
+        while s.is_running() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!s.is_running(), "akış bitmedi");
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert_eq!(s.metrics().event_timeouts(), 1);
+        assert_eq!(s.stop(), Err(AudioError::DeviceLost));
+    }
+
+    /// O1: bekleme başarısız (`WAIT_FAILED`) → meşgul döngü yok, akış hemen biter.
+    #[test]
+    fn backend_wait_failure_ends_stream_without_spinning() {
+        let mut backend = FakeBackend::new(FakeConfig::default()).unwrap();
+        let faults = backend.faults();
+        let hr = crate::hresult::codes::E_INVALIDARG;
+        faults.fail_wait(hr);
+        let mut s = open_sink_capture(&mut backend);
+        let t0 = Instant::now();
+        while s.is_running() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!s.is_running());
+        assert_eq!(s.counters().callbacks, 0);
+        assert_eq!(s.metrics().event_timeouts(), 0);
+        assert_eq!(s.stop(), Err(AudioError::Backend(hr)));
     }
 
     #[test]

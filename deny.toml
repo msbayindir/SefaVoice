@@ -46,6 +46,13 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+# T002-D1: wasapi crate'i `log` ile cihaz adı/kimliğini ve RT (ses callback) yolunda trace
+# basıyor. Bir `log` arka ucu bağlanırsa cihaz adı (kişisel veri) loglara düşer ve RT
+# yolunda log/allocation kuralı bozulur. Bu yüzden `log` arka uçları yasaktır.
+deny = [
+    { crate = "tracing-log", reason = "log→tracing köprüsü wasapi'nin cihaz adı/RT trace loglarını açar (T002-D1)" },
+    { crate = "env_logger", reason = "log arka ucu wasapi'nin cihaz adı/RT trace loglarını açar (T002-D1)" },
+]
 
 [sources]
 # Bilinmeyen kayıt ve git kaynağı reddedilir; izinliler açıkça listelidir.

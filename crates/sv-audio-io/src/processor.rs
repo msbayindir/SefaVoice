@@ -169,6 +169,10 @@ pub struct RenderProcessor {
     wake_below: usize,
     reference: Option<Box<dyn ReferenceSink>>,
     armed: bool,
+    /// Son `render`'da kaynaktan çekilen örnek sayısı ve underrun sayılıp sayılmadığı
+    /// ([`RenderProcessor::on_write_failed`] için).
+    last_pulled: usize,
+    last_underrun: bool,
     metrics: Arc<StreamMetrics>,
 }
 
@@ -205,6 +209,8 @@ impl RenderProcessor {
             wake_below,
             reference: wiring.reference,
             armed: false,
+            last_pulled: 0,
+            last_underrun: false,
             metrics,
         })
     }
@@ -219,6 +225,17 @@ impl RenderProcessor {
         self.armed
     }
 
+    /// Son [`render`](Self::render) çıktısı cihaza yazılamadı (ör. `ReleaseBuffer` hatası):
+    /// kaynaktan çekilmiş örnekler kayboldu. Bu kayıp bir underrun sayılır; aynı callback'te
+    /// zaten underrun sayıldıysa ya da hiç örnek çekilmediyse tekrar sayılmaz. RT güvenli.
+    pub fn on_write_failed(&mut self) {
+        if self.last_pulled > 0 && !self.last_underrun {
+            self.metrics.add_underrun();
+        }
+        self.last_pulled = 0;
+        self.last_underrun = true;
+    }
+
     /// `out`'u (tam kare bayt) doldurur. Kaynak yetmezse kalan sessizlikle doldurulur ve —
     /// kaynak en az bir kez veri verdiyse — callback başına bir underrun sayılır (başlangıçta
     /// RX henüz üretmeden yazılan sessizlik underrun değildir). Sonra halka alt eşiğin
@@ -230,6 +247,7 @@ impl RenderProcessor {
         let chunk_bytes = chunk_frames * self.bytes_per_frame;
         let was_armed = self.armed;
         let mut short = false;
+        let mut pulled = 0usize;
         let mut chunk_qpc = qpc_100ns;
         let rate = u64::from(self.format.sample_rate_hz.max(1));
         let whole_len = frames * self.bytes_per_frame;
@@ -251,6 +269,7 @@ impl RenderProcessor {
             }
             if got > 0 {
                 self.armed = true;
+                pulled += got;
             }
             encode_interleaved(self.format.sample_format, buf, part);
             if let Some(r) = self.reference.as_mut() {
@@ -258,9 +277,12 @@ impl RenderProcessor {
             }
             chunk_qpc = chunk_qpc.saturating_add(part_frames as u64 * 10_000_000 / rate);
         }
-        if short && was_armed {
+        let underrun = short && was_armed;
+        if underrun {
             self.metrics.add_underrun();
         }
+        self.last_pulled = pulled;
+        self.last_underrun = underrun;
         if self.source.available() < self.wake_below {
             self.wake.wake();
         }
@@ -447,6 +469,31 @@ mod tests {
         rt_section(|| r.render(&mut out, 0));
         assert_eq!(metrics.counters().underruns, 2);
         assert_eq!(metrics.frames(), 5 * 80);
+    }
+
+    /// D4: cihaza yazılamayan (çekilmiş) örnekler underrun sayılır, çift sayım yok.
+    #[test]
+    fn render_write_failure_counts_lost_samples_once() {
+        let f = fmt(8_000, 2, SampleFormat::F32);
+        let (mut r, mut rp, _wake, metrics, _) = render_setup(f, 20, false);
+        let mut out = vec![0u8; 80 * 8];
+        // Hiç örnek çekilmedi → kayıp yok.
+        rt_section(|| r.render(&mut out, 0));
+        r.on_write_failed();
+        assert_eq!(metrics.counters().underruns, 0);
+        // Tam blok çekildi, yazılamadı → 1 underrun; ikinci çağrı tekrar saymaz.
+        assert_eq!(rp.push_interleaved(&[0.1; 400]), 0);
+        rt_section(|| r.render(&mut out, 0));
+        assert_eq!(metrics.counters().underruns, 0);
+        r.on_write_failed();
+        r.on_write_failed();
+        assert_eq!(metrics.counters().underruns, 1);
+        // Kısmi blok: render underrun saydı; yazma hatası tekrar saymaz.
+        rt_section(|| r.render(&mut out, 0));
+        rt_section(|| r.render(&mut out, 0)); // 80 kalmıştı: kısmi → underrun 2
+        assert_eq!(metrics.counters().underruns, 2);
+        r.on_write_failed();
+        assert_eq!(metrics.counters().underruns, 2);
     }
 
     #[test]
