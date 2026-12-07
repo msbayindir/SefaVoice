@@ -13,16 +13,30 @@
 //! Oda kapanınca pano **temizlenmez** (ADR-002 / REVIEW S-08: kullanıcının panosuna
 //! müdahale reddedildi; bayraklar + kısa ömür + tek kullanım yeterli).
 //!
+//! Pano sahibi: `OpenClipboard(NULL)` + `EmptyClipboard` panonun sahibini NULL yapar ve
+//! belgeye göre ardından `SetClipboardData` başarısız olabilir. Bu yüzden her yazmada
+//! yalnız mesaj alan (`HWND_MESSAGE`) geçici bir pencere sahip yapılır.
+//!
 //! Hata ayrıntısı loglanmaz (davet metni hiçbir yerde loglanmaz).
 
-/// Pano hatası (ayrıntısız).
+/// Pano hatası (ayrıntısız; sır içermez).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClipboardError;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum ClipboardError {
+    /// Pano açılamadı (başka süreç tutuyor ya da etkileşimli oturum yok).
+    Open,
+    /// Sahip pencere oluşturulamadı.
+    Owner,
+    /// Biçim kaydı ya da veri yazma/okuma başarısız.
+    Data,
+    /// Bu platformda desteklenmiyor.
+    Unsupported,
+}
 
 #[cfg(windows)]
 mod imp {
     use super::ClipboardError;
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
         SetClipboardData,
@@ -31,22 +45,61 @@ mod imp {
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use windows::Win32::System::Ole::CF_UNICODETEXT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
     use windows::core::w;
 
+    /// Yalnız mesaj alan geçici pencere (pano sahibi); düşerken yok edilir.
+    pub struct Owner(HWND);
+
+    impl Owner {
+        pub fn new() -> Result<Self, ClipboardError> {
+            // SAFETY: önceden tanımlı "STATIC" sınıfı; ebeveyn HWND_MESSAGE (görünmez, yalnız
+            // mesaj); diğer parametreler boş. Başarıda tanıtıcı `Drop`'ta yok edilir.
+            let h = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .map_err(|_| ClipboardError::Owner)?;
+            Ok(Self(h))
+        }
+    }
+
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            // SAFETY: pencereyi bu thread `Owner::new`'da oluşturdu.
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
     /// Açık pano oturumu; düşerken kapatılır.
-    struct Open;
+    pub struct Open;
 
     impl Open {
-        fn new() -> Result<Self, ClipboardError> {
+        pub fn new(owner: Option<&Owner>) -> Result<Self, ClipboardError> {
             // Başka bir süreç panoyu kısa süre tutuyor olabilir: birkaç deneme.
             for _ in 0..5 {
-                // SAFETY: sahip pencere yok (`None`); başarıda `CloseClipboard` `Drop`'ta çağrılır.
-                if unsafe { OpenClipboard(None) }.is_ok() {
+                // SAFETY: sahip pencere ya geçerli (`Owner` yaşıyor) ya da yok; başarıda
+                // `CloseClipboard` `Drop`'ta çağrılır.
+                if unsafe { OpenClipboard(owner.map(|o| o.0)) }.is_ok() {
                     return Ok(Self);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Err(ClipboardError)
+            Err(ClipboardError::Open)
         }
     }
 
@@ -61,13 +114,13 @@ mod imp {
     fn global_copy(bytes: &[u8]) -> Result<HGLOBAL, ClipboardError> {
         // SAFETY: boyut sıfır değil (en az 1); dönen tanıtıcı geçerli ya da hata.
         let h = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) }
-            .map_err(|_| ClipboardError)?;
+            .map_err(|_| ClipboardError::Data)?;
         // SAFETY: `h` az önce ayrıldı; kilit başarısızsa null döner.
         let p = unsafe { GlobalLock(h) }.cast::<u8>();
         if p.is_null() {
             // SAFETY: `h` bizim; panoya verilmedi.
             let _ = unsafe { GlobalFree(Some(h)) };
-            return Err(ClipboardError);
+            return Err(ClipboardError::Data);
         }
         // SAFETY: `p` en az `bytes.len()` baytlık kilitli bloğu gösterir; bölgeler çakışmaz.
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
@@ -84,67 +137,86 @@ mod imp {
             Err(_) => {
                 // SAFETY: sistem sahiplenmedi; bizde kaldı.
                 let _ = unsafe { GlobalFree(Some(h)) };
-                Err(ClipboardError)
+                Err(ClipboardError::Data)
             }
         }
     }
 
-    pub fn copy_secret(text: &str) -> Result<(), ClipboardError> {
-        let mut utf16: Vec<u16> = text.encode_utf16().collect();
-        utf16.push(0);
-        let bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
-        // Kopyaları sıfırla (sır).
-        utf16.iter_mut().for_each(|u| *u = 0);
-        let _open = Open::new()?;
-        // SAFETY: pano bu thread'de açık.
-        unsafe { EmptyClipboard() }.map_err(|_| ClipboardError)?;
+    /// Üç hariç tutma biçiminin kayıtlı kimlikleri.
+    pub fn formats() -> Result<[u32; 3], ClipboardError> {
         // SAFETY: sabit, NUL sonlu geniş dizgeler.
-        let (exclude, history, cloud) = unsafe {
-            (
+        let f = unsafe {
+            [
                 RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
                 RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
                 RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
-            )
+            ]
         };
-        if exclude == 0 || history == 0 || cloud == 0 {
-            return Err(ClipboardError);
+        if f.contains(&0) {
+            return Err(ClipboardError::Data);
         }
-        // Önce hariç tutma biçimleri: metin hiçbir an bayraksız durmaz (pano açıkken
-        // başka süreç okuyamaz; kapanış hepsini birlikte yayımlar).
-        set(exclude, &[0u8])?;
-        set(history, &0u32.to_le_bytes())?;
-        set(cloud, &0u32.to_le_bytes())?;
-        let r = set(CF_UNICODETEXT.0.into(), &bytes);
-        let mut bytes = bytes;
-        bytes.iter_mut().for_each(|b| *b = 0);
-        r?;
-        Ok(())
+        Ok(f)
     }
 
-    pub fn paste_text() -> Result<String, ClipboardError> {
-        let _open = Open::new()?;
-        // SAFETY: pano açık; tanıtıcının sahibi sistemdir, yalnız okunur.
-        let h = unsafe { GetClipboardData(CF_UNICODETEXT.0.into()) }.map_err(|_| ClipboardError)?;
+    pub fn copy_secret(text: &str) -> Result<(), ClipboardError> {
+        let [exclude, history, cloud] = formats()?;
+        let mut utf16: Vec<u16> = text.encode_utf16().collect();
+        utf16.push(0);
+        let mut bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
+        // Kopyaları sıfırla (sır).
+        utf16.iter_mut().for_each(|u| *u = 0);
+        let owner = Owner::new()?;
+        let r = (|| {
+            let _open = Open::new(Some(&owner))?;
+            // SAFETY: pano bu thread'de, `owner` sahipliğinde açık.
+            unsafe { EmptyClipboard() }.map_err(|_| ClipboardError::Data)?;
+            // Önce hariç tutma biçimleri: pano kapanınca hepsi birlikte yayımlanır.
+            set(exclude, &[0u8])?;
+            set(history, &0u32.to_le_bytes())?;
+            set(cloud, &0u32.to_le_bytes())?;
+            set(CF_UNICODETEXT.0.into(), &bytes)
+        })();
+        bytes.iter_mut().for_each(|b| *b = 0);
+        // Pano kapandıktan sonra sahip pencere yok edilir; gecikmeli işleme (delayed
+        // rendering) kullanılmadığından veri panoda kalır.
+        drop(owner);
+        r
+    }
+
+    /// Açık panodan bir biçimin ham baytları (≤ `max`).
+    pub fn read_raw(format: u32, max: usize) -> Result<Vec<u8>, ClipboardError> {
+        // SAFETY: çağıran panoyu açtı; tanıtıcının sahibi sistemdir, yalnız okunur.
+        let h = unsafe { GetClipboardData(format) }.map_err(|_| ClipboardError::Data)?;
         let hg = HGLOBAL(h.0);
         // SAFETY: geçerli global tanıtıcı.
         let size = unsafe { GlobalSize(hg) };
-        // Davet metni ≤ 512 karakter; çok büyük pano içeriği okunmaz.
-        if size == 0 || size > 8 * 1024 {
-            return Err(ClipboardError);
+        if size == 0 || size > max {
+            return Err(ClipboardError::Data);
         }
         // SAFETY: geçerli global tanıtıcı; kilit başarısızsa null.
-        let p = unsafe { GlobalLock(hg) }.cast::<u16>();
+        let p = unsafe { GlobalLock(hg) }.cast::<u8>();
         if p.is_null() {
-            return Err(ClipboardError);
+            return Err(ClipboardError::Data);
         }
-        let n = size / 2;
-        // SAFETY: `p`, `size` baytlık kilitli bloğu gösterir (hizalı: GlobalAlloc ≥ 8 B).
-        let slice = unsafe { core::slice::from_raw_parts(p, n) };
-        let end = slice.iter().position(|c| *c == 0).unwrap_or(n);
-        let text = String::from_utf16_lossy(slice.get(..end).unwrap_or(&[]));
+        // SAFETY: `p`, `size` baytlık kilitli bloğu gösterir.
+        let out = unsafe { core::slice::from_raw_parts(p, size) }.to_vec();
         // SAFETY: yukarıda kilitlendi.
         let _ = unsafe { GlobalUnlock(hg) };
-        Ok(text)
+        Ok(out)
+    }
+
+    pub fn paste_text() -> Result<String, ClipboardError> {
+        let _open = Open::new(None)?;
+        // Davet metni ≤ 512 karakter; çok büyük pano içeriği okunmaz.
+        let raw = read_raw(CF_UNICODETEXT.0.into(), 8 * 1024)?;
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let end = units.iter().position(|c| *c == 0).unwrap_or(units.len());
+        Ok(String::from_utf16_lossy(units.get(..end).unwrap_or(&[])))
     }
 }
 
@@ -154,11 +226,11 @@ mod imp {
     use super::ClipboardError;
 
     pub fn copy_secret(_text: &str) -> Result<(), ClipboardError> {
-        Err(ClipboardError)
+        Err(ClipboardError::Unsupported)
     }
 
     pub fn paste_text() -> Result<String, ClipboardError> {
-        Err(ClipboardError)
+        Err(ClipboardError::Unsupported)
     }
 }
 
@@ -174,5 +246,65 @@ impl Clipboard {
     /// Panodaki metni okur (≤ 8 KiB).
     pub fn paste_text() -> Result<String, ClipboardError> {
         imp::paste_text()
+    }
+}
+
+/// ORTA-5: gerçek pano. Pano açılamıyorsa (ör. CI servis oturumu) `--nocapture` çıktısına
+/// açık bir `ATLANDI:` satırı basar ve geçer; diğer her hata testi düşürür. Test panoyu
+/// eski hâline getirmez.
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    #[test]
+    fn copy_secret_sets_exclusion_formats_and_text() {
+        let text = "SV1-TEST-PANO-ORNEK";
+        match Clipboard::copy_secret(text) {
+            Ok(()) => {}
+            Err(ClipboardError::Open) => {
+                println!(
+                    "ATLANDI: pano açılamadı (etkileşimli oturum yok ya da başka süreç tutuyor)"
+                );
+                return;
+            }
+            Err(e) => panic!("copy_secret başarısız: {e:?}"),
+        }
+        let [exclude, history, cloud] = imp::formats().unwrap();
+        let open = match imp::Open::new(None) {
+            Ok(o) => o,
+            Err(_) => {
+                println!("ATLANDI: geri okuma için pano açılamadı");
+                return;
+            }
+        };
+        for (name, f) in [
+            ("ExcludeClipboardContentFromMonitorProcessing", exclude),
+            ("CanIncludeInClipboardHistory", history),
+            ("CanUploadToCloudClipboard", cloud),
+        ] {
+            // SAFETY: salt-okur sorgu.
+            let present = unsafe { IsClipboardFormatAvailable(f) }.is_ok();
+            assert!(present, "{name} biçimi panoda yok");
+        }
+        for f in [history, cloud] {
+            let raw = imp::read_raw(f, 64).unwrap();
+            assert!(raw.len() >= 4);
+            assert_eq!(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]), 0);
+        }
+        let raw = imp::read_raw(CF_UNICODETEXT.0.into(), 8 * 1024).unwrap();
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|u| *u != 0)
+            .collect();
+        drop(open);
+        assert_eq!(String::from_utf16_lossy(&units), text);
+        assert_eq!(Clipboard::paste_text().unwrap(), text);
+        println!("pano testi: üç hariç tutma biçimi + DWORD 0 + metin doğrulandı");
     }
 }
