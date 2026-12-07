@@ -41,6 +41,7 @@ Ayrıntı: [PLAN](docs/PLAN.md) · [ARCHITECTURE](docs/ARCHITECTURE.md) · [SECU
 ## Gerçek zamanlı ses kuralları (ihlal = inceleme reddi)
 Ses callback'inde ve TX/RX sıcak yolunda:
 - allocation yok, kilit yok, log yok, sistem çağrısı yok, ağ yok, dosya/model yükleme yok
+- **tek istisna (kullanıcı onayı 2026-12-07):** kuyruğa yazan thread, tüketiciyi frame/periyot başına **en çok bir kez**, bloklamayan tek çağrıyla (`unpark`) uyandırabilir. Başka sistem çağrısı, bekleme ya da koşullu kilit yok. Gerekçe ve ölçüm: [ARCHITECTURE §2](docs/ARCHITECTURE.md)
 - tüm tamponlar önceden ayrılmış ve **sınırlı**; thread'ler arası yalnızca SPSC/kilitsiz kuyruk
 - taşmada **en eski ses atılır**, asla biriktirilmez; eski ses yeniden gönderilmez
 - debug derlemede `assert_no_alloc`; her frame için süre histogramı ve deadline-miss sayacı

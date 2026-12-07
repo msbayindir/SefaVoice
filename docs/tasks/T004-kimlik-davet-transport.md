@@ -34,7 +34,7 @@ T001. T005 bunu bekler. T002 ve T003 ile paralel.
 
 ## İnceleme sonrası kararlar (2026-12-07, bağlayıcı)
 - "5 hata daveti yakar" kuralı kaldırıldı ([SECURITY §4](../SECURITY.md)).
-- TX uyandırma çağrısı (frame başına bir `unpark`): **kullanıcı onayı bekleyen** kural istisnası önerisi — [ARCHITECTURE §2](../ARCHITECTURE.md); ölçüm testi bu görevde eklenir.
+- TX uyandırma çağrısı (frame başına bir `unpark`): kural istisnası **kullanıcı tarafından onaylandı (2026-12-07)** — [ARCHITECTURE §2](../ARCHITECTURE.md); ölçüm testi bu görevde eklenir.
 - mDNS soketi T006'ya taşındı; bu görev yalnız örnek adı türetir.
 - Ayrıntı ve ertelenenler: [REVIEW](../REVIEW.md) "T004".
 
