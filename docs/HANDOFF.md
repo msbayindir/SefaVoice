@@ -88,6 +88,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T003 ACCEPTED (kısmi)** (`43dc351`, CI 47796922055, 3 inceleme turu). **Sıradaki iş: T005** (pipeline + yerel QUIC loopback). T005'e taşınanlar: susma sözleşmesi (sıra artmaz, zaman damgası ilerler; son SILENCE 2–3 kez) — T003-D4; gerçek `rubato` ile kayma testi; T004-D11/D12; debug'da `assert_no_alloc::AllocDisabler` küresel ayırıcı; üçüncü taraf log hedefleri en çok DEBUG (T004-O8); TX uyandırma yolu (onaylı istisna); jitter belge/test yorumu düzeltmesi (T003-D1). SAC araştırması: [RESEARCH](RESEARCH.md) "Smart App Control".
 
+**T005 ACCEPTED (kısmi)** (`1873391`, CI 47841355217, 3 inceleme turu; 3. tur KRİTİK/YÜKSEK/ORTA 0). Gerçek cihaz kriterleri ÇALIŞTIRILMADI (T005-GC; adımlar [T005 "Elle test"](tasks/T005-pipeline-ve-yerel-gorusme.md)). **Sıradaki iş: T006** (oturum durum makinesi, eşleşme/SAS, asgari UI). T006'ya taşınanlar görev dosyasının "Devir ekleri"nde: susturma açılışında QPC kesimi (T005-D1, gizlilik), `attach`/PTT başlangıç durumu (D2), onay göstergesi (D4), önceden onaylı sözleşme/belge değişiklikleri, hata metni ve `Busy` beklemesi. T008/T009/T011 görev dosyalarına da devir ekleri yazıldı. Varsayılan mikrofon kipi **açık mikrofon**; bas-konuş isteğe bağlı (T011). T007 (ilk iki-PC görüşmesi) kullanıcı + kardeş ister ve T002-GC/T005-GC/T004-PC elle testlerine bağlıdır.
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).

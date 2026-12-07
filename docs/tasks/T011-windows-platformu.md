@@ -31,6 +31,11 @@ T007. T012 bunu bekler. T008, T009, T010 ile paralel.
 - **Tek örnek:** adlandırılmış mutex + kullanıcı ACL'li adlandırılmış kanal (uzak istemci reddi); yalnızca "pencereyi göster" komutu taşır, davet metni kabul etmez.
 - Ayarlar `%APPDATA%\SefaVoice` altında (sır içermez); taşınabilir kip anahtarı.
 
+## Devir ekleri (2026-12-07, bağlayıcı — T002/T005 incelemelerinden)
+- **PTT:** `Controller::set_ptt_gate` kullanılır (`SessionCommand` üzerinden değil). Varsayılan kip açık mikrofondur; PTT isteğe bağlıdır.
+- **Cihaz olayları:** cihaz yeniden açma (reopen) sırasında susturma açma testi (T005-D1'in T006 çözümü reopen yolunda da geçerli olmalı). T002-Y3 (2 s olaysızlıkta yanlış `DeviceLost`) ve T002-D7 izlenir.
+- UI durumu `media_status().confirmed` ile gösterilir.
+
 ## Güvenlik / gerçek zamanlı sınırlar
 Ana süreç **asla** yükseltilmez; yükseltilmiş oyunda PTT'nin çalışmayabileceği algılanır/belgelenir. Girdi olayları yalnızca yapılandırılmış tuşlar için işlenir; tuş vuruşları kaydedilmez veya loglanmaz. Girdi thread'i ses yolunu bloke etmez. Cihaz adları loglanmaz.
 

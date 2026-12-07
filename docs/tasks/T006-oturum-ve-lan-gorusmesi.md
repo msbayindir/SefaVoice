@@ -31,6 +31,17 @@ T005. T007 bunu bekler.
 - Dinleme yalnızca oda açıkken veya görüşme sırasında.
 - İlk dinlemede Windows Güvenlik Duvarı istemi için uygulama içi ön açıklama.
 
+## Devir ekleri (2026-12-07, bağlayıcı — T004/T005 incelemelerinden)
+- **Yetkili dosyalar (ek, entegratör onaylı; T006 seri görevdir, paralel yazar yok):** `crates/sv-engine/src/controller.rs`, `crates/sv-engine/src/pipeline.rs` ve `crates/sv-engine/src/pipeline/**` (yalnız aşağıdaki maddeler için), `crates/sv-engine/src/lib.rs` (yalnız `session` modül bildirimi), `crates/sv-engine/tests/**`, `crates/sv-engine/Cargo.toml` ve `crates/sv-app/Cargo.toml` (yalnız workspace'te zaten bulunan bağımlılıklar), `Cargo.lock`, `.github/workflows/ci.yml` (yalnız `denormal` testine `--nocapture` adımı). `sv-core`/`sv-net` değişiklikleri aşağıdaki **önceden onaylı** listeyle sınırlıdır; başkası gerekirse dur ve bildir.
+- **Önceden onaylı sözleşme/belge değişiklikleri (ilk commit, ayrı):** `ByeReason::SasRejected` (T001-Y3); `SessionCommand` PTT kapısı belgesi (`Controller::set_ptt_gate` kullanılır); `sv-net` `tx_wake_signal` belgesindeki "onay bekliyor" ifadesi → "kullanıcı onayı 2026-12-07" (T005-SC). Var olan tel baytları değişmez; değişiyorsa dur.
+- **Susturma açılış kesimi (T005-D1, gizlilik):** susturma/sağırlaştırma açılış anının QPC değeri bir atomiğe yazılır; yakalama sink'i `CaptureInfo.qpc_position_100ns` damgası bundan eski paketleri atar ya da sıfırlar. Test: yakalama takılıyken açılış + birikimin ≥7 ms aralıklı parçalarla gelmesi → gönderilen susturma sesi 0. Sıcak yol kuralları aynen (yalnız atomik okuma/karşılaştırma). Belgedeki "kalanı 5 ms içinde gelir" ifadesi düzeltilir.
+- **Başlangıç durumu (T005-D2):** oturum kodu yalnız `Controller::start_pipeline` kullanır; `attach`, pipeline'ın `media` yapılandırması denetleyicinin `media_start()` değeriyle uyuşmuyorsa reddeder. PTT yapılandırması denetleyicide tutulur ve başlangıç durumuna yazılır (PTT kullanıcısında mikrofon açık başlamaz).
+- **Onay göstergesi (T005-D4):** UI susturma/sağırlaştırmayı yalnız `media_status().confirmed` true iken "uygulandı" gösterir; ≥1 s onaysız kalırsa uyarı gösterir. Restart'ta sayaç uzlaştırması yapılabiliyorsa yapılır.
+- **Bağlama:** `PipelineConfig::for_transport` + `check_transport` zorunlu (kuyruk politikası tek kaynak).
+- **Hata metni ve yeniden deneme (T004-D11/D12):** UI hata metni `NetError`'dan üretilir (`TransportError`'a çevrim kayıplıdır); otomatik yeniden deneme yazılırsa `AuthRejected(Busy)` için sınırlı bekleme (birkaç yüz ms … 3 s).
+- **T004'ten:** mDNS duyurusu (T004-O7) bu görevde **yapılmaz** (yeni bağımlılık ve ağ davranışı ister; ayrı karar). Ret sonrası kapanış beklemesi (T004-D2) ve D4/D9/D10 `sv-net` değişikliği gerektiriyorsa rapora yazılır, yapılmaz ([REVIEW](../REVIEW.md)).
+- **Elle kriterler** (iki PC LAN) bulut ortamında koşulamaz: "ÇALIŞTIRILMADI" yazılır, kullanıcı için adım adım talimat rapora eklenir.
+
 ## Güvenlik / gerçek zamanlı sınırlar
 UI ses yolunda değildir; motorla yalnızca kanal/atomik üzerinden konuşur. Davet metni loglanmaz. Uygulama güvenlik duvarı kuralı eklemez. Tek sabitlenmiş eş sınırı; değiştirme açık onay ister.
 

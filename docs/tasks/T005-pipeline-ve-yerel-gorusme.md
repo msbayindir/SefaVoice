@@ -1,6 +1,6 @@
 # T005 — Pipeline thread'leri ve yerel QUIC loopback
 
-**Durum:** IN_PROGRESS (2026-12-07)
+**Durum:** ACCEPTED (kısmi) — 2026-12-07, `main-rqaht3` `1873391`, CI 47841355217. Gerçek cihaz kriterleri ÇALIŞTIRILMADI ([REVIEW](../REVIEW.md) T005-GC; adımlar aşağıda "Elle test").
 
 ## Amaç
 TX ve RX pipeline'larını, motor denetleyicisini ve genişleme noktalarını kurmak; tek makinede gerçek ses cihazı + gerçek (loopback) QUIC bağlantısı üzerinden uçtan uca ses geçirmek. Yalnızca CLI.
@@ -66,3 +66,11 @@ T002–T004. T006 bunu bekler.
 
 ## Rapor formatı
 [README](README.md).
+
+## Elle test (kullanıcının Windows PC'sinde; henüz ÇALIŞTIRILMADI)
+Önkoşul: SAC kararı (kendi derlediğimiz `call.exe` çalışabilmeli). Kulaklık tak (hoparlörle yankı olur). Sonuçlar donanım, Windows sürümü ve ses cihazı adıyla birlikte kaydedilir.
+1. `call.exe --local --secs 60` — kendi sesini kısa gecikmeyle duymalısın; çıtırtı/kesilme not edilir.
+2. `call.exe --local --secs 1800 --expect-clean` — 30 dk; sonunda `CLEAN` yazmalı (underrun/overrun/deadline-miss 0).
+3. `call.exe --local --latency --secs 20` — ağızdan-kulağa gecikme tahmini (yöntem: araç çıktısı; gerçek akustik ölçüm T007/T014).
+4. İki pencere: `call.exe --listen` ve `call.exe --connect <adres>` — aynı makinede iki süreç.
+5. `call.exe --local --loss 0.05 --jitter-ms 15 --secs 60` — kayıp/jitter altında ses anlaşılır kalmalı.
