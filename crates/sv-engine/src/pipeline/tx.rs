@@ -144,6 +144,15 @@ impl TxState {
         self
     }
 
+    /// Başlangıç medya durumunu uygular (N6; kapalı-güvenli başlangıç).
+    #[must_use]
+    pub const fn with_media(mut self, media: super::MediaStart) -> Self {
+        self.muted = media.muted;
+        self.deafened = media.deafened;
+        self.ptt_pressed = media.ptt_pressed && self.ptt.enabled;
+        self
+    }
+
     /// Etkin ön-kayıt (ms): ayar, pompanın atmayacağı üst sınırla kırpılmış.
     pub fn effective_preroll_ms(&self) -> u32 {
         let frame_ms = self.params.frame.millis().max(1);

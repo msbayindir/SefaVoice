@@ -766,15 +766,15 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
         },
     )?;
     let ch = transport.take_datagram_channels().ok_or("kanallar")?;
-    let p = Pipeline::start(
+    // Denetleyici pipeline'ı istenen medya durumuyla başlatır (N6: kapalı-güvenli başlangıç).
+    let mut ctl = Controller::new();
+    ctl.start_pipeline(
         &mut *dev,
         ch,
         transport.tx_wake_signal(),
         pipeline_config(a),
     )
     .map_err(|e| format!("pipeline: {e}"))?;
-    let mut ctl = Controller::new();
-    ctl.attach(p).map_err(|e| e.to_string())?;
     let _ = ctl.announce_media_state(&mut transport);
     let s0 = ctl.pipeline().map(Pipeline::snapshot).unwrap_or_default();
     let p0 = transport.path_stats();

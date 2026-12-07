@@ -44,8 +44,8 @@ use sv_core::pipeline::{JitterPolicy, NsMode, PipelineCommand, PipelineThread, R
 use sv_net::error::NetError;
 
 use crate::pipeline::{
-    AecReference, AppliedMedia, DeviceBackend, Pipeline, PipelineError, PipelineEvent,
-    PipelineSnapshot,
+    AecReference, AppliedMedia, DeviceBackend, MediaStart, Pipeline, PipelineConfig, PipelineError,
+    PipelineEvent, PipelineSnapshot,
 };
 
 /// TX zinciri kurucusuna verilen bağlam (RT dışında, denetleyici thread'inde).
@@ -214,6 +214,34 @@ impl Controller {
         self.tx_after_restart = false;
         self.rx_after_restart = false;
         self.flush_dirty()
+    }
+
+    /// İstenen medya durumu, pipeline'ın başlangıç durumu olarak (N6). PTT basılı
+    /// başlatılmaz (geç açılan mikrofon kapalı-güvenli değildir; basma yeniden gönderilmez).
+    pub const fn media_start(&self) -> MediaStart {
+        MediaStart {
+            muted: self.effective_tx_muted(),
+            deafened: self.user_deafened,
+            ptt_pressed: false,
+        }
+    }
+
+    /// Pipeline'ı **istenen medya durumuyla** başlatır ve bağlar (REVIEW T005-N6): thread'ler
+    /// ilk örnekten itibaren susturulmuş/sağır başlar; `start` ile `attach` arasında ses
+    /// gitmez. Yeniden başlatmada da son istenen durum kullanılır. Bağlı pipeline varsa önce
+    /// durdurulur.
+    pub fn start_pipeline(
+        &mut self,
+        backend: &mut dyn DeviceBackend,
+        channels: sv_core::net::transport::DatagramChannels,
+        net_wake: Option<std::sync::Arc<dyn sv_core::signal::WakeSignal>>,
+        mut cfg: PipelineConfig,
+    ) -> Result<(), ControllerError> {
+        self.stop_pipeline();
+        cfg.media = self.media_start();
+        let p =
+            Pipeline::start(backend, channels, net_wake, cfg).map_err(ControllerError::Pipeline)?;
+        self.attach(p)
     }
 
     /// TX zinciri kurucusunu kaydeder ve (pipeline bağlıysa) hemen uygular.

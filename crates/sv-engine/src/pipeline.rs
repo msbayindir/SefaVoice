@@ -146,6 +146,19 @@ impl Default for RestartPolicy {
     }
 }
 
+/// Pipeline'ın **başlangıç** medya durumu (REVIEW T005-N6): thread'ler bu durumla başlar,
+/// böylece `start` ile denetleyicinin ilk komutu arasında ses gitmez. Denetleyici bilinen
+/// (istenen) durumu [`crate::controller::Controller::media_start`] ile verir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaStart {
+    /// Gönderim susturulmuş başlar (kullanıcı susturdu ya da eş sağır).
+    pub muted: bool,
+    /// Sağır başlar (TX susar, RX sessiz çalar).
+    pub deafened: bool,
+    /// PTT tuşu basılı başlar (PTT kapalıysa etkisiz).
+    pub ptt_pressed: bool,
+}
+
 /// Pipeline yapılandırması.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineConfig {
@@ -192,6 +205,9 @@ pub struct PipelineConfig {
     /// verilmez, maliyet sıfır. T008 açar ve okuyucuyu [`Pipeline::take_aec_reference`] ile
     /// TX zincirine verir.
     pub aec_reference: Option<AecReferenceConfig>,
+    /// Başlangıç medya durumu (N6). Varsayılan: susturulmamış; denetleyiciyle başlatırken
+    /// [`crate::controller::Controller::start_pipeline`] istenen durumu yazar.
+    pub media: MediaStart,
 }
 
 impl Default for PipelineConfig {
@@ -216,6 +232,7 @@ impl Default for PipelineConfig {
             restart: RestartPolicy::default(),
             tx_queue: sv_net::transport::TxQueuePolicy::default(),
             aec_reference: None,
+            media: MediaStart::default(),
         }
     }
 }
@@ -786,7 +803,9 @@ impl Pipeline {
                 sender,
                 net_wake,
             },
-            state: TxState::new(cfg.encoder, cfg.ptt).with_tx_queue(cfg.tx_queue),
+            state: TxState::new(cfg.encoder, cfg.ptt)
+                .with_tx_queue(cfg.tx_queue)
+                .with_media(cfg.media),
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             cfg: cfg.clone(),
@@ -797,7 +816,9 @@ impl Pipeline {
                 back: Box::new(back),
                 receiver,
             },
-            state: RxState::default(),
+            state: RxState {
+                deafened: cfg.media.deafened,
+            },
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             cfg: cfg.clone(),
