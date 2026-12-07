@@ -71,7 +71,85 @@ impl From<TransportError> for NetError {
         match e {
             TransportError::Closed(code) => Self::Closed(code),
             TransportError::Wire(w) => Self::Wire(w),
+            TransportError::PeerKeyMismatch => Self::PeerKeyMismatch,
+            TransportError::RejectedByPeer => Self::RejectedByPeer,
             _ => Self::ConnectFailed,
         }
+    }
+}
+
+/// `sv-net` hatasının çekirdek sözleşmedeki karşılığı. Kimlik reddi ayrımı
+/// ([`NetError::PeerKeyMismatch`] / [`NetError::RejectedByPeer`]) korunur; kapanış ve tel
+/// hataları aynen taşınır. Bağlantı kurulamamasına yol açan diğer hatalar
+/// [`TransportError::NotConnected`] olur (ayrıntı `NetError`'da kalır).
+impl From<NetError> for TransportError {
+    fn from(e: NetError) -> Self {
+        match e {
+            NetError::PeerKeyMismatch => Self::PeerKeyMismatch,
+            NetError::RejectedByPeer => Self::RejectedByPeer,
+            NetError::Closed(code) => Self::Closed(code),
+            NetError::Wire(w) => Self::Wire(w),
+            NetError::EndpointClosed => Self::Closed(None),
+            NetError::Crypto
+            | NetError::Config
+            | NetError::Io(_)
+            | NetError::ConnectFailed
+            | NetError::Timeout
+            | NetError::ProtocolViolation
+            | NetError::VersionMismatch
+            | NetError::AuthRejected(_)
+            | NetError::InvalidInvite
+            | NetError::InviteExpired => Self::NotConnected,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// Kimlik reddi ayrımı çekirdek sözleşmeye gidip dönerken kaybolmaz.
+    #[test]
+    fn identity_rejections_round_trip_through_core() {
+        for e in [NetError::PeerKeyMismatch, NetError::RejectedByPeer] {
+            let core = TransportError::from(e);
+            assert_eq!(NetError::from(core), e);
+        }
+        assert_eq!(
+            TransportError::from(NetError::PeerKeyMismatch),
+            TransportError::PeerKeyMismatch
+        );
+        assert_eq!(
+            TransportError::from(NetError::RejectedByPeer),
+            TransportError::RejectedByPeer
+        );
+        assert_ne!(
+            TransportError::from(NetError::PeerKeyMismatch),
+            TransportError::from(NetError::RejectedByPeer)
+        );
+    }
+
+    #[test]
+    fn close_and_wire_errors_are_carried_unchanged() {
+        let c = Some(CloseCode::AuthTimeout);
+        assert_eq!(
+            TransportError::from(NetError::Closed(c)),
+            TransportError::Closed(c)
+        );
+        assert_eq!(
+            NetError::from(TransportError::Closed(c)),
+            NetError::Closed(c)
+        );
+        let w = WireError::TrailingBytes;
+        assert_eq!(
+            TransportError::from(NetError::Wire(w)),
+            TransportError::Wire(w)
+        );
+        assert_eq!(NetError::from(TransportError::Wire(w)), NetError::Wire(w));
+        assert_eq!(
+            TransportError::from(NetError::Timeout),
+            TransportError::NotConnected
+        );
     }
 }

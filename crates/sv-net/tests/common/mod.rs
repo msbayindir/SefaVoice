@@ -113,6 +113,14 @@ pub async fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool 
     }
 }
 
+/// Kapıda bekleyen el sıkışma kalmayana kadar bekler (sınırlı süre). Başarısız el sıkışmanın
+/// yuvası sunucu görevinde, istemci hatayı gördükten **sonra** bırakılabilir; testlerdeki
+/// tüm istemciler aynı kaynak önekinden (127.0.0.1) geldiği için arada beklenmezse sonraki
+/// girişim önek başına 1 sınırıyla (`MAX_PENDING_PER_PREFIX`) `refuse` alabilir (T004-D3).
+pub async fn wait_gate_idle(ep: &SvEndpoint, timeout: Duration) -> bool {
+    wait_until(timeout, || ep.gate_stats().pending == 0).await
+}
+
 /// Sonraki transport olayını bekler.
 pub async fn next_event<T: Transport>(t: &mut T, timeout: Duration) -> Option<TransportEvent> {
     let deadline = Instant::now() + timeout;

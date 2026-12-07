@@ -134,7 +134,10 @@ pub enum AuthResultCode {
     InviteAlreadyUsed,
     /// Davet süresi dolmuş.
     InviteExpired,
-    /// Davet host tarafından iptal edilmiş ya da hata sınırıyla yanmış.
+    /// Davet artık geçerli değil: host iptal etmiş ya da host'ta etkin davet kalmamış
+    /// (kaldırılmış/tüketilmiş). Süre dolması [`AuthResultCode::InviteExpired`], başka
+    /// anahtara bağlanmış olması [`AuthResultCode::InviteAlreadyUsed`] ile ayrı bildirilir.
+    /// Hatalı Auth denemeleri daveti **yakmaz**; hata sayısıyla iptal yoktur (SECURITY §4).
     InviteRevoked,
     /// MAC doğrulanamadı.
     AuthFailed,
@@ -747,6 +750,27 @@ mod tests {
             assert_eq!(encode(&back), body, "{msg:?}");
             assert_eq!(back.kind_code(), msg.kind_code());
         }
+    }
+
+    /// `AuthResult` kodlarının tel değerleri sabittir (belge değişikliği baytı değiştirmez).
+    #[test]
+    fn auth_result_codes_are_pinned() {
+        let pinned = [
+            (AuthResultCode::Accepted, 0u8),
+            (AuthResultCode::InviteAlreadyUsed, 1),
+            (AuthResultCode::InviteExpired, 2),
+            (AuthResultCode::InviteRevoked, 3),
+            (AuthResultCode::AuthFailed, 4),
+            (AuthResultCode::VersionMismatch, 5),
+            (AuthResultCode::Busy, 6),
+        ];
+        for (code, byte) in pinned {
+            assert_eq!(code.code(), byte);
+            assert_eq!(AuthResultCode::from_code(byte), Some(code));
+            let body = encode(&ControlMessage::AuthResult { code });
+            assert_eq!(body.last().copied(), Some(byte), "{code:?}");
+        }
+        assert_eq!(AuthResultCode::from_code(7), None);
     }
 
     #[test]
