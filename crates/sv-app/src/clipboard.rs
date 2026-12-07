@@ -29,7 +29,8 @@ pub enum ClipboardError {
     Owner,
     /// Biçim kaydı ya da veri yazma/okuma başarısız.
     Data,
-    /// Bu platformda desteklenmiyor.
+    /// Bu platformda desteklenmiyor (yalnız Windows dışı geliştirme derlemesi).
+    #[cfg(not(windows))]
     Unsupported,
 }
 
