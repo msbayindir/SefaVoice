@@ -35,6 +35,17 @@ pub fn state_text(s: SessionState) -> &'static str {
     }
 }
 
+/// Eşleşmiş arama ipucu. Kayıtlı adresin kendisi hiçbir zaman gösterilmez; yalnız varlığı.
+pub const fn stored_address_hint(has_stored: bool) -> &'static str {
+    if has_stored {
+        "Kayıtlı adres var: ikiniz de adres yazmadan \"Ara\"ya basabilirsiniz. Adres \
+         yazarsanız yazdığınız adres kullanılır."
+    } else {
+        "İkiniz de \"Ara\"ya basın. Adres bilinmiyorsa biriniz diğerinin aşağıdaki \
+         adresini girsin."
+    }
+}
+
 pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
     egui::Frame::central_panel(ui.style()).show(ui, |ui| {
         ui.heading("SefaVoice");
@@ -170,10 +181,8 @@ fn idle(app: &mut SefaApp, ui: &mut egui::Ui) {
                 app.network_command(SessionCommand::CallPairedPeer);
             }
         });
-        ui.label(
-            "İkiniz de \"Ara\"ya basın. Adres bilinmiyorsa biriniz diğerinin aşağıdaki \
-             adresini girsin.",
-        );
+        // Kayıtlı adresin kendisi gösterilmez; yalnız varlığı.
+        ui.label(stored_address_hint(app.status.has_stored_peer_address));
     }
     if let (Some(_), port) = (app.handle.as_ref(), app.status.local_port) {
         let ip = app
@@ -285,5 +294,22 @@ fn media(app: &mut SefaApp, ui: &mut egui::Ui) {
     });
     if !st.pipeline_running && st.media_on {
         ui.colored_label(WARN, "Ses aygıtı çalışmıyor.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Kayıtlı adresin kendisi arayüz metnine girmez: ipucu sabittir, rakam/adres içermez.
+    #[test]
+    fn stored_address_hint_never_contains_an_address() {
+        let with = stored_address_hint(true);
+        let without = stored_address_hint(false);
+        assert!(with.contains("Kayıtlı adres var"));
+        assert!(!without.contains("Kayıtlı adres var"));
+        for t in [with, without] {
+            assert!(!t.chars().any(|c| c.is_ascii_digit()), "{t}");
+        }
     }
 }
