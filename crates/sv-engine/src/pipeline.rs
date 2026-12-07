@@ -467,7 +467,7 @@ impl TxThread {
                     // Kurtarma yolu (RT dışı): panik yükü ve bozuk çekirdek burada düşürülür.
                     drop(payload);
                     drop(core);
-                    self.io.front.reset();
+                    TxCore::recover_after_panic(&mut self.io);
                     restarts = restarts.saturating_add(1);
                     self.metrics.tx_restarts.store(restarts, Ordering::Relaxed);
                     if !budget.allow() {

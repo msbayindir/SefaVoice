@@ -550,3 +550,47 @@ fn tx_queue_full_is_counted_not_buffered() {
     let resumed: Vec<_> = sent.iter().filter(|p| p.at_us > 700_000).collect();
     assert!(resumed.len() <= 11, "{}", resumed.len());
 }
+
+/// B9: PTT bırakılır (kuyruk 0), `SILENCE` gider, PTT aynı frame içinde yeniden basılır.
+/// Ön-kayıt susmaya girilen frame'i (zaman damgasını `SILENCE` taşır) içermez: hiçbir ses
+/// paketi `SILENCE` paketiyle aynı zaman damgasını taşımaz; zaman damgası sıra numarasıyla
+/// birlikte kesin artar.
+#[test]
+fn ptt_repress_within_a_frame_does_not_reuse_silence_timestamp() {
+    let mut sim = SimCall::new(SimConfig {
+        signal: sine(0.3),
+        ptt: PttConfig {
+            enabled: true,
+            preroll_ms: 40,
+            tail_ms: 0,
+        },
+        ..SimConfig::default()
+    });
+    sim.tx_cmd(PipelineCommand::PttGate(true));
+    sim.run_ms(500);
+    sim.tx_cmd(PipelineCommand::PttGate(false));
+    sim.run_ms(30); // bir frame + yarım: SILENCE gitti, sıradaki frame'in ilk bloğu işlendi
+    sim.tx_cmd(PipelineCommand::PttGate(true));
+    sim.run_ms(300);
+    let sent = sim.sent();
+    let silence: Vec<_> = sent.iter().filter(|p| p.silence).collect();
+    assert!(!silence.is_empty());
+    let sts = silence[0].ts;
+    assert!(
+        sent.iter().filter(|p| !p.silence).all(|p| p.ts != sts),
+        "ses paketi SILENCE zaman damgasını taşıyor: {sent:?}"
+    );
+    // Gönderim sırasında (kopyalar hariç) zaman damgası sıra numarasıyla kesin artar.
+    let mut uniq: Vec<_> = sent.clone();
+    uniq.dedup_by_key(|p| p.seq);
+    for w in uniq.windows(2) {
+        assert_eq!(w[1].seq, w[0].seq.wrapping_add(1), "{uniq:?}");
+        assert!(
+            w[1].ts > w[0].ts,
+            "zaman damgası geri gitti: {:?} → {:?}",
+            w[0],
+            w[1]
+        );
+    }
+    assert_eq!(sim.metrics.snapshot().rx_concealed, 0);
+}

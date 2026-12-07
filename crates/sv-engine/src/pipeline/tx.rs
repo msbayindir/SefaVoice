@@ -20,6 +20,21 @@
 //! [`PttConfig::MAX_PREROLL_MS`]). Basınca önce ön-kayıt frame'leri (kendi zaman
 //! damgalarıyla, sırayla) kodlanır, sonra güncel frame. Bırakınca `tail_ms` boyunca gönderim
 //! sürer, sonra susma sözleşmesi uygulanır.
+//!
+//! ## Susturma/sağırlık gizlilik kuralı (REVIEW T005-B1)
+//! Susturma ya da sağırlık etkinken **yakalanan hiçbir örnek** gönderilmez:
+//! - `SetMuted(true)`/`SetDeafened(true)`: PTT kuyruğu biter (`tail_left = 0`), ön-kayıt
+//!   temizlenir; susturma sürerken ön-kayıt doldurulmaz.
+//! - Bir bloğu susturma sırasında işlenen frame "kirli"dir: gönderilmez, ön-kayda alınmaz
+//!   (susturma frame ortasında açılsa da).
+//! - Susturma/sağırlık açılınca yakalama halkasında bekleyen birikim (susturma sırasında
+//!   yakalanmış olabilir) atılır; atılan süre zaman damgasında ilerler.
+//! - Panik kurtarmada da halka boşaltılır ([`TxCore::recover_after_panic`]); kalıcı
+//!   susturma durumu [`TxState`]'te korunur.
+//!
+//! Kalan sınır: cihazın kendi tamponunda (bir cihaz periyodu, ~10 ms) bekleyen ve susturma
+//! açıldıktan sonra halkaya yazılan örnekler bu kuralın dışında kalır; yakalama QPC damgası
+//! halkada tutulmadığından ayırt edilemez (T002-D2 sözleşme notu).
 
 use sv_audio_io::processor::{MonotonicClock, RtClock, elapsed_us};
 use sv_codec::encoder::OpusEncoder;
@@ -154,6 +169,10 @@ pub struct TxCore {
     preroll_frame_samples: usize,
     phase: Phase,
     tail_left: u32,
+    /// Geçerli frame'in bir bloğu susturma/sağırlık sırasında işlendi: gönderilmez.
+    frame_muted: bool,
+    /// Susturma açıldı: sıradaki turda yakalama birikimi atılır.
+    flush_capture: bool,
     pending_params: Option<EncoderParams>,
     clock: MonotonicClock,
     frame_cost_us: u32,
@@ -196,10 +215,25 @@ impl TxCore {
                 ts: state.clock,
             },
             tail_left: 0,
+            frame_muted: false,
+            flush_capture: false,
             pending_params: None,
             clock: MonotonicClock::new(),
             frame_cost_us: 0,
         })
+    }
+
+    /// Panik kurtarma yolu (RT dışı; pipeline thread'i ve testler aynı kodu kullanır).
+    /// Yakalama birikimi atılır: yarıda kalan bir susturma açılışının boşaltması kaybolmuş
+    /// olabilir (gizlilik, B1). Zaman damgası atılan süre kadar ilerler.
+    pub fn recover_after_panic(io: &mut TxIo) {
+        let _ = io.front.discard_all();
+    }
+
+    /// Gizlilik: PTT kuyruğunu bitirir ve ön-kaydı temizler.
+    fn close_gate_for_privacy(&mut self) {
+        self.tail_left = 0;
+        self.preroll_len = 0;
     }
 
     /// Kodlayıcı gecikmesi (48 kHz örnek; lookahead + zincir).
@@ -223,19 +257,23 @@ impl TxCore {
     ) -> TxCommandOutcome {
         match cmd {
             PipelineCommand::SetMuted(m) => {
+                let was = state.muted || state.deafened;
                 state.muted = m;
+                self.on_privacy_change(was, state);
                 TxCommandOutcome::Applied
             }
             PipelineCommand::SetDeafened(d) => {
+                let was = state.muted || state.deafened;
                 state.deafened = d;
+                self.on_privacy_change(was, state);
                 TxCommandOutcome::Applied
             }
             PipelineCommand::SetPtt(cfg) => {
                 state.ptt = cfg.clamped();
                 if !state.ptt.enabled {
                     state.ptt_pressed = false;
-                    self.tail_left = 0;
                 }
+                self.close_gate_for_privacy();
                 TxCommandOutcome::Applied
             }
             PipelineCommand::PttGate(pressed) => {
@@ -267,6 +305,17 @@ impl TxCore {
         }
     }
 
+    /// Susturma/sağırlık geçişi (B1). Kapanırken kapı kapanır; açılırken halka boşaltılır.
+    fn on_privacy_change(&mut self, was_silenced: bool, state: &TxState) {
+        let now_silenced = state.muted || state.deafened;
+        if now_silenced {
+            self.close_gate_for_privacy();
+        } else if was_silenced {
+            self.flush_capture = true;
+            self.close_gate_for_privacy();
+        }
+    }
+
     /// Kullanılabilir tüm yakalama bloklarını işler, tamamlanan frame'leri gönderir; en az bir
     /// datagram kuyruğa alındıysa ağ pompasını **bir kez** uyandırır. RT güvenli.
     pub fn process(
@@ -276,6 +325,11 @@ impl TxCore {
         metrics: &PipelineMetrics,
     ) -> TxCycle {
         let mut cycle = TxCycle::default();
+        if self.flush_capture {
+            self.flush_capture = false;
+            let n = io.front.discard_all();
+            PipelineMetrics::add(&metrics.tx_unmute_flushed_samples, n as u64);
+        }
         let stale = io.front.discard_stale();
         if stale > 0 {
             PipelineMetrics::add(&metrics.capture_stale_samples, stale as u64);
@@ -357,6 +411,10 @@ impl TxCore {
         if self.frame_len == 0 {
             self.frame_ts = ts;
             self.frame_ns = true;
+            self.frame_muted = false;
+        }
+        if state.muted || state.deafened {
+            self.frame_muted = true;
         }
         self.block.set_timestamp(ts);
         let ctx = TxContext {
@@ -390,7 +448,10 @@ impl TxCore {
         let fs = self.frame_len;
         self.frame_len = 0;
         let mut queued = 0u32;
-        if state.wants_send(self.tail_left) {
+        // Gizlilik (B1): susturma sırasında işlenmiş bir blok içeren frame gönderilmez ve
+        // ön-kayda alınmaz.
+        let clean = !self.frame_muted && !state.muted && !state.deafened;
+        if clean && state.wants_send(self.tail_left) {
             if self.phase != Phase::Talking && state.ptt.enabled {
                 queued = queued.saturating_add(self.flush_preroll(io, state, metrics, fs));
             }
@@ -412,8 +473,12 @@ impl TxCore {
                 self.tail_left = self.tail_left.saturating_sub(1);
             }
         } else {
+            let entering_silence = self.phase == Phase::Talking;
             queued = queued.saturating_add(self.go_silent(io, state, metrics, self.frame_ts));
-            if state.ptt.enabled {
+            // Susmaya girilen frame (zaman damgasını `SILENCE` paketi taşır) ön-kayda alınmaz:
+            // aksi hâlde PTT hemen yeniden basılınca aynı zaman damgası farklı sıra
+            // numarasıyla ses olarak giderdi (B9). Kirli frame de alınmaz (B1).
+            if state.ptt.enabled && clean && !entering_silence {
                 self.store_preroll(fs);
             }
         }
@@ -509,7 +574,8 @@ impl TxCore {
                     seq,
                     ts,
                 };
-                // Susmaya girilen frame ön-kayda alınmaz: ön-kayıt bu paketten sonra başlar.
+                // Konuşma sırasında ön-kayıt boştur; yine de temizlenir. Susmaya girilen frame'i
+                // `finish_frame` ön-kayda almaz: ön-kayıt bu paketten **sonraki** frame'le başlar.
                 self.preroll_len = 0;
                 self.send_silence(io, metrics, seq, ts)
             }

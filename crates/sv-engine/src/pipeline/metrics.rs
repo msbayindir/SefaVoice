@@ -56,6 +56,7 @@ pub struct PipelineMetrics {
     pub(crate) tx_preroll_frames: AtomicU64,
     pub(crate) tx_encode_errors: AtomicU64,
     pub(crate) tx_param_errors: AtomicU64,
+    pub(crate) tx_unmute_flushed_samples: AtomicU64,
     pub(crate) capture_stale_samples: AtomicU64,
     pub(crate) capture_resampler_dropped: AtomicU64,
     pub(crate) encoder_bitrate_bps: AtomicU32,
@@ -114,6 +115,7 @@ impl PipelineMetrics {
             tx_preroll_frames: AtomicU64::new(0),
             tx_encode_errors: AtomicU64::new(0),
             tx_param_errors: AtomicU64::new(0),
+            tx_unmute_flushed_samples: AtomicU64::new(0),
             capture_stale_samples: AtomicU64::new(0),
             capture_resampler_dropped: AtomicU64::new(0),
             encoder_bitrate_bps: AtomicU32::new(0),
@@ -224,6 +226,7 @@ impl PipelineMetrics {
             tx_preroll_frames: l(&self.tx_preroll_frames),
             tx_encode_errors: l(&self.tx_encode_errors),
             tx_param_errors: l(&self.tx_param_errors),
+            tx_unmute_flushed_samples: l(&self.tx_unmute_flushed_samples),
             capture_stale_samples: l(&self.capture_stale_samples),
             capture_resampler_dropped: l(&self.capture_resampler_dropped),
             encoder_bitrate_bps: self.encoder_bitrate_bps.load(Ordering::Relaxed),
@@ -289,6 +292,9 @@ pub struct PipelineSnapshot {
     pub tx_encode_errors: u64,
     /// Reddedilen encoder parametresi.
     pub tx_param_errors: u64,
+    /// Susturma/sağırlık açılışında (ve panik kurtarmada) atılan yakalama birikimi
+    /// (aralıklı örnek; gizlilik B1).
+    pub tx_unmute_flushed_samples: u64,
     /// Yakalama halkasında hedef/yaş politikasıyla atılan bayat örnek (aralıklı).
     pub capture_stale_samples: u64,
     /// TX resampler FIFO'sunda taşmayla atılan örnek.

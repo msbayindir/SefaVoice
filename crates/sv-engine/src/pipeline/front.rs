@@ -245,6 +245,25 @@ impl CaptureFrontEnd {
         }
     }
 
+    /// Halkada ve iç tamponlarda bekleyen **tüm** yakalamayı atar (susturma açılışı, panik
+    /// kurtarma). Atılan süre zaman damgası için bayat sayılır (gerçek zamanla ilerler).
+    /// Atılan aralıklı örnek sayısını döndürür. RT güvenli.
+    pub fn discard_all(&mut self) -> usize {
+        // Üreticinin attıkları da sayılsın (zaman damgası sürekliliği).
+        let stale = self.discard_stale();
+        let n = self.consumer.available();
+        self.consumer.clear();
+        if n > 0 {
+            let frames = (n / self.channels) as u64;
+            let in48 = frames.saturating_mul(u64::from(SAMPLE_RATE_HZ)) / u64::from(self.rate_hz);
+            self.stale_48k = self.stale_48k.saturating_add(in48);
+        }
+        // 48 kHz biriktiricideki yarım blok da susturma sırasında yakalanmış olabilir.
+        self.stale_48k = self.stale_48k.saturating_add(self.acc_len as u64);
+        self.reset();
+        stale.saturating_add(n)
+    }
+
     /// Tamponları sıfırlar (yeniden başlatma). Halka içeriği politikayla atılır.
     pub fn reset(&mut self) {
         self.acc_len = 0;
