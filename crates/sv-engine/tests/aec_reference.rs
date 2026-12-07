@@ -185,3 +185,54 @@ fn stalled_reader_drops_oldest_and_resumes_with_fresh_audio() {
     );
     p.shutdown();
 }
+
+/// N2: render cihazı yeniden açılınca (yeni referans halkası) denetleyici TX zincir
+/// kurucusunu **yeni okuyucuyla** yeniden çağırır ve yeni okuyucu blok alır; eski okuyucu
+/// eski (artık beslenmeyen) halkada kalmaz.
+#[test]
+fn render_reopen_hands_new_reader_to_tx_chain_factory() {
+    use std::sync::Mutex;
+    use sv_engine::controller::{Controller, TxChainContext};
+
+    let (mut b, p) = start(Some(AecReferenceConfig::default()));
+    let seen: Arc<Mutex<Vec<Arc<Seen>>>> = Arc::new(Mutex::new(Vec::new()));
+    let with_ref = Arc::new(AtomicU64::new(0));
+    let mut c = Controller::new();
+    let (s2, w2) = (Arc::clone(&seen), Arc::clone(&with_ref));
+    c.set_tx_chain_factory(Box::new(move |ctx: TxChainContext| {
+        let reader = ctx.aec_reference?;
+        w2.fetch_add(1, Ordering::SeqCst);
+        let st = Arc::new(Seen::default());
+        s2.lock().unwrap().push(Arc::clone(&st));
+        match chain_with(reader, &st) {
+            PipelineCommand::ReplaceTxChain(chain) => Some(chain),
+            _ => None,
+        }
+    }))
+    .unwrap();
+    c.attach(p).unwrap();
+    assert_eq!(with_ref.load(Ordering::SeqCst), 1);
+    let first = Arc::clone(&seen.lock().unwrap()[0]);
+    assert!(wait_until(T5, || first.blocks.load(Ordering::Relaxed) > 20));
+
+    c.reopen(sv_core::audio::Direction::Render, &mut b).unwrap();
+    assert!(
+        wait_until(T5, || {
+            c.poll();
+            with_ref.load(Ordering::SeqCst) == 2
+        }),
+        "render yeniden açılınca TX zinciri yeni okuyucuyla kurulmadı"
+    );
+    let second = Arc::clone(&seen.lock().unwrap()[1]);
+    assert!(
+        wait_until(T5, || second.blocks.load(Ordering::Relaxed) > 20),
+        "yeni okuyucu blok almıyor"
+    );
+    assert!(wait_until(T5, || second
+        .energy_micro
+        .load(Ordering::Relaxed)
+        > 50_000));
+    assert_eq!(second.out_of_order.load(Ordering::Relaxed), 0);
+    assert!(!c.has_pending());
+    c.stop_pipeline();
+}

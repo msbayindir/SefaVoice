@@ -25,7 +25,8 @@
 //! Denetleyici bunları bağlanınca, NS kipi değişince ve `PipelineRestarted`'da (panik sonrası
 //! yeniden kurulan çekirdek varsayılan zincir/politikayla başlar) yeniden uygular; kuyruk
 //! doluysa `poll` yeniden dener. AEC referans okuyucusu ([`crate::pipeline::AecReference`])
-//! TX kurucusuna [`TxChainContext`] ile verilir; TX yeniden başlayınca halka yenilenir.
+//! TX kurucusuna [`TxChainContext`] ile verilir; TX yeniden başlayınca halka yenilenir; render
+//! cihazı yeniden açılınca (yeni halka) TX zinciri yeni okuyucuyla yeniden kurulur (N2).
 //!
 //! UI hata metni [`describe_net_error`] ile `NetError`'dan üretilir (T004-D12); metinler
 //! adres, anahtar ya da davet içermez.
@@ -614,10 +615,19 @@ impl Controller {
             return Ok(());
         };
         let result = p.reopen(direction, backend);
+        let new_reference =
+            result.is_ok() && direction == Direction::Render && p.aec_reference_enabled();
         self.emit(EngineEvent::AudioDeviceStateChanged {
             direction,
             state: AudioDeviceState::Reopening,
         });
+        if new_reference && self.tx_chain_factory.is_some() {
+            // N2: yeni render akışının yeni referans halkası var; eski okuyucu (TX zincirinde)
+            // artık blok almaz. Zincir yeni okuyucuyla yeniden kurulur; kuyruk doluysa kirli
+            // kalır ve `poll` yeniden dener.
+            self.dirty.tx_chain = true;
+            let _ = self.flush_dirty();
+        }
         let state = if result.is_ok() {
             AudioDeviceState::Ok
         } else {
