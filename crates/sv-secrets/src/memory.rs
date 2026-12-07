@@ -1,6 +1,6 @@
 //! Bellek içi sahte depo (testler). Sahibi: T004.
 //!
-//! Kaydı gerçek depoyla aynı düz metin blob biçiminde (v1) tutar; böylece kodlama da
+//! Kaydı gerçek depoyla aynı düz metin blob biçiminde (v2) tutar; böylece kodlama da
 //! gidiş-dönüşte sınanır. Kalıcılık ve şifreleme yoktur; yalnızca test ve geliştirme içindir.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};

@@ -1,24 +1,38 @@
-//! `SecretStore` trait'i ve kayıt tipleri (kimlik + en çok 1 sabitlenmiş eş). Sahibi: T004.
+//! `SecretStore` trait'i ve kayıt tipleri (kimlik + en çok 1 sabitlenmiş eş + eşin son
+//! bilinen adresleri). Sahibi: T004; v2 (eş adresleri): T006-O3.
 //!
-//! Kimlik tohumu ve sabitlenmiş eş kaydı **tek** bir kayıtta (tek DPAPI blobu) tutulur
-//! (ADR-008): eş listesine dışarıdan elle ekleme yapılamaz, kayıt bütünüyle korunur.
+//! Kimlik tohumu, sabitlenmiş eş ve eşin son bilinen adresleri **tek** bir kayıtta (tek
+//! DPAPI blobu) tutulur (ADR-008): eş listesine dışarıdan elle ekleme yapılamaz, kayıt
+//! bütünüyle korunur.
 //!
-//! ## Düz metin blob biçimi v1 (DPAPI'nin içinde; sabit 78 B)
+//! ## Düz metin blob biçimi v2 (DPAPI'nin içinde; sabit [`RECORD_LEN`] = 171 B)
 //! | Ofset | Uzunluk | Alan |
 //! |---|---|---|
 //! | 0 | 4 | sihirli sayı `"SVSR"` |
-//! | 4 | 1 | biçim sürümü = `1` |
+//! | 4 | 1 | biçim sürümü = `2` |
 //! | 5 | 1 | bayraklar: bit0 = eş var; diğer bitler `0` olmak zorunda |
 //! | 6 | 32 | Ed25519 kimlik tohumu (RFC 8032 gizli anahtar) |
 //! | 38 | 32 | sabitlenmiş eşin Ed25519 açık anahtarı (eş yoksa sıfır) |
 //! | 70 | 8 | eşleşme zamanı, Unix saniye, büyük endian (eş yoksa sıfır) |
+//! | 78 | 1 | kayıtlı eş adresi sayısı `n`, `0..=`[`MAX_PEER_ADDRS`] (eş yoksa `0`) |
+//! | 79 | 4 × 23 | adres yuvaları; ilk `n` dolu, kalanlar tümüyle sıfır |
+//!
+//! Adres yuvası (23 B): aile (1 B: `4` ya da `6`) · IP (16 B; IPv4 ilk 4 baytta, kalan 12
+//! bayt sıfır) · kapı (2 B, büyük endian, `0` olamaz) · IPv6 kapsam kimliği (4 B, büyük
+//! endian; IPv4'te sıfır). IP belirtilmemiş (`0.0.0.0`/`::`) ya da çok noktaya yayın olamaz;
+//! aynı adres iki kez yer alamaz. Sıra: en son bağlanılan önce.
+//!
+//! ## v1 (sabit 78 B) — yalnız okunur
+//! v2'nin ilk 78 baytı, sürüm = `1`; adres alanı yoktur. v1 kayıt boş adres listesiyle
+//! okunur ve ilk yazımda v2'ye yükseltilir ([`SecretRecord::encode`] her zaman v2 üretir).
 //!
 //! Biçim değişikliği sürüm artırımı gerektirir (T004 görev dosyası "Geri alma").
 
 use core::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use sv_core::net::PUBLIC_KEY_LEN;
-use sv_core::redact::{PublicKey, SecretBytes};
+use sv_core::redact::{PeerAddr, PublicKey, SecretBytes};
 use zeroize::Zeroizing;
 
 /// Ed25519 kimlik tohumunun uzunluğu (B).
@@ -27,18 +41,34 @@ pub const IDENTITY_SEED_LEN: usize = 32;
 /// Düz metin kayıt blobunun sihirli sayısı.
 pub const RECORD_MAGIC: [u8; 4] = *b"SVSR";
 
-/// Düz metin kayıt biçimi sürümü.
-pub const RECORD_VERSION: u8 = 1;
+/// Yazılan düz metin kayıt biçimi sürümü.
+pub const RECORD_VERSION: u8 = 2;
 
-/// Düz metin kayıt blobunun sabit uzunluğu (B).
-pub const RECORD_LEN: usize = 4 + 1 + 1 + IDENTITY_SEED_LEN + PUBLIC_KEY_LEN + 8;
+/// Okunabilen eski kayıt biçimi sürümü (adres alanı yok).
+pub const RECORD_VERSION_V1: u8 = 1;
+
+/// v1 kayıt blobunun sabit uzunluğu (B).
+pub const RECORD_LEN_V1: usize = 4 + 1 + 1 + IDENTITY_SEED_LEN + PUBLIC_KEY_LEN + 8;
+
+/// Kayıtta tutulan en çok eş adresi.
+pub const MAX_PEER_ADDRS: usize = 4;
+
+/// Tek adres yuvasının uzunluğu (B): aile + IP + kapı + kapsam kimliği.
+pub const ADDR_SLOT_LEN: usize = 1 + 16 + 2 + 4;
+
+/// Yazılan (v2) düz metin kayıt blobunun sabit uzunluğu (B).
+pub const RECORD_LEN: usize = RECORD_LEN_V1 + 1 + MAX_PEER_ADDRS * ADDR_SLOT_LEN;
 
 const FLAG_PEER: u8 = 0x01;
+const FAMILY_V4: u8 = 4;
+const FAMILY_V6: u8 = 6;
+
+type AddrSlot = [u8; ADDR_SLOT_LEN];
 
 /// Kimlik tohumu (sır). `Debug` içerik basmaz, düşerken sıfırlanır.
 pub type IdentitySeed = SecretBytes<IDENTITY_SEED_LEN>;
 
-/// Sır deposu hataları. Mesajlar dosya yolu, anahtar ya da içerik taşımaz.
+/// Sır deposu hataları. Mesajlar dosya yolu, anahtar, adres ya da içerik taşımaz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SecretsError {
@@ -60,6 +90,9 @@ pub enum SecretsError {
     /// Bu platformda kullanılamıyor.
     #[error("secrets: not supported on this platform")]
     Unsupported,
+    /// Sabitlenmiş eş yok (ör. eş olmadan adres yazılmak istendi).
+    #[error("secrets: no pinned peer")]
+    NoPinnedPeer,
 }
 
 /// Sabitlenmiş eş kaydı (en çok bir tane).
@@ -89,19 +122,75 @@ pub enum PinPolicy {
     ReplaceConfirmed,
 }
 
-/// Depolanan tek kayıt: kimlik tohumu + isteğe bağlı sabitlenmiş eş.
+/// Depolanan tek kayıt: kimlik tohumu + isteğe bağlı sabitlenmiş eş + eşin son bilinen
+/// adresleri (yalnız eş varken; en çok [`MAX_PEER_ADDRS`]).
 pub struct SecretRecord {
     identity_seed: IdentitySeed,
     peer: Option<PinnedPeer>,
+    /// Kodlanmış adres yuvaları (düşerken sıfırlanır); ilk `addr_count` dolu.
+    addr_slots: Zeroizing<[AddrSlot; MAX_PEER_ADDRS]>,
+    addr_count: u8,
 }
 
 impl fmt::Debug for SecretRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Adresler yazılmaz; yalnız sayısı.
         f.debug_struct("SecretRecord")
             .field("identity_seed", &self.identity_seed)
             .field("peer", &self.peer)
+            .field("peer_addr_count", &self.addr_count)
             .finish()
     }
+}
+
+/// Adres kaydedilebilir mi: kapı `0`, belirtilmemiş ya da çok noktaya yayın IP aranamaz.
+fn storable(a: &SocketAddr) -> bool {
+    a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast()
+}
+
+fn encode_slot(a: &SocketAddr) -> AddrSlot {
+    let mut s = [0u8; ADDR_SLOT_LEN];
+    let (family, rest) = s.split_at_mut(1);
+    let (ip, rest) = rest.split_at_mut(16);
+    let (port, scope) = rest.split_at_mut(2);
+    match a {
+        SocketAddr::V4(v4) => {
+            family.copy_from_slice(&[FAMILY_V4]);
+            if let Some(dst) = ip.get_mut(..4) {
+                dst.copy_from_slice(&v4.ip().octets());
+            }
+        }
+        SocketAddr::V6(v6) => {
+            family.copy_from_slice(&[FAMILY_V6]);
+            ip.copy_from_slice(&v6.ip().octets());
+            scope.copy_from_slice(&v6.scope_id().to_be_bytes());
+        }
+    }
+    port.copy_from_slice(&a.port().to_be_bytes());
+    s
+}
+
+/// Dolu yuvayı çözer; geçersizse `None` (katı: kanonik olmayan yuva da reddedilir).
+fn decode_slot(s: &AddrSlot) -> Option<SocketAddr> {
+    let (family, rest) = s.split_at(1);
+    let (ip, rest) = rest.split_at(16);
+    let (port, scope) = rest.split_at(2);
+    let ip: [u8; 16] = ip.try_into().ok()?;
+    let port = u16::from_be_bytes(port.try_into().ok()?);
+    let scope = u32::from_be_bytes(scope.try_into().ok()?);
+    let addr = match family {
+        [FAMILY_V4] => {
+            let (v4, pad) = ip.split_at(4);
+            if pad.iter().any(|&b| b != 0) || scope != 0 {
+                return None;
+            }
+            let v4: [u8; 4] = v4.try_into().ok()?;
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(v4), port))
+        }
+        [FAMILY_V6] => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(ip), port, 0, scope)),
+        _ => return None,
+    };
+    storable(&addr).then_some(addr)
 }
 
 impl SecretRecord {
@@ -110,6 +199,8 @@ impl SecretRecord {
         Self {
             identity_seed,
             peer: None,
+            addr_slots: Zeroizing::new([[0u8; ADDR_SLOT_LEN]; MAX_PEER_ADDRS]),
+            addr_count: 0,
         }
     }
 
@@ -123,19 +214,83 @@ impl SecretRecord {
         self.peer.as_ref()
     }
 
+    /// Eşin son bilinen adresleri, en son bağlanılan önce (en çok [`MAX_PEER_ADDRS`]).
+    /// Redakte eden tipte döner; değerleri loglanmamalıdır.
+    pub fn peer_addrs(&self) -> impl Iterator<Item = PeerAddr> + '_ {
+        self.addr_slots
+            .iter()
+            .take(usize::from(self.addr_count))
+            .filter_map(decode_slot)
+            .map(PeerAddr::new)
+    }
+
+    /// Kayıtlı eş adresi sayısı.
+    pub fn peer_addr_count(&self) -> usize {
+        usize::from(self.addr_count)
+    }
+
+    /// Eşin adres listesini verilen sırayla değiştirir. Aranamayan adresler (kapı `0`,
+    /// belirtilmemiş/çok noktaya yayın IP) ve yinelenenler atlanır; en çok
+    /// [`MAX_PEER_ADDRS`] tutulur (fazlası atılır). IPv6 akış etiketi saklanmaz.
+    ///
+    /// Liste gerçekten değiştiyse `Ok(true)`; aynıysa `Ok(false)` (çağıran diske yazmayabilir).
+    /// Eş yoksa [`SecretsError::NoPinnedPeer`] ve kayıt değişmez.
+    pub fn set_peer_addrs(&mut self, addrs: &[PeerAddr]) -> Result<bool, SecretsError> {
+        if self.peer.is_none() {
+            return Err(SecretsError::NoPinnedPeer);
+        }
+        let mut slots = Zeroizing::new([[0u8; ADDR_SLOT_LEN]; MAX_PEER_ADDRS]);
+        let mut n = 0usize;
+        for a in addrs {
+            let a = a.expose();
+            if !storable(&a) {
+                continue;
+            }
+            let slot = encode_slot(&a);
+            let Some((used, free)) = slots.split_at_mut_checked(n) else {
+                break;
+            };
+            if used.contains(&slot) {
+                continue;
+            }
+            let Some(dst) = free.first_mut() else {
+                break;
+            };
+            *dst = slot;
+            n += 1;
+        }
+        let n = u8::try_from(n).map_err(|_| SecretsError::Corrupt)?;
+        let changed = n != self.addr_count || *slots != *self.addr_slots;
+        if changed {
+            self.addr_slots = slots;
+            self.addr_count = n;
+        }
+        Ok(changed)
+    }
+
+    fn clear_peer_addrs(&mut self) {
+        self.addr_slots = Zeroizing::new([[0u8; ADDR_SLOT_LEN]; MAX_PEER_ADDRS]);
+        self.addr_count = 0;
+    }
+
     /// Eşi sabitler. En çok 1 eş: farklı bir eş zaten varsa [`PinPolicy::ReplaceConfirmed`]
-    /// olmadan [`SecretsError::PeerAlreadyPinned`] döner.
+    /// olmadan [`SecretsError::PeerAlreadyPinned`] döner. Eş değişirse eski eşin adresleri
+    /// silinir; aynı eş yeniden sabitlenirse adresler kalır.
     pub fn pin_peer(
         &mut self,
         public_key: PublicKey,
         paired_at_unix: u64,
         policy: PinPolicy,
     ) -> Result<(), SecretsError> {
-        if let Some(existing) = &self.peer {
-            let same = existing.public_key.as_bytes() == public_key.as_bytes();
-            if !same && policy == PinPolicy::OnlyIfEmpty {
-                return Err(SecretsError::PeerAlreadyPinned);
-            }
+        let same = self
+            .peer
+            .as_ref()
+            .is_some_and(|p| p.public_key.as_bytes() == public_key.as_bytes());
+        if self.peer.is_some() && !same && policy == PinPolicy::OnlyIfEmpty {
+            return Err(SecretsError::PeerAlreadyPinned);
+        }
+        if !same {
+            self.clear_peer_addrs();
         }
         self.peer = Some(PinnedPeer {
             public_key,
@@ -144,19 +299,22 @@ impl SecretRecord {
         Ok(())
     }
 
-    /// "Eşi unut": sabitlemeyi siler. Eş vardıysa `true`. (Etkin görüşmeyi sonlandırmak ve
-    /// yeniden bağlanmayı durdurmak oturum katmanının işidir — T006.)
+    /// "Eşi unut": sabitlemeyi ve eşin adreslerini siler. Eş vardıysa `true`. (Etkin
+    /// görüşmeyi sonlandırmak ve yeniden bağlanmayı durdurmak oturum katmanının işidir — T006.)
     pub fn forget_peer(&mut self) -> bool {
+        self.clear_peer_addrs();
         self.peer.take().is_some()
     }
 
-    /// "Kimliğimi yenile": yeni tohum; eski eş sabitlemesi de silinir (yeniden eşleşme gerekir).
+    /// "Kimliğimi yenile": yeni tohum; eski eş sabitlemesi ve adresleri de silinir (yeniden
+    /// eşleşme gerekir).
     pub fn renew_identity(&mut self, new_seed: IdentitySeed) {
         self.identity_seed = new_seed;
         self.peer = None;
+        self.clear_peer_addrs();
     }
 
-    /// Düz metin blobu (v1). Dönen tampon düşerken sıfırlanır.
+    /// Düz metin blobu (her zaman v2). Dönen tampon düşerken sıfırlanır.
     pub fn encode(&self) -> Zeroizing<[u8; RECORD_LEN]> {
         let mut out = Zeroizing::new([0u8; RECORD_LEN]);
         let (magic, rest) = out.split_at_mut(4);
@@ -166,19 +324,35 @@ impl SecretRecord {
         let (flags, rest) = rest.split_at_mut(1);
         let (seed, rest) = rest.split_at_mut(IDENTITY_SEED_LEN);
         seed.copy_from_slice(self.identity_seed.expose());
-        let (pk, ts) = rest.split_at_mut(PUBLIC_KEY_LEN);
+        let (pk, rest) = rest.split_at_mut(PUBLIC_KEY_LEN);
+        let (ts, rest) = rest.split_at_mut(8);
+        let (count, slots) = rest.split_at_mut(1);
         if let Some(peer) = &self.peer {
             flags.copy_from_slice(&[FLAG_PEER]);
             pk.copy_from_slice(peer.public_key.as_bytes());
             ts.copy_from_slice(&peer.paired_at_unix.to_be_bytes());
+            count.copy_from_slice(&[self.addr_count]);
+            for (dst, src) in slots
+                .as_chunks_mut::<ADDR_SLOT_LEN>()
+                .0
+                .iter_mut()
+                .zip(self.addr_slots.iter().take(usize::from(self.addr_count)))
+            {
+                dst.copy_from_slice(src);
+            }
         }
         out
     }
 
-    /// Düz metin blobunu çözer. Uzunluk, sihirli sayı, sürüm ve ayrılmış bitler denetlenir.
+    /// Düz metin blobunu çözer (v2; v1 boş adres listesiyle). Uzunluk, sihirli sayı, sürüm,
+    /// ayrılmış bitler ve adres yuvaları denetlenir; kabul edilen v2 blob kanoniktir
+    /// (`encode` aynı baytları üretir).
     pub fn decode(bytes: &[u8]) -> Result<Self, SecretsError> {
-        let raw: &[u8; RECORD_LEN] = bytes.try_into().map_err(|_| SecretsError::Corrupt)?;
-        let (magic, rest) = raw.split_at(4);
+        if bytes.len() < RECORD_LEN_V1 {
+            return Err(SecretsError::Corrupt);
+        }
+        let (head, tail) = bytes.split_at(RECORD_LEN_V1);
+        let (magic, rest) = head.split_at(4);
         if magic != RECORD_MAGIC {
             return Err(SecretsError::Corrupt);
         }
@@ -187,8 +361,13 @@ impl SecretRecord {
         let (&[version], &[flags]) = (version, flags) else {
             return Err(SecretsError::Corrupt);
         };
-        if version != RECORD_VERSION {
-            return Err(SecretsError::UnsupportedVersion(version));
+        let expected_tail = match version {
+            RECORD_VERSION_V1 => 0,
+            RECORD_VERSION => RECORD_LEN - RECORD_LEN_V1,
+            v => return Err(SecretsError::UnsupportedVersion(v)),
+        };
+        if tail.len() != expected_tail {
+            return Err(SecretsError::Corrupt);
         }
         if flags & !FLAG_PEER != 0 {
             return Err(SecretsError::Corrupt);
@@ -209,10 +388,55 @@ impl SecretRecord {
             }
             None
         };
-        Ok(Self {
+        let mut rec = Self {
             identity_seed,
             peer,
-        })
+            addr_slots: Zeroizing::new([[0u8; ADDR_SLOT_LEN]; MAX_PEER_ADDRS]),
+            addr_count: 0,
+        };
+        if version == RECORD_VERSION {
+            rec.decode_addrs(tail)?;
+        }
+        Ok(rec)
+    }
+
+    /// v2 adres alanı: sayı + yuvalar. Eş yoksa her şey sıfır olmalı.
+    fn decode_addrs(&mut self, tail: &[u8]) -> Result<(), SecretsError> {
+        let (count, slots) = tail.split_first().ok_or(SecretsError::Corrupt)?;
+        let n = usize::from(*count);
+        if n > MAX_PEER_ADDRS || (self.peer.is_none() && n != 0) {
+            return Err(SecretsError::Corrupt);
+        }
+        let (chunks, extra) = slots.as_chunks::<ADDR_SLOT_LEN>();
+        if !extra.is_empty() || chunks.len() != MAX_PEER_ADDRS {
+            return Err(SecretsError::Corrupt);
+        }
+        for (i, &slot) in chunks.iter().enumerate() {
+            let dst = self.addr_slots.get_mut(i).ok_or(SecretsError::Corrupt)?;
+            if i >= n {
+                if slot != [0u8; ADDR_SLOT_LEN] {
+                    return Err(SecretsError::Corrupt);
+                }
+                continue;
+            }
+            // Geçerli ve kanonik olmalı (yeniden kodlanınca aynı baytlar).
+            let a = decode_slot(&slot).ok_or(SecretsError::Corrupt)?;
+            if encode_slot(&a) != slot {
+                return Err(SecretsError::Corrupt);
+            }
+            *dst = slot;
+        }
+        let (used, _) = self
+            .addr_slots
+            .split_at_checked(n)
+            .ok_or(SecretsError::Corrupt)?;
+        for (i, s) in used.iter().enumerate() {
+            if used.iter().skip(i + 1).any(|o| o == s) {
+                return Err(SecretsError::Corrupt);
+            }
+        }
+        self.addr_count = u8::try_from(n).map_err(|_| SecretsError::Corrupt)?;
+        Ok(())
     }
 }
 
@@ -241,15 +465,47 @@ mod tests {
         IdentitySeed::new([b; IDENTITY_SEED_LEN])
     }
 
+    fn pa(s: &str) -> PeerAddr {
+        PeerAddr::new(s.parse().unwrap())
+    }
+
+    fn addrs(rec: &SecretRecord) -> Vec<SocketAddr> {
+        rec.peer_addrs().map(|a| a.expose()).collect()
+    }
+
+    /// v1 blobu (eski sürümün `encode` çıktısıyla aynı yerleşim), elle kurulur.
+    fn v1_blob(seed_b: u8, peer: Option<([u8; 32], u64)>) -> Vec<u8> {
+        let mut v = Vec::with_capacity(RECORD_LEN_V1);
+        v.extend_from_slice(b"SVSR");
+        v.push(1);
+        v.push(u8::from(peer.is_some()));
+        v.extend_from_slice(&[seed_b; 32]);
+        let (pk, ts) = peer.unwrap_or(([0; 32], 0));
+        v.extend_from_slice(&pk);
+        v.extend_from_slice(&ts.to_be_bytes());
+        assert_eq!(v.len(), 78);
+        v
+    }
+
+    fn paired() -> SecretRecord {
+        let mut rec = SecretRecord::new(seed(7));
+        rec.pin_peer(PublicKey::from_bytes([9; 32]), 5, PinPolicy::OnlyIfEmpty)
+            .unwrap();
+        rec
+    }
+
     #[test]
     fn encode_decode_roundtrip_with_and_without_peer() {
         let mut rec = SecretRecord::new(seed(7));
         let enc = rec.encode();
         assert_eq!(enc.len(), RECORD_LEN);
-        assert_eq!(RECORD_LEN, 78);
+        assert_eq!(RECORD_LEN_V1, 78);
+        assert_eq!(RECORD_LEN, 171);
+        assert_eq!(enc[4], 2);
         let back = SecretRecord::decode(&enc[..]).unwrap();
         assert_eq!(back.identity_seed().expose(), &[7u8; 32]);
         assert!(back.peer().is_none());
+        assert_eq!(back.peer_addr_count(), 0);
 
         rec.pin_peer(
             PublicKey::from_bytes([9; 32]),
@@ -261,6 +517,80 @@ mod tests {
         let p = back.peer().unwrap();
         assert_eq!(p.public_key.as_bytes(), &[9u8; 32]);
         assert_eq!(p.paired_at_unix, 1_700_000_000);
+        assert_eq!(back.peer_addr_count(), 0);
+    }
+
+    #[test]
+    fn v2_roundtrip_with_addresses_is_canonical() {
+        let mut rec = paired();
+        let list = [
+            pa("203.0.113.7:47820"),
+            pa("[2001:db8::7]:47821"),
+            pa("192.168.1.20:47000"),
+            pa("[fe80::1%3]:47000"),
+        ];
+        assert!(rec.set_peer_addrs(&list).unwrap());
+        let enc = rec.encode();
+        let back = SecretRecord::decode(&enc[..]).unwrap();
+        assert_eq!(
+            addrs(&back),
+            list.iter().map(PeerAddr::expose).collect::<Vec<_>>()
+        );
+        // Kapsam kimliği korunur (bağlantı-yerel IPv6 aranabilsin).
+        match addrs(&back)[3] {
+            SocketAddr::V6(v6) => assert_eq!(v6.scope_id(), 3),
+            SocketAddr::V4(_) => panic!("aile değişti"),
+        }
+        assert_eq!(&back.encode()[..], &enc[..], "kanonik değil");
+        assert_eq!(back.peer().unwrap().public_key.as_bytes(), &[9u8; 32]);
+    }
+
+    #[test]
+    fn v1_is_read_with_empty_addresses_and_upgraded_on_write() {
+        let v1 = v1_blob(3, Some(([0x44; 32], 1_600_000_000)));
+        let mut rec = SecretRecord::decode(&v1).unwrap();
+        assert_eq!(rec.identity_seed().expose(), &[3u8; 32]);
+        let p = rec.peer().unwrap();
+        assert_eq!(p.public_key.as_bytes(), &[0x44; 32]);
+        assert_eq!(p.paired_at_unix, 1_600_000_000);
+        assert_eq!(rec.peer_addr_count(), 0);
+        // İlk yazım v2: ilk 78 bayt sürüm dışında aynı, adres alanı eklenir.
+        let up = rec.encode();
+        assert_eq!(up.len(), RECORD_LEN);
+        assert_eq!(up[4], RECORD_VERSION);
+        assert_eq!(&up[..4], &v1[..4]);
+        assert_eq!(&up[5..RECORD_LEN_V1], &v1[5..]);
+        assert!(up[RECORD_LEN_V1..].iter().all(|&b| b == 0));
+        // Yükseltilmiş kayda adres yazılabilir ve geri okunur.
+        assert!(rec.set_peer_addrs(&[pa("198.51.100.4:9")]).unwrap());
+        let back = SecretRecord::decode(&rec.encode()[..]).unwrap();
+        assert_eq!(addrs(&back), vec!["198.51.100.4:9".parse().unwrap()]);
+
+        // Eşsiz v1.
+        let v1 = v1_blob(1, None);
+        let rec = SecretRecord::decode(&v1).unwrap();
+        assert!(rec.peer().is_none());
+        assert_eq!(rec.peer_addr_count(), 0);
+        // v1 uzunluğu v2 sürümüyle (ya da tersi) kabul edilmez.
+        let mut bad = v1.clone();
+        bad[4] = 2;
+        assert_eq!(
+            SecretRecord::decode(&bad).unwrap_err(),
+            SecretsError::Corrupt
+        );
+        let mut bad = SecretRecord::new(seed(1)).encode().to_vec();
+        bad[4] = 1;
+        assert_eq!(
+            SecretRecord::decode(&bad).unwrap_err(),
+            SecretsError::Corrupt
+        );
+        // v1 tutarlılık denetimi sürer.
+        let mut bad = v1;
+        bad[40] = 1;
+        assert_eq!(
+            SecretRecord::decode(&bad).unwrap_err(),
+            SecretsError::Corrupt
+        );
     }
 
     #[test]
@@ -283,12 +613,14 @@ mod tests {
             SecretRecord::decode(&bad).unwrap_err(),
             SecretsError::Corrupt
         );
-        let mut bad = *good;
-        bad[4] = 2;
-        assert_eq!(
-            SecretRecord::decode(&bad).unwrap_err(),
-            SecretsError::UnsupportedVersion(2)
-        );
+        for v in [0u8, 3, 0xFF] {
+            let mut bad = *good;
+            bad[4] = v;
+            assert_eq!(
+                SecretRecord::decode(&bad).unwrap_err(),
+                SecretsError::UnsupportedVersion(v)
+            );
+        }
         let mut bad = *good;
         bad[5] = 0x80;
         assert_eq!(
@@ -306,6 +638,122 @@ mod tests {
             SecretRecord::decode(&[]).unwrap_err(),
             SecretsError::Corrupt
         );
+        for n in 0..RECORD_LEN_V1 {
+            assert!(SecretRecord::decode(&good[..n]).is_err());
+        }
+    }
+
+    #[test]
+    fn decode_rejects_bad_address_fields() {
+        let mut rec = paired();
+        rec.set_peer_addrs(&[pa("192.0.2.1:1000"), pa("[2001:db8::1]:2000")])
+            .unwrap();
+        let good = rec.encode();
+        assert!(SecretRecord::decode(&good[..]).is_ok());
+        let count = RECORD_LEN_V1;
+        let slot0 = count + 1;
+        let slot1 = slot0 + ADDR_SLOT_LEN;
+        let slot2 = slot1 + ADDR_SLOT_LEN;
+        let corrupt = |f: &dyn Fn(&mut [u8; RECORD_LEN])| {
+            let mut b = *good;
+            f(&mut b);
+            assert_eq!(
+                SecretRecord::decode(&b).unwrap_err(),
+                SecretsError::Corrupt,
+                "kabul edilmemeliydi"
+            );
+        };
+        // Sayı sınır dışı (5, 0xFF) ya da kullanılmayan yuvayı kapsıyor (3: yuva 2 sıfır).
+        corrupt(&|b| b[count] = 5);
+        corrupt(&|b| b[count] = 0xFF);
+        corrupt(&|b| b[count] = 3);
+        // Kullanılmayan yuvada artık bayt.
+        corrupt(&|b| b[slot2 + 5] = 1);
+        corrupt(&|b| b[RECORD_LEN - 1] = 1);
+        // Bilinmeyen aile.
+        corrupt(&|b| b[slot0] = 5);
+        corrupt(&|b| b[slot0] = 0);
+        // IPv4 dolgu/kapsam sıfır değil.
+        corrupt(&|b| b[slot0 + 1 + 4] = 1);
+        corrupt(&|b| b[slot0 + 1 + 16 + 2 + 3] = 1);
+        // Kapı 0.
+        corrupt(&|b| {
+            b[slot0 + 17] = 0;
+            b[slot0 + 18] = 0;
+        });
+        // Belirtilmemiş IP.
+        corrupt(&|b| b[slot0 + 1..slot0 + 5].copy_from_slice(&[0, 0, 0, 0]));
+        // Çok noktaya yayın IP.
+        corrupt(&|b| b[slot0 + 1..slot0 + 5].copy_from_slice(&[224, 0, 0, 1]));
+        // Yinelenen adres.
+        corrupt(&|b| {
+            let s0: [u8; ADDR_SLOT_LEN] = b[slot0..slot1].try_into().unwrap();
+            b[slot1..slot2].copy_from_slice(&s0);
+        });
+        // Eş yokken adres alanı dolu.
+        let bare = SecretRecord::new(seed(1)).encode();
+        let mut b = *bare;
+        b[count] = 1;
+        b[slot0..slot1].copy_from_slice(&good[slot0..slot1]);
+        assert_eq!(SecretRecord::decode(&b).unwrap_err(), SecretsError::Corrupt);
+    }
+
+    #[test]
+    fn address_list_bounds_dedup_and_change_detection() {
+        // Eş yokken adres yazılamaz.
+        let mut bare = SecretRecord::new(seed(1));
+        assert_eq!(
+            bare.set_peer_addrs(&[pa("192.0.2.1:1")]).unwrap_err(),
+            SecretsError::NoPinnedPeer
+        );
+        assert_eq!(bare.peer_addr_count(), 0);
+
+        let mut rec = paired();
+        // Boş → boş: değişiklik yok.
+        assert!(!rec.set_peer_addrs(&[]).unwrap());
+        // Aranamayanlar ve yinelenenler atlanır; en çok 4 tutulur.
+        let input = [
+            pa("0.0.0.0:5"),
+            pa("192.0.2.1:0"),
+            pa("239.1.1.1:5"),
+            pa("192.0.2.1:1"),
+            pa("192.0.2.1:1"),
+            pa("192.0.2.2:1"),
+            pa("192.0.2.3:1"),
+            pa("192.0.2.4:1"),
+            pa("192.0.2.5:1"),
+        ];
+        assert!(rec.set_peer_addrs(&input).unwrap());
+        assert_eq!(rec.peer_addr_count(), MAX_PEER_ADDRS);
+        assert_eq!(
+            addrs(&rec),
+            ["192.0.2.1:1", "192.0.2.2:1", "192.0.2.3:1", "192.0.2.4:1"]
+                .iter()
+                .map(|s| s.parse::<SocketAddr>().unwrap())
+                .collect::<Vec<_>>()
+        );
+        // Aynı liste: değişiklik yok (diske yazılmaz).
+        assert!(!rec.set_peer_addrs(&input).unwrap());
+        // Sıra değişikliği değişikliktir.
+        assert!(
+            rec.set_peer_addrs(&[pa("192.0.2.2:1"), pa("192.0.2.1:1")])
+                .unwrap()
+        );
+        assert_eq!(rec.peer_addr_count(), 2);
+        // Akış etiketi saklanmaz; yalnız ondan farklı adres "değişmedi" sayılır.
+        let v6: SocketAddr = "[2001:db8::9]:7".parse().unwrap();
+        let SocketAddr::V6(mut v6f) = v6 else {
+            panic!()
+        };
+        v6f.set_flowinfo(77);
+        assert!(rec.set_peer_addrs(&[PeerAddr::new(v6)]).unwrap());
+        assert!(
+            !rec.set_peer_addrs(&[PeerAddr::new(SocketAddr::V6(v6f))])
+                .unwrap()
+        );
+        // Boşaltma.
+        assert!(rec.set_peer_addrs(&[]).unwrap());
+        assert_eq!(rec.peer_addr_count(), 0);
     }
 
     #[test]
@@ -314,15 +762,25 @@ mod tests {
         let a = PublicKey::from_bytes([1; 32]);
         let b = PublicKey::from_bytes([2; 32]);
         rec.pin_peer(a, 1, PinPolicy::OnlyIfEmpty).unwrap();
-        // Aynı anahtarı yeniden sabitlemek serbest (zaman güncellenir).
+        rec.set_peer_addrs(&[pa("192.0.2.1:1")]).unwrap();
+        // Aynı anahtarı yeniden sabitlemek serbest (zaman güncellenir, adresler kalır).
         rec.pin_peer(a, 2, PinPolicy::OnlyIfEmpty).unwrap();
+        assert_eq!(rec.peer_addr_count(), 1);
         assert_eq!(
             rec.pin_peer(b, 3, PinPolicy::OnlyIfEmpty).unwrap_err(),
             SecretsError::PeerAlreadyPinned
         );
         assert_eq!(rec.peer().unwrap().public_key.as_bytes(), a.as_bytes());
+        assert_eq!(
+            rec.peer_addr_count(),
+            1,
+            "reddedilen değişiklik adresi silmez"
+        );
+        // Eş değişince eski eşin adresleri silinir.
         rec.pin_peer(b, 4, PinPolicy::ReplaceConfirmed).unwrap();
         assert_eq!(rec.peer().unwrap().public_key.as_bytes(), b.as_bytes());
+        assert_eq!(rec.peer_addr_count(), 0);
+        assert!(rec.encode()[RECORD_LEN_V1..].iter().all(|&x| x == 0));
     }
 
     #[test]
@@ -331,13 +789,20 @@ mod tests {
         assert!(!rec.forget_peer());
         rec.pin_peer(PublicKey::from_bytes([3; 32]), 5, PinPolicy::OnlyIfEmpty)
             .unwrap();
+        rec.set_peer_addrs(&[pa("192.0.2.1:1"), pa("192.0.2.2:2")])
+            .unwrap();
         assert!(rec.forget_peer());
         assert!(rec.peer().is_none());
+        assert_eq!(rec.peer_addr_count(), 0, "unut adresleri de siler");
+        assert!(rec.encode()[RECORD_LEN_V1..].iter().all(|&x| x == 0));
         rec.pin_peer(PublicKey::from_bytes([3; 32]), 5, PinPolicy::OnlyIfEmpty)
             .unwrap();
+        assert_eq!(rec.peer_addr_count(), 0, "unutulan adres geri gelmez");
+        rec.set_peer_addrs(&[pa("192.0.2.1:1")]).unwrap();
         rec.renew_identity(seed(2));
         assert_eq!(rec.identity_seed().expose(), &[2u8; 32]);
         assert!(rec.peer().is_none(), "kimlik yenileme eşleşmeyi siler");
+        assert_eq!(rec.peer_addr_count(), 0);
     }
 
     #[test]
@@ -349,6 +814,8 @@ mod tests {
             PinPolicy::OnlyIfEmpty,
         )
         .unwrap();
+        rec.set_peer_addrs(&[pa("203.0.113.77:47820"), pa("[2001:db8::beef]:47821")])
+            .unwrap();
         let s = format!("{rec:?} {rec:#?}");
         assert!(
             !s.contains("171") && !s.to_lowercase().contains("ab, "),
@@ -358,5 +825,18 @@ mod tests {
             !s.contains("205") && !s.to_lowercase().contains("cd"),
             "{s}"
         );
+        for needle in ["203", "113", "47820", "47821", "2001", "db8", "beef"] {
+            assert!(!s.contains(needle), "adres sızdı: {s}");
+        }
+        assert!(s.contains("peer_addr_count: 2"), "{s}");
+        let listed: Vec<String> = rec.peer_addrs().map(|a| format!("{a:?}")).collect();
+        for l in &listed {
+            assert!(!l.contains("203") && !l.contains("2001"), "{l}");
+        }
+        // Hata metinleri adres taşımaz.
+        for e in [SecretsError::NoPinnedPeer, SecretsError::Corrupt] {
+            let t = format!("{e} {e:?}");
+            assert!(!t.contains("203") && !t.contains("2001"), "{t}");
+        }
     }
 }
