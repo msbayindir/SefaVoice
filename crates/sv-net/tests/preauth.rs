@@ -581,8 +581,8 @@ async fn legit_dial_until(
 /// 1. Tek kaynaktan 3 eşzamanlı işgal girişimi yalnızca 1 yuva alır.
 /// 2. 3 kaynaktan **sürekli** işgal: saldırgan en çok 3 yuva tutar; meşru eş her seferinde ilk
 ///    denemede bağlanır (5 ölçüm).
-/// 3. 5 kaynaktan sürekli işgal (4 yuvanın hepsi): yalnızca ölçüm (12 s bütçede bağlanıp
-///    bağlanamadığı ve süre CI loguna yazılır); sınır yok — bkz. rapor.
+/// 3. 5 kaynaktan sürekli işgal (4 yuvanın hepsi): meşru eş yaşlı bekleyeni çıkararak
+///    [`OCCUPY_LEGIT_BOUND`] (2 s) içinde bağlanır (5 ölçüm).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_slot_occupation_and_legit_reconnect() {
     let a = ident();
@@ -657,9 +657,9 @@ async fn pending_slot_occupation_and_legit_reconnect() {
     );
     tokio::time::sleep(Duration::from_millis(1000)).await;
 
-    // 3: 5 kaynaktan sürekli işgal: 4 yuvanın hepsi dolu. **Yalnızca ölçüm**: ≥ 4 önek
-    // kontrol eden saldırgan küresel 4 yuvayı sürekli tutabilir; meşru eşin bağlanması yuva
-    // yarışını kazanmasına bağlıdır ve sınırlanamaz (rapor: kalan risk + öneri).
+    // 3: 5 kaynaktan sürekli işgal: 4 yuvanın hepsi dolu. Havuz doluyken yeni önekten gelen
+    // meşru eş, EVICT_MIN_AGE'den yaşlı en eski bekleyeni çıkarır (O3 kararı a) → sınırlı
+    // sürede bağlanır. Saldırganın yuva tazeleme hızı 5/s < 8/s (bkz. limits belgesi).
     let refused0 = b.gate_stats().refused;
     let occ = AbortAll(continuous_occupation(b_addr, b_pk, &[2, 3, 4, 5, 6]));
     assert!(
@@ -667,43 +667,30 @@ async fn pending_slot_occupation_and_legit_reconnect() {
             == MAX_PENDING_HANDSHAKES)
         .await
     );
-    // Yuva boşluklarını gözle: 5 ms aralıkla bekleyen sayısı < 4 olan örnek oranı.
-    let b = Arc::new(b);
-    let gaps = Arc::new(AtomicU64::new(0));
-    let samples = Arc::new(AtomicU64::new(0));
-    let sampler = AbortAll(vec![tokio::spawn({
-        let (b, gaps, samples) = (b.clone(), gaps.clone(), samples.clone());
-        async move {
-            loop {
-                samples.fetch_add(1, Ordering::Relaxed);
-                if b.gate_stats().pending < MAX_PENDING_HANDSHAKES {
-                    gaps.fetch_add(1, Ordering::Relaxed);
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }
-    })]);
-    let t0 = Instant::now();
-    let mut attempts = 0u32;
-    let mut outcome = None;
-    while t0.elapsed() < Duration::from_secs(12) {
-        attempts += 1;
-        if let Ok(t) = a_ep.dial_pinned(b_addr, b_pk).await {
-            outcome = Some(t0.elapsed());
-            drop(t);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut results = Vec::new();
+    for _ in 0..5 {
+        let r = legit_dial_until(
+            &a_ep,
+            &b,
+            b_addr,
+            b_pk,
+            Duration::from_millis(250),
+            OCCUPY_LEGIT_BOUND,
+        )
+        .await;
+        results.push(r);
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    let st = b.gate_stats();
     drop(occ);
     log_uncaptured(&format!(
-        "OCCUPY5 (ölçüm) bağlandı={outcome:?} deneme={attempts} bütçe=12s \
-         boş_yuva_örnek_oranı={}/{} kapı={:?}",
-        gaps.load(Ordering::Relaxed),
-        samples.load(Ordering::Relaxed),
-        b.gate_stats()
+        "OCCUPY5 (süre, deneme)={results:?} sınır={OCCUPY_LEGIT_BOUND:?} kapı={st:?}"
     ));
-    drop(sampler);
-    assert!(b.gate_stats().refused > refused0);
-    assert!(b.gate_stats().max_pending <= MAX_PENDING_HANDSHAKES);
+    assert!(st.evicted >= 5, "{st:?}");
+    assert!(st.refused > refused0);
+    assert!(st.max_pending <= MAX_PENDING_HANDSHAKES);
+    assert!(results.iter().all(|(t, _)| *t <= OCCUPY_LEGIT_BOUND));
 }
+
+/// 5 önekli sürekli işgal altında meşru bağlantı süresi üst sınırı.
+const OCCUPY_LEGIT_BOUND: Duration = Duration::from_secs(2);
