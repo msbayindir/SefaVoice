@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 sv-core = { workspace = true, features = ["serde"] }
 sv-engine.workspace = true
+# WASAPI arka ucu (oturum pipeline'ı; T006).
+sv-audio-io.workspace = true
 sv-platform.workspace = true
 sv-secrets.workspace = true
 sv-net.workspace = true

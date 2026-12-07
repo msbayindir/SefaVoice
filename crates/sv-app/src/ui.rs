@@ -1,1 +1,264 @@
 //! Ekranlar: oda oluştur, davet, SAS onayı, durum, ayarlar. Sahibi: T006/T012.
+//!
+//! T006 asgari arayüzü: görsel cila yok (T012). Yalnız `ui` içinde çağrılır; pencere
+//! gizliyken eframe bunu çağırmaz.
+
+use std::time::Instant;
+
+use eframe::egui::{self, Color32, RichText};
+use sv_core::engine::{SessionCommand, SessionState};
+use sv_engine::controller::MediaIndicator;
+
+use crate::app::SefaApp;
+
+const WARN: Color32 = Color32::from_rgb(220, 80, 60);
+
+/// Güvenlik duvarı ön açıklaması (ilk dinlemeden önce).
+pub const FIREWALL_NOTE: &str = "SefaVoice görüşme için bu bilgisayarda bir UDP portu açar. \
+Windows birazdan \"Windows Güvenlik Duvarı bu uygulamanın bazı özelliklerini engelledi\" \
+penceresini gösterebilir.\n\n\
+• Ev ağınızdaysanız \"Özel ağlar\" işaretliyken \"Erişime izin ver\"e basın.\n\
+• \"Ortak ağlar\"ı işaretlemeniz gerekmez.\n\
+• İzin vermezseniz karşı taraf size bağlanamayabilir; siz yine de arayabilirsiniz.\n\n\
+SefaVoice güvenlik duvarı kuralı eklemez, yönetici izni istemez ve modem ayarlarına dokunmaz.";
+
+pub fn state_text(s: SessionState) -> &'static str {
+    match s {
+        SessionState::Idle => "Boşta",
+        SessionState::Listening => "Oda açık: davet bekleniyor",
+        SessionState::Connecting => "Bağlanıyor…",
+        SessionState::Authenticating => "Doğrulanıyor…",
+        SessionState::ConnectedProvisional => "Bağlandı (eşleşme onayı bekleniyor)",
+        SessionState::Connected => "Görüşmede",
+        SessionState::Reconnecting => "Yeniden bağlanıyor…",
+        SessionState::NewInviteRequired => "Yeni davet gerekli",
+    }
+}
+
+pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
+    egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+        ui.heading("SefaVoice");
+        ui.separator();
+
+        if app.show_firewall_note {
+            firewall_note(app, ui);
+            return;
+        }
+        if let Some(e) = app.start_error {
+            ui.colored_label(WARN, e);
+            ui.separator();
+        }
+
+        let st = app.status;
+        ui.label(format!("Durum: {}", state_text(st.state)));
+        if matches!(
+            st.state,
+            SessionState::Connected | SessionState::ConnectedProvisional
+        ) {
+            peer_media(ui, st.peer_muted, st.peer_deafened);
+        }
+        if let Some((m, is_err)) = app.message {
+            if is_err {
+                ui.colored_label(WARN, m);
+            } else {
+                ui.label(m);
+            }
+        }
+        ui.separator();
+
+        match st.state {
+            SessionState::Idle | SessionState::NewInviteRequired => idle(app, ui),
+            SessionState::Listening => listening(app, ui),
+            SessionState::Connecting | SessionState::Authenticating => {
+                ui.label("Bağlantı kuruluyor. Karşı tarafın uygulaması açık olmalı.");
+                if ui.button("İptal").clicked() {
+                    app.send(SessionCommand::HangUp);
+                }
+            }
+            SessionState::ConnectedProvisional => {
+                sas(app, ui);
+                ui.separator();
+                media(app, ui);
+            }
+            SessionState::Connected | SessionState::Reconnecting => {
+                media(app, ui);
+                ui.separator();
+                if ui.button("Görüşmeyi kapat").clicked() {
+                    app.send(SessionCommand::HangUp);
+                }
+            }
+        }
+    });
+}
+
+fn firewall_note(app: &mut SefaApp, ui: &mut egui::Ui) {
+    ui.label(RichText::new("Başlamadan önce").strong());
+    ui.label(FIREWALL_NOTE);
+    ui.horizontal(|ui| {
+        if ui.button("Anladım, devam et").clicked() {
+            app.firewall_note_accepted();
+        }
+        if ui.button("Vazgeç").clicked() {
+            app.firewall_note_declined();
+        }
+    });
+}
+
+fn peer_media(ui: &mut egui::Ui, muted: bool, deafened: bool) {
+    let t = match (muted, deafened) {
+        (_, true) => "Karşı taraf sesi kapattı (sizi duymuyor).",
+        (true, false) => "Karşı tarafın mikrofonu kapalı.",
+        (false, false) => "Karşı tarafın mikrofonu açık.",
+    };
+    ui.label(t);
+}
+
+fn idle(app: &mut SefaApp, ui: &mut egui::Ui) {
+    if ui.button("Oda oluştur (davet kodu üret)").clicked() {
+        app.message = None;
+        app.network_command(SessionCommand::CreateRoom);
+    }
+    ui.add_space(8.0);
+    ui.label("Davet koduyla katıl:");
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.invite_input)
+                .password(true)
+                .hint_text("SV1…")
+                .desired_width(260.0),
+        );
+        if ui.button("Panodan yapıştır").clicked() {
+            app.paste_invite();
+        }
+        if ui.button("Katıl").clicked() {
+            app.join();
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.separator();
+    if app.status.paired || app.handle.is_none() {
+        ui.label("Eşleşmiş kardeşini davetsiz ara:");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.peer_addr_input)
+                    .hint_text("Karşı tarafın adresi (isteğe bağlı), ör. 192.168.1.20:47820")
+                    .desired_width(260.0),
+            );
+            if ui.button("Ara").clicked() && app.apply_peer_address() {
+                app.message = None;
+                app.network_command(SessionCommand::CallPairedPeer);
+            }
+        });
+        ui.label(
+            "İkiniz de \"Ara\"ya basın. Adres bilinmiyorsa biriniz diğerinin aşağıdaki \
+             adresini girsin.",
+        );
+    }
+    if let (Some(_), port) = (app.handle.as_ref(), app.status.local_port) {
+        let ip = sv_engine::session::primary_lan_ip()
+            .map_or_else(|| String::from("?"), |ip| ip.to_string());
+        ui.label(format!("Bu bilgisayarın adresi: {ip}:{port}"));
+    }
+    if app.status.paired {
+        ui.add_space(8.0);
+        if ui.button("Eşleşmeyi sil (eşi unut)").clicked() {
+            app.send(SessionCommand::ForgetPeer);
+        }
+    }
+}
+
+fn listening(app: &mut SefaApp, ui: &mut egui::Ui) {
+    if app.invite.is_some() {
+        ui.label(
+            "Davet kodu hazır. Kodu yalnız kardeşinize gönderin: 5 dakika geçerli ve tek \
+             kullanımlık.",
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Daveti kopyala").clicked() {
+                app.copy_invite();
+            }
+            if app.invite_copied.is_some() {
+                ui.label("Kopyalandı (pano geçmişine ve buluta alınmaz).");
+            }
+        });
+    } else {
+        ui.label("Davet hazırlanıyor…");
+    }
+    if ui.button("Odayı kapat").clicked() {
+        app.send(SessionCommand::CancelInvite);
+    }
+}
+
+fn sas(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let Some(p) = app.sas.as_ref() else {
+        return;
+    };
+    ui.label(RichText::new("Güvenlik kelimeleri").strong());
+    ui.label("Kardeşinizle sesli olarak karşılaştırın. Dört kelime de aynı olmalı.");
+    ui.horizontal(|ui| {
+        for w in &p.words {
+            ui.label(RichText::new(w).size(28.0).strong());
+        }
+    });
+    if p.replaces_pinned {
+        ui.colored_label(
+            WARN,
+            "Dikkat: onaylarsanız şu an kayıtlı olan eşleşmenin yerini bu kişi alır.",
+        );
+    }
+    if p.peer_confirmed {
+        ui.label("Karşı taraf kelimeleri onayladı.");
+    }
+    if p.local_confirmed {
+        ui.label("Onayınız gönderildi; karşı tarafın onayı bekleniyor.");
+        return;
+    }
+    let mut decision = None;
+    ui.horizontal(|ui| {
+        if ui.button("Kelimeler aynı, bu benim kardeşim").clicked() {
+            decision = Some(true);
+        }
+        if ui.button("Kelimeler farklı").clicked() {
+            decision = Some(false);
+        }
+    });
+    if let Some(ok) = decision {
+        app.confirm_sas(ok);
+    }
+}
+
+fn media(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let st = app.status;
+    let ind = app.media_indicator(Instant::now());
+    let mic = match (ind, st.user_muted) {
+        (MediaIndicator::Applied, true) => RichText::new("Mikrofon: KAPALI"),
+        (MediaIndicator::Applied, false) => RichText::new("Mikrofon: açık"),
+        (MediaIndicator::Applying, _) => RichText::new("Mikrofon: uygulanıyor…"),
+        (MediaIndicator::Unconfirmed, _) => {
+            RichText::new("Susturma doğrulanamadı! Mikrofonunuz açık olabilir.").color(WARN)
+        }
+    };
+    ui.label(mic);
+    ui.horizontal(|ui| {
+        let mute = if st.user_muted {
+            "Mikrofonu aç"
+        } else {
+            "Sustur"
+        };
+        if ui.button(mute).clicked() {
+            app.send(SessionCommand::SetMuted(!st.user_muted));
+        }
+        let deaf = if st.user_deafened {
+            "Sesi aç"
+        } else {
+            "Sesi kapat (sağırlaştır)"
+        };
+        if ui.button(deaf).clicked() {
+            app.send(SessionCommand::SetDeafened(!st.user_deafened));
+        }
+    });
+    if !st.pipeline_running && st.media_on {
+        ui.colored_label(WARN, "Ses aygıtı çalışmıyor.");
+    }
+}
