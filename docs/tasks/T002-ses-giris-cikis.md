@@ -1,6 +1,6 @@
 # T002 — Ses giriş/çıkış ve yerel loopback
 
-**Durum:** PLANNED
+**Durum:** ACCEPTED (kısmi, 2026-12-07) — kod kabul; gerçek cihaz kabul kriterleri açık ([REVIEW](../REVIEW.md) T002-GC)
 
 ## Amaç
 WASAPI üzerinden gerçek zamanlı güvenli capture ve render; sahte cihaz; mikrofon→kulaklık loopback aracı; callback enstrümantasyonu.
@@ -44,6 +44,16 @@ Callback'lerde allocation, kilit, log, sistem çağrısı yok ([CLAUDE.md](../..
 - [ ] 44.1 kHz ve stereo bir cihazda biçim doğru bildirilir (elle, varsa).
 - [ ] Loopback gidiş-dönüş gecikmesi ölçülüp PERFORMANCE.md'ye girilecek biçimde raporlanır (eşik yok).
 - [ ] S6'daki kategori/ducking kararı uygulanmış ve başka bir uygulamanın sesinin kısılmadığı elle doğrulanmış.
+
+## Elle test (gerçek PC; sonuç gelene dek ilgili kabul kriterleri ÇALIŞTIRILMADI)
+Önkoşul: Windows 10/11 x64, mikrofon + **kulaklık** (hoparlör değil), depo kökünde PowerShell; Smart App Control yerel ikilileri engelliyorsa koşulamaz (ADR-009 Ek A). Her koşuda donanım, Windows sürümü, ses cihazı modeli ve çıktının `summary.*` satırları kaydedilir. Araç ses kaydetmez; cihaz adını yalnız `--show-names` ile yerel konsola basar.
+1. Cihaz testleri: `cargo test -p sv-audio-io --test wasapi_device -- --ignored --nocapture --test-threads=1` (10 dk için önce `$env:SV_T002_SECS="600"`). Beklenen: `overrun_samples=0`, `underruns=0`.
+2. Biçimler: `cargo run -p sv-tools --bin loopback -- --mode list`; sonra Windows Ses ayarlarından bir cihazı 44.1 kHz/16 bit/stereo yapıp yinele.
+3. 10 dk loopback: `cargo run --release -p sv-tools --bin loopback -- --secs 600 --expect-clean` → çıkış kodu 0 ve `summary.result CLEAN`.
+4. Gecikme: kulaklık çıkışını mikrofon girişine kabloyla bağla (ya da hoparlörü mikrofona yaklaştır): `loopback --mode latency --secs 15` (klik algılanmazsa `--threshold-dbfs -55`). `device_path_ms` medyanı raporlanır; tanım: kablo + cihaz tamponu, belirsizlik ± (periyot + poll).
+5. Ducking (S6 devri): müzik çalarken `--category communications` ile ve `--no-duck-optout` ile/olmadan; müziğin kısılıp kısılmadığı not edilir.
+6. Stres: `loopback --secs 120 --stress-threads <mantıksal çekirdek> --expect-clean`.
+7. Cihaz kaybı: loopback koşarken kulaklığı çıkar; ~2 s içinde hata ile çıkmalı (T002-Y3: yanlış alarm gözlemi de not edilir).
 
 ## Reviewer checklist
 - Callback gövdelerinde gizli allocation (`format!`, `Vec::push`, `Arc::new`), kilit veya log var mı?

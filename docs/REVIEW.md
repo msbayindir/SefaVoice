@@ -7,14 +7,18 @@ Bu dosya plan ve (ileride) kod incelemelerinin kaydıdır: önem, kanıt, Fable 
 |---|---|---|---|---|
 | N7 | YÜKSEK | İki yönlü davette çapraz bağlantı ile davet tüketimi: düzeltme plana yazıldı, bağımsızca yeniden doğrulanmadı | T000/S1 geçme ölçütü + T004 incelemesi | AÇIK (doğrulama bekliyor) |
 | T001-O1 | ORTA | İki yönlü davetin **yanıt kodu** bayt biçimi `sv-core`'da yok (yalnız opak `SessionCommand::AcceptInviteResponse`) | T010 (tel protokolüne ekleme; sözleşme değişikliği isteği) | ERTELENDİ |
-| T001-Y1 | DÜŞÜK | Taşma sözleşmesi: tüketici durup uyanınca en çok `hedef` kadar (≈40–80 ms) bayat ses bir kez işlenebilir | T002 (yakalama) ve T004/T005 (TX kuyruğu): tüketici doluluğa **ek olarak yaşa göre** de atar; test edilir | AÇIK |
+| T001-Y1 | DÜŞÜK | Taşma sözleşmesi: tüketici durup uyanınca en çok `hedef` kadar (≈40–80 ms) bayat ses bir kez işlenebilir | Yakalama tarafı T002'de **kapandı** (testli); kalan: T004/T005 (TX kuyruğu): tüketici doluluğa **ek olarak yaşa göre** de atar; test edilir | AÇIK |
 | T001-Y3 | DÜŞÜK | `ByeReason`'da SAS reddi için ayrı neden yok (UI "kardeşin onaylamadı" diyemez) | T006 başında sözleşme değişikliği isteği (`ByeReason::SasRejected`) — önceden onaylı | AÇIK |
 | T001-Y2 | DÜŞÜK | CI `--offline` adımları henüz önbelleksiz (sıfırdan) derlemede sınanmadı; `--offline` build.rs'in kendi ağ erişimini engellemez | `Cargo.lock` değişen ilk koşuda (T002–T004) log kontrolü; T013 | AÇIK |
 | T001-D12 | DÜŞÜK | `PanicReport.file` derleme makinesi yolunu taşıyabilir | T013 (`--remap-path-prefix`) | ERTELENDİ |
+| T002-GC | — | T002'nin gerçek cihaz kabul kriterleri **ÇALIŞTIRILMADI**: 10 dk loopback (underrun/overrun 0), gerçek WASAPI callback'inde 0 allocation, 44.1 kHz biçim bildirimi, gidiş-dönüş gecikmesi, S6 kategori/ducking | Kullanıcının PC'sinde elle koşu ([T002 "Elle test"](tasks/T002-ses-giris-cikis.md)); SAC kararına bağlı | AÇIK (kullanıcı bekleniyor) |
+| T002-D2 | DÜŞÜK | Yakalama QPC zaman damgası ve discontinuity bayrağı halkada atılıyor (AEC referans hizası ve gecikme aracı cihaz zamanını alamıyor) | T005 (pipeline) / T008 (AEC) — `sv-core` sözleşme değişikliği isteğiyle | ERTELENDİ |
+| T002-D7 | DÜŞÜK | Açılış zaman aşımında COM'da takılan thread ayrık kalır (sınırlı, belgeli) | T011/T013 izleme | ERTELENDİ |
+| T002-Y3 | DÜŞÜK | Olaysız 2 s (100 ms × 20) sonrası `DeviceLost`: uyku/modern standby/Bluetooth HFP geçişinde yanlış alarm olasılığı; gerçek cihazda DOĞRULANMADI | T011 (yeniden açma + bu senaryoların elle testi) | AÇIK |
 | N8–N11 | ORTA | Düzeltmeler plana yazıldı, yeniden denetlenmedi | T004 / T005 görev incelemeleri | AÇIK (doğrulama bekliyor) |
 
 ## Kod incelemeleri
-Görev başına kayıtlar aşağıda: [T000](#t000--spike-incelemesi-2026-12-07), [T001](#t001--workspace-ci-sv-core-2026-12-06).
+Görev başına kayıtlar aşağıda: [T000](#t000--spike-incelemesi-2026-12-07), [T001](#t001--workspace-ci-sv-core-2026-12-06), [T002](#t002--ses-gç-ve-loopback-2026-12-07).
 
 ## Plan denetimi (2026-12-06)
 
@@ -136,4 +140,20 @@ Kanıt (GitHub `windows-latest`, Windows Server 2025 10.0.26100, rustc 1.100.1; 
 | Y1–Y3 | DÜŞÜK | 2. tur yeni bulguları | Yukarıdaki "Açık kalemler" | Açık |
 
 Ek doğrulamalar: cargo metadata (255) ile cargo-deny (248) paket farkı Windows derlemesine girmeyen platform fazlalığıdır — denetim dışı crate yok. tract/DFN3 `Cargo.lock`'tan tamamen çıktı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)). **Doğrulanamayan:** Action SHA'larının etiket karşılığı (API 403); ilk koşuda `deep_filter`'ın cargo-deny grafiğinde görünmemesinin kök nedeni (T008'de AI bağımlılığı eklenirken `cargo deny list` ile aday crate'in grafikte olduğu gösterilmeli).
+
+## T002 — ses G/Ç ve loopback (2026-12-07)
+Uygulama: `sv-implementer` (ayrı worktree; `fa9b33f`, `117e6ee`, `9174864`; ana dalda `d07e19d`). İnceleme: ayrı `sv-reviewer`, 2 tur; Linux kapılarını kendi çalıştırdı (yük altında 15 tekrar dahil), CI loglarını kendi okudu. **Sonuç: KRİTİK 0, YÜKSEK 0, ORTA 0 açık → kod kabul; gerçek cihaz kriterleri açık (T002-GC).**
+
+Kanıt (GitHub `windows-latest`, ses cihazı YOK, PC-A/PC-B değil): CI 47725042409 (`d07e19d`) — yedi kapı yeşil; `sv-audio-io` 55 test (1 ignore: alt süreç kanaryası), `wasapi_device` 1 geçti / 2 ignore (gerçek cihaz ister), `loopback` 4 test; `loopback.exe` VC runtime'sız. Önceki koşu 47722650525 (ilk tur).
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| O1 | ORTA | Olay gelmezse cihaz kaybı algılanmıyor, thread sonsuza dek dönüyor; `WAIT_FAILED` zaman aşımı sayılıyor | `supervisor.rs`: zaman aşımında cihaz yoklama, art arda sınır → `DeviceLost`, `WAIT_FAILED` ayrı ve anında çıkış; sahte arka uçta arıza enjeksiyonuyla testli | Kapalı; artığı T002-Y3 |
+| O2 | ORTA | `loopback` yanlış CLEAN verebilir (cihaz hataları, atılan örnekler, akmayan ses sayılmıyor) | `Verdict` sıkılaştırıldı; ısınma penceresi yalnız köprü atmalarını muaf tutar | Kapalı (son ek: yakalama karesi > 0 şartı, entegrasyonda) |
+| O3 | ORTA | Gecikme ölçümü sınanmamış; ≤1 ms sapma | 30/60 ms sahte kablo testi (CI'da koşuyor), belirsizlik çıktıda. **`device_path` ≈ kablo + 1 periyot** (cihaz tamponu dahil) — kabul edilen tanım | Kapalı |
+| D1 | DÜŞÜK | `wasapi` crate'i `log` ile cihaz adı/kimliği ve RT yolunda trace basıyor (arka uç yokken etkisiz) | `deny.toml`'da `tracing-log`, `env_logger` yasak; T013 log kanaryasına sahte cihaz adı eklenecek | Kapalı (kanarya T013) |
+| D3–D6, D8, D9 | DÜŞÜK | Panikte Stop, yazma hatasında underrun, köprü MMCSS, manifest, belge, argüman/çıkış kodları | Düzeltildi | Kapalı |
+| D2, D7 | DÜŞÜK | Zaman damgası halkada kayboluyor; açılışta ayrık thread | Ertelendi | Yukarıda |
+
+Doğrulananlar: RT yolunda (WASAPI döngüsü, işlemciler, halka, dönüşüm, köprü) allocation/kilit/log bulunmadı; `assert_no_alloc` tüm cycle gövdesini sarıyor ve korumanın devrede olduğu alt süreç kanaryasıyla kanıtlı (sınır: release'te kapalı, COM/OS heap'ini görmez); unsafe yalnız FFI'da (COM, QPC, MMCSS, `WaitForSingleObject`), SAFETY gerekçeleri doğru; taşma sözleşmesi ve T001-Y1'in yakalama tarafı testli; cihaz adı/kimliği loglanmıyor, ses diske yazılmıyor. **Doğrulanamayan:** `wasapi_list_and_probe_without_opening` CI'da hangi daldan geçti (runner'da uç nokta yok).
 
