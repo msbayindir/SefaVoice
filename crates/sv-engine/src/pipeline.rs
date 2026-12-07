@@ -61,7 +61,7 @@ use sv_jitter::policy::FixedPolicy;
 
 pub use aec_ref::{AecRefBlock, AecReference, AecReferenceConfig, AecReferenceTap};
 pub use front::{CaptureFrontEnd, RenderBackEnd, WakingCaptureSink};
-pub use metrics::{MmcssStatus, PipelineMetrics, PipelineSnapshot};
+pub use metrics::{AppliedMedia, MmcssStatus, PipelineMetrics, PipelineSnapshot};
 pub use rx::{RxCore, RxIo, RxState};
 pub use tx::{TxCore, TxIo, TxState};
 
@@ -553,6 +553,7 @@ impl TxThread {
                         tx::TxCommandOutcome::Shutdown => return true,
                     }
                 }
+                metrics.publish_tx_media(state.muted, state.deafened, state.ptt_pressed);
                 let _ = core.process(io, state, metrics);
                 false
             });
@@ -695,6 +696,7 @@ impl RxThread {
                         rx::RxCommandOutcome::Shutdown => return true,
                     }
                 }
+                metrics.publish_rx_media(state.deafened);
                 let now_us = clock.now_100ns() / 10;
                 let _ = core.drain_network(io, metrics, now_us);
                 if woke {

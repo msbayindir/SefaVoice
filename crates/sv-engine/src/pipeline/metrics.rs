@@ -100,7 +100,29 @@ pub struct PipelineMetrics {
     pub(crate) tx_mmcss: AtomicU8,
     pub(crate) rx_mmcss: AtomicU8,
     pub(crate) events_dropped: AtomicU64,
+    /// RT thread'lerinin **uyguladığı** medya durumu (bit alanı, [`AppliedMedia`]); denetleyici
+    /// istenen durumla karşılaştırıp onay verir (REVIEW T005-B4).
+    pub(crate) media_applied: AtomicU8,
 }
+
+/// RT thread'lerinin uyguladığı medya durumu (denetleyicinin onay kaynağı).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AppliedMedia {
+    /// TX susturmayı uyguladı.
+    pub tx_muted: bool,
+    /// TX sağırlığı uyguladı.
+    pub tx_deafened: bool,
+    /// RX sağırlığı uyguladı (sessiz çalıyor).
+    pub rx_deafened: bool,
+    /// TX'te PTT tuşu basılı.
+    pub ptt_pressed: bool,
+}
+
+const MEDIA_TX_MUTED: u8 = 1;
+const MEDIA_TX_DEAFENED: u8 = 2;
+const MEDIA_RX_DEAFENED: u8 = 4;
+const MEDIA_PTT_PRESSED: u8 = 8;
+const MEDIA_TX_MASK: u8 = MEDIA_TX_MUTED | MEDIA_TX_DEAFENED | MEDIA_PTT_PRESSED;
 
 impl PipelineMetrics {
     /// `tx_deadline_us`/`rx_deadline_us`: frame hesap süresi bunu aşarsa deadline-miss.
@@ -157,6 +179,7 @@ impl PipelineMetrics {
             tx_mmcss: AtomicU8::new(0),
             rx_mmcss: AtomicU8::new(0),
             events_dropped: AtomicU64::new(0),
+            media_applied: AtomicU8::new(0),
         }
     }
 
@@ -168,6 +191,56 @@ impl PipelineMetrics {
     #[inline]
     pub(crate) fn inc(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// TX'in uyguladığı durumu yayımlar (RT güvenli: kilitsiz atomik; değişmediyse yazmaz).
+    #[inline]
+    pub(crate) fn publish_tx_media(&self, muted: bool, deafened: bool, ptt_pressed: bool) {
+        let bits = (if muted { MEDIA_TX_MUTED } else { 0 })
+            | (if deafened { MEDIA_TX_DEAFENED } else { 0 })
+            | (if ptt_pressed { MEDIA_PTT_PRESSED } else { 0 });
+        let mut cur = self.media_applied.load(Ordering::Relaxed);
+        // RX yalnız kendi bitini yazar; yarış en çok bir kez yeniden dener (sınırlı döngü).
+        for _ in 0..4 {
+            if cur & MEDIA_TX_MASK == bits {
+                return;
+            }
+            match self.media_applied.compare_exchange_weak(
+                cur,
+                (cur & !MEDIA_TX_MASK) | bits,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    /// RX'in uyguladığı sağırlığı yayımlar (RT güvenli).
+    #[inline]
+    pub(crate) fn publish_rx_media(&self, deafened: bool) {
+        let cur = self.media_applied.load(Ordering::Relaxed) & MEDIA_RX_DEAFENED != 0;
+        if cur != deafened {
+            if deafened {
+                self.media_applied
+                    .fetch_or(MEDIA_RX_DEAFENED, Ordering::Release);
+            } else {
+                self.media_applied
+                    .fetch_and(!MEDIA_RX_DEAFENED, Ordering::Release);
+            }
+        }
+    }
+
+    /// RT thread'lerinin uyguladığı medya durumu.
+    pub fn applied_media(&self) -> AppliedMedia {
+        let v = self.media_applied.load(Ordering::Acquire);
+        AppliedMedia {
+            tx_muted: v & MEDIA_TX_MUTED != 0,
+            tx_deafened: v & MEDIA_TX_DEAFENED != 0,
+            rx_deafened: v & MEDIA_RX_DEAFENED != 0,
+            ptt_pressed: v & MEDIA_PTT_PRESSED != 0,
+        }
     }
 
     pub(crate) fn set_mmcss(&self, rx: bool, status: MmcssStatus) {

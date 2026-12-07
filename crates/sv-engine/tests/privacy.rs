@@ -248,7 +248,7 @@ fn restart_during_mute_and_ptt_tail_never_leaks() {
     s.tx_cmd(PipelineCommand::SetMuted(false));
     s.run_ms(1_000);
     let sent = s.sent();
-    assert!(s.tx_state.muted == false && s.tx_state.next_seq > 0);
+    assert!(!s.tx_state.muted && s.tx_state.next_seq > 0);
     assert_nothing_from_mute(&mut s, &sent, &w);
 }
 
