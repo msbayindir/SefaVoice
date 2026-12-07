@@ -236,6 +236,67 @@ async fn wire_bitrate_matches_estimate() {
     pb.shutdown();
 }
 
+/// B3: PTT ön-kaydı (istenen 100 ms) gerçek `QuicTransport` pompasından (`target_depth = 3`,
+/// yaş 60 ms) karşıya **sıra boşluğu olmadan** ulaşır: pipeline ön-kaydı pompanın
+/// atmayacağı değere (2 frame) kırpar. Karşı uç ham datagramları okur.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ptt_preroll_reaches_peer_without_sequence_gaps() {
+    use sv_core::net::datagram::{AudioFlags, Datagram, MAX_DATAGRAM_LEN, parse_datagram};
+    use sv_core::pipeline::{PipelineCommand, PttConfig};
+    let mut p = pinned_pair().await;
+    let mut ba = backend(sine(440.0));
+    let cfg = PipelineConfig {
+        ptt: PttConfig {
+            enabled: true,
+            preroll_ms: 100,
+            tail_ms: 0,
+        },
+        ..cfg()
+    };
+    let expected_preroll =
+        sv_engine::pipeline::tx::preroll_cap_frames(&cfg.tx_queue, cfg.encoder.frame.samples());
+    assert_eq!(expected_preroll, 2);
+    let mut pa = Pipeline::start(
+        &mut ba,
+        p.ta.take_datagram_channels().unwrap(),
+        p.ta.tx_wake_signal(),
+        cfg,
+    )
+    .unwrap();
+    let mut rx = p.tb.take_datagram_channels().unwrap().receiver;
+    // PTT bırakıkken hiçbir şey gitmez; ön-kayıt dolar.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut buf = [0u8; MAX_DATAGRAM_LEN];
+    assert!(rx.try_recv(&mut buf).is_none(), "PTT bırakıkken gönderim");
+    assert!(pa.send(PipelineCommand::PttGate(true)).is_ok());
+    let mut got: Vec<(u16, u32)> = Vec::new();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(400) {
+        while let Some(n) = rx.try_recv(&mut buf) {
+            if let Ok(Datagram::Audio(a)) = parse_datagram(&buf[..n])
+                && !a.flags.contains(AudioFlags::SILENCE)
+            {
+                got.push((a.seq, a.timestamp));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let s = pa.snapshot();
+    eprintln!("alınan ilk paketler: {:?}", &got[..got.len().min(6)]);
+    assert_eq!(s.tx_preroll_frames, expected_preroll as u64, "{s:?}");
+    assert!(got.len() > 10, "{got:?}");
+    // İlk gönderilen paket (sıra 0 = en eski ön-kayıt frame'i) karşıya ulaştı; boşluk yok.
+    assert_eq!(
+        got[0].0, 0,
+        "en eski ön-kayıt frame'i pompada atıldı: {got:?}"
+    );
+    for w in got.windows(2) {
+        assert_eq!(w[1].0, w[0].0.wrapping_add(1), "sıra boşluğu: {got:?}");
+        assert_eq!(w[1].1, w[0].1.wrapping_add(960), "zaman boşluğu: {got:?}");
+    }
+    pa.shutdown();
+}
+
 fn common_log(line: &str) {
     use std::io::Write as _;
     let mut e = std::io::stderr().lock();

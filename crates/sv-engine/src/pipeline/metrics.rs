@@ -56,6 +56,7 @@ pub struct PipelineMetrics {
     pub(crate) tx_preroll_frames: AtomicU64,
     pub(crate) tx_encode_errors: AtomicU64,
     pub(crate) tx_param_errors: AtomicU64,
+    pub(crate) tx_unmute_flushed_samples: AtomicU64,
     pub(crate) capture_stale_samples: AtomicU64,
     pub(crate) capture_resampler_dropped: AtomicU64,
     pub(crate) encoder_bitrate_bps: AtomicU32,
@@ -77,6 +78,9 @@ pub struct PipelineMetrics {
     pub(crate) rx_overflow_dropped: AtomicU64,
     pub(crate) rx_rebuffers: AtomicU64,
     pub(crate) rx_resyncs: AtomicU64,
+    pub(crate) rx_frame_switches: AtomicU64,
+    pub(crate) rx_frame_switch_stray: AtomicU64,
+    pub(crate) rx_frame_ms: AtomicU32,
     pub(crate) rx_received: AtomicU64,
     pub(crate) rx_rejected: AtomicU64,
     pub(crate) jitter_target_ms: AtomicU32,
@@ -95,8 +99,33 @@ pub struct PipelineMetrics {
     pub(crate) rx_restarts: AtomicU32,
     pub(crate) tx_mmcss: AtomicU8,
     pub(crate) rx_mmcss: AtomicU8,
+    /// Son MMCSS kayıt hatası (ham HRESULT; 0 = yok).
+    pub(crate) tx_mmcss_error: AtomicU32,
+    pub(crate) rx_mmcss_error: AtomicU32,
     pub(crate) events_dropped: AtomicU64,
+    /// RT thread'lerinin **uyguladığı** medya durumu (bit alanı, [`AppliedMedia`]); denetleyici
+    /// istenen durumla karşılaştırıp onay verir (REVIEW T005-B4).
+    pub(crate) media_applied: AtomicU8,
 }
+
+/// RT thread'lerinin uyguladığı medya durumu (denetleyicinin onay kaynağı).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AppliedMedia {
+    /// TX susturmayı uyguladı.
+    pub tx_muted: bool,
+    /// TX sağırlığı uyguladı.
+    pub tx_deafened: bool,
+    /// RX sağırlığı uyguladı (sessiz çalıyor).
+    pub rx_deafened: bool,
+    /// TX'te PTT tuşu basılı.
+    pub ptt_pressed: bool,
+}
+
+const MEDIA_TX_MUTED: u8 = 1;
+const MEDIA_TX_DEAFENED: u8 = 2;
+const MEDIA_RX_DEAFENED: u8 = 4;
+const MEDIA_PTT_PRESSED: u8 = 8;
+const MEDIA_TX_MASK: u8 = MEDIA_TX_MUTED | MEDIA_TX_DEAFENED | MEDIA_PTT_PRESSED;
 
 impl PipelineMetrics {
     /// `tx_deadline_us`/`rx_deadline_us`: frame hesap süresi bunu aşarsa deadline-miss.
@@ -114,6 +143,7 @@ impl PipelineMetrics {
             tx_preroll_frames: AtomicU64::new(0),
             tx_encode_errors: AtomicU64::new(0),
             tx_param_errors: AtomicU64::new(0),
+            tx_unmute_flushed_samples: AtomicU64::new(0),
             capture_stale_samples: AtomicU64::new(0),
             capture_resampler_dropped: AtomicU64::new(0),
             encoder_bitrate_bps: AtomicU32::new(0),
@@ -134,6 +164,9 @@ impl PipelineMetrics {
             rx_overflow_dropped: AtomicU64::new(0),
             rx_rebuffers: AtomicU64::new(0),
             rx_resyncs: AtomicU64::new(0),
+            rx_frame_switches: AtomicU64::new(0),
+            rx_frame_switch_stray: AtomicU64::new(0),
+            rx_frame_ms: AtomicU32::new(0),
             rx_received: AtomicU64::new(0),
             rx_rejected: AtomicU64::new(0),
             jitter_target_ms: AtomicU32::new(0),
@@ -148,7 +181,10 @@ impl PipelineMetrics {
             rx_restarts: AtomicU32::new(0),
             tx_mmcss: AtomicU8::new(0),
             rx_mmcss: AtomicU8::new(0),
+            tx_mmcss_error: AtomicU32::new(0),
+            rx_mmcss_error: AtomicU32::new(0),
             events_dropped: AtomicU64::new(0),
+            media_applied: AtomicU8::new(0),
         }
     }
 
@@ -162,9 +198,68 @@ impl PipelineMetrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// TX'in uyguladığı durumu yayımlar (RT güvenli: kilitsiz atomik; değişmediyse yazmaz).
+    #[inline]
+    pub(crate) fn publish_tx_media(&self, muted: bool, deafened: bool, ptt_pressed: bool) {
+        let bits = (if muted { MEDIA_TX_MUTED } else { 0 })
+            | (if deafened { MEDIA_TX_DEAFENED } else { 0 })
+            | (if ptt_pressed { MEDIA_PTT_PRESSED } else { 0 });
+        let mut cur = self.media_applied.load(Ordering::Relaxed);
+        // RX yalnız kendi bitini yazar; yarış en çok bir kez yeniden dener (sınırlı döngü).
+        for _ in 0..4 {
+            if cur & MEDIA_TX_MASK == bits {
+                return;
+            }
+            match self.media_applied.compare_exchange_weak(
+                cur,
+                (cur & !MEDIA_TX_MASK) | bits,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    /// RX'in uyguladığı sağırlığı yayımlar (RT güvenli).
+    #[inline]
+    pub(crate) fn publish_rx_media(&self, deafened: bool) {
+        let cur = self.media_applied.load(Ordering::Relaxed) & MEDIA_RX_DEAFENED != 0;
+        if cur != deafened {
+            if deafened {
+                self.media_applied
+                    .fetch_or(MEDIA_RX_DEAFENED, Ordering::Release);
+            } else {
+                self.media_applied
+                    .fetch_and(!MEDIA_RX_DEAFENED, Ordering::Release);
+            }
+        }
+    }
+
+    /// RT thread'lerinin uyguladığı medya durumu.
+    pub fn applied_media(&self) -> AppliedMedia {
+        let v = self.media_applied.load(Ordering::Acquire);
+        AppliedMedia {
+            tx_muted: v & MEDIA_TX_MUTED != 0,
+            tx_deafened: v & MEDIA_TX_DEAFENED != 0,
+            rx_deafened: v & MEDIA_RX_DEAFENED != 0,
+            ptt_pressed: v & MEDIA_PTT_PRESSED != 0,
+        }
+    }
+
     pub(crate) fn set_mmcss(&self, rx: bool, status: MmcssStatus) {
         let slot = if rx { &self.rx_mmcss } else { &self.tx_mmcss };
         slot.store(status.code(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_mmcss_error(&self, rx: bool, hresult: i32) {
+        let slot = if rx {
+            &self.rx_mmcss_error
+        } else {
+            &self.tx_mmcss_error
+        };
+        slot.store(hresult as u32, Ordering::Relaxed);
     }
 
     pub(crate) fn store_peer_report(&self, r: &ReceiverReport) {
@@ -224,6 +319,7 @@ impl PipelineMetrics {
             tx_preroll_frames: l(&self.tx_preroll_frames),
             tx_encode_errors: l(&self.tx_encode_errors),
             tx_param_errors: l(&self.tx_param_errors),
+            tx_unmute_flushed_samples: l(&self.tx_unmute_flushed_samples),
             capture_stale_samples: l(&self.capture_stale_samples),
             capture_resampler_dropped: l(&self.capture_resampler_dropped),
             encoder_bitrate_bps: self.encoder_bitrate_bps.load(Ordering::Relaxed),
@@ -244,6 +340,9 @@ impl PipelineMetrics {
             rx_overflow_dropped: l(&self.rx_overflow_dropped),
             rx_rebuffers: l(&self.rx_rebuffers),
             rx_resyncs: l(&self.rx_resyncs),
+            rx_frame_switches: l(&self.rx_frame_switches),
+            rx_frame_switch_stray: l(&self.rx_frame_switch_stray),
+            rx_frame_ms: self.rx_frame_ms.load(Ordering::Relaxed),
             rx_received: l(&self.rx_received),
             rx_rejected: l(&self.rx_rejected),
             jitter_target_ms: self.jitter_target_ms.load(Ordering::Relaxed),
@@ -257,6 +356,8 @@ impl PipelineMetrics {
             rx_restarts: self.rx_restarts.load(Ordering::Relaxed),
             tx_mmcss: MmcssStatus::from_code(self.tx_mmcss.load(Ordering::Relaxed)),
             rx_mmcss: MmcssStatus::from_code(self.rx_mmcss.load(Ordering::Relaxed)),
+            tx_mmcss_error: self.tx_mmcss_error.load(Ordering::Relaxed),
+            rx_mmcss_error: self.rx_mmcss_error.load(Ordering::Relaxed),
             events_dropped: l(&self.events_dropped),
         }
     }
@@ -289,6 +390,9 @@ pub struct PipelineSnapshot {
     pub tx_encode_errors: u64,
     /// Reddedilen encoder parametresi.
     pub tx_param_errors: u64,
+    /// Susturma/sağırlık açılışında (ve panik kurtarmada) atılan yakalama birikimi
+    /// (aralıklı örnek; gizlilik B1).
+    pub tx_unmute_flushed_samples: u64,
     /// Yakalama halkasında hedef/yaş politikasıyla atılan bayat örnek (aralıklı).
     pub capture_stale_samples: u64,
     /// TX resampler FIFO'sunda taşmayla atılan örnek.
@@ -329,6 +433,12 @@ pub struct PipelineSnapshot {
     pub rx_rebuffers: u64,
     /// Jitter buffer: yeniden eşleme.
     pub rx_resyncs: u64,
+    /// Gelen frame süresi değişimi (10 ↔ 20 ms şerit geçişi; B5b).
+    pub rx_frame_switches: u64,
+    /// Geçişten sonra gelen eski süreli geç paket (atıldı).
+    pub rx_frame_switch_stray: u64,
+    /// Çalınan şeridin frame süresi (ms; 0: henüz üretim yok).
+    pub rx_frame_ms: u32,
     /// Jitter buffer: biçimi geçerli paket.
     pub rx_received: u64,
     /// Jitter buffer: reddedilen paket.
@@ -353,6 +463,10 @@ pub struct PipelineSnapshot {
     pub tx_mmcss: MmcssStatus,
     /// RX MMCSS durumu.
     pub rx_mmcss: MmcssStatus,
+    /// TX MMCSS kayıt hatası (ham HRESULT, `u32` olarak; 0 = yok).
+    pub tx_mmcss_error: u32,
+    /// RX MMCSS kayıt hatası.
+    pub rx_mmcss_error: u32,
     /// Olay kuyruğu dolu olduğu için atılan pipeline olayı.
     pub events_dropped: u64,
 }

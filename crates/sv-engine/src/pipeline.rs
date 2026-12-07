@@ -30,6 +30,7 @@
 //! **Sınırlama:** debug derlemede `AllocDisabler` küresel ayırıcıysa RT bölgesindeki panik
 //! (panik yükü ayırır) süreci durdurur; release'de `assert_no_alloc` kapalıdır.
 
+pub mod aec_ref;
 pub mod front;
 pub mod metrics;
 pub mod rx;
@@ -47,7 +48,7 @@ use sv_audio_io::stream::FormatProbe;
 use sv_audio_io::wake::ThreadWake;
 use sv_core::audio::{
     AudioBackend, AudioStream, AudioStreamCounters, CaptureWiring, DeviceFormat, Direction,
-    RenderWiring, StreamOptions,
+    ReferenceSink, RenderWiring, StreamOptions,
 };
 use sv_core::error::{AudioError, CodecError};
 use sv_core::net::transport::DatagramChannels;
@@ -58,8 +59,9 @@ use sv_jitter::buffer::JitterConfig;
 use sv_jitter::drift::DriftConfig;
 use sv_jitter::policy::FixedPolicy;
 
+pub use aec_ref::{AecRefBlock, AecReference, AecReferenceConfig, AecReferenceTap};
 pub use front::{CaptureFrontEnd, RenderBackEnd, WakingCaptureSink};
-pub use metrics::{MmcssStatus, PipelineMetrics, PipelineSnapshot};
+pub use metrics::{AppliedMedia, MmcssStatus, PipelineMetrics, PipelineSnapshot};
 pub use rx::{RxCore, RxIo, RxState};
 pub use tx::{TxCore, TxIo, TxState};
 
@@ -181,6 +183,13 @@ pub struct PipelineConfig {
     pub liveness_ms: u32,
     /// Yeniden başlatma bütçesi.
     pub restart: RestartPolicy,
+    /// Ağ pompasının TX kuyruğu politikası (`EndpointOptions::tx_queue` ile aynı olmalı);
+    /// PTT ön-kaydının üst sınırı bundan türetilir ([`tx::preroll_cap_frames`]).
+    pub tx_queue: sv_net::transport::TxQueuePolicy,
+    /// AEC referans tesisatı ([`aec_ref`]). `None` (varsayılan): render'a referans ucu
+    /// verilmez, maliyet sıfır. T008 açar ve okuyucuyu [`Pipeline::take_aec_reference`] ile
+    /// TX zincirine verir.
+    pub aec_reference: Option<AecReferenceConfig>,
 }
 
 impl Default for PipelineConfig {
@@ -203,6 +212,8 @@ impl Default for PipelineConfig {
             mmcss: true,
             liveness_ms: 50,
             restart: RestartPolicy::default(),
+            tx_queue: sv_net::transport::TxQueuePolicy::default(),
+            aec_reference: None,
         }
     }
 }
@@ -381,31 +392,48 @@ impl RestartBudget {
     }
 }
 
-#[cfg(windows)]
-fn register_mmcss(
+/// MMCSS kaydının platformdan bağımsız kısmı (REVIEW T005-B10): istenmediyse kaydedici
+/// çağrılmaz; başarıda koruyucu döner (thread ömrü boyunca tutulur, düşünce kayıt bırakılır),
+/// başarısızlıkta durum ve ham hata kodu sayaca yazılır, thread normal öncelikle sürer.
+fn register_mmcss_with<G>(
     enabled: bool,
     metrics: &PipelineMetrics,
     rx: bool,
-) -> Option<sv_audio_io::mmcss::MmcssGuard> {
+    register: impl FnOnce() -> Result<G, i32>,
+) -> Option<G> {
     if !enabled {
+        metrics.set_mmcss(rx, MmcssStatus::NotRequested);
         return None;
     }
-    match sv_audio_io::mmcss::MmcssGuard::register(sv_audio_io::mmcss::MmcssTask::ProAudio) {
+    match register() {
         Ok(g) => {
+            metrics.set_mmcss_error(rx, 0);
             metrics.set_mmcss(rx, MmcssStatus::Registered);
             Some(g)
         }
-        Err(_) => {
+        Err(code) => {
+            metrics.set_mmcss_error(rx, code);
             metrics.set_mmcss(rx, MmcssStatus::Failed);
             None
         }
     }
 }
 
+#[cfg(windows)]
+fn register_mmcss(
+    enabled: bool,
+    metrics: &PipelineMetrics,
+    rx: bool,
+) -> Option<sv_audio_io::mmcss::MmcssGuard> {
+    register_mmcss_with(enabled, metrics, rx, || {
+        sv_audio_io::mmcss::MmcssGuard::register(sv_audio_io::mmcss::MmcssTask::ProAudio)
+    })
+}
+
+/// MMCSS yalnız Windows'ta vardır: başka platformda istenmiş sayılmaz.
 #[cfg(not(windows))]
 fn register_mmcss(_enabled: bool, metrics: &PipelineMetrics, rx: bool) -> Option<()> {
-    metrics.set_mmcss(rx, MmcssStatus::NotRequested);
-    None
+    register_mmcss_with(false, metrics, rx, || Ok(()))
 }
 
 struct TxThread {
@@ -467,7 +495,7 @@ impl TxThread {
                     // Kurtarma yolu (RT dışı): panik yükü ve bozuk çekirdek burada düşürülür.
                     drop(payload);
                     drop(core);
-                    self.io.front.reset();
+                    TxCore::recover_after_panic(&mut self.io);
                     restarts = restarts.saturating_add(1);
                     self.metrics.tx_restarts.store(restarts, Ordering::Relaxed);
                     if !budget.allow() {
@@ -542,6 +570,7 @@ impl TxThread {
                         tx::TxCommandOutcome::Shutdown => return true,
                     }
                 }
+                metrics.publish_tx_media(state.muted, state.deafened, state.ptt_pressed);
                 let _ = core.process(io, state, metrics);
                 false
             });
@@ -684,6 +713,7 @@ impl RxThread {
                         rx::RxCommandOutcome::Shutdown => return true,
                     }
                 }
+                metrics.publish_rx_media(state.deafened);
                 let now_us = clock.now_100ns() / 10;
                 let _ = core.drain_network(io, metrics, now_us);
                 if woke {
@@ -714,6 +744,7 @@ pub struct Pipeline {
     metrics: Arc<PipelineMetrics>,
     stop: Arc<AtomicBool>,
     cfg: PipelineConfig,
+    aec: Option<aec_ref::AecReferenceControl>,
 }
 
 impl core::fmt::Debug for Pipeline {
@@ -753,7 +784,7 @@ impl Pipeline {
                 sender,
                 net_wake,
             },
-            state: TxState::new(cfg.encoder, cfg.ptt),
+            state: TxState::new(cfg.encoder, cfg.ptt).with_tx_queue(cfg.tx_queue),
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             cfg: cfg.clone(),
@@ -802,6 +833,7 @@ impl Pipeline {
                 metrics,
                 stop,
                 cfg,
+                aec: None,
             }),
             (_, _, rx_handle) => {
                 stop.store(true, Ordering::Release);
@@ -860,12 +892,14 @@ impl Pipeline {
         // Hata yolunda `p` düşer: thread'ler durdurulur (Drop).
         p.capture_stream = Some(Self::open_capture(backends.capture(), &cfg, cap_fmt, sink)?);
         let wake = p.rx_wake_arc();
+        let reference = p.new_aec_tap(&ren_fmt)?;
         p.render_stream = Some(Self::open_render(
             backends.render(),
             &cfg,
             ren_fmt,
             consumer,
             wake,
+            reference,
         )?);
         Ok(p)
     }
@@ -928,6 +962,7 @@ impl Pipeline {
         fmt: DeviceFormat,
         consumer: sv_audio_io::ring::RenderConsumer,
         wake: Arc<dyn WakeSignal>,
+        reference: Option<AecReferenceTap>,
     ) -> Result<Box<dyn AudioStream>, PipelineError> {
         let stream = backend.open_render(
             &cfg.render,
@@ -935,7 +970,7 @@ impl Pipeline {
                 source: Box::new(consumer),
                 wake,
                 wake_below_ms: cfg.render_target_ms,
-                reference: None,
+                reference: reference.map(|r| Box::new(r) as Box<dyn ReferenceSink>),
             },
         )?;
         if stream.format() != fmt {
@@ -983,11 +1018,61 @@ impl Pipeline {
                     .handover
                     .push(Box::new(back))
                     .map_err(|_| PipelineError::QueueFull)?;
-                let s = Self::open_render(backend, &cfg, fmt, consumer, self.rx_wake_arc())?;
+                // Yeni render biçimi için yeni referans halkası; eski okuyucu (TX zincirinde)
+                // artık blok almaz, yenisi [`Self::take_aec_reference`] ile alınır.
+                let reference = self.new_aec_tap(&fmt)?;
+                let s =
+                    Self::open_render(backend, &cfg, fmt, consumer, self.rx_wake_arc(), reference)?;
                 self.render_stream = Some(s);
             }
         }
         Ok(())
+    }
+
+    /// AEC referansı açıksa render akışına verilecek ucu kurar (RT dışı).
+    fn new_aec_tap(
+        &mut self,
+        fmt: &DeviceFormat,
+    ) -> Result<Option<AecReferenceTap>, PipelineError> {
+        let Some(rcfg) = self.cfg.aec_reference else {
+            self.aec = None;
+            return Ok(None);
+        };
+        let (tap, control) = aec_ref::AecReferenceControl::new(fmt, rcfg)?;
+        self.aec = Some(control);
+        Ok(Some(tap))
+    }
+
+    /// Dışarıda kurulan render akışı için AEC referans ucu ([`Self::spawn`] yolu; sahte
+    /// cihaz, testler). Yapılandırmada kapalıysa `None`.
+    pub fn aec_reference_tap(
+        &mut self,
+        render_format: &DeviceFormat,
+    ) -> Result<Option<AecReferenceTap>, PipelineError> {
+        self.new_aec_tap(render_format)
+    }
+
+    /// Bekleyen AEC referans okuyucusunu verir (açılışta ve her yenilemeden sonra bir kez).
+    /// T008'in TX aşaması sahiplenir.
+    pub fn take_aec_reference(&mut self) -> Option<AecReference> {
+        self.aec
+            .as_mut()
+            .and_then(aec_ref::AecReferenceControl::take_reader)
+    }
+
+    /// Render akışını yeniden açmadan yeni bir referans halkası kurar (TX zinciri panikte
+    /// düştükten sonra; denetleyici `PipelineRestarted{Tx}`'te çağırır). Kapalıysa
+    /// `Config` hatası.
+    pub fn renew_aec_reference(&mut self) -> Result<(), PipelineError> {
+        match self.aec.as_mut() {
+            Some(c) => c.renew(),
+            None => Err(PipelineError::Config("aec reference disabled")),
+        }
+    }
+
+    /// AEC referansı açık mı.
+    pub const fn aec_reference_enabled(&self) -> bool {
+        self.aec.is_some()
     }
 
     /// Dışarıda kurulan akışları pipeline'a bağlar (bkz. [`Self::spawn`]); kapanışta önce
@@ -1077,6 +1162,9 @@ impl Pipeline {
     /// Geri dönen nesneleri toplar ve **burada** (RT dışı) düşürür. Yanlış yönlenen komut
     /// sayısını döndürür (0 beklenir).
     pub fn collect_returned(&mut self) -> usize {
+        if let Some(a) = self.aec.as_mut() {
+            a.collect();
+        }
         let mut misrouted = 0usize;
         for q in [&mut self.tx.returned, &mut self.rx.returned] {
             while let Ok(r) = q.pop() {
@@ -1175,5 +1263,65 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.stop_inner();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicU32;
+
+    /// Kayıt koruyucusu yerine: düşünce "bırakıldı" sayar.
+    struct FakeGuard(Arc<AtomicU32>);
+
+    impl Drop for FakeGuard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn mmcss_registration_states_and_release() {
+        let m = PipelineMetrics::new(1, 1);
+        let released = Arc::new(AtomicU32::new(0));
+        let calls = AtomicU32::new(0);
+
+        // İstenmedi: kaydedici çağrılmaz.
+        let g = register_mmcss_with(false, &m, false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FakeGuard(Arc::clone(&released)))
+        });
+        assert!(g.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(m.snapshot().tx_mmcss, MmcssStatus::NotRequested);
+
+        // Başarı: koruyucu thread ömrü boyunca tutulur; düşünce kayıt bırakılır.
+        let g = register_mmcss_with(true, &m, false, || {
+            Ok::<_, i32>(FakeGuard(Arc::clone(&released)))
+        });
+        assert!(g.is_some());
+        let s = m.snapshot();
+        assert_eq!((s.tx_mmcss, s.tx_mmcss_error), (MmcssStatus::Registered, 0));
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        drop(g);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+
+        // Başarısızlık: durum ve ham hata kodu yazılır; RX ayrı.
+        let code = 0x8007_0005_u32 as i32; // E_ACCESSDENIED
+        let g = register_mmcss_with(true, &m, true, || Err::<FakeGuard, _>(code));
+        assert!(g.is_none());
+        let s = m.snapshot();
+        assert_eq!(s.rx_mmcss, MmcssStatus::Failed);
+        assert_eq!(s.rx_mmcss_error, 0x8007_0005);
+        assert_eq!(s.tx_mmcss, MmcssStatus::Registered);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn mmcss_is_not_requested_off_windows() {
+        let m = PipelineMetrics::new(1, 1);
+        assert!(register_mmcss(true, &m, false).is_none());
+        assert_eq!(m.snapshot().tx_mmcss, MmcssStatus::NotRequested);
     }
 }

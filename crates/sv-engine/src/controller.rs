@@ -12,6 +12,21 @@
 //! - Oturum katmanına ait komut ve olaylar (davet, SAS, kapanış…) değiştirilmeden geri
 //!   verilir (T006/T010 işler).
 //!
+//! **Kapalı-güvenli medya (REVIEW T005-B4):** mute/deafen ve PTT bırakma pipeline komut
+//! kuyruğu dolu olduğu için ulaşmazsa denetleyici "kirli" bayrağı tutar ve [`Controller::poll`]
+//! her çağrıda ulaşana kadar yeniden gönderir. İstenen durum ile RT thread'lerinin
+//! **uyguladığı** durum ([`crate::pipeline::AppliedMedia`]) [`Controller::media_status`] ile
+//! okunur: UI "susturuldu"yu ancak `confirmed` iken gösterir; değilse "uygulanıyor" gösterir.
+//! PTT **basma** yeniden denenmez (geç açılan mikrofon kapalı-güvenli değildir).
+//!
+//! **Zincir/politika kurucuları (REVIEW T005-B5c):** T008 TX/RX zincirini, T009 jitter
+//! politikasını `pipeline.rs`'e dokunmadan [`Controller::set_tx_chain_factory`],
+//! [`Controller::set_rx_chain_factory`], [`Controller::set_jitter_policy_factory`] ile kurar.
+//! Denetleyici bunları bağlanınca, NS kipi değişince ve `PipelineRestarted`'da (panik sonrası
+//! yeniden kurulan çekirdek varsayılan zincir/politikayla başlar) yeniden uygular; kuyruk
+//! doluysa `poll` yeniden dener. AEC referans okuyucusu ([`crate::pipeline::AecReference`])
+//! TX kurucusuna [`TxChainContext`] ile verilir; TX yeniden başlayınca halka yenilenir.
+//!
 //! UI hata metni [`describe_net_error`] ile `NetError`'dan üretilir (T004-D12); metinler
 //! adres, anahtar ya da davet içermez.
 
@@ -25,10 +40,57 @@ use sv_core::metrics::CallMetrics;
 use sv_core::net::control::{AuthResultCode, ControlMessage};
 use sv_core::net::datagram::ReceiverReport;
 use sv_core::net::transport::{PathStats, Transport, TransportEvent};
-use sv_core::pipeline::{NsMode, PipelineCommand};
+use sv_core::pipeline::{JitterPolicy, NsMode, PipelineCommand, PipelineThread, RxChain, TxChain};
 use sv_net::error::NetError;
 
-use crate::pipeline::{DeviceBackend, Pipeline, PipelineError, PipelineEvent, PipelineSnapshot};
+use crate::pipeline::{
+    AecReference, AppliedMedia, DeviceBackend, Pipeline, PipelineError, PipelineEvent,
+    PipelineSnapshot,
+};
+
+/// TX zinciri kurucusuna verilen bağlam (RT dışında, denetleyici thread'inde).
+#[derive(Debug)]
+pub struct TxChainContext {
+    /// Seçili NS kipi.
+    pub ns_mode: NsMode,
+    /// AEC referans okuyucusu (yapılandırmada açıksa); zincir sahiplenir.
+    pub aec_reference: Option<AecReference>,
+    /// Panik sonrası yeniden kurulum mu.
+    pub after_restart: bool,
+}
+
+/// TX zinciri kurucusu (T008). `None`: zincir değiştirilmez.
+pub type TxChainFactory = Box<dyn FnMut(TxChainContext) -> Option<Box<TxChain>> + Send>;
+/// RX zinciri kurucusu (T008). Argüman: panik sonrası yeniden kurulum mu.
+pub type RxChainFactory = Box<dyn FnMut(bool) -> Option<Box<RxChain>> + Send>;
+/// Jitter politikası kurucusu (T009). Argüman: panik sonrası yeniden kurulum mu.
+pub type JitterPolicyFactory = Box<dyn FnMut(bool) -> Box<dyn JitterPolicy> + Send>;
+
+/// İstenen ve RT thread'lerinin uyguladığı medya durumu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaStatus {
+    /// Kullanıcının istediği susturma.
+    pub user_muted: bool,
+    /// Kullanıcının istediği sağırlık.
+    pub user_deafened: bool,
+    /// Pipeline'a gönderilmesi gereken gönderim kapısı (kullanıcı susturdu ya da eş sağır).
+    pub requested_tx_muted: bool,
+    /// RT thread'lerinin uyguladığı durum.
+    pub applied: AppliedMedia,
+    /// Bir medya komutu (ya da PTT bırakma) henüz kuyruğa giremedi; `poll` yeniden dener.
+    pub pending: bool,
+    /// Pipeline istenen durumu uyguladı (UI "susturuldu"yu ancak bu `true` iken gösterir).
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Dirty {
+    media: bool,
+    ptt_release: bool,
+    tx_chain: bool,
+    rx_chain: bool,
+    jitter: bool,
+}
 
 /// UI'ya giden olay kuyruğunun kapasitesi. UI her karede boşaltır; dolarsa en eski atılır.
 pub const OUTBOX_CAPACITY: usize = 64;
@@ -83,6 +145,13 @@ pub struct Controller {
     restarts_total: u32,
     report_seq: u16,
     last_report: Option<(Instant, PipelineSnapshot)>,
+    dirty: Dirty,
+    /// Bekleyen yeniden kurulum panik sonrası mı (kuruculara bildirilir).
+    tx_after_restart: bool,
+    rx_after_restart: bool,
+    tx_chain_factory: Option<TxChainFactory>,
+    rx_chain_factory: Option<RxChainFactory>,
+    jitter_factory: Option<JitterPolicyFactory>,
 }
 
 impl core::fmt::Debug for Controller {
@@ -94,6 +163,7 @@ impl core::fmt::Debug for Controller {
             .field("peer_muted", &self.peer_muted)
             .field("peer_deafened", &self.peer_deafened)
             .field("ns_mode", &self.ns_mode)
+            .field("dirty", &self.dirty)
             .finish_non_exhaustive()
     }
 }
@@ -119,14 +189,105 @@ impl Controller {
             restarts_total: 0,
             report_seq: 0,
             last_report: None,
+            dirty: Dirty::default(),
+            tx_after_restart: false,
+            rx_after_restart: false,
+            tx_chain_factory: None,
+            rx_chain_factory: None,
+            jitter_factory: None,
         }
     }
 
-    /// Çalışan pipeline'ı bağlar; mevcut medya durumu hemen uygulanır.
+    /// Çalışan pipeline'ı bağlar; mevcut medya durumu, zincirler ve jitter politikası hemen
+    /// uygulanır. Kuyruk doluysa `Err(PipelineBusy)` döner ama durum kirli kalır ve `poll`
+    /// yeniden dener.
     pub fn attach(&mut self, pipeline: Pipeline) -> Result<(), ControllerError> {
         self.pipeline = Some(pipeline);
         self.last_report = None;
-        self.push_media_to_pipeline()
+        self.dirty = Dirty {
+            media: true,
+            ptt_release: false,
+            tx_chain: self.tx_chain_factory.is_some(),
+            rx_chain: self.rx_chain_factory.is_some(),
+            jitter: self.jitter_factory.is_some(),
+        };
+        self.tx_after_restart = false;
+        self.rx_after_restart = false;
+        self.flush_dirty()
+    }
+
+    /// TX zinciri kurucusunu kaydeder ve (pipeline bağlıysa) hemen uygular.
+    pub fn set_tx_chain_factory(&mut self, f: TxChainFactory) -> Result<(), ControllerError> {
+        self.tx_chain_factory = Some(f);
+        self.dirty.tx_chain = true;
+        self.flush_dirty()
+    }
+
+    /// RX zinciri kurucusunu kaydeder ve hemen uygular.
+    pub fn set_rx_chain_factory(&mut self, f: RxChainFactory) -> Result<(), ControllerError> {
+        self.rx_chain_factory = Some(f);
+        self.dirty.rx_chain = true;
+        self.flush_dirty()
+    }
+
+    /// Jitter politikası kurucusunu kaydeder ve hemen uygular. Denetleyici son kurucuyu
+    /// tutar; RX yeniden başlayınca politika bununla yeniden kurulur.
+    pub fn set_jitter_policy_factory(
+        &mut self,
+        f: JitterPolicyFactory,
+    ) -> Result<(), ControllerError> {
+        self.jitter_factory = Some(f);
+        self.dirty.jitter = true;
+        self.flush_dirty()
+    }
+
+    /// İstenen ve uygulanan medya durumu (UI göstergesi bunu kullanır).
+    pub fn media_status(&self) -> MediaStatus {
+        let requested_tx_muted = self.effective_tx_muted();
+        let applied = self
+            .pipeline
+            .as_ref()
+            .map(|p| p.metrics().applied_media())
+            .unwrap_or_default();
+        let pending = self.dirty.media || self.dirty.ptt_release;
+        let confirmed = self.pipeline.is_some()
+            && !pending
+            && applied.tx_muted == requested_tx_muted
+            && applied.tx_deafened == self.user_deafened
+            && applied.rx_deafened == self.user_deafened;
+        MediaStatus {
+            user_muted: self.user_muted,
+            user_deafened: self.user_deafened,
+            requested_tx_muted,
+            applied,
+            pending,
+            confirmed,
+        }
+    }
+
+    /// PTT kapısı (T011'in Raw Input yolu). **Bırakma** kuyruğa giremezse kirli işaretlenir
+    /// ve `poll` ulaşana kadar yeniden dener; **basma** yeniden denenmez (geç açılan mikrofon
+    /// kapalı-güvenli değildir). Bekleyen bırakma varken basma önce bırakmayı gönderir (sıra
+    /// korunur).
+    pub fn set_ptt_gate(&mut self, pressed: bool) -> Result<(), ControllerError> {
+        let Some(p) = self.pipeline.as_mut() else {
+            return Ok(());
+        };
+        if pressed {
+            if self.dirty.ptt_release {
+                p.send(PipelineCommand::PttGate(false))
+                    .map_err(|_| ControllerError::PipelineBusy)?;
+                self.dirty.ptt_release = false;
+            }
+            p.send(PipelineCommand::PttGate(true))
+                .map_err(|_| ControllerError::PipelineBusy)
+        } else if p.send(PipelineCommand::PttGate(false)).is_ok() {
+            self.dirty.ptt_release = false;
+            Ok(())
+        } else {
+            self.dirty.ptt_release = true;
+            Err(ControllerError::PipelineBusy)
+        }
     }
 
     /// Pipeline'ı durdurur (akışlar, thread'ler).
@@ -200,19 +361,27 @@ impl Controller {
         match cmd {
             SessionCommand::SetMuted(m) => {
                 self.user_muted = m;
-                self.push_media_to_pipeline()?;
+                // Pipeline'a ulaşmazsa kirli kalır (`poll` yeniden dener); eşe niyet yine
+                // bildirilir. Hata UI'a "uygulanıyor" olarak döner (`media_status`).
+                let pushed = self.push_media_to_pipeline();
                 Self::announce(transport, self.user_muted, self.user_deafened)?;
-                Ok(None)
+                pushed.map(|()| None)
             }
             SessionCommand::SetDeafened(d) => {
                 self.user_deafened = d;
-                self.push_media_to_pipeline()?;
+                let pushed = self.push_media_to_pipeline();
                 Self::announce(transport, self.user_muted, self.user_deafened)?;
-                Ok(None)
+                pushed.map(|()| None)
             }
             SessionCommand::SetNsMode(mode) => {
-                // Zincir kurulumu T008'in (`ReplaceTxChain`); burada yalnız seçim tutulur.
-                self.ns_mode = mode;
+                // Zinciri T008'in kurucusu kurar (kayıtlıysa); yoksa yalnız seçim tutulur.
+                if self.ns_mode != mode {
+                    self.ns_mode = mode;
+                    if self.tx_chain_factory.is_some() {
+                        self.dirty.tx_chain = true;
+                        self.flush_dirty()?;
+                    }
+                }
                 Ok(None)
             }
             other => Ok(Some(Unhandled::Session(other))),
@@ -239,17 +408,127 @@ impl Controller {
         Self::announce(Some(transport), self.user_muted, self.user_deafened)
     }
 
+    /// Medya durumunu pipeline'a gönderir; ulaşmazsa kirli işaretler (komutlar idempotent:
+    /// yeniden denemede ikisi de yeniden gönderilir).
     fn push_media_to_pipeline(&mut self) -> Result<(), ControllerError> {
+        self.dirty.media = true;
+        self.flush_media()
+    }
+
+    fn flush_media(&mut self) -> Result<(), ControllerError> {
+        if !self.dirty.media {
+            return Ok(());
+        }
         let muted = self.effective_tx_muted();
         let deafened = self.user_deafened;
         let Some(p) = self.pipeline.as_mut() else {
+            // Pipeline yok: `attach` uygular.
+            self.dirty.media = false;
             return Ok(());
         };
         p.send(PipelineCommand::SetMuted(muted))
             .map_err(|_| ControllerError::PipelineBusy)?;
         p.send(PipelineCommand::SetDeafened(deafened))
             .map_err(|_| ControllerError::PipelineBusy)?;
+        self.dirty.media = false;
         Ok(())
+    }
+
+    fn flush_ptt_release(&mut self) -> Result<(), ControllerError> {
+        if !self.dirty.ptt_release {
+            return Ok(());
+        }
+        let Some(p) = self.pipeline.as_mut() else {
+            self.dirty.ptt_release = false;
+            return Ok(());
+        };
+        p.send(PipelineCommand::PttGate(false))
+            .map_err(|_| ControllerError::PipelineBusy)?;
+        self.dirty.ptt_release = false;
+        Ok(())
+    }
+
+    fn flush_tx_chain(&mut self) -> Result<(), ControllerError> {
+        if !self.dirty.tx_chain {
+            return Ok(());
+        }
+        let (Some(p), Some(f)) = (self.pipeline.as_mut(), self.tx_chain_factory.as_mut()) else {
+            // Pipeline yoksa `attach` uygular; kurucu yoksa yapılacak iş yok.
+            self.dirty.tx_chain = false;
+            return Ok(());
+        };
+        // Önceki okuyucu eski zincirle düştü (ya da hiç alınmadı): yeni halka.
+        let mut aec_reference = p.take_aec_reference();
+        if aec_reference.is_none() && p.aec_reference_enabled() {
+            p.renew_aec_reference().map_err(ControllerError::Pipeline)?;
+            aec_reference = p.take_aec_reference();
+        }
+        let ctx = TxChainContext {
+            ns_mode: self.ns_mode,
+            aec_reference,
+            after_restart: self.tx_after_restart,
+        };
+        if let Some(chain) = f(ctx) {
+            // Doluysa zincir (ve okuyucusu) burada, RT dışında düşer; yeniden denemede
+            // yeniden kurulur.
+            p.send(PipelineCommand::ReplaceTxChain(chain))
+                .map_err(|_| ControllerError::PipelineBusy)?;
+        }
+        self.dirty.tx_chain = false;
+        self.tx_after_restart = false;
+        Ok(())
+    }
+
+    fn flush_rx_chain(&mut self) -> Result<(), ControllerError> {
+        if !self.dirty.rx_chain {
+            return Ok(());
+        }
+        let (Some(p), Some(f)) = (self.pipeline.as_mut(), self.rx_chain_factory.as_mut()) else {
+            self.dirty.rx_chain = false;
+            return Ok(());
+        };
+        if let Some(chain) = f(self.rx_after_restart) {
+            p.send(PipelineCommand::ReplaceRxChain(chain))
+                .map_err(|_| ControllerError::PipelineBusy)?;
+        }
+        self.dirty.rx_chain = false;
+        Ok(())
+    }
+
+    fn flush_jitter(&mut self) -> Result<(), ControllerError> {
+        if !self.dirty.jitter {
+            return Ok(());
+        }
+        let (Some(p), Some(f)) = (self.pipeline.as_mut(), self.jitter_factory.as_mut()) else {
+            self.dirty.jitter = false;
+            return Ok(());
+        };
+        p.send(PipelineCommand::ReplaceJitterPolicy(f(
+            self.rx_after_restart
+        )))
+        .map_err(|_| ControllerError::PipelineBusy)?;
+        self.dirty.jitter = false;
+        Ok(())
+    }
+
+    /// Kirli her şeyi gizlilik önceliğiyle göndermeyi dener: önce medya ve PTT bırakma,
+    /// sonra zincirler. İlk hata döner; kalanlar kirli kalır.
+    fn flush_dirty(&mut self) -> Result<(), ControllerError> {
+        let media = self.flush_media();
+        let ptt = self.flush_ptt_release();
+        let tx = self.flush_tx_chain();
+        let rx = self.flush_rx_chain();
+        let jitter = self.flush_jitter();
+        if !self.dirty.rx_chain && !self.dirty.jitter {
+            self.rx_after_restart = false;
+        }
+        media.and(ptt).and(tx).and(rx).and(jitter)
+    }
+
+    /// Bekleyen (kirli) bir komut var mı.
+    pub const fn has_pending(&self) -> bool {
+        let d = self.dirty;
+        d.media || d.ptt_release || d.tx_chain || d.rx_chain || d.jitter
     }
 
     /// Transport olayı: medya/NS durumu burada işlenir, diğerleri geri verilir.
@@ -261,7 +540,7 @@ impl Controller {
                 self.peer_deafened = deafened;
                 self.emit(EngineEvent::PeerMediaState { muted, deafened });
                 if was_deaf != deafened {
-                    // Kuyruk doluysa sonraki `poll` yeniden dener.
+                    // Kuyruk doluysa kirli kalır; sonraki `poll` yeniden dener.
                     let _ = self.push_media_to_pipeline();
                 }
                 None
@@ -321,7 +600,8 @@ impl Controller {
     }
 
     /// Periyodik bakım (UI karesi ya da zamanlayıcıyla, RT dışı): pipeline olaylarını
-    /// `EngineEvent`'e çevirir, geri dönen nesneleri düşürür.
+    /// `EngineEvent`'e çevirir, geri dönen nesneleri düşürür, yeniden başlayan thread'in
+    /// zincir/politikasını yeniden kurar ve kirli komutları yeniden gönderir.
     pub fn poll(&mut self) {
         let mut restarted = [None, None];
         if let Some(p) = self.pipeline.as_mut() {
@@ -347,8 +627,23 @@ impl Controller {
             }
         }
         for (thread, restarts) in restarted.into_iter().flatten() {
+            // Yeniden kurulan çekirdek varsayılan zincir/politikayla başlar: son kurucular
+            // yeniden uygulanır (kalıcı medya durumu TX/RX durumunda korunur).
+            match thread {
+                PipelineThread::Tx => {
+                    self.tx_after_restart = true;
+                    self.dirty.tx_chain |= self.tx_chain_factory.is_some();
+                }
+                PipelineThread::Rx => {
+                    self.rx_after_restart = true;
+                    self.dirty.rx_chain |= self.rx_chain_factory.is_some();
+                    self.dirty.jitter |= self.jitter_factory.is_some();
+                }
+            }
             self.emit(EngineEvent::PipelineRestarted { thread, restarts });
         }
+        // Kuyruk doluysa kirli kalır; sonraki `poll` yeniden dener.
+        let _ = self.flush_dirty();
     }
 
     /// UI'ya giden sıradaki olay.
