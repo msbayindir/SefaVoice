@@ -1,1 +1,1099 @@
 //! Sabit kapasiteli sıra/zaman damgası halkası. Sahibi: T003.
+//!
+//! **Model (ADR-006):** RX pipeline'ı render talebiyle sürülür; her frame periyodunda bir kez
+//! [`JitterBuffer::pop`] çağrılır. Zaman dışarıdan verilir (`arrival_us`, `now_us`: yerel
+//! monoton µs; testlerde sahte saat). Tampon duvar saatine bakmaz.
+//!
+//! - İlk paket (ya da yeniden eşleme) oynatma konumunu sabitler; oynatma, o paketin varışından
+//!   [`JitterPolicy::target_delay_ms`] sonra başlar (sabit hedef gecikme).
+//! - Her `pop` bir frame ilerler ve şunlardan birini döndürür ([`Playout`]): paket, FEC
+//!   (frame N eksik, N+1 tamponda ve `FEC` bayraklı), PLC (eksik, FEC yok), sessizlik
+//!   (`SILENCE` bayraklı paketten sonraki boşluk: **kayıp sayılmaz, PLC çalışmaz**).
+//! - Geç (oynatılmış ya da gizlenmiş konuma ait) ve yinelenen paketler atılır; yeniden
+//!   sıralanan paketler kendi yuvalarına yerleşir.
+//! - Tampon hedef + fazlalığın üstüne çıkarsa ([`PlayoutAdjust::Accelerate`]) en eski frame'ler
+//!   atılır; ses biriktirilmez.
+//! - Ardışık [`JitterConfig::max_conceal_frames`] kayıptan sonra tampon boşsa akış durmuş
+//!   sayılır: `Idle`'a dönülür, sonraki paket yeniden tamponlanır.
+//!
+//! **Güvenlik:** yük uzunluğu ≤ [`MAX_OPUS_PAYLOAD`]; sıra farkı kapasiteyle, zaman damgası
+//! sıra numarasıyla tutarlılıkla denetlenir. Tüm bellek kurulumda ayrılır; kötü niyetli
+//! girdi belleği büyütemez, panik üretemez (`tests/no_alloc.rs`, özellik testleri).
+//!
+//! ```
+//! use sv_core::net::datagram::{AudioFlags, AudioPacket};
+//! use sv_jitter::buffer::{JitterBuffer, JitterConfig, Playout};
+//! use sv_jitter::policy::FixedPolicy;
+//!
+//! let mut jb = JitterBuffer::new(JitterConfig::default(), Box::new(FixedPolicy::new(40, 60)))
+//!     .unwrap();
+//! let payload = [0xF8u8, 0x01];
+//! for seq in 0u16..3 {
+//!     let p = AudioPacket {
+//!         flags: AudioFlags::empty(),
+//!         seq,
+//!         timestamp: u32::from(seq) * 960,
+//!         payload: &payload,
+//!     };
+//!     jb.push(&p, u64::from(seq) * 20_000);
+//! }
+//! assert!(matches!(jb.pop(30_000), Playout::Buffering)); // hedef: 40 ms
+//! assert!(matches!(jb.pop(40_000), Playout::Packet { seq: 0, .. }));
+//! ```
+
+// Ağdan gelen alanlarla çalışır: dizin/aritmetik panik yolu yok.
+#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+use core::fmt;
+
+use sv_core::net::datagram::{
+    AudioFlags, AudioPacket, MAX_OPUS_PAYLOAD, seq_delta, timestamp_delta,
+};
+use sv_core::pipeline::{ArrivalSample, FrameDuration, JitterPolicy, PlayoutAdjust};
+
+/// Kapasite alt sınırı (frame).
+pub const MIN_CAPACITY_FRAMES: usize = 4;
+/// Kapasite üst sınırı (frame); 20 ms'de ≈ 20 s.
+pub const MAX_CAPACITY_FRAMES: usize = 1024;
+/// Varsayılan kapasite (frame); 20 ms'de 1.28 s (en büyük uyarlamalı hedef 200 ms + pay).
+pub const DEFAULT_CAPACITY_FRAMES: usize = 64;
+
+/// `Idle` ya da sessizlik boşluğunda bu kadar ardışık "geç" paketten sonra akış yeniden
+/// eşlenir (göndericinin sıra numarası büyük bir sıçrama yaptıysa takılı kalmamak için).
+pub const RESYNC_AFTER_LATE_PACKETS: u16 = 50;
+
+/// Tampon yapılandırması.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JitterConfig {
+    /// Halka kapasitesi (frame); 2'nin kuvveti, [`MIN_CAPACITY_FRAMES`]..=[`MAX_CAPACITY_FRAMES`].
+    pub capacity_frames: usize,
+    /// Frame süresi (göndericiyle aynı olmalı; değişirse tampon yeniden kurulur — T009).
+    pub frame: FrameDuration,
+    /// Tampon boşken bu kadar ardışık kayıptan sonra `Idle`'a dönülür (≥ 1).
+    pub max_conceal_frames: u16,
+}
+
+impl Default for JitterConfig {
+    fn default() -> Self {
+        Self {
+            capacity_frames: DEFAULT_CAPACITY_FRAMES,
+            frame: FrameDuration::Ms20,
+            // 200 ms: libopus PLC bu sürede zaten sessizliğe söner.
+            max_conceal_frames: 10,
+        }
+    }
+}
+
+/// Yapılandırma hatası.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// Kapasite 2'nin kuvveti değil ya da aralık dışında.
+    #[error("jitter: capacity must be a power of two in 4..=1024 frames")]
+    Capacity,
+    /// `max_conceal_frames` sıfır.
+    #[error("jitter: max_conceal_frames must be at least 1")]
+    MaxConceal,
+}
+
+/// Paket reddi nedeni.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RejectReason {
+    /// Yük [`MAX_OPUS_PAYLOAD`]'dan büyük.
+    PayloadTooLarge,
+    /// Boş yük, `SILENCE` bayrağı yok.
+    EmptyPayload,
+    /// Zaman damgası sıra numarasıyla tutarsız.
+    TimestampMismatch,
+}
+
+/// [`JitterBuffer::push`] sonucu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PushOutcome {
+    /// Tampona alındı.
+    Accepted,
+    /// Akış bu paketle yeniden eşlendi (sessizlik boşluğundan sonra yeni konuşma ya da
+    /// büyük sıra sıçraması); paket tampona alındı.
+    Resynced,
+    /// Oynatma konumunun gerisinde: atıldı.
+    Late,
+    /// Aynı sıra numarası zaten tamponda: atıldı.
+    Duplicate,
+    /// Kapasitenin ötesinde: atıldı.
+    OutOfRange,
+    /// Geçersiz: atıldı.
+    Rejected(RejectReason),
+}
+
+/// Bir frame periyodunda ne çalınacağı. Yükler tampona ödünç bağlıdır (kopya yok).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Playout<'a> {
+    /// Henüz paket yok ya da akış durdu: sessizlik çal (kayıp değil).
+    Idle,
+    /// Hedef gecikme dolmadı: sessizlik çal (kayıp değil).
+    Buffering,
+    /// Paketi çöz.
+    Packet {
+        /// Sıra numarası.
+        seq: u16,
+        /// 48 kHz zaman damgası.
+        timestamp: u32,
+        /// Bayraklar (`NS_APPLIED` → `RxContext::peer_ns_applied`).
+        flags: AudioFlags,
+        /// Opus yükü (1..=1275 B).
+        payload: &'a [u8],
+    },
+    /// Frame eksik; bir sonraki paketin LBRR'ından kurtar (`decode_fec(next_payload)`).
+    Fec {
+        /// Eksik frame'in sıra numarası.
+        seq: u16,
+        /// Eksik frame'in zaman damgası.
+        timestamp: u32,
+        /// Bir sonraki paketin yükü (o paket sonraki `pop`'ta ayrıca çözülür).
+        next_payload: &'a [u8],
+    },
+    /// Frame eksik, FEC yok: PLC (`conceal`).
+    Conceal {
+        /// Eksik frame'in sıra numarası.
+        seq: u16,
+        /// Eksik frame'in zaman damgası.
+        timestamp: u32,
+    },
+    /// `SILENCE` boşluğu (DTX/susturma): sessizlik çal, PLC çalıştırma, kayıp sayma.
+    Silence {
+        /// Sıra numarası.
+        seq: u16,
+        /// Zaman damgası.
+        timestamp: u32,
+    },
+}
+
+impl fmt::Debug for Playout<'_> {
+    /// Ses içeriği loglanmaz: yalnızca yük uzunluğu.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::Buffering => f.write_str("Buffering"),
+            Self::Packet {
+                seq,
+                timestamp,
+                flags,
+                payload,
+            } => f
+                .debug_struct("Packet")
+                .field("seq", seq)
+                .field("timestamp", timestamp)
+                .field("flags", flags)
+                .field("payload_len", &payload.len())
+                .finish(),
+            Self::Fec {
+                seq,
+                timestamp,
+                next_payload,
+            } => f
+                .debug_struct("Fec")
+                .field("seq", seq)
+                .field("timestamp", timestamp)
+                .field("next_payload_len", &next_payload.len())
+                .finish(),
+            Self::Conceal { seq, timestamp } => f
+                .debug_struct("Conceal")
+                .field("seq", seq)
+                .field("timestamp", timestamp)
+                .finish(),
+            Self::Silence { seq, timestamp } => f
+                .debug_struct("Silence")
+                .field("seq", seq)
+                .field("timestamp", timestamp)
+                .finish(),
+        }
+    }
+}
+
+/// Birikimli istatistikler (alıcı raporu ve `CallMetrics` için).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JitterStats {
+    /// Biçimi geçerli gelen paket.
+    pub received: u64,
+    /// Tampona alınan paket (yeniden eşlemeler dahil).
+    pub accepted: u64,
+    /// Geçersiz paket.
+    pub rejected: u64,
+    /// Geç gelip atılan paket.
+    pub late: u64,
+    /// Yinelenen paket.
+    pub duplicate: u64,
+    /// Kapasitenin ötesinde gelen paket.
+    pub out_of_range: u64,
+    /// Yeniden eşleme sayısı.
+    pub resyncs: u64,
+    /// Çözülmek üzere verilen paket.
+    pub played: u64,
+    /// FEC ile kurtarılan frame.
+    pub fec_recovered: u64,
+    /// PLC ile gizlenen frame.
+    pub concealed: u64,
+    /// Sessizlik boşluğu frame'i (kayıp değil).
+    pub silence_frames: u64,
+    /// Taşmada atılan frame (en eski).
+    pub overflow_dropped: u64,
+    /// Akış durup `Idle`'a dönme sayısı.
+    pub rebuffers: u64,
+    /// Görülen en büyük derinlik (frame).
+    pub max_depth_frames: u32,
+    /// RFC 3550 varış jitter tahmini (µs).
+    pub jitter_us: u32,
+}
+
+impl JitterStats {
+    /// Kayıp frame (FEC + PLC).
+    pub const fn lost(&self) -> u64 {
+        self.fec_recovered.saturating_add(self.concealed)
+    }
+}
+
+/// Tampon durumu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferState {
+    /// Paket yok.
+    Idle,
+    /// Hedef gecikme bekleniyor; oynatma `start_at_us`'de başlar.
+    Buffering {
+        /// Oynatmanın başlayacağı yerel zaman (µs).
+        start_at_us: u64,
+    },
+    /// Oynatılıyor.
+    Playing,
+}
+
+#[derive(Clone)]
+struct Slot {
+    occupied: bool,
+    seq: u16,
+    timestamp: u32,
+    flags: AudioFlags,
+    len: u16,
+    data: [u8; MAX_OPUS_PAYLOAD],
+}
+
+impl Slot {
+    const EMPTY: Self = Self {
+        occupied: false,
+        seq: 0,
+        timestamp: 0,
+        flags: AudioFlags::empty(),
+        len: 0,
+        data: [0; MAX_OPUS_PAYLOAD],
+    };
+
+    fn payload(&self) -> &[u8] {
+        self.data.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+}
+
+/// Sabit kapasiteli jitter buffer.
+pub struct JitterBuffer {
+    slots: Box<[Slot]>,
+    mask: usize,
+    capacity: i32,
+    frame_samples: u32,
+    frame_ms: u32,
+    max_conceal: u16,
+    policy: Box<dyn JitterPolicy>,
+    state: BufferState,
+    next_seq: u16,
+    next_ts: u32,
+    /// Bu sıra numarası ve gerisi "geç"tir (çalınan ya da gizlenen son frame).
+    floor_seq: Option<u16>,
+    in_silence: bool,
+    consecutive_missing: u16,
+    consecutive_late: u16,
+    last_arrival: Option<(u64, u32)>,
+    jitter_q4: u64,
+    stats: JitterStats,
+}
+
+impl fmt::Debug for JitterBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JitterBuffer")
+            .field("capacity", &self.capacity)
+            .field("frame_samples", &self.frame_samples)
+            .field("state", &self.state)
+            .field("next_seq", &self.next_seq)
+            .field("in_silence", &self.in_silence)
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JitterBuffer {
+    /// Tamponu kurar; tüm bellek burada ayrılır (RT dışında çağrılır).
+    pub fn new(config: JitterConfig, policy: Box<dyn JitterPolicy>) -> Result<Self, ConfigError> {
+        let cap = config.capacity_frames;
+        if !cap.is_power_of_two() || !(MIN_CAPACITY_FRAMES..=MAX_CAPACITY_FRAMES).contains(&cap) {
+            return Err(ConfigError::Capacity);
+        }
+        if config.max_conceal_frames == 0 {
+            return Err(ConfigError::MaxConceal);
+        }
+        let capacity = i32::try_from(cap).map_err(|_| ConfigError::Capacity)?;
+        let frame_samples =
+            u32::try_from(config.frame.samples()).map_err(|_| ConfigError::Capacity)?;
+        Ok(Self {
+            slots: vec![Slot::EMPTY; cap].into_boxed_slice(),
+            mask: cap.wrapping_sub(1),
+            capacity,
+            frame_samples,
+            frame_ms: config.frame.millis(),
+            max_conceal: config.max_conceal_frames,
+            policy,
+            state: BufferState::Idle,
+            next_seq: 0,
+            next_ts: 0,
+            floor_seq: None,
+            in_silence: false,
+            consecutive_missing: 0,
+            consecutive_late: 0,
+            last_arrival: None,
+            jitter_q4: 0,
+            stats: JitterStats::default(),
+        })
+    }
+
+    /// Gelen ses paketini tampona koyar. `arrival_us`: yerel monoton varış zamanı (µs).
+    /// Allocation yapmaz.
+    pub fn push(&mut self, packet: &AudioPacket<'_>, arrival_us: u64) -> PushOutcome {
+        let len = packet.payload.len();
+        if len > MAX_OPUS_PAYLOAD {
+            return self.reject(RejectReason::PayloadTooLarge);
+        }
+        let silence = packet.flags.contains(AudioFlags::SILENCE);
+        if len == 0 && !silence {
+            return self.reject(RejectReason::EmptyPayload);
+        }
+        self.stats.received = self.stats.received.saturating_add(1);
+        self.policy.on_arrival(&ArrivalSample {
+            seq: packet.seq,
+            timestamp: packet.timestamp,
+            arrival_us,
+            silence,
+        });
+        self.update_jitter(arrival_us, packet.timestamp);
+
+        // Oynatılmış/gizlenmiş konuma ait paket geçtir.
+        let mut force_resync = false;
+        if let Some(floor) = self.floor_seq
+            && seq_delta(packet.seq, floor) <= 0
+        {
+            self.consecutive_late = self.consecutive_late.saturating_add(1);
+            let may_resync =
+                self.state == BufferState::Idle || (self.in_silence && self.is_playing());
+            if may_resync && self.consecutive_late >= RESYNC_AFTER_LATE_PACKETS {
+                force_resync = true;
+            } else {
+                self.stats.late = self.stats.late.saturating_add(1);
+                return PushOutcome::Late;
+            }
+        }
+        self.consecutive_late = 0;
+
+        if force_resync {
+            return self.resync(packet, arrival_us);
+        }
+        if self.state == BufferState::Idle {
+            self.anchor(packet, arrival_us);
+            return PushOutcome::Accepted;
+        }
+
+        let d = i32::from(seq_delta(packet.seq, self.next_seq));
+        let ts_ok = self.timestamp_consistent(packet.timestamp, d);
+        if self.in_silence && self.is_playing() && (!(0..self.capacity).contains(&d) || !ts_ok) {
+            // Sessizlik boşluğundan sonra yeni konuşma: konum yeniden eşlenir (kayıp değil).
+            return self.resync(packet, arrival_us);
+        }
+        if d < 0 {
+            // Yalnız tamponlama sırasında: yeniden sıralanmış erken paket, çapayı geri alır.
+            let back = d.unsigned_abs();
+            let span = self.depth_frames().saturating_add(back);
+            let buffering = matches!(self.state, BufferState::Buffering { .. });
+            if buffering && ts_ok && i64::from(span) <= i64::from(self.capacity) {
+                self.next_seq = packet.seq;
+                self.next_ts = packet.timestamp;
+                return self.store(packet);
+            }
+            self.stats.late = self.stats.late.saturating_add(1);
+            return PushOutcome::Late;
+        }
+        if d >= self.capacity {
+            self.stats.out_of_range = self.stats.out_of_range.saturating_add(1);
+            return PushOutcome::OutOfRange;
+        }
+        if !ts_ok {
+            return self.reject(RejectReason::TimestampMismatch);
+        }
+        self.store(packet)
+    }
+
+    /// Bir frame periyodu ilerler ve ne çalınacağını döndürür. `now_us`: yerel monoton zaman
+    /// (µs). Render talebiyle, frame başına bir kez çağrılır. Allocation yapmaz.
+    pub fn pop(&mut self, now_us: u64) -> Playout<'_> {
+        match self.state {
+            BufferState::Idle => return Playout::Idle,
+            BufferState::Buffering { start_at_us } => {
+                if now_us < start_at_us {
+                    return Playout::Buffering;
+                }
+                self.state = BufferState::Playing;
+            }
+            BufferState::Playing => {}
+        }
+
+        let depth = self.depth_frames();
+        self.stats.max_depth_frames = self.stats.max_depth_frames.max(depth);
+        if self.policy.playout_adjust(self.frames_to_ms(depth)) == PlayoutAdjust::Accelerate {
+            self.drop_to_target(depth);
+        }
+
+        let seq = self.next_seq;
+        let ts = self.next_ts;
+        let idx = self.slot_index(seq);
+        self.next_seq = seq.wrapping_add(1);
+        self.next_ts = ts.wrapping_add(self.frame_samples);
+
+        let hit = self
+            .slots
+            .get(idx)
+            .is_some_and(|s| s.occupied && s.seq == seq);
+        if hit {
+            let (flags, len) = match self.slots.get_mut(idx) {
+                Some(slot) => {
+                    slot.occupied = false;
+                    (slot.flags, slot.len)
+                }
+                None => (AudioFlags::empty(), 0),
+            };
+            self.floor_seq = Some(seq);
+            self.consecutive_missing = 0;
+            self.in_silence = flags.contains(AudioFlags::SILENCE);
+            if len == 0 {
+                self.stats.silence_frames = self.stats.silence_frames.saturating_add(1);
+                return Playout::Silence { seq, timestamp: ts };
+            }
+            self.stats.played = self.stats.played.saturating_add(1);
+            let payload = self.slots.get(idx).map_or(&[][..], Slot::payload);
+            return Playout::Packet {
+                seq,
+                timestamp: ts,
+                flags,
+                payload,
+            };
+        }
+
+        if self.in_silence {
+            self.stats.silence_frames = self.stats.silence_frames.saturating_add(1);
+            return Playout::Silence { seq, timestamp: ts };
+        }
+
+        // Kayıp: FEC dene → PLC (ADR-004: FEC için N+1 tamponda olmalı).
+        self.floor_seq = Some(seq);
+        self.consecutive_missing = self.consecutive_missing.saturating_add(1);
+        let next = seq.wrapping_add(1);
+        let next_idx = self.slot_index(next);
+        let fec = self.slots.get(next_idx).is_some_and(|s| {
+            s.occupied && s.seq == next && s.len > 0 && s.flags.contains(AudioFlags::FEC)
+        });
+        if self.consecutive_missing >= self.max_conceal && self.depth_frames() == 0 {
+            // Akış durdu: sonraki paket yeniden tamponlanır.
+            self.state = BufferState::Idle;
+            self.stats.rebuffers = self.stats.rebuffers.saturating_add(1);
+        }
+        if fec {
+            self.stats.fec_recovered = self.stats.fec_recovered.saturating_add(1);
+            let next_payload = self.slots.get(next_idx).map_or(&[][..], Slot::payload);
+            Playout::Fec {
+                seq,
+                timestamp: ts,
+                next_payload,
+            }
+        } else {
+            self.stats.concealed = self.stats.concealed.saturating_add(1);
+            Playout::Conceal { seq, timestamp: ts }
+        }
+    }
+
+    /// Oynatma konumundan en uzak tamponlu pakete kadar frame sayısı (0: boş).
+    pub fn depth_frames(&self) -> u32 {
+        let mut max = 0u32;
+        for slot in self.slots.iter().filter(|s| s.occupied) {
+            let d = seq_delta(slot.seq, self.next_seq);
+            if d >= 0 {
+                let ahead = u32::from(d.unsigned_abs()).saturating_add(1);
+                max = max.max(ahead);
+            }
+        }
+        max
+    }
+
+    /// Derinlik (ms).
+    pub fn depth_ms(&self) -> u32 {
+        self.frames_to_ms(self.depth_frames())
+    }
+
+    /// Politikanın hedef gecikmesi (ms).
+    pub fn target_delay_ms(&self) -> u32 {
+        self.policy.target_delay_ms()
+    }
+
+    /// Birikimli istatistikler (jitter tahmini dahil).
+    pub fn stats(&self) -> JitterStats {
+        let mut s = self.stats;
+        s.jitter_us = u32::try_from(self.jitter_q4 >> 4).unwrap_or(u32::MAX);
+        s
+    }
+
+    /// Durum.
+    pub const fn state(&self) -> BufferState {
+        self.state
+    }
+
+    /// Oynatılıyor mu.
+    pub fn is_playing(&self) -> bool {
+        self.state == BufferState::Playing
+    }
+
+    /// Frame süresi.
+    pub const fn frame_samples(&self) -> u32 {
+        self.frame_samples
+    }
+
+    /// Tamponu boşaltır ve `Idle`'a döner (yeniden bağlanma, akış yeniden açılışı).
+    /// İstatistikler korunur. Allocation yapmaz.
+    pub fn reset(&mut self) {
+        self.clear_slots();
+        self.state = BufferState::Idle;
+        self.floor_seq = None;
+        self.in_silence = false;
+        self.consecutive_missing = 0;
+        self.consecutive_late = 0;
+        self.last_arrival = None;
+        self.policy.reset();
+    }
+
+    /// Politikayı değiştirir; eskisini döndürür (çağıran RT dışında düşürür: `Retired`).
+    pub fn replace_policy(&mut self, policy: Box<dyn JitterPolicy>) -> Box<dyn JitterPolicy> {
+        core::mem::replace(&mut self.policy, policy)
+    }
+
+    // --- iç ---
+
+    fn reject(&mut self, reason: RejectReason) -> PushOutcome {
+        self.stats.rejected = self.stats.rejected.saturating_add(1);
+        PushOutcome::Rejected(reason)
+    }
+
+    fn slot_index(&self, seq: u16) -> usize {
+        usize::from(seq) & self.mask
+    }
+
+    fn frames_to_ms(&self, frames: u32) -> u32 {
+        frames.saturating_mul(self.frame_ms)
+    }
+
+    fn timestamp_consistent(&self, timestamp: u32, seq_d: i32) -> bool {
+        let expected = i64::from(seq_d).saturating_mul(i64::from(self.frame_samples));
+        i64::from(timestamp_delta(timestamp, self.next_ts)) == expected
+    }
+
+    fn clear_slots(&mut self) {
+        for slot in self.slots.iter_mut() {
+            slot.occupied = false;
+        }
+    }
+
+    fn anchor(&mut self, packet: &AudioPacket<'_>, arrival_us: u64) {
+        self.clear_slots();
+        self.next_seq = packet.seq;
+        self.next_ts = packet.timestamp;
+        self.in_silence = false;
+        self.consecutive_missing = 0;
+        let delay_us = u64::from(self.policy.target_delay_ms()).saturating_mul(1_000);
+        self.state = BufferState::Buffering {
+            start_at_us: arrival_us.saturating_add(delay_us),
+        };
+        let _ = self.store(packet);
+    }
+
+    fn resync(&mut self, packet: &AudioPacket<'_>, arrival_us: u64) -> PushOutcome {
+        self.stats.resyncs = self.stats.resyncs.saturating_add(1);
+        self.anchor(packet, arrival_us);
+        PushOutcome::Resynced
+    }
+
+    fn store(&mut self, packet: &AudioPacket<'_>) -> PushOutcome {
+        let idx = self.slot_index(packet.seq);
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return PushOutcome::OutOfRange;
+        };
+        if slot.occupied && slot.seq == packet.seq {
+            self.stats.duplicate = self.stats.duplicate.saturating_add(1);
+            return PushOutcome::Duplicate;
+        }
+        let len = packet.payload.len();
+        let (Some(dst), Ok(len16)) = (slot.data.get_mut(..len), u16::try_from(len)) else {
+            return self.reject(RejectReason::PayloadTooLarge);
+        };
+        dst.copy_from_slice(packet.payload);
+        slot.len = len16;
+        slot.seq = packet.seq;
+        slot.timestamp = packet.timestamp;
+        slot.flags = packet.flags;
+        slot.occupied = true;
+        self.stats.accepted = self.stats.accepted.saturating_add(1);
+        PushOutcome::Accepted
+    }
+
+    /// Derinliği hedefe indirene kadar en eski frame'leri atar.
+    fn drop_to_target(&mut self, mut depth: u32) {
+        let target_frames = self.policy.target_delay_ms().div_ceil(self.frame_ms.max(1));
+        let mut guard = self.slots.len();
+        while depth > target_frames && guard > 0 {
+            guard = guard.saturating_sub(1);
+            let seq = self.next_seq;
+            let idx = self.slot_index(seq);
+            if let Some(slot) = self.slots.get_mut(idx)
+                && slot.occupied
+                && slot.seq == seq
+            {
+                slot.occupied = false;
+                self.in_silence = slot.flags.contains(AudioFlags::SILENCE);
+            }
+            self.stats.overflow_dropped = self.stats.overflow_dropped.saturating_add(1);
+            self.floor_seq = Some(seq);
+            self.next_seq = seq.wrapping_add(1);
+            self.next_ts = self.next_ts.wrapping_add(self.frame_samples);
+            depth = depth.saturating_sub(1);
+        }
+    }
+
+    /// RFC 3550 §6.4.1 varış jitter'i: J += (|D| − J) / 16 (µs, 4 bit kesirli).
+    fn update_jitter(&mut self, arrival_us: u64, timestamp: u32) {
+        if let Some((prev_arrival, prev_ts)) = self.last_arrival {
+            let arrival_diff = i64::try_from(arrival_us)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(i64::try_from(prev_arrival).unwrap_or(i64::MAX));
+            // örnek → µs: × 1_000_000 / 48_000 = × 125 / 6.
+            let ts_diff_us = i64::from(timestamp_delta(timestamp, prev_ts))
+                .saturating_mul(125)
+                .checked_div(6)
+                .unwrap_or(0);
+            let d = arrival_diff.saturating_sub(ts_diff_us).unsigned_abs();
+            // 1 s'den büyük sapma: akış sıçraması, tahmine katılmaz.
+            if d < 1_000_000 {
+                self.jitter_q4 = self
+                    .jitter_q4
+                    .saturating_add(d)
+                    .saturating_sub(self.jitter_q4 >> 4);
+            }
+        }
+        self.last_arrival = Some((arrival_us, timestamp));
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+mod tests {
+    use super::*;
+    use crate::policy::FixedPolicy;
+
+    const F: u32 = 960;
+    const PAYLOAD: [u8; 3] = [0xF8, 0xAA, 0x55];
+
+    fn jb(target_ms: u32) -> JitterBuffer {
+        JitterBuffer::new(
+            JitterConfig::default(),
+            Box::new(FixedPolicy::new(target_ms, 60)),
+        )
+        .unwrap()
+    }
+
+    fn pkt(seq: u16, flags: AudioFlags) -> AudioPacket<'static> {
+        AudioPacket {
+            flags,
+            seq,
+            timestamp: u32::from(seq).wrapping_mul(F).wrapping_add(12_345),
+            payload: &PAYLOAD,
+        }
+    }
+
+    fn kind(p: &Playout<'_>) -> (&'static str, Option<u16>) {
+        match p {
+            Playout::Idle => ("idle", None),
+            Playout::Buffering => ("buf", None),
+            Playout::Packet { seq, .. } => ("pkt", Some(*seq)),
+            Playout::Fec { seq, .. } => ("fec", Some(*seq)),
+            Playout::Conceal { seq, .. } => ("plc", Some(*seq)),
+            Playout::Silence { seq, .. } => ("sil", Some(*seq)),
+        }
+    }
+
+    #[test]
+    fn config_validation() {
+        let p = || Box::new(FixedPolicy::default()) as Box<dyn JitterPolicy>;
+        for cap in [0usize, 3, 5, 2048, 100] {
+            let cfg = JitterConfig {
+                capacity_frames: cap,
+                ..JitterConfig::default()
+            };
+            assert_eq!(
+                JitterBuffer::new(cfg, p()).err(),
+                Some(ConfigError::Capacity)
+            );
+        }
+        let cfg = JitterConfig {
+            max_conceal_frames: 0,
+            ..JitterConfig::default()
+        };
+        assert_eq!(
+            JitterBuffer::new(cfg, p()).err(),
+            Some(ConfigError::MaxConceal)
+        );
+        let ten = JitterConfig {
+            frame: FrameDuration::Ms10,
+            capacity_frames: 4,
+            ..JitterConfig::default()
+        };
+        assert_eq!(JitterBuffer::new(ten, p()).unwrap().frame_samples(), 480);
+    }
+
+    #[test]
+    fn waits_target_delay_then_plays_in_order() {
+        let mut b = jb(40);
+        assert!(matches!(b.pop(0), Playout::Idle));
+        assert_eq!(
+            b.push(&pkt(100, AudioFlags::empty()), 1_000),
+            PushOutcome::Accepted
+        );
+        assert!(matches!(b.pop(20_000), Playout::Buffering));
+        assert!(matches!(b.pop(40_999), Playout::Buffering));
+        b.push(&pkt(101, AudioFlags::empty()), 21_000);
+        b.push(&pkt(102, AudioFlags::empty()), 41_000);
+        assert_eq!(b.depth_ms(), 60);
+        let p = b.pop(41_000);
+        assert_eq!(kind(&p), ("pkt", Some(100)));
+        if let Playout::Packet {
+            payload, timestamp, ..
+        } = p
+        {
+            assert_eq!(payload, &PAYLOAD);
+            assert_eq!(timestamp, 100 * F + 12_345);
+        }
+        assert_eq!(kind(&b.pop(61_000)), ("pkt", Some(101)));
+        assert_eq!(kind(&b.pop(81_000)), ("pkt", Some(102)));
+        assert_eq!(b.stats().played, 3);
+        assert_eq!(b.stats().lost(), 0);
+    }
+
+    #[test]
+    fn reorder_duplicate_late_and_out_of_range() {
+        let mut b = jb(40);
+        b.push(&pkt(10, AudioFlags::empty()), 0);
+        // Tamponlama sırasında daha erken paket gelir: çapa geri alınır.
+        assert_eq!(
+            b.push(&pkt(9, AudioFlags::empty()), 1_000),
+            PushOutcome::Accepted
+        );
+        assert_eq!(
+            b.push(&pkt(12, AudioFlags::empty()), 2_000),
+            PushOutcome::Accepted
+        );
+        assert_eq!(
+            b.push(&pkt(11, AudioFlags::empty()), 3_000),
+            PushOutcome::Accepted
+        );
+        assert_eq!(
+            b.push(&pkt(11, AudioFlags::empty()), 3_500),
+            PushOutcome::Duplicate
+        );
+        assert_eq!(
+            b.push(&pkt(9 + 64, AudioFlags::empty()), 4_000),
+            PushOutcome::OutOfRange
+        );
+        for want in 9..=12 {
+            assert_eq!(kind(&b.pop(40_000)), ("pkt", Some(want)));
+        }
+        // Oynatılmış paket: geç.
+        assert_eq!(
+            b.push(&pkt(10, AudioFlags::empty()), 50_000),
+            PushOutcome::Late
+        );
+        // Zaman damgası tutarsız.
+        let mut bad = pkt(13, AudioFlags::empty());
+        bad.timestamp = bad.timestamp.wrapping_add(1);
+        assert_eq!(
+            b.push(&bad, 50_000),
+            PushOutcome::Rejected(RejectReason::TimestampMismatch)
+        );
+        let s = b.stats();
+        assert_eq!(
+            (s.duplicate, s.out_of_range, s.late, s.rejected),
+            (1, 1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn missing_frame_uses_fec_only_when_next_present_and_flagged() {
+        // Hedef 100 ms: 8 frame'lik (160 ms) tampon taşma eşiğinin (160 ms) altında kalır.
+        let mut b = jb(100);
+        b.push(&pkt(0, AudioFlags::empty()), 0);
+        // 1 kayıp; 2 FEC bayraklı → FEC.
+        b.push(&pkt(2, AudioFlags::FEC), 1_000);
+        // 3 kayıp; 4 bayraksız → PLC.
+        b.push(&pkt(4, AudioFlags::empty()), 2_000);
+        // 5 ve 6 kayıp; 7 FEC bayraklı → 5 PLC (N+1=6 yok), 6 FEC.
+        b.push(&pkt(7, AudioFlags::FEC), 3_000);
+        let got: Vec<_> = (0..8).map(|_| kind(&b.pop(100_000))).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("pkt", Some(0)),
+                ("fec", Some(1)),
+                ("pkt", Some(2)),
+                ("plc", Some(3)),
+                ("pkt", Some(4)),
+                ("plc", Some(5)),
+                ("fec", Some(6)),
+                ("pkt", Some(7)),
+            ]
+        );
+        let s = b.stats();
+        assert_eq!((s.fec_recovered, s.concealed, s.played), (2, 2, 4));
+        // FEC ile kurtarılan frame'in paketi sonradan gelirse geçtir.
+        assert_eq!(
+            b.push(&pkt(1, AudioFlags::empty()), 200_000),
+            PushOutcome::Late
+        );
+    }
+
+    #[test]
+    fn silence_gap_is_not_loss_and_runs_no_plc() {
+        let mut b = jb(40);
+        b.push(&pkt(0, AudioFlags::empty()), 0);
+        b.push(&pkt(1, AudioFlags::SILENCE), 20_000);
+        let mut t = 40_000;
+        assert_eq!(kind(&b.pop(t)), ("pkt", Some(0)));
+        t += 20_000;
+        assert_eq!(kind(&b.pop(t)), ("pkt", Some(1)));
+        // Gönderici sustu: 50 frame boşluk sessizliktir, kayıp değildir.
+        for _ in 0..50 {
+            t += 20_000;
+            assert_eq!(kind(&b.pop(t)).0, "sil");
+        }
+        let s = b.stats();
+        assert_eq!(s.lost(), 0);
+        assert_eq!(s.silence_frames, 50);
+        assert_eq!(s.rebuffers, 0);
+        // Yeni konuşma (sıra paket başına artıyor, zaman damgası sıçradı): yeniden eşleme.
+        let resume = AudioPacket {
+            flags: AudioFlags::empty(),
+            seq: 2,
+            timestamp: 999_999,
+            payload: &PAYLOAD,
+        };
+        assert_eq!(b.push(&resume, t), PushOutcome::Resynced);
+        assert!(matches!(b.pop(t + 20_000), Playout::Buffering));
+        assert_eq!(kind(&b.pop(t + 40_000)), ("pkt", Some(2)));
+        assert_eq!(b.stats().lost(), 0);
+    }
+
+    #[test]
+    fn silence_gap_with_continuing_sequence_needs_no_resync() {
+        // Gönderici susturmada sıra/zaman damgasını frame başına ilerletiyor.
+        let mut b = jb(40);
+        b.push(&pkt(0, AudioFlags::SILENCE), 0);
+        let mut t = 40_000;
+        assert_eq!(kind(&b.pop(t)), ("pkt", Some(0)));
+        for _ in 0..3 {
+            t += 20_000;
+            assert_eq!(kind(&b.pop(t)).0, "sil");
+        }
+        assert_eq!(
+            b.push(&pkt(6, AudioFlags::empty()), t),
+            PushOutcome::Accepted
+        );
+        t += 20_000;
+        assert_eq!(kind(&b.pop(t)), ("sil", Some(4)));
+        t += 20_000;
+        assert_eq!(kind(&b.pop(t)), ("sil", Some(5)));
+        t += 20_000;
+        assert_eq!(kind(&b.pop(t)), ("pkt", Some(6)));
+        assert_eq!(b.stats().lost(), 0);
+        assert_eq!(b.stats().resyncs, 0);
+    }
+
+    #[test]
+    fn empty_silence_packet_plays_silence() {
+        let mut b = jb(20);
+        let empty = AudioPacket {
+            flags: AudioFlags::SILENCE,
+            seq: 5,
+            timestamp: 5 * F,
+            payload: &[],
+        };
+        assert_eq!(b.push(&empty, 0), PushOutcome::Accepted);
+        assert_eq!(kind(&b.pop(20_000)), ("sil", Some(5)));
+        assert_eq!(kind(&b.pop(40_000)), ("sil", Some(6)));
+        let bad = AudioPacket {
+            flags: AudioFlags::empty(),
+            ..empty
+        };
+        assert_eq!(
+            b.push(&bad, 0),
+            PushOutcome::Rejected(RejectReason::EmptyPayload)
+        );
+        let big = [0u8; MAX_OPUS_PAYLOAD + 1];
+        let huge = AudioPacket {
+            payload: &big,
+            ..bad
+        };
+        assert_eq!(
+            b.push(&huge, 0),
+            PushOutcome::Rejected(RejectReason::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn stream_stop_returns_to_idle_and_rebuffers() {
+        let mut b = jb(40);
+        b.push(&pkt(0, AudioFlags::empty()), 0);
+        let mut t = 40_000;
+        assert_eq!(kind(&b.pop(t)), ("pkt", Some(0)));
+        for i in 1..=10u16 {
+            t += 20_000;
+            assert_eq!(kind(&b.pop(t)), ("plc", Some(i)));
+        }
+        assert_eq!(b.state(), BufferState::Idle);
+        assert_eq!(b.stats().rebuffers, 1);
+        assert!(matches!(b.pop(t + 20_000), Playout::Idle));
+        // Eski paket geç sayılır; yenisi yeniden tamponlanır.
+        assert_eq!(b.push(&pkt(5, AudioFlags::empty()), t), PushOutcome::Late);
+        assert_eq!(
+            b.push(&pkt(500, AudioFlags::empty()), t),
+            PushOutcome::Accepted
+        );
+        assert!(matches!(b.pop(t + 20_000), Playout::Buffering));
+        assert_eq!(kind(&b.pop(t + 40_000)), ("pkt", Some(500)));
+    }
+
+    #[test]
+    fn huge_sequence_jump_recovers_via_resync() {
+        let mut b = jb(40);
+        b.push(&pkt(0, AudioFlags::empty()), 0);
+        let mut t = 40_000;
+        b.pop(t);
+        // Gönderici sıra numarasını 40000 ileri attı (i16 farkı negatif → "geç" görünür).
+        let mut seq = 40_000u16;
+        let mut outcomes = Vec::new();
+        for _ in 0..80 {
+            t += 20_000;
+            outcomes.push(b.push(&pkt(seq, AudioFlags::empty()), t));
+            seq = seq.wrapping_add(1);
+            b.pop(t);
+        }
+        assert!(outcomes.contains(&PushOutcome::Resynced), "{outcomes:?}");
+        assert!(b.stats().resyncs >= 1);
+        assert_eq!(*outcomes.last().unwrap(), PushOutcome::Accepted);
+    }
+
+    #[test]
+    fn overflow_drops_oldest_down_to_target() {
+        let mut b = jb(40);
+        b.push(&pkt(0, AudioFlags::empty()), 0);
+        // 30 frame (600 ms) yığın halinde gelir.
+        for s in 1..30 {
+            b.push(&pkt(s, AudioFlags::empty()), 1_000);
+        }
+        let first = kind(&b.pop(40_000));
+        // Hedef 40 ms = 2 frame: en eski 28 frame atılır, oynatma 28'den sürer.
+        assert_eq!(first, ("pkt", Some(28)));
+        assert_eq!(b.stats().overflow_dropped, 28);
+        assert_eq!(b.depth_frames(), 1);
+        assert_eq!(b.stats().max_depth_frames, 30);
+    }
+
+    #[test]
+    fn sequence_wraparound() {
+        // Hedef 200 ms: 12 frame (240 ms) taşma eşiğinin (260 ms) altında.
+        let mut b = jb(200);
+        let mut t = 0;
+        let mut seq = 65_530u16;
+        // Zaman damgası da sarmalı ve sıra numarasıyla tutarlı ilerler.
+        let mut ts = u32::MAX - 2 * F;
+        for _ in 0..12 {
+            let p = AudioPacket {
+                flags: AudioFlags::empty(),
+                seq,
+                timestamp: ts,
+                payload: &PAYLOAD,
+            };
+            assert_eq!(b.push(&p, t), PushOutcome::Accepted);
+            seq = seq.wrapping_add(1);
+            ts = ts.wrapping_add(F);
+            t += 20_000;
+        }
+        let mut want = 65_530u16;
+        let mut tt = 200_000;
+        for _ in 0..12 {
+            assert_eq!(kind(&b.pop(tt)), ("pkt", Some(want)));
+            want = want.wrapping_add(1);
+            tt += 20_000;
+        }
+    }
+
+    #[test]
+    fn replace_policy_and_reset() {
+        let mut b = jb(40);
+        let old = b.replace_policy(Box::new(FixedPolicy::new(100, 60)));
+        assert_eq!(old.target_delay_ms(), 40);
+        assert_eq!(b.target_delay_ms(), 100);
+        b.push(&pkt(0, AudioFlags::empty()), 0);
+        assert!(matches!(b.pop(99_999), Playout::Buffering));
+        b.reset();
+        assert_eq!(b.state(), BufferState::Idle);
+        assert_eq!(b.depth_frames(), 0);
+        // reset sonrası taban yok: eski sıra numarası kabul edilir.
+        assert_eq!(
+            b.push(&pkt(0, AudioFlags::empty()), 0),
+            PushOutcome::Accepted
+        );
+        assert!(format!("{b:?}").contains("JitterBuffer"));
+        let p = b.pop(200_000);
+        assert!(format!("{p:?}").contains("payload_len"));
+    }
+
+    #[test]
+    fn jitter_estimate_tracks_arrival_variation() {
+        let mut steady = jb(40);
+        let mut jittery = jb(40);
+        let mut state = 1u64;
+        for s in 0..500u16 {
+            let base = u64::from(s) * 20_000;
+            steady.push(&pkt(s, AudioFlags::empty()), base);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let jit = (state >> 33) % 10_000;
+            jittery.push(&pkt(s, AudioFlags::empty()), base + jit);
+            steady.pop(base);
+            jittery.pop(base);
+        }
+        assert_eq!(steady.stats().jitter_us, 0);
+        let j = jittery.stats().jitter_us;
+        // Düzgün 0..10 ms gecikme: beklenen |D| ≈ 3.3 ms.
+        assert!((2_000..5_000).contains(&j), "{j}");
+    }
+}
