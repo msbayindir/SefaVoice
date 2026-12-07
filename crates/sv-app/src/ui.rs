@@ -120,9 +120,23 @@ fn peer_media(ui: &mut egui::Ui, muted: bool, deafened: bool) {
 }
 
 fn idle(app: &mut SefaApp, ui: &mut egui::Ui) {
-    if ui.button("Oda oluştur (davet kodu üret)").clicked() {
-        app.message = None;
-        app.network_command(SessionCommand::CreateRoom);
+    ui.horizontal(|ui| {
+        if ui.button("Oda oluştur (davet kodu üret)").clicked() {
+            app.create_room();
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut app.internet_addr_input)
+                .hint_text(
+                    "İnternet adresi (ayrı evlerdeyseniz; modeminizin dış IP'si, isterseniz adres:port)",
+                )
+                .desired_width(330.0),
+        );
+    });
+    // İsteğe bağlı alan: boşsa bugünkü davranış. Yalnız IP (alan adı çözümlenmez).
+    if let Ok(Some(a)) = sv_engine::session::parse_internet_address(&app.internet_addr_input)
+        && a.looks_internal()
+    {
+        ui.colored_label(WARN, sv_engine::session::text::INTERNAL_ADDRESS_WARNING);
     }
     ui.add_space(8.0);
     ui.label("Davet koduyla katıl:");

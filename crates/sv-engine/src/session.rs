@@ -363,6 +363,124 @@ pub mod text {
     pub const WAITING_FOR_PEER: &str = "Karşı tarafın aramasını bekliyorsunuz. Karşı tarafın adresini biliyorsanız girip aramayı başlatabilirsiniz.";
     /// Yalnız eşleşmiş eş kabul edilir.
     pub const PROTOCOL: &str = "Karşı taraftan beklenmeyen mesaj geldi; bağlantı kapatıldı.";
+    /// Elle girilen internet adresi iç ağ aralığında (uyarı; reddedilmez).
+    pub const INTERNAL_ADDRESS_WARNING: &str = "Bu bir iç ağ adresi gibi görünüyor; internet üzerinden çalışmaz. Modeminizin dış IP adresini girin.";
+    /// Adres çözümlenemedi.
+    pub const ADDRESS_INVALID: &str = "İnternet adresi anlaşılamadı. Yalnız IP adresi girin, ör. 203.0.113.7 ya da 203.0.113.7:47820 (IPv6: [2001:db8::7]:47820). Alan adı kullanılamaz.";
+    /// Kullanılamayan adres türü.
+    pub const ADDRESS_UNUSABLE: &str = "Bu adres kullanılamaz (yerel döngü, 0.0.0.0, yayın ya da çok noktaya yayın adresi). Modeminizin dış IP adresini girin.";
+    /// Port 0.
+    pub const ADDRESS_PORT_ZERO: &str =
+        "Port 0 olamaz. Portu boş bırakın ya da 1–65535 arasında bir değer girin.";
+}
+
+// ---------------------------------------------------------------------------
+// Elle girilen internet adresi (davetin ek adayı; T007 hazırlığı)
+// ---------------------------------------------------------------------------
+
+/// Elle girilen adres metninin üst sınırı (girdi denetimi; en uzun IPv6 + port sığar).
+pub const INTERNET_ADDRESS_MAX_LEN: usize = 64;
+
+/// Davete eklenebilecek en çok elle aday (kalan yer LAN adaylarınındır).
+pub const MAX_EXTRA_CANDIDATES: usize = 4;
+
+/// Ayrıştırılmış internet adresi. Adres yalnız bellekte tutulur; `Debug` adresi yazmaz
+/// ([`PeerAddr`] redakte eder). Port 0: uç noktanın portu kullanılır.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InternetAddress {
+    addr: PeerAddr,
+    internal: bool,
+}
+
+impl core::fmt::Debug for InternetAddress {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InternetAddress")
+            .field("addr", &self.addr)
+            .field("internal", &self.internal)
+            .finish()
+    }
+}
+
+impl InternetAddress {
+    /// Davet adayı (port 0 ise uç noktanın portu sonra konur).
+    pub const fn peer_addr(&self) -> PeerAddr {
+        self.addr
+    }
+
+    /// İç ağ aralığında mı (192.168/16, 10/8, 172.16/12, 100.64/10, bağlantı-yerel, IPv6
+    /// ULA/bağlantı-yerel). Reddedilmez; UI uyarı gösterir.
+    pub const fn looks_internal(&self) -> bool {
+        self.internal
+    }
+}
+
+/// Ayrıştırma hatası (adres içermez).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressInputError {
+    /// IP ya da `IP:port` değil (alan adı desteklenmez).
+    Invalid,
+    /// Yerel döngü, belirtilmemiş, yayın ya da çok noktaya yayın.
+    Unusable,
+    /// Açıkça port 0.
+    PortZero,
+}
+
+/// Hata → UI metni.
+pub const fn address_input_error_text(e: AddressInputError) -> &'static str {
+    match e {
+        AddressInputError::Invalid => text::ADDRESS_INVALID,
+        AddressInputError::Unusable => text::ADDRESS_UNUSABLE,
+        AddressInputError::PortZero => text::ADDRESS_PORT_ZERO,
+    }
+}
+
+/// Elle girilen internet adresini ayrıştırır: `IPv4`, `IPv6`, `[IPv6]`, `IPv4:port`,
+/// `[IPv6]:port`. Alan adı çözümlenmez (dış ağ isteği yok). Boş metin `Ok(None)`.
+pub fn parse_internet_address(input: &str) -> Result<Option<InternetAddress>, AddressInputError> {
+    let t = input.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.len() > INTERNET_ADDRESS_MAX_LEN {
+        return Err(AddressInputError::Invalid);
+    }
+    let sa = if let Ok(sa) = t.parse::<SocketAddr>() {
+        if sa.port() == 0 {
+            return Err(AddressInputError::PortZero);
+        }
+        sa
+    } else if let Ok(ip) = t.parse::<IpAddr>() {
+        SocketAddr::new(ip, 0)
+    } else if let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        let ip = inner
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| AddressInputError::Invalid)?;
+        SocketAddr::new(IpAddr::V6(ip), 0)
+    } else {
+        return Err(AddressInputError::Invalid);
+    };
+    let ip = sa.ip().to_canonical();
+    let unusable = ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    if unusable {
+        return Err(AddressInputError::Unusable);
+    }
+    let internal = match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_private() || v4.is_link_local() || (a == 100 && (b & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, ..] = v6.octets();
+            (a & 0xFE) == 0xFC || (a == 0xFE && (b & 0xC0) == 0x80)
+        }
+    };
+    Ok(Some(InternetAddress {
+        addr: PeerAddr::new(SocketAddr::new(ip, sa.port())),
+        internal,
+    }))
 }
 
 /// `NetError` → UI metni. Görev dosyasındaki dört ileti ([`text`]) burada sabitlenir;
@@ -1701,6 +1819,8 @@ enum Ctl {
     Command(SessionCommand),
     PeerAddress(SocketAddr),
     Engine(EngineEvent),
+    /// Davetin elle internet adayları (sonraki davetten itibaren geçerli).
+    InviteExtra(Vec<PeerAddr>),
     /// Ağ kuyruğunda yeni girdi var (yalnız uyandırma; dolu kuyrukta atlanabilir).
     Wake,
 }
@@ -1767,17 +1887,36 @@ pub fn primary_lan_ip() -> Option<IpAddr> {
     (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }
 
-fn candidates_for(src: &CandidateSource, port: u16) -> Result<CandidateList, NetError> {
-    let addrs: Vec<SocketAddr> = match src {
+/// Davet adayları: önce elle girilen internet adresleri (en çok [`MAX_EXTRA_CANDIDATES`],
+/// girildiği sırayla), sonra LAN adresleri ([`CandidateSource`]). Port 0 → uç noktanın
+/// portu. Yinelenen adres bir kez yazılır; en çok [`MAX_CANDIDATES`] aday. Adresler loglanmaz.
+pub fn invite_candidates(
+    src: &CandidateSource,
+    extra: &[PeerAddr],
+    port: u16,
+) -> Result<CandidateList, NetError> {
+    let lan: Vec<SocketAddr> = match src {
         CandidateSource::Fixed(v) => v.clone(),
         CandidateSource::Auto => primary_lan_ip()
             .map(|ip| vec![SocketAddr::new(ip, port)])
             .unwrap_or_default(),
     };
     let mut list = CandidateList::new();
-    for mut a in addrs {
+    let ordered = extra
+        .iter()
+        .take(MAX_EXTRA_CANDIDATES)
+        .map(PeerAddr::expose)
+        .chain(lan);
+    for mut a in ordered {
         if a.port() == 0 {
             a.set_port(port);
+        }
+        let ip = a.ip();
+        if ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        if list.as_slice().iter().any(|c| c.socket_addr() == a) {
+            continue;
         }
         if let Ok(c) = Candidate::new(a) {
             let _ = list.push(c);
@@ -1788,6 +1927,10 @@ fn candidates_for(src: &CandidateSource, port: u16) -> Result<CandidateList, Net
     }
     Ok(list)
 }
+
+/// Davetle katılmada tüm adayların toplam deneme süresi (sırayla; ulaşılamayan aday başına
+/// sv-net bağlantı süresi ~5 s).
+pub const INVITE_DIAL_BUDGET: Duration = Duration::from_secs(20);
 
 async fn dial_invite_all(
     ep: Arc<SvEndpoint>,
@@ -1829,6 +1972,8 @@ struct Driver {
     /// dolu kuyrukta takılma olmaz). Eylem başına en çok bir.
     local: VecDeque<Net>,
     candidates: CandidateSource,
+    /// Elle girilen internet adresleri (yalnız bellekte; davette LAN adaylarından önce).
+    extra: Vec<PeerAddr>,
     dials: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -1837,7 +1982,7 @@ impl Driver {
         match a {
             NetAction::HostInvite { ttl } => {
                 let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
-                let r = candidates_for(&self.candidates, port)
+                let r = invite_candidates(&self.candidates, &self.extra, port)
                     .and_then(|c| self.ep.host_invite(c, ttl))
                     .map(|(_host, code)| code.encode());
                 self.local.push_back(Net::Invite(r));
@@ -1853,7 +1998,14 @@ impl Driver {
                 let ep = self.ep.clone();
                 let (tx, wake) = (self.tx.clone(), self.wake.clone());
                 self.dials.push(self.rt.spawn(async move {
-                    let r = dial_invite_all(ep, invite, addrs).await;
+                    // Adaylar sırayla denenir; toplam süre sınırlı (ulaşılamayan aday başına
+                    // en çok ~5 s bağlantı süresi).
+                    let r = tokio::time::timeout(
+                        INVITE_DIAL_BUDGET,
+                        dial_invite_all(ep, invite, addrs),
+                    )
+                    .await
+                    .unwrap_or(Err(NetError::Timeout));
                     send_net(&tx, &wake, Net::Dialed(generation, r)).await;
                 }));
             }
@@ -1956,6 +2108,7 @@ impl SessionHandle {
                     wake,
                     local: VecDeque::new(),
                     candidates: cfg.candidates,
+                    extra: Vec::new(),
                     dials: Vec::new(),
                 };
                 let mut io = LoopIo {
@@ -2027,6 +2180,28 @@ impl SessionHandle {
     #[must_use = "dolu kuyrukta adres reddedilir"]
     pub fn set_peer_address(&self, addr: SocketAddr) -> bool {
         self.tx.try_send(Ctl::PeerAddress(addr)).is_ok()
+    }
+
+    /// Davete elle eklenecek internet adresleri (ör. modemin dış IP'si); sonraki
+    /// `CreateRoom`'dan itibaren LAN adaylarından **önce** yazılır. Boş liste temizler. En çok
+    /// [`MAX_EXTRA_CANDIDATES`] kullanılır. Yalnız bellekte; loglanmaz. `false`: reddedildi
+    /// (bkz. [`Self::command`]).
+    #[must_use = "dolu kuyrukta adres reddedilir"]
+    pub fn set_invite_extra_candidates(&self, addrs: &[InternetAddress]) -> bool {
+        let v = addrs
+            .iter()
+            .take(MAX_EXTRA_CANDIDATES)
+            .map(InternetAddress::peer_addr)
+            .collect();
+        self.tx.try_send(Ctl::InviteExtra(v)).is_ok()
+    }
+
+    /// Yalnız testler: doğrulamasız ham aday (ör. geri döngü). Ürün kodu
+    /// [`Self::set_invite_extra_candidates`] kullanır.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn set_invite_extra_candidates_unchecked(&self, addrs: Vec<PeerAddr>) -> bool {
+        self.tx.try_send(Ctl::InviteExtra(addrs)).is_ok()
     }
 
     /// Platform olayı (T011 yayıcıları). `false`: reddedildi (bkz. [`Self::command`]).
@@ -2114,6 +2289,7 @@ fn run_loop(
                 Ctl::Command(c) => session.command(c, now),
                 Ctl::PeerAddress(a) => session.set_peer_address(PeerAddr::new(a)),
                 Ctl::Engine(e) => session.engine_event(e, now),
+                Ctl::InviteExtra(v) => driver.extra = v,
                 Ctl::Wake => {}
             }
             next = io.ctl.try_recv().ok();
@@ -2222,13 +2398,183 @@ mod tests {
     #[test]
     fn candidates_for_fixed_and_rejects_empty() {
         let a: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        let l = candidates_for(&CandidateSource::Fixed(vec![a]), 0).unwrap();
+        let l = invite_candidates(&CandidateSource::Fixed(vec![a]), &[], 0).unwrap();
         assert_eq!(l.as_slice().len(), 1);
-        assert!(candidates_for(&CandidateSource::Fixed(vec![]), 0).is_err());
+        assert!(invite_candidates(&CandidateSource::Fixed(vec![]), &[], 0).is_err());
         // Port 0 → uç noktanın portu; o da 0 ise geçersiz aday.
         let z: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        assert!(candidates_for(&CandidateSource::Fixed(vec![z]), 0).is_err());
-        let l = candidates_for(&CandidateSource::Fixed(vec![z]), 4242).unwrap();
+        assert!(invite_candidates(&CandidateSource::Fixed(vec![z]), &[], 0).is_err());
+        let l = invite_candidates(&CandidateSource::Fixed(vec![z]), &[], 4242).unwrap();
         assert_eq!(l.as_slice()[0].socket_addr().port(), 4242);
+    }
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn internet_address_parsing() {
+        let ok = |s: &str| parse_internet_address(s).unwrap().unwrap();
+        // Port yok → 0 (uç noktanın portu sonra konur).
+        let a = ok(" 203.0.113.7 ");
+        assert_eq!(a.peer_addr().expose(), sa("203.0.113.7:0"));
+        assert!(!a.looks_internal());
+        assert_eq!(
+            ok("203.0.113.7:47820").peer_addr().expose(),
+            sa("203.0.113.7:47820")
+        );
+        // IPv6: çıplak, köşeli parantezli, köşeli parantez + port.
+        assert_eq!(
+            ok("2001:db8::7").peer_addr().expose(),
+            sa("[2001:db8::7]:0")
+        );
+        assert_eq!(
+            ok("[2001:db8::7]").peer_addr().expose(),
+            sa("[2001:db8::7]:0")
+        );
+        assert_eq!(
+            ok("[2001:db8::7]:47820").peer_addr().expose(),
+            sa("[2001:db8::7]:47820")
+        );
+        // IPv4 eşlemeli IPv6 → IPv4.
+        assert_eq!(
+            ok("::ffff:203.0.113.9").peer_addr().expose(),
+            sa("203.0.113.9:0")
+        );
+        // Boş → yok.
+        assert_eq!(parse_internet_address("   "), Ok(None));
+        // Geçersiz: alan adı, çöp, köşeli parantezsiz IPv6+port, port taşması, çok uzun.
+        for bad in [
+            "modem.example.com",
+            "example.com:47820",
+            "1.2.3",
+            "1.2.3.4:",
+            "1.2.3.4:70000",
+            "2001:db8::7:47820:x",
+            "[1.2.3.4]",
+            "[2001:db8::7",
+            "abc",
+        ] {
+            assert_eq!(
+                parse_internet_address(bad),
+                Err(AddressInputError::Invalid),
+                "{bad}"
+            );
+        }
+        let long = "1".repeat(INTERNET_ADDRESS_MAX_LEN + 1);
+        assert_eq!(
+            parse_internet_address(&long),
+            Err(AddressInputError::Invalid)
+        );
+        assert_eq!(
+            parse_internet_address("203.0.113.7:0"),
+            Err(AddressInputError::PortZero)
+        );
+        // Kullanılamaz: loopback, 0.0.0.0, çok noktaya yayın, yayın (IPv4/IPv6).
+        for bad in [
+            "127.0.0.1",
+            "127.1.2.3:5000",
+            "0.0.0.0",
+            "224.0.0.1",
+            "239.1.2.3:5000",
+            "255.255.255.255",
+            "::1",
+            "[::1]:5000",
+            "::",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert_eq!(
+                parse_internet_address(bad),
+                Err(AddressInputError::Unusable),
+                "{bad}"
+            );
+        }
+        // İç ağ: kabul edilir ama işaretlenir.
+        for internal in [
+            "192.168.1.20",
+            "10.0.0.5:47820",
+            "172.16.0.1",
+            "172.31.255.254",
+            "100.64.0.1",
+            "100.127.255.255",
+            "169.254.1.1",
+            "fd12:3456::1",
+            "fe80::1",
+        ] {
+            assert!(ok(internal).looks_internal(), "{internal}");
+        }
+        for public in ["172.32.0.1", "100.128.0.1", "100.63.255.255", "2001:db8::1"] {
+            assert!(!ok(public).looks_internal(), "{public}");
+        }
+        // Hata metinleri dolu ve adres içermez.
+        for e in [
+            AddressInputError::Invalid,
+            AddressInputError::Unusable,
+            AddressInputError::PortZero,
+        ] {
+            assert!(!address_input_error_text(e).is_empty());
+        }
+    }
+
+    #[test]
+    fn internet_address_debug_does_not_leak() {
+        let a = parse_internet_address("203.0.113.77:47820")
+            .unwrap()
+            .unwrap();
+        let d = format!("{a:?}");
+        assert!(!d.contains("203.0.113") && !d.contains("47820"), "{d}");
+        let e = parse_internet_address("bad.203.0.113.77").unwrap_err();
+        assert!(!format!("{e:?}").contains("203"));
+    }
+
+    #[test]
+    fn extra_candidates_come_first_then_lan() {
+        let ext = [
+            parse_internet_address("203.0.113.7")
+                .unwrap()
+                .unwrap()
+                .peer_addr(),
+            parse_internet_address("[2001:db8::7]:5000")
+                .unwrap()
+                .unwrap()
+                .peer_addr(),
+        ];
+        let lan = CandidateSource::Fixed(vec![sa("192.168.1.20:0"), sa("203.0.113.7:0")]);
+        let l = invite_candidates(&lan, &ext, 47820).unwrap();
+        let got: Vec<SocketAddr> = l.as_slice().iter().map(Candidate::socket_addr).collect();
+        assert_eq!(
+            got,
+            vec![
+                sa("203.0.113.7:47820"),
+                sa("[2001:db8::7]:5000"),
+                sa("192.168.1.20:47820"),
+            ],
+            "elle aday önce, port 0 → uç nokta portu, yinelenen bir kez"
+        );
+        // En çok MAX_EXTRA_CANDIDATES elle aday; LAN'a yer kalır.
+        let many: Vec<PeerAddr> = (1..=8u8)
+            .map(|i| {
+                PeerAddr::new(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, i)),
+                    1,
+                ))
+            })
+            .collect();
+        let l = invite_candidates(
+            &CandidateSource::Fixed(vec![sa("192.168.1.20:9")]),
+            &many,
+            1,
+        )
+        .unwrap();
+        assert_eq!(l.as_slice().len(), MAX_EXTRA_CANDIDATES + 1);
+        assert_eq!(
+            l.as_slice().last().map(Candidate::socket_addr),
+            Some(sa("192.168.1.20:9"))
+        );
+        // Boş elle liste: bugünkü davranış.
+        let l =
+            invite_candidates(&CandidateSource::Fixed(vec![sa("192.168.1.20:9")]), &[], 1).unwrap();
+        assert_eq!(l.as_slice().len(), 1);
     }
 }

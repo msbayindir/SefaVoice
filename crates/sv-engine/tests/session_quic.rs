@@ -521,3 +521,112 @@ fn bounded_control_queues_reject_without_blocking() {
     h.shutdown();
     assert!(t0.elapsed() < Duration::from_secs(5));
 }
+
+/// Log yakalayıcı (testin global aboneliği için).
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// T007 hazırlığı: elle eklenen internet adresi davette **ilk** adaydır, LAN adresi sonra
+/// gelir. İlk aday ulaşılamaz (kapalı port) iken katılan taraf ikinci adayla makul sürede
+/// bağlanır. Elle girilen adres hiçbir log düzeyinde (ürün süzgeci, TRACE) yazılmaz.
+#[test]
+fn extra_internet_candidate_is_first_and_unreachable_first_candidate_falls_back() {
+    use sv_core::redact::PeerAddr;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    // Ürün süzgeci, kendi hedeflerimiz TRACE: bu ikili süreçteki tüm loglar yakalanır.
+    let logs = LogBuf::default();
+    let w = logs.clone();
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_writer(move || w.clone())
+        .with_ansi(false);
+    let sub = tracing_subscriber::registry()
+        .with(fmt)
+        .with(sv_engine::logging::targets(
+            tracing::level_filters::LevelFilter::TRACE,
+        ));
+    tracing::subscriber::set_global_default(sub).unwrap();
+    tracing::info!(target: "sv_engine", "log-yakalama-kanaryasi");
+
+    // Ulaşılamayan ilk aday: bağlanıp bırakılan (kapalı) UDP portu, ayrı bir geri döngü IP'si.
+    let closed = {
+        let s = std::net::UdpSocket::bind("127.0.0.53:0").unwrap();
+        s.local_addr().unwrap()
+    };
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(51, &sa);
+    let b = start(52, &sb);
+    assert!(a.set_invite_extra_candidates_unchecked(vec![PeerAddr::new(closed)]));
+    let mut seen = Vec::new();
+    assert!(a.command(SessionCommand::CreateRoom));
+    let SessionEvent::InviteReady(code) =
+        wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::InviteReady(_)))
+    else {
+        unreachable!()
+    };
+    let inv = InviteCode::decode(code.expose()).unwrap();
+    let cands: Vec<SocketAddr> = inv
+        .candidates()
+        .as_slice()
+        .iter()
+        .map(Candidate::socket_addr)
+        .collect();
+    let lan = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 51)),
+        a.status().local_port,
+    );
+    assert_eq!(cands, vec![closed, lan], "elle aday ilk, LAN sonra");
+
+    let t0 = Instant::now();
+    assert!(b.command(SessionCommand::JoinWithInvite(code)));
+    let end = Instant::now() + Duration::from_secs(25);
+    while b.status().state != SessionState::ConnectedProvisional && Instant::now() < end {
+        if let Some(e) = b.try_event() {
+            assert!(
+                !matches!(e, SessionEvent::Error(_)),
+                "katılma hatası: {e:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let took = t0.elapsed();
+    assert_eq!(
+        b.status().state,
+        SessionState::ConnectedProvisional,
+        "ikinci adayla bağlanmadı ({took:?})"
+    );
+    println!("ölçüm: ilk aday kapalı portken katılma süresi {took:?} (loopback, Linux)");
+    assert!(
+        took < sv_engine::session::INVITE_DIAL_BUDGET,
+        "toplam süre sınırı aşıldı: {took:?}"
+    );
+    wait_state(&a, SessionState::ConnectedProvisional);
+    assert!(b.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    a.shutdown();
+    b.shutdown();
+
+    let out = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(
+        out.contains("log-yakalama-kanaryasi"),
+        "yakalama çalışmıyor"
+    );
+    let ip = closed.ip().to_string();
+    let port = closed.port().to_string();
+    assert!(!out.contains(&ip), "elle girilen adres logda");
+    assert!(
+        !out.contains(&format!(":{port}")),
+        "elle girilen port logda"
+    );
+}

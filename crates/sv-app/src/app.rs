@@ -17,7 +17,8 @@ use sv_core::engine::{EngineEvent, SessionCommand, SessionState};
 use sv_core::redact::SecretString;
 use sv_engine::controller::MediaConfirmWatch;
 use sv_engine::session::{
-    BackendFactory, RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView,
+    BackendFactory, InternetAddress, RuntimeConfig, SessionError, SessionEvent, SessionHandle,
+    StatusView, address_input_error_text, parse_internet_address,
 };
 use sv_secrets::store::SecretStore;
 
@@ -63,6 +64,10 @@ pub struct SefaApp {
     pub invite_copied: bool,
     pub invite_input: String,
     pub peer_addr_input: String,
+    /// Elle girilen internet adresi (isteğe bağlı; yalnız bellekte, loglanmaz).
+    pub internet_addr_input: String,
+    /// Ayrıştırılmış elle adaylar (oturum başlayınca motora verilir).
+    pub invite_extra: Vec<InternetAddress>,
     pub sas: Option<SasPrompt>,
     pub message: Option<(&'static str, bool)>,
     pub watch: MediaConfirmWatch,
@@ -85,6 +90,8 @@ impl SefaApp {
             invite_copied: false,
             invite_input: String::new(),
             peer_addr_input: String::new(),
+            internet_addr_input: String::new(),
+            invite_extra: Vec::new(),
             sas: None,
             message: None,
             watch: MediaConfirmWatch::default(),
@@ -158,6 +165,13 @@ impl SefaApp {
                 self.handle = Some(h);
                 self.refresh_lan_ip();
                 self.start_error = None;
+                // Ön açıklamadan önce girilmiş internet adresi (davet adayı).
+                if !self.invite_extra.is_empty()
+                    && let Some(h) = self.handle.as_ref()
+                    && !h.set_invite_extra_candidates(&self.invite_extra)
+                {
+                    self.message = Some((BUSY_TEXT, true));
+                }
                 // Ön açıklamadan önce girilmiş eş adresi (eşleşmiş arama) komuttan önce verilir.
                 let _ = self.apply_peer_address();
                 if let Some(cmd) = self.pending.take() {
@@ -187,6 +201,27 @@ impl SefaApp {
         }
         self.message = Some((BUSY_TEXT, true));
         false
+    }
+
+    /// "Oda oluştur": isteğe bağlı internet adresi ayrıştırılır (yalnız IP; alan adı
+    /// çözümlenmez); geçersizse oda açılmaz. Geçerliyse davette LAN adresinden önce yer alır.
+    pub fn create_room(&mut self) {
+        let extra = match parse_internet_address(&self.internet_addr_input) {
+            Ok(a) => a.into_iter().collect::<Vec<_>>(),
+            Err(e) => {
+                self.message = Some((address_input_error_text(e), true));
+                return;
+            }
+        };
+        self.message = None;
+        self.invite_extra = extra;
+        if let Some(h) = self.handle.as_ref()
+            && !h.set_invite_extra_candidates(&self.invite_extra)
+        {
+            self.message = Some((BUSY_TEXT, true));
+            return;
+        }
+        self.network_command(SessionCommand::CreateRoom);
     }
 
     /// Eş adresi girdisini çözer ve oturuma verir (yalnız bellekte).
