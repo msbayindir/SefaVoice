@@ -80,6 +80,7 @@ pub struct PipelineMetrics {
     pub(crate) rx_resyncs: AtomicU64,
     pub(crate) rx_frame_switches: AtomicU64,
     pub(crate) rx_frame_switch_stray: AtomicU64,
+    pub(crate) rx_frame_switch_silence_frames: AtomicU64,
     pub(crate) rx_frame_ms: AtomicU32,
     pub(crate) rx_received: AtomicU64,
     pub(crate) rx_rejected: AtomicU64,
@@ -170,6 +171,7 @@ impl PipelineMetrics {
             rx_resyncs: AtomicU64::new(0),
             rx_frame_switches: AtomicU64::new(0),
             rx_frame_switch_stray: AtomicU64::new(0),
+            rx_frame_switch_silence_frames: AtomicU64::new(0),
             rx_frame_ms: AtomicU32::new(0),
             rx_received: AtomicU64::new(0),
             rx_rejected: AtomicU64::new(0),
@@ -369,6 +371,7 @@ impl PipelineMetrics {
             rx_resyncs: l(&self.rx_resyncs),
             rx_frame_switches: l(&self.rx_frame_switches),
             rx_frame_switch_stray: l(&self.rx_frame_switch_stray),
+            rx_frame_switch_silence_frames: l(&self.rx_frame_switch_silence_frames),
             rx_frame_ms: self.rx_frame_ms.load(Ordering::Relaxed),
             rx_received: l(&self.rx_received),
             rx_rejected: l(&self.rx_rejected),
@@ -462,8 +465,12 @@ pub struct PipelineSnapshot {
     pub rx_resyncs: u64,
     /// Gelen frame süresi değişimi (10 ↔ 20 ms şerit geçişi; B5b).
     pub rx_frame_switches: u64,
-    /// Geçişten sonra gelen eski süreli geç paket (atıldı).
+    /// Geçişten sonra gelen eski süreli geç paket ya da en kısa bekleme (200 ms) içinde gelen
+    /// öteki süreli paket (atıldı; N7).
     pub rx_frame_switch_stray: u64,
+    /// Şerit geçişi kaynaklı sessiz/tamponlama frame'i (yeni şerit hedef derinliğe dolarken;
+    /// N7).
+    pub rx_frame_switch_silence_frames: u64,
     /// Çalınan şeridin frame süresi (ms; 0: henüz üretim yok).
     pub rx_frame_ms: u32,
     /// Jitter buffer: biçimi geçerli paket.

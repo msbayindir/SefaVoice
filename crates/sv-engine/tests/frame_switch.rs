@@ -192,12 +192,74 @@ fn reordered_old_duration_packet_after_switch_is_dropped() {
     assert_eq!(s.rx_frame_switches, 1, "geç paket şeridi geri çevirdi");
     assert_eq!(s.rx_frame_switch_stray, 1);
     assert_eq!(rx.receive_frame(), FrameDuration::Ms10);
-    // Daha yeni sıra numaralı 20 ms paketi: meşru geri geçiş.
+    // Daha yeni sıra numaralı 20 ms paketi: meşru geri geçiş (ilk geçişten ≥ 200 ms sonra;
+    // N7 en kısa bekleme).
     let mut q = std::collections::VecDeque::new();
     q.push_back(dgram(20, 14_400, 31));
     io.receiver = Box::new(ScriptRx(q));
-    assert_eq!(rx.drain_network(&mut io, &metrics, 0), 1);
+    assert_eq!(rx.drain_network(&mut io, &metrics, 400_000), 1);
     let s = metrics.snapshot();
     assert_eq!(s.rx_frame_switches, 2);
     assert_eq!(rx.receive_frame(), FrameDuration::Ms20);
+}
+
+/// N7: her pakette süre değiştiren eş (20/10 ms dönüşümlü; patolojik ya da kötü niyetli).
+/// En kısa bekleme (200 ms) yüzünden geçiş sayısı sınırlıdır; bekleme içinde gelen öteki
+/// süreli paketler `stray` sayılır; geçiş kaynaklı sessiz/tamponlama frame'leri sayaçta
+/// görünür.
+#[test]
+fn flapping_peer_switches_are_rate_limited_and_counted() {
+    use sv_core::audio::RenderSource as _;
+    use sv_engine::pipeline::rx::{RxCore, RxIo, RxState};
+    let (p, mut c) = sv_audio_io::ring::render_ring(&F48_MONO, 200).unwrap();
+    let back = sv_engine::pipeline::RenderBackEnd::new(p, F48_MONO, 20, 5_000).unwrap();
+    let mut io = RxIo {
+        back: Box::new(back),
+        receiver: Box::new(ScriptRx(std::collections::VecDeque::new())),
+    };
+    let metrics = sv_engine::pipeline::PipelineMetrics::new(10_000, 10_000);
+    let mut rx = RxCore::new(
+        sv_jitter::buffer::JitterConfig::default(),
+        Box::new(sv_jitter::policy::FixedPolicy::new(40, 60)),
+        sv_jitter::drift::DriftConfig::default(),
+    )
+    .unwrap();
+    let state = RxState::default();
+    let mut sink = [0f32; 480];
+    let (mut seq, mut ts) = (0u16, 0u32);
+    let mut next_pkt_us = 0u64;
+    let total_ms = 3_000u64;
+    for step in 0..total_ms / 5 {
+        let now = step * 5_000;
+        let mut q = std::collections::VecDeque::new();
+        while next_pkt_us <= now {
+            // Dönüşümlü: çift sıra 20 ms (CELT FB 20), tek sıra 10 ms (CELT FB 10).
+            let twenty = seq.is_multiple_of(2);
+            q.push_back(dgram(seq, ts, if twenty { 31 } else { 30 }));
+            let d = if twenty { 960 } else { 480 };
+            ts = ts.wrapping_add(d);
+            next_pkt_us += u64::from(d) * 1_000 / 48;
+            seq = seq.wrapping_add(1);
+        }
+        io.receiver = Box::new(ScriptRx(q));
+        let _ = rx.drain_network(&mut io, &metrics, now);
+        if step % 2 == 0 {
+            let _ = rx.produce(&mut io, &state, &metrics, now);
+            let _ = c.pull_interleaved(&mut sink);
+        }
+    }
+    let s = metrics.snapshot();
+    eprintln!(
+        "geçiş {} stray {} geçiş-sessizlik {} (paket {seq})",
+        s.rx_frame_switches, s.rx_frame_switch_stray, s.rx_frame_switch_silence_frames
+    );
+    let max_switches = total_ms / 200 + 1;
+    assert!(
+        s.rx_frame_switches <= max_switches,
+        "geçiş sınırsız: {} > {max_switches}",
+        s.rx_frame_switches
+    );
+    assert!(s.rx_frame_switches >= 1);
+    assert!(s.rx_frame_switch_stray > 0, "{s:?}");
+    assert!(s.rx_frame_switch_silence_frames > 0, "{s:?}");
 }

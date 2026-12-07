@@ -17,6 +17,12 @@
 //!    şeride geçer. Yeni şerit bu sürede hedef derinliğe dolduğundan ses kesintisizdir.
 //! 3. Geçişten sonra gelen eski süreli **geç** paket (sıra numarası en yeniden eski) atılır.
 //!
+//! 4. **En kısa bekleme (N7):** son geçişin başlangıcından [`SWITCH_DWELL_US`] (200 ms)
+//!    geçmeden yeni geçiş başlatılmaz; o sürede gelen öteki süreli paketler atılır ve
+//!    `rx_frame_switch_stray` sayılır (her pakette süre değiştiren eş şeritleri sürekli
+//!    sıfırlatamaz). Geçiş kaynaklı sessiz/tamponlama frame'leri
+//!    `rx_frame_switch_silence_frames`'te sayılır.
+//!
 //! `SILENCE` (yüksüz) paketler o anki `recv` şeridine girer. 10/20 ms dışındaki süreler
 //! (2,5/5/40/60 ms) `recv` şeridine girer; çözücü fazlasını reddeder → PLC.
 
@@ -45,6 +51,9 @@ pub const MAX_DATAGRAMS_PER_CYCLE: usize = 64;
 /// Bir uyanışta üretilen en çok 10 ms blok (100 ms). Render halkası hedefi bundan küçüktür;
 /// sınır yalnız hatalı bir halkaya karşı korumadır.
 pub const MAX_BLOCKS_PER_CYCLE: u32 = 10;
+
+/// İki şerit geçişi arasındaki en kısa süre (µs; N7).
+pub const SWITCH_DWELL_US: u64 = 200_000;
 
 /// RX'in thread yeniden başlatmalarında korunan durumu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -133,6 +142,10 @@ struct Lanes {
     spare_policy: Option<Box<dyn JitterPolicy>>,
     /// Görülen en yeni ses paketi sıra numarası.
     highest_seq: Option<u16>,
+    /// Son geçişin başladığı an (µs).
+    last_switch_us: Option<u64>,
+    /// Geçiş başladı, yeni şeritten henüz ses çalınmadı (sessiz frame'ler geçiş kaynaklı).
+    switch_silence: bool,
 }
 
 impl Lanes {
@@ -163,7 +176,12 @@ impl Lanes {
     }
 
     /// Gelen paketin şeridini seçer ve gerekirse geçişi başlatır. RT güvenli.
-    fn route(&mut self, pkt: &AudioPacket<'_>, metrics: &PipelineMetrics) -> Option<usize> {
+    fn route(
+        &mut self,
+        pkt: &AudioPacket<'_>,
+        metrics: &PipelineMetrics,
+        now_us: u64,
+    ) -> Option<usize> {
         let newest = self.highest_seq.is_none_or(|h| seq_newer(pkt.seq, h));
         if newest {
             self.highest_seq = Some(pkt.seq);
@@ -179,6 +197,14 @@ impl Lanes {
             PipelineMetrics::inc(&metrics.rx_frame_switch_stray);
             return None;
         }
+        if self
+            .last_switch_us
+            .is_some_and(|t| now_us.saturating_sub(t) < SWITCH_DWELL_US)
+        {
+            // N7: en kısa bekleme dolmadı; öteki süreli paket atılır.
+            PipelineMetrics::inc(&metrics.rx_frame_switch_stray);
+            return None;
+        }
         // Geçiş başlat: hedef şerit sıfırlanır (politikası da), etkin politika taşınır.
         self.get_mut(lane).reset();
         if let Some(spare) = self.spare_policy.take() {
@@ -187,6 +213,8 @@ impl Lanes {
             self.spare_policy = Some(placeholder);
         }
         self.recv = lane;
+        self.last_switch_us = Some(now_us);
+        self.switch_silence = true;
         PipelineMetrics::inc(&metrics.rx_frame_switches);
         Some(lane)
     }
@@ -279,6 +307,8 @@ impl RxCore {
                 recv: first,
                 spare_policy: Some(placeholder()),
                 highest_seq: None,
+                last_switch_us: None,
+                switch_silence: false,
             },
             decoder,
             drift,
@@ -358,7 +388,7 @@ impl RxCore {
             let bytes = self.recv_buf.get(..len).unwrap_or(&[]);
             match parse_datagram(bytes) {
                 Ok(Datagram::Audio(pkt)) => {
-                    if let Some(lane) = self.lanes.route(&pkt, metrics) {
+                    if let Some(lane) = self.lanes.route(&pkt, metrics, now_us) {
                         let _ = self.lanes.get_mut(lane).push(&pkt, now_us);
                     }
                 }
@@ -451,6 +481,9 @@ impl RxCore {
         let fs = self.frame_samples;
         self.pcm_pos = 0;
         self.pcm_len = fs;
+        let switching = self.lanes.switch_silence;
+        let settled = self.lanes.active == self.lanes.recv;
+        let mut played = false;
         let (res, concealed, ts) = {
             let Some(out) = self.pcm.get_mut(..fs) else {
                 self.pcm_len = 0;
@@ -458,6 +491,9 @@ impl RxCore {
             };
             match self.lanes.active_mut().pop(now_us) {
                 Playout::Idle | Playout::Buffering => {
+                    if switching {
+                        PipelineMetrics::inc(&metrics.rx_frame_switch_silence_frames);
+                    }
                     out.fill(0.0);
                     (Ok(fs), false, self.pcm_ts.wrapping_add(fs as u32))
                 }
@@ -471,6 +507,7 @@ impl RxCore {
                     payload,
                     ..
                 } => {
+                    played = settled;
                     self.peer_ns = flags.contains(AudioFlags::NS_APPLIED);
                     (
                         Self::decode_into(&mut self.decoder, payload, out, fs),
@@ -486,6 +523,9 @@ impl RxCore {
                 Playout::Conceal { timestamp, .. } => (self.decoder.conceal(out), true, timestamp),
             }
         };
+        if played {
+            self.lanes.switch_silence = false;
+        }
         self.pcm_ts = ts;
         self.pcm_concealed = concealed;
         match res {
