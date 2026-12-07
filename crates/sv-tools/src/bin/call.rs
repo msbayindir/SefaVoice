@@ -47,6 +47,10 @@ static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 const HELP: &str = "\
 call — SefaVoice yerel gorusme araci (T005)
 
+UYARI: Yalniz gelistirici araci; urun yolu degildir. --listen/--connect SAS onayi
+ICERMEZ (oturum katmani T006): karsi tarafin kimligi kullaniciya dogrulatilmaz.
+Gercek gorusme icin kullanmayin.
+
 KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
 
   --local                    tek surec: A (mikrofon) -> QUIC loopback -> B (kulaklik)
@@ -65,6 +69,9 @@ KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
   --threshold X              klik algilama esigi, dogrusal 0..1 (varsayilan 0.1)
   --expect-clean             CLEAN degilse cikis kodu 2
   --verbose                  sv_* loglari DEBUG
+  --diag-third-party         YALNIZ GELISTIRICI: ucuncu taraf kutuphane loglarini (quinn,
+                             rustls...) en cok DEBUG acar. Bu loglar IP adresi
+                             sizdirabilir; paylasmayin. quinn_udp her zaman kapali kalir.
 ";
 
 // ---------------------------------------------------------------------------
@@ -98,6 +105,7 @@ struct Args {
     threshold: f32,
     expect_clean: bool,
     verbose: bool,
+    diag_third_party: bool,
 }
 
 fn loopback_any() -> SocketAddr {
@@ -123,6 +131,7 @@ impl Default for Args {
             threshold: 0.1,
             expect_clean: false,
             verbose: false,
+            diag_third_party: false,
         }
     }
 }
@@ -185,6 +194,7 @@ fn parse_args(it: impl Iterator<Item = String>) -> Result<Option<Args>, String> 
             "--threshold" => a.threshold = num(&val(&mut it, "--threshold")?, "--threshold")?,
             "--expect-clean" => a.expect_clean = true,
             "--verbose" => a.verbose = true,
+            "--diag-third-party" => a.diag_third_party = true,
             other => return Err(format!("bilinmeyen secenek: {other}")),
         }
     }
@@ -745,7 +755,8 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
         }
         Mode::Local => return Err("ic hata".into()),
     };
-    // Bu araçta SAS onayı yoktur (oturum katmanı T006); yalnız yerel deneme içindir.
+    // Bu araçta SAS onayı yoktur (oturum katmanı T006); yalnız geliştirici denemesi içindir
+    // (`--help` uyarısı).
     transport.set_media_enabled(true);
     let mut dev = device_backend(
         a.backend,
@@ -769,20 +780,12 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
     let p0 = transport.path_stats();
     let t0 = Instant::now();
     let end = t0 + Duration::from_secs(a.secs);
-    while Instant::now() < end {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        ctl.poll();
-        while let Some(ev) = transport.poll_event() {
-            if let Some(sv_core::net::transport::TransportEvent::Closed { .. }) =
-                ctl.handle_transport(ev)
-            {
-                eprintln!("call: baglanti kapandi");
-                break;
-            }
-        }
-        if let Some((seq, r)) = ctl.receiver_report(Instant::now()) {
-            let _ = transport.send_receiver_report(seq, &r);
-        }
+    let why = call_loop(&mut ctl, &mut transport, end, |t, seq, r| {
+        let _ = t.send_receiver_report(seq, r);
+    })
+    .await;
+    if why == LoopEnd::Closed {
+        eprintln!("call: baglanti kapandi");
     }
     let secs = t0.elapsed().as_secs_f64();
     let mut totals = Totals::new();
@@ -806,6 +809,39 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
     ctl.stop_pipeline();
     transport.close(CloseCode::Normal);
     Ok(totals)
+}
+
+/// Görüşme döngüsünün bitiş nedeni.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopEnd {
+    /// Süre doldu.
+    Deadline,
+    /// Bağlantı kapandı (araç hemen çıkar; REVIEW T005-B7).
+    Closed,
+}
+
+/// Bağlantı kapanana ya da süre dolana kadar denetleyiciyi ve transport olaylarını sürer.
+async fn call_loop<T: Transport + ?Sized>(
+    ctl: &mut Controller,
+    transport: &mut T,
+    end: Instant,
+    mut send_report: impl FnMut(&mut T, u16, &sv_core::net::datagram::ReceiverReport),
+) -> LoopEnd {
+    while Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ctl.poll();
+        while let Some(ev) = transport.poll_event() {
+            if let Some(sv_core::net::transport::TransportEvent::Closed { .. }) =
+                ctl.handle_transport(ev)
+            {
+                return LoopEnd::Closed;
+            }
+        }
+        if let Some((seq, r)) = ctl.receiver_report(Instant::now()) {
+            send_report(transport, seq, &r);
+        }
+    }
+    LoopEnd::Deadline
 }
 
 /// `--connect`: hedef loopback ise yerel uç da loopback'e bağlanır; değilse tüm arayüzler.
@@ -868,7 +904,17 @@ fn main() -> ExitCode {
         use tracing_subscriber::layer::SubscriberExt as _;
         let sub = tracing_subscriber::registry()
             .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
-            .with(sv_engine::logging::targets(level));
+            .with(sv_engine::logging::targets_with(
+                level,
+                if args.diag_third_party {
+                    eprintln!(
+                        "call: UYARI ucuncu taraf tanilama loglari acik; IP adresi icerebilir, paylasmayin"
+                    );
+                    sv_engine::logging::ThirdPartyLogs::DeveloperDiagnostics
+                } else {
+                    sv_engine::logging::ThirdPartyLogs::Off
+                },
+            ));
         let _ = tracing::subscriber::set_global_default(sub);
     }
     match run(&args) {
@@ -906,6 +952,103 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(l.latency && l.backend == BackendKind::Fake);
+        assert!(!l.diag_third_party);
+        let d = args(&["--local", "--diag-third-party"]).unwrap().unwrap();
+        assert!(d.diag_third_party);
+    }
+
+    #[test]
+    fn help_warns_developer_only_and_no_sas() {
+        assert!(HELP.contains("Yalniz gelistirici araci"));
+        assert!(HELP.contains("SAS onayi"));
+        assert!(HELP.contains("urun yolu degildir"));
+        assert!(HELP.contains("IP adresi"));
+    }
+
+    /// Olay kuyruğu: önce bir NS durumu, sonra kapanış; sonrası hiç okunmamalı.
+    #[derive(Default)]
+    struct ClosingTransport {
+        events: std::collections::VecDeque<sv_core::net::transport::TransportEvent>,
+        polled_after_close: bool,
+        closed_seen: bool,
+    }
+
+    impl Transport for ClosingTransport {
+        fn take_datagram_channels(&mut self) -> Option<sv_core::net::transport::DatagramChannels> {
+            None
+        }
+        fn send_control(
+            &mut self,
+            _m: &sv_core::net::control::ControlMessage,
+        ) -> Result<(), sv_core::error::TransportError> {
+            Ok(())
+        }
+        fn poll_event(&mut self) -> Option<sv_core::net::transport::TransportEvent> {
+            if self.closed_seen {
+                self.polled_after_close = true;
+            }
+            let ev = self.events.pop_front();
+            if matches!(
+                ev,
+                Some(sv_core::net::transport::TransportEvent::Closed { .. })
+            ) {
+                self.closed_seen = true;
+            }
+            ev
+        }
+        fn set_event_signal(&mut self, _s: Arc<dyn sv_core::signal::WakeSignal>) {}
+        fn peer_public_key(&self) -> Option<sv_core::redact::PublicKey> {
+            None
+        }
+        fn path_stats(&self) -> PathStats {
+            PathStats::default()
+        }
+        fn close(&mut self, _c: CloseCode) {}
+    }
+
+    /// REVIEW T005-B7: `Closed` olayında araç süreyi beklemeden çıkar (eski kod yalnız iç
+    /// olay döngüsünden çıkıp `--secs` dolana kadar sürüyordu).
+    #[test]
+    fn call_loop_exits_on_closed() {
+        use sv_core::net::control::ControlMessage;
+        use sv_core::net::transport::TransportEvent;
+        let mut t = ClosingTransport::default();
+        t.events
+            .push_back(TransportEvent::Control(ControlMessage::NsState {
+                applied: true,
+            }));
+        t.events.push_back(TransportEvent::Closed {
+            code: None,
+            by_peer: true,
+        });
+        t.events
+            .push_back(TransportEvent::Control(ControlMessage::NsState {
+                applied: false,
+            }));
+        let mut ctl = Controller::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = Instant::now();
+        let end = start + Duration::from_secs(30);
+        let why = rt.block_on(call_loop(&mut ctl, &mut t, end, |_, _, _| {}));
+        assert_eq!(why, LoopEnd::Closed);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "süre dolana kadar sürdü"
+        );
+        assert!(!t.polled_after_close, "kapanıştan sonra olay okundu");
+        assert_eq!(t.events.len(), 1);
+        // Süre dolarsa Deadline.
+        let mut t = ClosingTransport::default();
+        let why = rt.block_on(call_loop(
+            &mut ctl,
+            &mut t,
+            Instant::now() + Duration::from_millis(150),
+            |_, _, _| {},
+        ));
+        assert_eq!(why, LoopEnd::Deadline);
     }
 
     fn fake_args(extra: &[&str]) -> Args {
