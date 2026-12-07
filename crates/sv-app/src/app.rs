@@ -176,13 +176,17 @@ impl SefaApp {
         }
     }
 
-    pub fn send(&mut self, cmd: SessionCommand) {
-        if let Some(h) = self.handle.as_ref()
-            && !h.command(cmd)
-        {
-            // Sınırlı kuyruk dolu: komut atıldı (UI bloke olmaz).
-            self.message = Some((BUSY_TEXT, true));
+    /// Komutu oturuma verir. `false`: oturum yok ya da sınırlı kuyruk dolu (komut atıldı;
+    /// meşgul iletisi gösterilir, UI bloke olmaz).
+    pub fn send(&mut self, cmd: SessionCommand) -> bool {
+        let Some(h) = self.handle.as_ref() else {
+            return false;
+        };
+        if h.command(cmd) {
+            return true;
         }
+        self.message = Some((BUSY_TEXT, true));
+        false
     }
 
     /// Eş adresi girdisini çözer ve oturuma verir (yalnız bellekte).
@@ -290,10 +294,12 @@ impl SefaApp {
     }
 
     pub fn confirm_sas(&mut self, ok: bool) {
-        if let Some(s) = self.sas.as_mut() {
+        // Yalnız komut kabul edildiyse işaretlenir; reddedilirse düğmeler kalır (DÜŞÜK-A).
+        if self.send(SessionCommand::ConfirmSas(ok))
+            && let Some(s) = self.sas.as_mut()
+        {
             s.local_confirmed = ok;
         }
-        self.send(SessionCommand::ConfirmSas(ok));
     }
 
     /// Medya göstergesi (T005-D4: `confirmed` olmadan "uygulandı" denmez).
@@ -314,6 +320,11 @@ impl eframe::App for SefaApp {
         }
         for e in events {
             self.on_event(e);
+        }
+        // Atılmış bir `State` olayı eski SAS kelimelerini yeni bağlantıda bırakamaz: yoklanan
+        // durum `BağlıGeçici` değilse istem (yerel onay bayrağıyla birlikte) silinir (DÜŞÜK-B).
+        if self.status.state != SessionState::ConnectedProvisional {
+            self.sas = None;
         }
     }
 
