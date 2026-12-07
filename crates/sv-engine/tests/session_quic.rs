@@ -163,14 +163,14 @@ fn invite_to_prompts(
     b: &SessionHandle,
 ) -> ([String; 4], [String; 4], SecretString) {
     let mut seen = Vec::new();
-    a.command(SessionCommand::CreateRoom);
+    assert!(a.command(SessionCommand::CreateRoom));
     let SessionEvent::InviteReady(code) =
         wait_event(a, &mut seen, |e| matches!(e, SessionEvent::InviteReady(_)))
     else {
         unreachable!()
     };
     let code2 = SecretString::new(code.expose().to_owned());
-    b.command(SessionCommand::JoinWithInvite(code));
+    assert!(b.command(SessionCommand::JoinWithInvite(code)));
     let SessionEvent::SasPrompt { words: wb, .. } = wait_event(b, &mut seen, |e| {
         matches!(e, SessionEvent::SasPrompt { .. })
     }) else {
@@ -197,7 +197,7 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     assert!(pinned(&sa).is_none() && pinned(&sb).is_none());
 
     // Yalnız A onaylar: hiçbir taraf sabitlemez.
-    a.command(SessionCommand::ConfirmSas(true));
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
     let mut seen = Vec::new();
     wait_event(&b, &mut seen, |e| {
         matches!(e, SessionEvent::PeerConfirmedSas)
@@ -207,7 +207,7 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     assert_eq!(a.status().state, SessionState::ConnectedProvisional);
 
     // B de onaylar: iki taraf da sabitler ve Bağlı.
-    b.command(SessionCommand::ConfirmSas(true));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
     wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::Paired));
     wait_event(&b, &mut seen, |e| matches!(e, SessionEvent::Paired));
     wait_state(&a, SessionState::Connected);
@@ -218,7 +218,7 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     // Kullanılmış davetle üçüncü kişi: açık hata, etkin görüşme etkilenmez.
     let sc = Arc::new(MemoryStore::new());
     let c = start(13, &sc);
-    c.command(SessionCommand::JoinWithInvite(used_code));
+    assert!(c.command(SessionCommand::JoinWithInvite(used_code)));
     let e = wait_event(&c, &mut seen, |e| matches!(e, SessionEvent::Error(_)));
     let SessionEvent::Error(msg) = e else {
         unreachable!()
@@ -235,7 +235,7 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     c.shutdown();
 
     // B kapatır: A'da görüşme biter.
-    b.command(SessionCommand::HangUp);
+    assert!(b.command(SessionCommand::HangUp));
     let e = wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::Ended(_)));
     assert!(
         matches!(e, SessionEvent::Ended(m) if m == text::PEER_HUNG_UP),
@@ -250,14 +250,14 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     let a = start(11, &sa);
     let b = start(12, &sb);
     assert!(a.status().paired && b.status().paired);
-    a.command(SessionCommand::CallPairedPeer);
+    assert!(a.command(SessionCommand::CallPairedPeer));
     wait_state(&a, SessionState::Connecting);
     let a_addr = SocketAddr::new(
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11)),
         a.status().local_port,
     );
-    b.set_peer_address(a_addr);
-    b.command(SessionCommand::CallPairedPeer);
+    assert!(b.set_peer_address(a_addr));
+    assert!(b.command(SessionCommand::CallPairedPeer));
     wait_state(&a, SessionState::Connected);
     wait_state(&b, SessionState::Connected);
     // Davetsiz bağlantıda SAS istemi yok.
@@ -270,7 +270,7 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
             .iter()
             .any(|e| matches!(e, SessionEvent::SasPrompt { .. }))
     );
-    a.command(SessionCommand::HangUp);
+    assert!(a.command(SessionCommand::HangUp));
     wait_state(&b, SessionState::Idle);
     a.shutdown();
     b.shutdown();
@@ -285,8 +285,8 @@ fn end_to_end_rejection_leaves_no_trace() {
     let before_a = sa.raw_blob().unwrap().to_vec();
     let before_b = sb.raw_blob().unwrap().to_vec();
     let _ = invite_to_prompts(&a, &b);
-    a.command(SessionCommand::ConfirmSas(true));
-    b.command(SessionCommand::ConfirmSas(false));
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(false)));
     let mut seen = Vec::new();
     let e = wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::Ended(_)));
     assert!(
@@ -336,12 +336,12 @@ fn end_to_end_with_fake_audio_backend_starts_and_stops_pipeline() {
     let _ = invite_to_prompts(&a, &b);
     // Geçici bağlantıda ses akar (ARCHITECTURE §5).
     assert!(a.status().pipeline_running && b.status().pipeline_running);
-    a.command(SessionCommand::ConfirmSas(true));
-    b.command(SessionCommand::ConfirmSas(true));
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
     wait_state(&a, SessionState::Connected);
     wait_state(&b, SessionState::Connected);
     // Mute: istenen durum + pipeline onayı.
-    a.command(SessionCommand::SetMuted(true));
+    assert!(a.command(SessionCommand::SetMuted(true)));
     let end = Instant::now() + T10;
     while Instant::now() < end && !(a.status().user_muted && a.status().confirmed) {
         std::thread::sleep(Duration::from_millis(10));
@@ -353,7 +353,7 @@ fn end_to_end_with_fake_audio_backend_starts_and_stops_pipeline() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(b.status().peer_muted);
-    a.command(SessionCommand::HangUp);
+    assert!(a.command(SessionCommand::HangUp));
     wait_state(&b, SessionState::Idle);
     wait_state(&a, SessionState::Idle);
     assert!(!a.status().pipeline_running && !b.status().pipeline_running);
@@ -364,11 +364,11 @@ fn end_to_end_with_fake_audio_backend_starts_and_stops_pipeline() {
 /// İki tutamacı davetle eşleştirir (iki taraf onaylar), görüşmeyi kapatır.
 fn pair_and_hang_up(a: &SessionHandle, b: &SessionHandle) {
     let _ = invite_to_prompts(a, b);
-    a.command(SessionCommand::ConfirmSas(true));
-    b.command(SessionCommand::ConfirmSas(true));
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
     wait_state(a, SessionState::Connected);
     wait_state(b, SessionState::Connected);
-    a.command(SessionCommand::HangUp);
+    assert!(a.command(SessionCommand::HangUp));
     wait_state(a, SessionState::Idle);
     wait_state(b, SessionState::Idle);
     while a.try_event().is_some() || b.try_event().is_some() {}
@@ -400,16 +400,16 @@ fn simultaneous_paired_calls_converge_over_real_quic() {
             h.status().local_port,
         )
     };
-    a.set_peer_address(addr_of(&b, 32));
-    b.set_peer_address(addr_of(&a, 31));
+    assert!(a.set_peer_address(addr_of(&b, 32)));
+    assert!(b.set_peer_address(addr_of(&a, 31)));
     for round in 0..20usize {
         // Aynı an (iki komut arka arkaya) ya da birkaç ms arayla, sıra değişerek.
         let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
-        x.command(SessionCommand::CallPairedPeer);
+        assert!(x.command(SessionCommand::CallPairedPeer));
         if round % 3 == 1 {
             std::thread::sleep(Duration::from_millis((round as u64 * 7) % 40));
         }
-        y.command(SessionCommand::CallPairedPeer);
+        assert!(y.command(SessionCommand::CallPairedPeer));
         wait_state(&a, SessionState::Connected);
         wait_state(&b, SessionState::Connected);
         // Çapraz bacak tekilleştirmesi bitene kadar kararlı kalmalı.
@@ -429,11 +429,95 @@ fn simultaneous_paired_calls_converge_over_real_quic() {
             assert_no_end(&b, round, "yeniden bağlanma");
         }
         assert!(a.status().media_on && b.status().media_on, "tur {round}");
-        y.command(SessionCommand::HangUp);
+        assert!(y.command(SessionCommand::HangUp));
         wait_state(&a, SessionState::Idle);
         wait_state(&b, SessionState::Idle);
         while a.try_event().is_some() || b.try_event().is_some() {}
     }
     a.shutdown();
     b.shutdown();
+}
+
+/// REVIEW T006 DÜŞÜK-9: kontrol kanalları sınırlıdır. Kontrol thread'i takılıyken UI
+/// komutları bloke olmadan **reddedilir**; UI olayları boşaltmazsa en yeni olaylar atılır
+/// ve sayılır; dolu kuyrukta kapanış yine çalışır.
+#[test]
+fn bounded_control_queues_reject_without_blocking() {
+    use std::sync::{Condvar, Mutex};
+    use sv_engine::session::{CONTROL_QUEUE, EVENT_QUEUE};
+
+    // Bildirici kapı kapalıyken kontrol thread'ini durdurur (takılmış thread benzetimi).
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let g = gate.clone();
+    let notify: sv_engine::session::Notifier = Arc::new(move || {
+        let (m, c) = &*g;
+        let mut open = m.lock().unwrap();
+        while !*open {
+            open = c.wait(open).unwrap();
+        }
+    });
+    let st: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+    let h = SessionHandle::start(runtime_cfg(41), st, None, Some(notify)).unwrap();
+    // Eşleşme yok: her arama komutu bir hata olayı üretir → bildirici çağrılır → takılır.
+    assert!(h.command(SessionCommand::CallPairedPeer));
+    std::thread::sleep(Duration::from_millis(200));
+    let t0 = Instant::now();
+    let accepted = (0..CONTROL_QUEUE * 2)
+        .filter(|_| h.command(SessionCommand::CallPairedPeer))
+        .count();
+    let took = t0.elapsed();
+    assert!(
+        took < Duration::from_millis(500),
+        "dolu kuyrukta komut bloke etti: {took:?}"
+    );
+    assert!(
+        accepted <= CONTROL_QUEUE,
+        "kapasiteden fazla kabul: {accepted}"
+    );
+    assert!(accepted < CONTROL_QUEUE * 2, "hiç reddedilmedi");
+
+    // Kapı açılır: kuyruk boşalır. UI olayları hiç okumazken olay kuyruğu taşar.
+    {
+        let (m, c) = &*gate;
+        *m.lock().unwrap() = true;
+        c.notify_all();
+    }
+    let mut sent = 0usize;
+    let end = Instant::now() + T10;
+    while sent < EVENT_QUEUE * 2 && Instant::now() < end {
+        if h.command(SessionCommand::CallPairedPeer) {
+            sent += 1;
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(sent, EVENT_QUEUE * 2);
+    let end = Instant::now() + T10;
+    while h.dropped_events() == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.dropped_events() > 0, "taşma sayılmadı");
+    // Kalan komutlar işlenene kadar bekle (atılan sayısı durulur); sonra boşalt.
+    let mut last = h.dropped_events();
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = h.dropped_events();
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    let mut got = 0usize;
+    while h.try_event().is_some() {
+        got += 1;
+    }
+    assert!(got <= EVENT_QUEUE, "olay kuyruğu sınırı aşıldı: {got}");
+
+    // Kuyruk doluyken de kapanış çalışır (durdurma bayrağı).
+    for _ in 0..CONTROL_QUEUE * 2 {
+        let _ = h.command(SessionCommand::CallPairedPeer);
+    }
+    let t0 = Instant::now();
+    h.shutdown();
+    assert!(t0.elapsed() < Duration::from_secs(5));
 }

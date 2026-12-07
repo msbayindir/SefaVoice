@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1684,22 +1684,55 @@ impl Default for RuntimeConfig {
     }
 }
 
-enum Input {
+/// UI → kontrol thread'i kuyruğunun kapasitesi. Doluysa komut **reddedilir** (çağıran
+/// `false` alır); UI hiçbir zaman bloke olmaz (REVIEW T006 DÜŞÜK-9).
+pub const CONTROL_QUEUE: usize = 64;
+/// Ağ sonuçları (gelen bağlantı, arama sonucu) kuyruğunun kapasitesi. Doluysa gönderen
+/// tokio görevi **async** bekler (thread bloklanmaz); bağlantı düşürülmez. Bekleyen görev
+/// sayısı süren arama sayısıyla ve sv-net'in kabul sınırlarıyla sınırlıdır.
+pub const NET_QUEUE: usize = 16;
+/// Kontrol thread'i → UI olay kuyruğunun kapasitesi. Doluysa **en yeni olay atılır** ve
+/// sayılır ([`SessionHandle::dropped_events`]); durum atomiklerden okunduğu için UI durumu
+/// yine doğrudur.
+pub const EVENT_QUEUE: usize = 256;
+
+/// UI'dan gelen girdi.
+enum Ctl {
     Command(SessionCommand),
     PeerAddress(SocketAddr),
     Engine(EngineEvent),
+    /// Ağ kuyruğunda yeni girdi var (yalnız uyandırma; dolu kuyrukta atlanabilir).
+    Wake,
+}
+
+/// Ağ sürücüsünden gelen girdi.
+enum Net {
     Invite(Result<SecretString, NetError>),
     Accepted(QuicTransport),
     Dialed(u64, Result<QuicTransport, NetError>),
-    Shutdown,
+}
+
+/// Ağ girdisini kuyruğa koyar (kapasite yoksa async bekler) ve kontrol thread'ini uyandırır.
+async fn send_net(
+    tx: &tokio::sync::mpsc::Sender<Net>,
+    wake: &mpsc::SyncSender<Ctl>,
+    n: Net,
+) -> bool {
+    if tx.send(n).await.is_err() {
+        return false;
+    }
+    let _ = wake.try_send(Ctl::Wake);
+    true
 }
 
 /// Çalışan oturum: kontrol thread'i + tokio çalışma zamanı. UI yalnız bunun üzerinden
-/// konuşur (kanal + atomik); hiçbir çağrı bloke etmez.
+/// konuşur (sınırlı kanal + atomik); hiçbir çağrı bloke etmez.
 pub struct SessionHandle {
-    tx: mpsc::Sender<Input>,
+    tx: mpsc::SyncSender<Ctl>,
     events: mpsc::Receiver<SessionEvent>,
     status: Arc<SharedStatus>,
+    stop: Arc<AtomicBool>,
+    dropped_events: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1790,7 +1823,11 @@ async fn dial_invite_all(
 struct Driver {
     rt: tokio::runtime::Runtime,
     ep: Arc<SvEndpoint>,
-    tx: mpsc::Sender<Input>,
+    tx: tokio::sync::mpsc::Sender<Net>,
+    wake: mpsc::SyncSender<Ctl>,
+    /// Kontrol thread'inin kendi ürettiği sonuç (davet); kanaldan geçmez (kendine yazıp
+    /// dolu kuyrukta takılma olmaz). Eylem başına en çok bir.
+    local: VecDeque<Net>,
     candidates: CandidateSource,
     dials: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -1803,7 +1840,7 @@ impl Driver {
                 let r = candidates_for(&self.candidates, port)
                     .and_then(|c| self.ep.host_invite(c, ttl))
                     .map(|(_host, code)| code.encode());
-                let _ = self.tx.send(Input::Invite(r));
+                self.local.push_back(Net::Invite(r));
             }
             NetAction::RevokeInvite => self.ep.revoke_invite(),
             NetAction::SetListening(on) => self.ep.set_listening(on),
@@ -1814,10 +1851,10 @@ impl Driver {
                 addrs,
             } => {
                 let ep = self.ep.clone();
-                let tx = self.tx.clone();
+                let (tx, wake) = (self.tx.clone(), self.wake.clone());
                 self.dials.push(self.rt.spawn(async move {
                     let r = dial_invite_all(ep, invite, addrs).await;
-                    let _ = tx.send(Input::Dialed(generation, r));
+                    send_net(&tx, &wake, Net::Dialed(generation, r)).await;
                 }));
             }
             NetAction::DialPinned {
@@ -1826,10 +1863,10 @@ impl Driver {
                 key,
             } => {
                 let ep = self.ep.clone();
-                let tx = self.tx.clone();
+                let (tx, wake) = (self.tx.clone(), self.wake.clone());
                 self.dials.push(self.rt.spawn(async move {
                     let r = ep.dial_pinned(addr.expose(), key).await;
-                    let _ = tx.send(Input::Dialed(generation, r));
+                    send_net(&tx, &wake, Net::Dialed(generation, r)).await;
                 }));
             }
             NetAction::CancelDials => {
@@ -1874,22 +1911,27 @@ impl SessionHandle {
             ep.local_addr().map(|a| a.port()).unwrap_or(0),
             Ordering::Release,
         );
-        let (tx, rx) = mpsc::channel::<Input>();
-        let (etx, erx) = mpsc::channel::<SessionEvent>();
-        // Kabul döngüsü.
+        let (tx, rx) = mpsc::sync_channel::<Ctl>(CONTROL_QUEUE);
+        let (ntx, nrx) = tokio::sync::mpsc::channel::<Net>(NET_QUEUE);
+        let (etx, erx) = mpsc::sync_channel::<SessionEvent>(EVENT_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let dropped_events = Arc::new(AtomicU64::new(0));
+        // Kabul döngüsü: kuyruk doluysa kabul async bekler (fazlasını sv-net sınırlar).
         {
             let ep = ep.clone();
-            let tx = tx.clone();
+            let (ntx, wake) = (ntx.clone(), tx.clone());
             rt.spawn(async move {
                 while let Ok(a) = ep.accept().await {
-                    if tx.send(Input::Accepted(a.transport)).is_err() {
+                    if !send_net(&ntx, &wake, Net::Accepted(a.transport)).await {
                         break;
                     }
                 }
             });
         }
         let st = status.clone();
-        let txc = tx.clone();
+        let wake = tx.clone();
+        let stop_t = stop.clone();
+        let dropped_t = dropped_events.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), SessionError>>();
         let thread = std::thread::Builder::new()
             .name("sv-session".into())
@@ -1910,19 +1952,37 @@ impl SessionHandle {
                 let mut driver = Driver {
                     rt,
                     ep,
-                    tx: txc,
+                    tx: ntx,
+                    wake,
+                    local: VecDeque::new(),
                     candidates: cfg.candidates,
                     dials: Vec::new(),
+                };
+                let mut io = LoopIo {
+                    ctl: rx,
+                    net: nrx,
+                    events: etx,
+                    stop: stop_t,
+                    dropped_events: dropped_t,
                 };
                 run_loop(
                     &mut session,
                     &mut driver,
-                    &rx,
-                    &etx,
+                    &mut io,
                     &st,
                     notify.as_ref(),
                     cfg.tick,
                 );
+                // Kuyrukta kalan bağlantılar `Busy` ile kapanır (karşıya "kapattı" denmez).
+                io.net.close();
+                while let Ok(n) = io.net.try_recv() {
+                    match n {
+                        Net::Accepted(mut t) | Net::Dialed(_, Ok(mut t)) => {
+                            t.close(CloseCode::Busy);
+                        }
+                        _ => {}
+                    }
+                }
                 session.shutdown(Instant::now());
                 while let Some(a) = session.next_action() {
                     driver.exec(a);
@@ -1938,6 +1998,8 @@ impl SessionHandle {
             tx,
             events: erx,
             status,
+            stop,
+            dropped_events,
             thread: Some(thread),
         };
         match ready_rx.recv() {
@@ -1953,19 +2015,28 @@ impl SessionHandle {
         }
     }
 
-    /// UI komutu (bloke etmez).
-    pub fn command(&self, cmd: SessionCommand) {
-        let _ = self.tx.send(Input::Command(cmd));
+    /// UI komutu (bloke etmez). `false`: kuyruk dolu ([`CONTROL_QUEUE`]) ya da oturum
+    /// kapanmış; komut **atıldı**, UI kullanıcıya bildirir.
+    #[must_use = "dolu kuyrukta komut reddedilir"]
+    pub fn command(&self, cmd: SessionCommand) -> bool {
+        self.tx.try_send(Ctl::Command(cmd)).is_ok()
     }
 
-    /// Eşin adresi (kullanıcı girdi; yalnız bellekte).
-    pub fn set_peer_address(&self, addr: SocketAddr) {
-        let _ = self.tx.send(Input::PeerAddress(addr));
+    /// Eşin adresi (kullanıcı girdi; yalnız bellekte). `false`: reddedildi (bkz.
+    /// [`Self::command`]).
+    #[must_use = "dolu kuyrukta adres reddedilir"]
+    pub fn set_peer_address(&self, addr: SocketAddr) -> bool {
+        self.tx.try_send(Ctl::PeerAddress(addr)).is_ok()
     }
 
-    /// Platform olayı (T011 yayıcıları).
-    pub fn engine_event(&self, ev: EngineEvent) {
-        let _ = self.tx.send(Input::Engine(ev));
+    /// Platform olayı (T011 yayıcıları). `false`: reddedildi (bkz. [`Self::command`]).
+    pub fn engine_event(&self, ev: EngineEvent) -> bool {
+        self.tx.try_send(Ctl::Engine(ev)).is_ok()
+    }
+
+    /// Dolu olay kuyruğu yüzünden atılan UI olayı sayısı.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events.load(Ordering::Acquire)
     }
 
     /// Sıradaki UI olayı (bloke etmez).
@@ -1984,7 +2055,9 @@ impl SessionHandle {
     }
 
     fn stop(&mut self) {
-        let _ = self.tx.send(Input::Shutdown);
+        // Bayrak kuyruk dolu olsa da görülür (en geç bir tick sonra); uyandırma isteğe bağlı.
+        self.stop.store(true, Ordering::Release);
+        let _ = self.tx.try_send(Ctl::Wake);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -1997,50 +2070,82 @@ impl Drop for SessionHandle {
     }
 }
 
+/// Kontrol thread'inin kanal uçları.
+struct LoopIo {
+    ctl: mpsc::Receiver<Ctl>,
+    net: tokio::sync::mpsc::Receiver<Net>,
+    events: mpsc::SyncSender<SessionEvent>,
+    stop: Arc<AtomicBool>,
+    dropped_events: Arc<AtomicU64>,
+}
+
+fn apply_net(session: &mut Session<QuicTransport>, n: Net, now: Instant) {
+    match n {
+        Net::Invite(r) => session.invite_created(r),
+        Net::Accepted(t) => session.incoming(t, now),
+        Net::Dialed(g, r) => session.dial_result(g, r, now),
+    }
+}
+
 fn run_loop(
     session: &mut Session<QuicTransport>,
     driver: &mut Driver,
-    rx: &mpsc::Receiver<Input>,
-    etx: &mpsc::Sender<SessionEvent>,
+    io: &mut LoopIo,
     status: &SharedStatus,
     notify: Option<&Notifier>,
     tick: Duration,
 ) {
     loop {
-        let first = match rx.recv_timeout(tick) {
+        let mut next = match io.ctl.recv_timeout(tick) {
             Ok(i) => Some(i),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        let mut next = first;
+        if io.stop.load(Ordering::Acquire) {
+            return;
+        }
         // Tur başına sınırlı girdi: zamanlayıcılar aç kalmaz.
-        for _ in 0..64 {
+        for _ in 0..CONTROL_QUEUE {
             let Some(input) = next.take() else {
                 break;
             };
             let now = Instant::now();
             match input {
-                Input::Shutdown => return,
-                Input::Command(c) => session.command(c, now),
-                Input::PeerAddress(a) => session.set_peer_address(PeerAddr::new(a)),
-                Input::Engine(e) => session.engine_event(e, now),
-                Input::Invite(r) => session.invite_created(r),
-                Input::Accepted(t) => session.incoming(t, now),
-                Input::Dialed(g, r) => session.dial_result(g, r, now),
+                Ctl::Command(c) => session.command(c, now),
+                Ctl::PeerAddress(a) => session.set_peer_address(PeerAddr::new(a)),
+                Ctl::Engine(e) => session.engine_event(e, now),
+                Ctl::Wake => {}
             }
-            next = rx.try_recv().ok();
+            next = io.ctl.try_recv().ok();
+        }
+        for _ in 0..NET_QUEUE {
+            let Ok(n) = io.net.try_recv() else {
+                break;
+            };
+            apply_net(session, n, Instant::now());
         }
         session.tick(Instant::now());
-        while let Some(a) = session.next_action() {
-            driver.exec(a);
+        // Eylemler ve kontrol thread'inin kendi sonuçları (davet) sınırlı turda işlenir.
+        for _ in 0..4 {
+            while let Some(a) = session.next_action() {
+                driver.exec(a);
+            }
+            let Some(n) = driver.local.pop_front() else {
+                break;
+            };
+            apply_net(session, n, Instant::now());
         }
         // Durum olaylardan önce yayımlanır: olayı alan UI tutarlı durumu okur.
         status.publish(session);
         let mut any = false;
         while let Some(e) = session.next_event() {
-            any = true;
-            if etx.send(e).is_err() {
-                return;
+            match io.events.try_send(e) {
+                Ok(()) => any = true,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    // UI boşaltmıyor: en yeni olay atılır (durum atomiklerdedir).
+                    io.dropped_events.fetch_add(1, Ordering::AcqRel);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
             }
         }
         if any && let Some(n) = notify {

@@ -24,6 +24,9 @@ use sv_secrets::store::SecretStore;
 use crate::clipboard::Clipboard;
 use crate::ui;
 
+/// Komut kuyruğu doluyken gösterilir.
+const BUSY_TEXT: &str = "Uygulama şu an meşgul; işlem alınamadı. Lütfen tekrar deneyin.";
+
 /// Uygulamanın başlangıç girdileri.
 pub struct Startup {
     /// Oturum yapılandırması.
@@ -174,8 +177,11 @@ impl SefaApp {
     }
 
     pub fn send(&mut self, cmd: SessionCommand) {
-        if let Some(h) = self.handle.as_ref() {
-            h.command(cmd);
+        if let Some(h) = self.handle.as_ref()
+            && !h.command(cmd)
+        {
+            // Sınırlı kuyruk dolu: komut atıldı (UI bloke olmaz).
+            self.message = Some((BUSY_TEXT, true));
         }
     }
 
@@ -186,12 +192,13 @@ impl SefaApp {
             return true;
         }
         match text.parse::<std::net::SocketAddr>() {
-            Ok(a) => {
-                if let Some(h) = self.handle.as_ref() {
-                    h.set_peer_address(a);
+            Ok(a) => match self.handle.as_ref() {
+                Some(h) if !h.set_peer_address(a) => {
+                    self.message = Some((BUSY_TEXT, true));
+                    false
                 }
-                true
-            }
+                _ => true,
+            },
             Err(_) => {
                 self.message = Some(("Adres biçimi: 192.168.1.20:47820", true));
                 false
