@@ -47,7 +47,7 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 
 ## 4. Kimlik doğrulama özeti
 1. **TLS:** iki yönde özel doğrulayıcı — SPKI sabit-zamanlı karşılaştırma, imza doğrulaması rustls sağlayıcısına devredilir, yalnızca Ed25519, TLS 1.2 her zaman hata.
-2. **Davet kipinde yetki:** `HMAC-SHA256(davet_sırrı, sürüm ‖ roller ‖ iki açık anahtar ‖ oturum kimliği ‖ exporter)`; sabit-zamanlı doğrulama; bağlantı başına tek deneme; 5 hata daveti yakar.
+2. **Davet kipinde yetki:** `HMAC-SHA256(davet_sırrı, sürüm ‖ roller ‖ iki açık anahtar ‖ oturum kimliği ‖ exporter)`; sabit-zamanlı doğrulama; bağlantı başına tek deneme; hatalı etiket bağlantıyı kapatır ve sayılır. **Hatalı denemeler daveti yakmaz** (T004 incelemesi, 2026-12-07: 128 bit sır kaba kuvvete kapalıdır; yakma yalnızca portu bilen bir yabancıya meşru daveti iptal ettirme gücü veriyordu). Davet yalnız süre dolması, iptal ya da başarılı kullanımla biter; Auth bekleyen aday sayısı kaynak öneki (IPv4 adresi, IPv6 /64) başına 1 ile sınırlıdır. Artık risk (kabul): yabancı Auth yuvalarını kısa süre meşgul edip katılımcıyı geciktirebilir.
 3. **Eşleşme:** Auth sonrası eş *geçici*; iki kullanıcı SAS'ı (≥4 kelime, 2048'lik liste, ayrı exporter etiketi) onaylayınca sabitlenir.
 4. **Sonraki bağlantılar:** Auth yok; yalnızca iki yönde sabitlenmiş anahtar eşleşmesi.
 
