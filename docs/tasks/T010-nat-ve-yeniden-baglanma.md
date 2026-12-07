@@ -32,6 +32,12 @@ T007. T012 bunu bekler. T008, T009, T011 ile paralel.
 - Bağlantı modu raporu (LAN / doğrudan IPv4 / IPv6 / delinmiş / overlay) UI için gerçek veriden.
 - **Relay tasarım notu:** küçük VPS/ev sunucusunda çalışacak relay'in (TURN veya iroh-relay) nasıl ekleneceği; uygulanmaz.
 
+## Devir ekleri (2026-12-07, bağlayıcı — T004/T006 incelemelerinden)
+- **Çapraz bacak (T006-D1):** ADR-002 Ek A kural 1/2 tam uygulanır (`leg_id` exporter'dan, küçük anahtarlı tarafın `KeepLeg` bildirimi; tek taraflı `DuplicateLeg` kapatması kalkar). Asılı aramanın yeni aramayı bekletmesi, kapatma sırasında iptal edilen aramanın eşte "kapattı" görünmesi ve bayat bacağın `Listening`'de kabulü kapatılır. **Gecikme/kayıp/kara delik vekilli gerçek QUIC yakınsama testi CI'a girer** (benzetim tek başına yetmez; 2. incelemecinin deneyi örnek).
+- **Adaylar (T006-D6):** davet/aday listesi çok kartlı ve VPN'li makinede doğru adresi, varsa IPv6'yı içerir.
+- **T006-O3:** kullanıcı onaylarsa son eş adresi `sv-secrets` kayıt v2'ye (DPAPI) eklenir — sözleşme değişikliği isteği, görev başında entegratör sırasıyla; "eşi unut" adresi de siler; adres loglanmaz.
+- **T004'ten:** T001-O1 (yanıt kodu biçimi), T004-D1 (`MAX_AWAITING_AUTH`), D2, D4, D9, D10; T004-O7 (mDNS) ayrı karar.
+
 ## Güvenlik / gerçek zamanlı sınırlar
 Varsayılanda sıfır dış istek korunur; STUN/UPnP yalnızca açık kullanıcı eylemiyle. STUN yanıtı güvenilmeyen girdidir (yalnızca aday üretir). Aday listesi boyut sınırlı; karşıdan gelen aday güncellemeleri hız sınırlı ve özel/geçersiz adres sınıflarına karşı süzülür. Sabitlenmiş kipte yabancı anahtar iki rolde TLS düzeyinde reddedilir; etkin eş yerinden edilemez.
 

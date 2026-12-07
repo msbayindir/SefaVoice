@@ -1,6 +1,6 @@
 # T006 — Oturum durum makinesi, eşleşme ve iki PC LAN görüşmesi
 
-**Durum:** IN_PROGRESS (2026-12-07)
+**Durum:** ACCEPTED (kısmi) — 2026-12-07, `main-rqaht3` `411be85`, CI 47877745272. İki-PC kriterleri ÇALIŞTIRILMADI ([REVIEW](../REVIEW.md) T006-GC; adımlar aşağıda "Elle test").
 
 ## Amaç
 Oturum durum makinesini, davetle eşleşme ve zorunlu çift taraflı SAS onayı akışını ve asgari bir arayüzü kurmak; iki fiziksel PC arasında LAN'da şifreli çift yönlü görüşme yapmak.
@@ -68,3 +68,13 @@ UI ses yolunda değildir; motorla yalnızca kanal/atomik üzerinden konuşur. Da
 
 ## Rapor formatı
 [README](README.md).
+
+## Elle test (iki Windows PC, aynı ev ağı; henüz ÇALIŞTIRILMADI)
+Önkoşul: SAC kararı (iki PC'de de `sefavoice.exe` çalışabilmeli). Program normal kullanıcıyla açılır (yönetici değil). Her PC için Windows sürümü, ses aygıtı, işlemci, kablo/Wi-Fi not edilir.
+1. A'da "Oda oluştur". Güvenlik duvarı ön açıklamasında "Anladım"; Windows penceresi çıkarsa "Özel ağlar" işaretliyken "Erişime izin ver".
+2. A'da "Daveti kopyala", kodu B'ye güvenli bir yoldan ilet. Win+V pano geçmişinde kod görünmemeli.
+3. B'de "Panodan yapıştır" → "Katıl". İki ekranda 4 kelime çıkar; sesli karşılaştırın, ikiniz de "Kelimeler aynı" deyin → "Görüşmede".
+4. 15 dk konuşun. A'da "Sustur": B duymamalı, B'de "karşı tarafın mikrofonu kapalı" yazmalı. Pencereyi küçültün: konuşma sürmeli.
+5. (İsteğe bağlı) Wireshark `udp` filtresi: yalnız iki PC arası trafik.
+6. Görüşmeyi kapatın, iki programı kapatıp açın. A'nın ekranındaki "Bu bilgisayarın adresi"ni B'deki adres alanına girin, ikiniz de "Ara" → davetsiz ve kelime sormadan "Görüşmede".
+7. Hata denemeleri: kullanılmış kod → "zaten kullanılmış ya da iptal edilmiş" iletisi; 5 dk'dan eski kod → "süresi dolmuş"; bir karakteri bozuk kod → "geçersiz"; kelimelerde "farklı" → iki tarafta iz kalmaz, "Ara" → "henüz eşleşmiş kimse yok".

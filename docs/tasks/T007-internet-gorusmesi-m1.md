@@ -31,6 +31,12 @@ Ağ durumuna göre yol:
 
 Kullanıcıya adım adım yönerge hazırlanır (port yönlendirme, güvenlik duvarı istemi, davet paylaşımı, SAS karşılaştırma).
 
+## Devir ekleri (2026-12-07, bağlayıcı — T002/T005/T006 incelemelerinden)
+- **Önce elle testler:** T002-GC, T005-GC, T006-GC, T004-PC ([REVIEW](../REVIEW.md)) bu görevle birlikte koşulur; sonuçlar donanım/Windows sürümü/ses cihazı/ağ koşulu ile kaydedilir.
+- **T006-O3:** eş adresini kalıcı saklama kullanıcı kararına bağlı; karar yoksa adres elle girilir.
+- **Kulakla değerlendirilecekler:** susturma açılışında 10–20 ms cümle başı kaybı (T005-D3); SAS sözde-kelimelerinin sesli karşılaştırılabilirliği (T006-D6).
+- Yeniden bağlanma T006'da iskelettir (T006-D1); bu görevde bağlantı koparsa yeni arama beklenen davranıştır.
+
 ## Güvenlik / gerçek zamanlı sınırlar
 Uygulama modem/firewall ayarı değiştirmez. Test sırasında gerçek davetler güvenilen kanaldan paylaşılır; loglar paylaşılmadan önce sır/IP içermediği doğrulanır.
 

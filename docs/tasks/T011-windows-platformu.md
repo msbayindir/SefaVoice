@@ -35,6 +35,7 @@ T007. T012 bunu bekler. T008, T009, T010 ile paralel.
 - **PTT:** `Controller::set_ptt_gate` kullanılır (`SessionCommand` üzerinden değil). Varsayılan kip açık mikrofondur; PTT isteğe bağlıdır.
 - **Cihaz olayları:** cihaz yeniden açma (reopen) sırasında susturma açma testi (T005-D1'in T006 çözümü reopen yolunda da geçerli olmalı). T002-Y3 (2 s olaysızlıkta yanlış `DeviceLost`) ve T002-D7 izlenir.
 - UI durumu `media_status().confirmed` ile gösterilir.
+- **T006'dan:** WASAPI `timestamp_error` olan paket damga 0 sayılır ve tutma penceresinde atılır (T006-D2); reddedilen `engine_event` (dolu kuyruk) atılmaz, yeniden denenir (T006-D6); `confirmed` sayaç uzlaştırması (T005-D4); tray ile pencere gizliyken görüşmenin sürmesi testi.
 
 ## Güvenlik / gerçek zamanlı sınırlar
 Ana süreç **asla** yükseltilmez; yükseltilmiş oyunda PTT'nin çalışmayabileceği algılanır/belgelenir. Girdi olayları yalnızca yapılandırılmış tuşlar için işlenir; tuş vuruşları kaydedilmez veya loglanmaz. Girdi thread'i ses yolunu bloke etmez. Cihaz adları loglanmaz.

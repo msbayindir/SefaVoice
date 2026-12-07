@@ -28,6 +28,12 @@ T012. T014 bunu bekler.
 - Panik kancası ve log döndürmenin son hali; minidump yazılmaz.
 - **Performans ölçümü:** [PERFORMANCE §6](../PERFORMANCE.md) yöntemi — K / S / T koşulları, A/A gürültü tabanı, ≥5 koşu; CPU-sınırlı ve GPU-sınırlı birer oyun (mümkünse); Wi-Fi ve Ethernet; upload yükü altında.
 
+## Devir ekleri (2026-12-07, bağlayıcı — T001–T006 incelemelerinden)
+- Pano sıfırlama (T006-D4): `write_volatile` + `compiler_fence`, hata yolunda da.
+- Kararsız test taraması (T006-D5): `pipeline_threads::realtime_fake_devices_two_pipelines` yük altında.
+- T001-D12 (`--remap-path-prefix`), T001-Y2 / T003-GK (önbelleksiz CI derlemesi), T004-FZ (hedef başına ≥1 saat fuzz).
+- Linux ön kapısı `sv-app`'i derlemediği için Windows'a özgü uyarılar yalnız CI'da çıkar (T006 2. tur YÜKSEK-1): `sv-app` değişikliklerinde Windows CI sonucu görülmeden "geçti" denmez.
+
 ## Güvenlik / gerçek zamanlı sınırlar
 Dağıtıma lisansı belirsiz hiçbir dosya girmez. Paketleme betiği ağdan bir şey indirmez. Sürüm derlemesi `--locked`.
 
