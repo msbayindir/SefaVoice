@@ -38,19 +38,25 @@ fn canary_child() {
     let Some(mode) = std::env::var_os(MODE_ENV) else {
         return;
     };
-    let filter = match mode.to_str() {
-        Some("control") => pre_fix_filter(LevelFilter::TRACE),
-        Some("fixed") => sv_engine::logging::targets(LevelFilter::TRACE),
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_ansi(false);
+    let registry = tracing_subscriber::registry().with(fmt);
+    match mode.to_str() {
+        Some("control") => {
+            tracing::subscriber::set_global_default(
+                registry.with(pre_fix_filter(LevelFilter::TRACE)),
+            )
+            .unwrap();
+        }
+        Some("fixed") => {
+            tracing::subscriber::set_global_default(
+                registry.with(sv_engine::logging::targets(LevelFilter::TRACE)),
+            )
+            .unwrap();
+        }
         _ => panic!("bilinmeyen kip"),
-    };
-    let sub = tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_ansi(false),
-        )
-        .with(filter);
-    tracing::subscriber::set_global_default(sub).unwrap();
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

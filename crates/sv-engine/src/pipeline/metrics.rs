@@ -80,6 +80,7 @@ pub struct PipelineMetrics {
     pub(crate) rx_resyncs: AtomicU64,
     pub(crate) rx_frame_switches: AtomicU64,
     pub(crate) rx_frame_switch_stray: AtomicU64,
+    pub(crate) rx_frame_switch_silence_frames: AtomicU64,
     pub(crate) rx_frame_ms: AtomicU32,
     pub(crate) rx_received: AtomicU64,
     pub(crate) rx_rejected: AtomicU64,
@@ -106,6 +107,10 @@ pub struct PipelineMetrics {
     /// RT thread'lerinin **uyguladığı** medya durumu (bit alanı, [`AppliedMedia`]); denetleyici
     /// istenen durumla karşılaştırıp onay verir (REVIEW T005-B4).
     pub(crate) media_applied: AtomicU8,
+    /// TX/RX'in uyguladığı medya komutu sayısı (N5): `media_applied` yayımlandıktan **sonra**
+    /// `Release` ile artar. Denetleyici gönderdiği sayıyla karşılaştırır (ABA önlemi).
+    pub(crate) tx_media_seq: AtomicU64,
+    pub(crate) rx_media_seq: AtomicU64,
 }
 
 /// RT thread'lerinin uyguladığı medya durumu (denetleyicinin onay kaynağı).
@@ -166,6 +171,7 @@ impl PipelineMetrics {
             rx_resyncs: AtomicU64::new(0),
             rx_frame_switches: AtomicU64::new(0),
             rx_frame_switch_stray: AtomicU64::new(0),
+            rx_frame_switch_silence_frames: AtomicU64::new(0),
             rx_frame_ms: AtomicU32::new(0),
             rx_received: AtomicU64::new(0),
             rx_rejected: AtomicU64::new(0),
@@ -185,6 +191,8 @@ impl PipelineMetrics {
             rx_mmcss_error: AtomicU32::new(0),
             events_dropped: AtomicU64::new(0),
             media_applied: AtomicU8::new(0),
+            tx_media_seq: AtomicU64::new(0),
+            rx_media_seq: AtomicU64::new(0),
         }
     }
 
@@ -235,6 +243,27 @@ impl PipelineMetrics {
                     .fetch_and(!MEDIA_RX_DEAFENED, Ordering::Release);
             }
         }
+    }
+
+    /// Bu turda uygulanan medya komutlarını sayar (yayımdan sonra çağrılır; RT güvenli).
+    #[inline]
+    pub(crate) fn add_media_applied(&self, rx: bool, n: u64) {
+        if n > 0 {
+            let c = if rx {
+                &self.rx_media_seq
+            } else {
+                &self.tx_media_seq
+            };
+            c.fetch_add(n, Ordering::Release);
+        }
+    }
+
+    /// Uygulanan medya komutu sayıları `(tx, rx)` (N5).
+    pub fn media_applied_seq(&self) -> (u64, u64) {
+        (
+            self.tx_media_seq.load(Ordering::Acquire),
+            self.rx_media_seq.load(Ordering::Acquire),
+        )
     }
 
     /// RT thread'lerinin uyguladığı medya durumu.
@@ -342,6 +371,7 @@ impl PipelineMetrics {
             rx_resyncs: l(&self.rx_resyncs),
             rx_frame_switches: l(&self.rx_frame_switches),
             rx_frame_switch_stray: l(&self.rx_frame_switch_stray),
+            rx_frame_switch_silence_frames: l(&self.rx_frame_switch_silence_frames),
             rx_frame_ms: self.rx_frame_ms.load(Ordering::Relaxed),
             rx_received: l(&self.rx_received),
             rx_rejected: l(&self.rx_rejected),
@@ -435,8 +465,12 @@ pub struct PipelineSnapshot {
     pub rx_resyncs: u64,
     /// Gelen frame süresi değişimi (10 ↔ 20 ms şerit geçişi; B5b).
     pub rx_frame_switches: u64,
-    /// Geçişten sonra gelen eski süreli geç paket (atıldı).
+    /// Geçişten sonra gelen eski süreli geç paket ya da en kısa bekleme (200 ms) içinde gelen
+    /// öteki süreli paket (atıldı; N7).
     pub rx_frame_switch_stray: u64,
+    /// Şerit geçişi kaynaklı sessiz/tamponlama frame'i (yeni şerit hedef derinliğe dolarken;
+    /// N7).
+    pub rx_frame_switch_silence_frames: u64,
     /// Çalınan şeridin frame süresi (ms; 0: henüz üretim yok).
     pub rx_frame_ms: u32,
     /// Jitter buffer: biçimi geçerli paket.

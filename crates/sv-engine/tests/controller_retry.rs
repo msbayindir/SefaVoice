@@ -66,6 +66,74 @@ impl TxStage for Blocker {
     }
 }
 
+struct ReleaseOnDrop(Arc<AtomicBool>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// TX thread'ini aşama içinde durdurur (kuyruk boş kalır); `hold`'u döndürür.
+fn stall_tx(c: &mut Controller) -> Arc<AtomicBool> {
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let mut chain = TxChain::new();
+    assert!(
+        chain
+            .pre_ns
+            .push(Box::new(Blocker {
+                hold: Arc::clone(&hold),
+                entered: Arc::clone(&entered),
+            }))
+            .is_ok()
+    );
+    let p = c.pipeline_mut().unwrap();
+    assert!(
+        p.send(PipelineCommand::ReplaceTxChain(Box::new(chain)))
+            .is_ok()
+    );
+    assert!(wait_until(T5, || entered.load(Ordering::SeqCst)));
+    hold
+}
+
+/// N5 (ABA): susturulmuşken hızlı aç → sustur. TX ikisini de henüz uygulamadı; uygulanan bit
+/// (eski susturma) istenenle aynı görünse de onay verilmez (kuyrukta bekleyen açma, uygulanınca
+/// kısa süre ses gönderebilir). İkisi de uygulanınca onaylanır.
+#[test]
+fn rapid_mute_unmute_mute_is_not_confirmed_before_applied() {
+    let (_b, p) = start(base_cfg());
+    let mut c = Controller::new();
+    c.attach(p).unwrap();
+    c.handle_session(SessionCommand::SetMuted(true), None)
+        .unwrap();
+    assert!(wait_until(T5, || c.media_status().confirmed));
+    assert!(c.media_status().applied.tx_muted);
+
+    let hold = stall_tx(&mut c);
+    // Panikte de TX bırakılsın (yoksa `c` düşerken thread birleştirmesi askıda kalır).
+    let _release = ReleaseOnDrop(Arc::clone(&hold));
+    c.handle_session(SessionCommand::SetMuted(false), None)
+        .unwrap();
+    c.handle_session(SessionCommand::SetMuted(true), None)
+        .unwrap();
+    let s = c.media_status();
+    assert!(
+        s.requested_tx_muted && s.applied.tx_muted && !s.pending,
+        "{s:?}"
+    );
+    assert!(
+        !s.confirmed,
+        "kuyrukta uygulanmamış medya komutu varken onay verildi (ABA): {s:?}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!c.media_status().confirmed);
+    hold.store(false, Ordering::SeqCst);
+    assert!(wait_until(T5, || c.media_status().confirmed));
+    assert!(c.media_status().applied.tx_muted);
+    c.stop_pipeline();
+}
+
 /// TX'i durdurur ve komut kuyruğunu doldurur; `hold`'u döndürür.
 fn stall_and_fill_tx(c: &mut Controller) -> Arc<AtomicBool> {
     let hold = Arc::new(AtomicBool::new(true));

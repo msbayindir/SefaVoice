@@ -60,7 +60,9 @@ use sv_jitter::drift::DriftConfig;
 use sv_jitter::policy::FixedPolicy;
 
 pub use aec_ref::{AecRefBlock, AecReference, AecReferenceConfig, AecReferenceTap};
-pub use front::{CaptureFrontEnd, RenderBackEnd, WakingCaptureSink};
+pub use front::{
+    CaptureFrontEnd, DENORMAL_FLUSH_THRESHOLD, RenderBackEnd, WakingCaptureSink, flush_denormals,
+};
 pub use metrics::{AppliedMedia, MmcssStatus, PipelineMetrics, PipelineSnapshot};
 pub use rx::{RxCore, RxIo, RxState};
 pub use tx::{TxCore, TxIo, TxState};
@@ -144,6 +146,19 @@ impl Default for RestartPolicy {
     }
 }
 
+/// Pipeline'ın **başlangıç** medya durumu (REVIEW T005-N6): thread'ler bu durumla başlar,
+/// böylece `start` ile denetleyicinin ilk komutu arasında ses gitmez. Denetleyici bilinen
+/// (istenen) durumu [`crate::controller::Controller::media_start`] ile verir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaStart {
+    /// Gönderim susturulmuş başlar (kullanıcı susturdu ya da eş sağır).
+    pub muted: bool,
+    /// Sağır başlar (TX susar, RX sessiz çalar).
+    pub deafened: bool,
+    /// PTT tuşu basılı başlar (PTT kapalıysa etkisiz).
+    pub ptt_pressed: bool,
+}
+
 /// Pipeline yapılandırması.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineConfig {
@@ -183,13 +198,19 @@ pub struct PipelineConfig {
     pub liveness_ms: u32,
     /// Yeniden başlatma bütçesi.
     pub restart: RestartPolicy,
-    /// Ağ pompasının TX kuyruğu politikası (`EndpointOptions::tx_queue` ile aynı olmalı);
-    /// PTT ön-kaydının üst sınırı bundan türetilir ([`tx::preroll_cap_frames`]).
+    /// Ağ pompasının TX kuyruğu politikası; PTT ön-kaydının üst sınırı bundan türetilir
+    /// ([`tx::preroll_cap_frames`]). **Tek kaynak (N11):** transport'un gerçek değeri
+    /// `QuicTransport`'tan okunamadığından (sv-net erişimci sunmuyor) uç noktaya verilen
+    /// `EndpointOptions`'tan [`Self::for_transport`] ile alınır ve bağlamada
+    /// [`Self::check_transport`] ile denetlenir (uyumsuzluk = yapılandırma hatası).
     pub tx_queue: sv_net::transport::TxQueuePolicy,
     /// AEC referans tesisatı ([`aec_ref`]). `None` (varsayılan): render'a referans ucu
     /// verilmez, maliyet sıfır. T008 açar ve okuyucuyu [`Pipeline::take_aec_reference`] ile
     /// TX zincirine verir.
     pub aec_reference: Option<AecReferenceConfig>,
+    /// Başlangıç medya durumu (N6). Varsayılan: susturulmamış; denetleyiciyle başlatırken
+    /// [`crate::controller::Controller::start_pipeline`] istenen durumu yazar.
+    pub media: MediaStart,
 }
 
 impl Default for PipelineConfig {
@@ -214,12 +235,40 @@ impl Default for PipelineConfig {
             restart: RestartPolicy::default(),
             tx_queue: sv_net::transport::TxQueuePolicy::default(),
             aec_reference: None,
+            media: MediaStart::default(),
         }
     }
 }
 
 impl PipelineConfig {
+    /// TX kuyruğu politikasını uç noktanın seçeneklerinden alır (tek kaynak; N11).
+    #[must_use]
+    pub const fn for_transport(mut self, opts: &sv_net::transport::EndpointOptions) -> Self {
+        self.tx_queue = opts.tx_queue;
+        self
+    }
+
+    /// Pipeline'ın bildiği TX kuyruğu politikası, datagram uçlarını veren uç noktanınkiyle
+    /// aynı mı (N11). Değilse PTT ön-kayıt sınırı yanlış hesaplanır (pompa ön-kaydı atar):
+    /// yapılandırma hatası.
+    pub fn check_transport(
+        &self,
+        opts: &sv_net::transport::EndpointOptions,
+    ) -> Result<(), PipelineError> {
+        if self.tx_queue == opts.tx_queue {
+            Ok(())
+        } else {
+            Err(PipelineError::Config(
+                "tx_queue differs from transport EndpointOptions",
+            ))
+        }
+    }
+
     fn validate(&self) -> Result<(), PipelineError> {
+        let q = self.tx_queue;
+        if q.capacity == 0 || q.target_depth == 0 || q.target_depth > q.capacity {
+            return Err(PipelineError::Config("invalid tx_queue policy"));
+        }
         if self.render_target_ms == 0 || self.render_target_ms >= self.render_ring_ms {
             return Err(PipelineError::Config(
                 "render target must be below ring capacity",
@@ -334,6 +383,18 @@ fn links<H>() -> (ControlLinks<H>, ThreadLinks<H>) {
             events: ep,
             handover: hc,
         },
+    )
+}
+
+/// Medya komutu mu (N5: gönderilen/uygulanan sayaçlarında sayılır)? `SetDeafened` iki
+/// thread'e de gider ve ikisinde de sayılır.
+const fn is_media_command(cmd: &PipelineCommand) -> bool {
+    matches!(
+        cmd,
+        PipelineCommand::SetMuted(_)
+            | PipelineCommand::SetDeafened(_)
+            | PipelineCommand::SetPtt(_)
+            | PipelineCommand::PttGate(_)
     )
 }
 
@@ -552,6 +613,7 @@ impl TxThread {
                     let old = core::mem::replace(&mut io.front, new_front);
                     let _ = links.returned.push(Returned::Capture(old));
                 }
+                let mut media = 0u64;
                 while let Ok(cmd) = links.commands.peek() {
                     if needs_return_slot(cmd) && links.returned.slots() == 0 {
                         break;
@@ -559,6 +621,7 @@ impl TxThread {
                     let Ok(cmd) = links.commands.pop() else {
                         break;
                     };
+                    media += u64::from(is_media_command(&cmd));
                     match core.apply_command(cmd, state, metrics) {
                         tx::TxCommandOutcome::Applied => {}
                         tx::TxCommandOutcome::Retire(r) => {
@@ -571,6 +634,7 @@ impl TxThread {
                     }
                 }
                 metrics.publish_tx_media(state.muted, state.deafened, state.ptt_pressed);
+                metrics.add_media_applied(false, media);
                 let _ = core.process(io, state, metrics);
                 false
             });
@@ -695,6 +759,7 @@ impl RxThread {
                     let old = core::mem::replace(&mut io.back, new_back);
                     let _ = links.returned.push(Returned::Render(old));
                 }
+                let mut media = 0u64;
                 while let Ok(cmd) = links.commands.peek() {
                     if needs_return_slot(cmd) && links.returned.slots() == 0 {
                         break;
@@ -702,6 +767,7 @@ impl RxThread {
                     let Ok(cmd) = links.commands.pop() else {
                         break;
                     };
+                    media += u64::from(is_media_command(&cmd));
                     match core.apply_command(cmd, state) {
                         rx::RxCommandOutcome::Applied => {}
                         rx::RxCommandOutcome::Retire(r) => {
@@ -714,6 +780,7 @@ impl RxThread {
                     }
                 }
                 metrics.publish_rx_media(state.deafened);
+                metrics.add_media_applied(true, media);
                 let now_us = clock.now_100ns() / 10;
                 let _ = core.drain_network(io, metrics, now_us);
                 if woke {
@@ -745,6 +812,8 @@ pub struct Pipeline {
     stop: Arc<AtomicBool>,
     cfg: PipelineConfig,
     aec: Option<aec_ref::AecReferenceControl>,
+    /// Kuyruğa giren medya komutu sayısı `(tx, rx)` (N5).
+    media_sent: (u64, u64),
 }
 
 impl core::fmt::Debug for Pipeline {
@@ -784,7 +853,9 @@ impl Pipeline {
                 sender,
                 net_wake,
             },
-            state: TxState::new(cfg.encoder, cfg.ptt).with_tx_queue(cfg.tx_queue),
+            state: TxState::new(cfg.encoder, cfg.ptt)
+                .with_tx_queue(cfg.tx_queue)
+                .with_media(cfg.media),
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             cfg: cfg.clone(),
@@ -795,7 +866,9 @@ impl Pipeline {
                 back: Box::new(back),
                 receiver,
             },
-            state: RxState::default(),
+            state: RxState {
+                deafened: cfg.media.deafened,
+            },
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             cfg: cfg.clone(),
@@ -834,6 +907,7 @@ impl Pipeline {
                 stop,
                 cfg,
                 aec: None,
+                media_sent: (0, 0),
             }),
             (_, _, rx_handle) => {
                 stop.store(true, Ordering::Release);
@@ -1137,6 +1211,8 @@ impl Pipeline {
                 }
                 let _ = self.tx.commands.push(PipelineCommand::SetDeafened(d));
                 let _ = self.rx.commands.push(PipelineCommand::SetDeafened(d));
+                self.media_sent.0 = self.media_sent.0.wrapping_add(1);
+                self.media_sent.1 = self.media_sent.1.wrapping_add(1);
                 Ok(())
             }
             PipelineCommand::Shutdown => {
@@ -1151,12 +1227,27 @@ impl Pipeline {
                     .map_err(|rtrb::PushError::Full(c)| c)
             }
             c @ PipelineCommand::ReopenDevice(_) => Err(c),
-            c => self
-                .tx
-                .commands
-                .push(c)
-                .map_err(|rtrb::PushError::Full(c)| c),
+            c => {
+                let media = is_media_command(&c);
+                self.tx
+                    .commands
+                    .push(c)
+                    .map_err(|rtrb::PushError::Full(c)| c)?;
+                if media {
+                    self.media_sent.0 = self.media_sent.0.wrapping_add(1);
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// Gönderilen her medya komutu (mute/deafen/PTT) RT thread'lerince uygulandı mı (N5).
+    /// Komutlar sıra taşımaz (sv-core sözleşmesi değişmeden): kuyruk FIFO olduğundan gönderilen
+    /// ve uygulanan **sayılar** eşitse son gönderilen durum uygulanmıştır. Uygulanan sayaç
+    /// durum bitlerinden sonra yayımlanır; önce sayaç okunur.
+    pub fn media_in_sync(&self) -> bool {
+        let (tx, rx) = self.metrics.media_applied_seq();
+        tx == self.media_sent.0 && rx == self.media_sent.1
     }
 
     /// Geri dönen nesneleri toplar ve **burada** (RT dışı) düşürür. Yanlış yönlenen komut
@@ -1315,6 +1406,43 @@ mod tests {
         assert_eq!(s.rx_mmcss, MmcssStatus::Failed);
         assert_eq!(s.rx_mmcss_error, 0x8007_0005);
         assert_eq!(s.tx_mmcss, MmcssStatus::Registered);
+    }
+
+    /// N11: TX kuyruğu politikası uç noktadan alınır; uyumsuzluk yapılandırma hatasıdır.
+    #[test]
+    fn tx_queue_comes_from_transport_options_and_mismatch_is_rejected() {
+        use sv_net::transport::{EndpointOptions, TxQueuePolicy};
+        let opts = EndpointOptions {
+            tx_queue: TxQueuePolicy {
+                capacity: 16,
+                target_depth: 5,
+                max_age_samples: 48 * 100,
+            },
+            ..EndpointOptions::default()
+        };
+        let base = PipelineConfig::default();
+        assert!(matches!(
+            base.check_transport(&opts),
+            Err(PipelineError::Config(_))
+        ));
+        let cfg = base.for_transport(&opts);
+        assert_eq!(cfg.tx_queue, opts.tx_queue);
+        assert!(cfg.check_transport(&opts).is_ok());
+        assert!(cfg.validate().is_ok());
+        assert!(
+            PipelineConfig::default()
+                .check_transport(&EndpointOptions::default())
+                .is_ok()
+        );
+        let bad = PipelineConfig {
+            tx_queue: TxQueuePolicy {
+                capacity: 2,
+                target_depth: 3,
+                max_age_samples: 0,
+            },
+            ..PipelineConfig::default()
+        };
+        assert!(matches!(bad.validate(), Err(PipelineError::Config(_))));
     }
 
     #[cfg(not(windows))]

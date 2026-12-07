@@ -25,7 +25,8 @@
 //! Denetleyici bunları bağlanınca, NS kipi değişince ve `PipelineRestarted`'da (panik sonrası
 //! yeniden kurulan çekirdek varsayılan zincir/politikayla başlar) yeniden uygular; kuyruk
 //! doluysa `poll` yeniden dener. AEC referans okuyucusu ([`crate::pipeline::AecReference`])
-//! TX kurucusuna [`TxChainContext`] ile verilir; TX yeniden başlayınca halka yenilenir.
+//! TX kurucusuna [`TxChainContext`] ile verilir; TX yeniden başlayınca halka yenilenir; render
+//! cihazı yeniden açılınca (yeni halka) TX zinciri yeni okuyucuyla yeniden kurulur (N2).
 //!
 //! UI hata metni [`describe_net_error`] ile `NetError`'dan üretilir (T004-D12); metinler
 //! adres, anahtar ya da davet içermez.
@@ -44,8 +45,8 @@ use sv_core::pipeline::{JitterPolicy, NsMode, PipelineCommand, PipelineThread, R
 use sv_net::error::NetError;
 
 use crate::pipeline::{
-    AecReference, AppliedMedia, DeviceBackend, Pipeline, PipelineError, PipelineEvent,
-    PipelineSnapshot,
+    AecReference, AppliedMedia, DeviceBackend, MediaStart, Pipeline, PipelineConfig, PipelineError,
+    PipelineEvent, PipelineSnapshot,
 };
 
 /// TX zinciri kurucusuna verilen bağlam (RT dışında, denetleyici thread'inde).
@@ -216,6 +217,34 @@ impl Controller {
         self.flush_dirty()
     }
 
+    /// İstenen medya durumu, pipeline'ın başlangıç durumu olarak (N6). PTT basılı
+    /// başlatılmaz (geç açılan mikrofon kapalı-güvenli değildir; basma yeniden gönderilmez).
+    pub const fn media_start(&self) -> MediaStart {
+        MediaStart {
+            muted: self.effective_tx_muted(),
+            deafened: self.user_deafened,
+            ptt_pressed: false,
+        }
+    }
+
+    /// Pipeline'ı **istenen medya durumuyla** başlatır ve bağlar (REVIEW T005-N6): thread'ler
+    /// ilk örnekten itibaren susturulmuş/sağır başlar; `start` ile `attach` arasında ses
+    /// gitmez. Yeniden başlatmada da son istenen durum kullanılır. Bağlı pipeline varsa önce
+    /// durdurulur.
+    pub fn start_pipeline(
+        &mut self,
+        backend: &mut dyn DeviceBackend,
+        channels: sv_core::net::transport::DatagramChannels,
+        net_wake: Option<std::sync::Arc<dyn sv_core::signal::WakeSignal>>,
+        mut cfg: PipelineConfig,
+    ) -> Result<(), ControllerError> {
+        self.stop_pipeline();
+        cfg.media = self.media_start();
+        let p =
+            Pipeline::start(backend, channels, net_wake, cfg).map_err(ControllerError::Pipeline)?;
+        self.attach(p)
+    }
+
     /// TX zinciri kurucusunu kaydeder ve (pipeline bağlıysa) hemen uygular.
     pub fn set_tx_chain_factory(&mut self, f: TxChainFactory) -> Result<(), ControllerError> {
         self.tx_chain_factory = Some(f);
@@ -244,6 +273,8 @@ impl Controller {
     /// İstenen ve uygulanan medya durumu (UI göstergesi bunu kullanır).
     pub fn media_status(&self) -> MediaStatus {
         let requested_tx_muted = self.effective_tx_muted();
+        // N5: önce sayaçlar (Acquire), sonra bitler: sayaçlar eşitse bitler son komutu yansıtır.
+        let in_sync = self.pipeline.as_ref().is_some_and(Pipeline::media_in_sync);
         let applied = self
             .pipeline
             .as_ref()
@@ -251,6 +282,7 @@ impl Controller {
             .unwrap_or_default();
         let pending = self.dirty.media || self.dirty.ptt_release;
         let confirmed = self.pipeline.is_some()
+            && in_sync
             && !pending
             && applied.tx_muted == requested_tx_muted
             && applied.tx_deafened == self.user_deafened
@@ -586,10 +618,19 @@ impl Controller {
             return Ok(());
         };
         let result = p.reopen(direction, backend);
+        let new_reference =
+            result.is_ok() && direction == Direction::Render && p.aec_reference_enabled();
         self.emit(EngineEvent::AudioDeviceStateChanged {
             direction,
             state: AudioDeviceState::Reopening,
         });
+        if new_reference && self.tx_chain_factory.is_some() {
+            // N2: yeni render akışının yeni referans halkası var; eski okuyucu (TX zincirinde)
+            // artık blok almaz. Zincir yeni okuyucuyla yeniden kurulur; kuyruk doluysa kirli
+            // kalır ve `poll` yeniden dener.
+            self.dirty.tx_chain = true;
+            let _ = self.flush_dirty();
+        }
         let state = if result.is_ok() {
             AudioDeviceState::Ok
         } else {

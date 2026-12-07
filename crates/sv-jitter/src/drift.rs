@@ -38,7 +38,7 @@ impl DriftConfig {
 }
 
 impl Default for DriftConfig {
-    /// Kp = 20 ppm/ms (10 ms hata → 200 ppm; kapalı döngü zaman sabiti ≈ 50 s),
+    /// Kp = 20 ppm/ms (10 ms hata → 200 ppm; kapalı döngü zaman sabiti ≈ 100 s),
     /// Ki = Kp² / 4000 (kritik sönümlü), sınır %0.5, süzgeç 2 s.
     fn default() -> Self {
         Self {

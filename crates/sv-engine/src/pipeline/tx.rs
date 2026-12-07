@@ -31,10 +31,31 @@
 //!   yakalanmış olabilir) atılır; atılan süre zaman damgasında ilerler.
 //! - Panik kurtarmada da halka boşaltılır ([`TxCore::recover_after_panic`]); kalıcı
 //!   susturma durumu [`TxState`]'te korunur.
+//! - **Zincir gecikmesi dahil (REVIEW T005-N3):** susturma/sağırlık sırasında `TxChain`'e
+//!   gerçek ses değil **sıfır** verilir (aşamalar çağrılmaya devam eder: zaman, AEC referansı
+//!   tüketimi ve iç durumları kesintisiz kalır; `TxContext::muted` yine `true`). Zinciri hiç
+//!   çağırmamak yerine sıfır seçildi: aşamaların gecikme hatları susturma süresince sessizlikle
+//!   dolar ve AEC referans halkası boşaltılmaya devam eder. Susturmadan çıkışta zincirin
+//!   [`TxChain::latency_samples`] kadar çıkışı gönderilmez (içeren frame'ler kirli); böylece
+//!   gecikme hattında susturma **öncesinden** kalan ses de susturma sonrası gitmez
+//!   (kapalı-güvenli). Aşamanın gecikme beyanı yanlış olsa da susturma sırasında yakalanan ses
+//!   zincire hiç girmez.
 //!
-//! Kalan sınır: cihazın kendi tamponunda (bir cihaz periyodu, ~10 ms) bekleyen ve susturma
-//! açıldıktan sonra halkaya yazılan örnekler bu kuralın dışında kalır; yakalama QPC damgası
-//! halkada tutulmadığından ayırt edilemez (T002-D2 sözleşme notu).
+//! - **Takılı yakalama (REVIEW T005-N4):** yakalama thread'i takılıyken susturma açılırsa
+//!   komut TX'in canlılık zaman aşımı turunda uygulanır ve halka boştur; cihazın biriktirdiği
+//!   ses (susturma sırasında yakalanmış) yakalama dönünce gelir. Açılışta halka boşsa ilk
+//!   gelen birikim ve ardından [`ARRIVAL_FLUSH_HOLD_100NS`] (5 ms) içinde gelen her şey atılır
+//!   (birikim tek callback'te paket paket yazılır; TX araya girse de kalanı bu sürede gelir).
+//!   Bedel: takılmadan sonra ≤ 1 periyot susturma sonrası ses de atılır (kapalı-güvenli).
+//!
+//! **Kalan sınır (N4 belge düzeltmesi):** susturma **açıldığı anda** henüz halkaya ulaşmamış,
+//! cihazın/ses motorunun tamponunda bekleyen ses susturma **sırasında** yakalanmıştır ama
+//! halka boşaltıldıktan sonra yazılır ve ayırt edilemez. (Susturma komutundan önce yakalanıp
+//! henüz gönderilmemiş ses bu sınırın konusu değildir: susturma etkinken o ses de gönderilmez.)
+//! Sınır = cihaz periyodu + motor gecikmesi: WASAPI paylaşımlı kipte tipik 10–20+ ms,
+//! Bluetooth'ta daha fazla. Yakalama QPC damgası halkada tutulmadığından kapatılamaz (T002-D2
+//! sözleşme notu: paket başına QPC halkada taşınırsa açılış anından önce yakalanan her örnek
+//! tam atılabilir).
 
 use sv_audio_io::processor::{MonotonicClock, RtClock, elapsed_us};
 use sv_codec::encoder::OpusEncoder;
@@ -49,8 +70,13 @@ use sv_core::signal::WakeSignal;
 use sv_net::transport::TxQueuePolicy;
 
 use super::PipelineError;
-use super::front::CaptureFrontEnd;
+use super::front::{CaptureFrontEnd, flush_denormals};
 use super::metrics::PipelineMetrics;
+
+/// Takılı yakalamanın birikimi geldiğinde atma süresi (100 ns; 5 ms). Cihaz birikimi tek
+/// callback'te paket paket yazılır (mikrosaniyeler); TX ilk pakette uyanıp araya girse de
+/// kalan paketler bu sürede gelir ve atılır (N4).
+pub const ARRIVAL_FLUSH_HOLD_100NS: u64 = 50_000;
 
 /// Susmaya girerken `SILENCE` paketinin toplam gönderim sayısı (ilk + tekrarlar).
 pub const SILENCE_REPEATS: u8 = 3;
@@ -115,6 +141,15 @@ impl TxState {
     #[must_use]
     pub const fn with_tx_queue(mut self, tx_queue: TxQueuePolicy) -> Self {
         self.tx_queue = tx_queue;
+        self
+    }
+
+    /// Başlangıç medya durumunu uygular (N6; kapalı-güvenli başlangıç).
+    #[must_use]
+    pub const fn with_media(mut self, media: super::MediaStart) -> Self {
+        self.muted = media.muted;
+        self.deafened = media.deafened;
+        self.ptt_pressed = media.ptt_pressed && self.ptt.enabled;
         self
     }
 
@@ -208,6 +243,13 @@ pub struct TxCore {
     frame_muted: bool,
     /// Susturma açıldı: sıradaki turda yakalama birikimi atılır.
     flush_capture: bool,
+    /// Susturma açılışında halka boştu (yakalama takılı): sonradan gelen ilk birikim atılır
+    /// (N4).
+    flush_on_arrival: bool,
+    /// Bu saate (100 ns) kadar gelen yakalama da atılır (birikimin geri kalanı; N4).
+    flush_hold_until: u64,
+    /// Susturmadan çıkışta zincirin gecikmesi kadar (örnek) çıkış gönderilmez (N3).
+    unmute_hold_samples: u32,
     pending_params: Option<EncoderParams>,
     clock: MonotonicClock,
     frame_cost_us: u32,
@@ -252,6 +294,9 @@ impl TxCore {
             tail_left: 0,
             frame_muted: false,
             flush_capture: false,
+            flush_on_arrival: false,
+            flush_hold_until: 0,
+            unmute_hold_samples: 0,
             pending_params: None,
             clock: MonotonicClock::new(),
             frame_cost_us: 0,
@@ -347,6 +392,9 @@ impl TxCore {
             self.close_gate_for_privacy();
         } else if was_silenced {
             self.flush_capture = true;
+            // N3: zincirin iç tamponunda susturma öncesinden kalan ses (susturma sırasında
+            // zincire yalnız sıfır verilir) susturma sonrası gönderilmez.
+            self.unmute_hold_samples = self.chain.latency_samples();
             self.close_gate_for_privacy();
         }
     }
@@ -362,8 +410,28 @@ impl TxCore {
         let mut cycle = TxCycle::default();
         if self.flush_capture {
             self.flush_capture = false;
+            let had_input = io.front.has_pending_input();
             let n = io.front.discard_all();
             PipelineMetrics::add(&metrics.tx_unmute_flushed_samples, n as u64);
+            // N4: halka boşsa yakalama takılıdır (komut canlılık zaman aşımında uygulandı);
+            // cihazın biriktirdiği (susturma sırasında yakalanmış) ses sonradan gelir.
+            self.flush_on_arrival = !had_input;
+        } else if self.flush_on_arrival && io.front.has_pending_input() {
+            self.flush_on_arrival = false;
+            let n = io.front.discard_all();
+            PipelineMetrics::add(&metrics.tx_unmute_flushed_samples, n as u64);
+            // Birikim paket paket yazılır ve TX araya girebilir: kısa süre gelen her şey atılır.
+            self.flush_hold_until = self
+                .clock
+                .now_100ns()
+                .saturating_add(ARRIVAL_FLUSH_HOLD_100NS);
+        } else if self.flush_hold_until != 0 {
+            if self.clock.now_100ns() < self.flush_hold_until {
+                let n = io.front.discard_all();
+                PipelineMetrics::add(&metrics.tx_unmute_flushed_samples, n as u64);
+            } else {
+                self.flush_hold_until = 0;
+            }
         }
         let stale = io.front.discard_stale();
         if stale > 0 {
@@ -448,15 +516,28 @@ impl TxCore {
             self.frame_ns = true;
             self.frame_muted = false;
         }
-        if state.muted || state.deafened {
+        let silenced = state.muted || state.deafened;
+        if silenced {
             self.frame_muted = true;
+            // N3: susturma/sağırlık sırasında zincire gerçek ses verilmez; aşamalar sıfırla
+            // sürmeye devam eder (zaman ve AEC referansı tüketimi kesintisiz, iç gecikme
+            // hatları susturma süresince sıfırla dolar).
+            self.block.as_mut_slice().fill(0.0);
+        } else if self.unmute_hold_samples > 0 {
+            // Susturmadan çıkış: zincirin gecikmesi kadar çıkış (susturma öncesinden kalan)
+            // gönderilmez; içeren frame kirlidir.
+            self.frame_muted = true;
+            self.unmute_hold_samples = self.unmute_hold_samples.saturating_sub(BLOCK_10MS as u32);
         }
         self.block.set_timestamp(ts);
         let ctx = TxContext {
             timestamp: ts,
-            muted: state.muted || state.deafened,
+            muted: silenced,
         };
         let report = self.chain.process(&mut self.block, &ctx);
+        // N1: zincir çıkışı (ve 48 kHz yolunda doğrudan yakalama) sayısal sıfıra yakın
+        // değer taşıyabilir; kodlayıcıya subnormal girmesin.
+        let _ = flush_denormals(self.block.as_mut_slice());
         let ns_on = self
             .chain
             .noise_suppressor
