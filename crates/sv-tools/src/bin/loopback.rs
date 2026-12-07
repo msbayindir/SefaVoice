@@ -17,7 +17,8 @@
 //! bazıları Windows'a özgü); bu ikilinin `#[test]`'leri Windows CI'da koşar. Sahte arka uç
 //! Windows'ta da kullanılabilir (gerçek cihaz gerekmez).
 //!
-//! `summary.result CLEAN` koşulları: yakalama ve render callback > 0, render kare > 0;
+//! `summary.result CLEAN` koşulları: yakalama ve render callback > 0, yakalama ve render
+//! kare > 0, köprü render halkasına en az bir kez gerçek veri yazdı (ön dolgu sayılmaz);
 //! underrun, overrun, discontinuity, olay zaman aşımı ve cihaz hatası toplamı 0; iki akış da
 //! hatasız durdu. `summary.drops` (köprüde eski yakalama atma + render halkası taşması) ısınma
 //! penceresinden (`--warmup-ms`, varsayılan 500 ms: akışlar açılırken birikenler) **sonra**
@@ -461,6 +462,9 @@ struct Shared {
     resid_us: [AtomicU32; MAX_LAT],
     /// Köprü thread'inin MMCSS durumu: 0 = yok/uygulanmaz, 1 = kayıtlı, 2 = başarısız.
     bridge_mmcss: AtomicU8,
+    /// Köprünün render halkasına yazdığı gerçek örnekler (ön dolgu sessizliği hariç;
+    /// latency kipinde klik/sessizlik üreteci).
+    bridge_written: AtomicU64,
 }
 
 impl Shared {
@@ -479,6 +483,7 @@ impl Shared {
             lat_us: core::array::from_fn(|_| AtomicU32::new(0)),
             resid_us: core::array::from_fn(|_| AtomicU32::new(0)),
             bridge_mmcss: AtomicU8::new(0),
+            bridge_written: AtomicU64::new(0),
         }
     }
 
@@ -720,6 +725,9 @@ impl Bridge {
                     }
                     let dropped = self.ren.push_interleaved(&self.ren_buf[..m * rch]);
                     self.shared
+                        .bridge_written
+                        .fetch_add((m * rch - dropped.min(m * rch)) as u64, Ordering::Relaxed);
+                    self.shared
                         .render_dropped
                         .fetch_add(dropped as u64, Ordering::Relaxed);
                 }
@@ -803,6 +811,10 @@ impl Bridge {
             let dropped = self
                 .ren
                 .push_interleaved(&self.ren_buf[..block_frames * rch]);
+            self.shared.bridge_written.fetch_add(
+                (block_frames * rch - dropped.min(block_frames * rch)) as u64,
+                Ordering::Relaxed,
+            );
             if dropped > 0 {
                 self.shared
                     .render_dropped
@@ -1040,6 +1052,7 @@ fn run(a: &Args) -> Result<ExitCode, String> {
     );
     let (c_err, r_err) = (cap.metrics().device_errors(), ren.metrics().device_errors());
     let ren_frames = ren.metrics().frames();
+    let cap_frames = cap.metrics().frames();
     let cap_res = cap.stop();
     let ren_res = ren.stop();
     stop_all(&shared, bridge);
@@ -1060,8 +1073,9 @@ fn run(a: &Args) -> Result<ExitCode, String> {
         fmt_str(&rf)
     );
     println!(
-        "summary.capture callbacks={} overrun_samples={} discontinuities={} deadline_misses={} event_timeouts={} device_errors={} last_hr={:#010x} {} stop={:?}",
+        "summary.capture callbacks={} frames={} overrun_samples={} discontinuities={} deadline_misses={} event_timeouts={} device_errors={} last_hr={:#010x} {} stop={:?}",
         ck.callbacks,
+        cap_frames,
         ck.overrun_samples,
         ck.discontinuities,
         ck.deadline_misses,
@@ -1087,8 +1101,9 @@ fn run(a: &Args) -> Result<ExitCode, String> {
     let (w_stale, w_rdrop) = warm_drops.unwrap_or((stale, rdrop));
     let (stale_after, rdrop_after) = (stale - w_stale.min(stale), rdrop - w_rdrop.min(rdrop));
     println!(
-        "summary.bridge iterations={} bridge_mmcss={}",
+        "summary.bridge iterations={} written_samples={} bridge_mmcss={}",
         shared.iterations.load(Ordering::Relaxed),
+        shared.bridge_written.load(Ordering::Relaxed),
         mmcss_str(shared.bridge_mmcss.load(Ordering::Relaxed))
     );
     println!(
@@ -1120,8 +1135,10 @@ fn run(a: &Args) -> Result<ExitCode, String> {
     }
     let v = Verdict {
         capture_callbacks: ck.callbacks,
+        capture_frames: cap_frames,
         render_callbacks: rk.callbacks,
         render_frames: ren_frames,
+        bridge_written: shared.bridge_written.load(Ordering::Relaxed),
         glitches: ck.overrun_samples
             + ck.discontinuities
             + rk.underruns
@@ -1149,8 +1166,12 @@ fn run(a: &Args) -> Result<ExitCode, String> {
 #[derive(Debug, Clone, Copy)]
 struct Verdict {
     capture_callbacks: u64,
+    /// Yakalamadan gelen kare (cihaz gerçekten veri verdi mi).
+    capture_frames: u64,
     render_callbacks: u64,
     render_frames: u64,
+    /// Köprünün render halkasına yazdığı gerçek örnek (ön dolgu hariç).
+    bridge_written: u64,
     /// underrun + overrun + discontinuity + olay zaman aşımı + cihaz hatası (iki akış).
     glitches: u64,
     drops_after_warmup: u64,
@@ -1162,8 +1183,10 @@ struct Verdict {
 impl Verdict {
     fn clean(&self) -> bool {
         self.capture_callbacks > 0
+            && self.capture_frames > 0
             && self.render_callbacks > 0
             && self.render_frames > 0
+            && self.bridge_written > 0
             && self.glitches == 0
             && self.drops_after_warmup == 0
             && self.streams_ok
@@ -1240,8 +1263,10 @@ mod tests {
     fn verdict() -> Verdict {
         Verdict {
             capture_callbacks: 10,
+            capture_frames: 4_800,
             render_callbacks: 10,
             render_frames: 4_800,
+            bridge_written: 9_600,
             glitches: 0,
             drops_after_warmup: 0,
             streams_ok: true,
@@ -1255,6 +1280,20 @@ mod tests {
         assert!(
             !Verdict {
                 capture_callbacks: 0,
+                ..verdict()
+            }
+            .clean()
+        );
+        assert!(
+            !Verdict {
+                capture_frames: 0,
+                ..verdict()
+            }
+            .clean()
+        );
+        assert!(
+            !Verdict {
+                bridge_written: 0,
                 ..verdict()
             }
             .clean()
