@@ -124,6 +124,13 @@ pub enum TransportError {
     ControlQueueFull,
     /// Mesaj tel biçimi sınırını aşıyor ya da kodlanamıyor.
     Wire(WireError),
+    /// Karşı uç beklenen (sabitlenmiş ya da davetteki host) anahtarı sunmadı; **yerel**
+    /// doğrulama reddetti (yanlış adres, başka uygulama ya da araya giren). Hangi anahtarın
+    /// geldiği taşınmaz.
+    PeerKeyMismatch,
+    /// Eş **bizim** anahtarımızı reddetti (davet kipinde: davet artık açık değil; sabitlenmiş
+    /// kipte: eş bizi sabitlememiş/unutmuş). Nedenler ayırt edilemez; ayrıntı taşınmaz.
+    RejectedByPeer,
 }
 
 impl fmt::Display for TransportError {
@@ -134,6 +141,8 @@ impl fmt::Display for TransportError {
             Self::Closed(None) => f.write_str("transport: closed"),
             Self::ControlQueueFull => f.write_str("transport: control queue full"),
             Self::Wire(e) => write!(f, "transport: {e}"),
+            Self::PeerKeyMismatch => f.write_str("transport: peer key mismatch"),
+            Self::RejectedByPeer => f.write_str("transport: rejected by peer"),
         }
     }
 }
@@ -166,3 +175,33 @@ impl fmt::Display for SettingsError {
 }
 
 impl std::error::Error for SettingsError {}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// Kimlik reddi ayrımı sabit metinlerdir: anahtar, adres ya da sayı taşımaz.
+    #[test]
+    fn transport_identity_errors_are_fixed_text() {
+        let cases = [
+            (
+                TransportError::PeerKeyMismatch,
+                "transport: peer key mismatch",
+            ),
+            (
+                TransportError::RejectedByPeer,
+                "transport: rejected by peer",
+            ),
+        ];
+        for (e, text) in cases {
+            assert_eq!(e.to_string(), text);
+            let dbg = format!("{e:?}");
+            assert!(!dbg.chars().any(|c| c.is_ascii_digit()), "{dbg}");
+        }
+        assert_ne!(
+            TransportError::PeerKeyMismatch,
+            TransportError::RejectedByPeer
+        );
+    }
+}

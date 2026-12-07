@@ -136,6 +136,9 @@ async fn alpn_mismatch_is_rejected() {
             .await
             .is_none()
     );
+    // Başarısız el sıkışmanın kapı yuvası sınırlı sürede bırakılmalı; aynı önekten hemen
+    // gelen ikinci girişim yoksa önek başına 1 sınırıyla `refuse` alır (T004-D3).
+    assert!(wait_gate_idle(&b, T5).await, "{:?}", b.gate_stats());
     // Doğru ALPN ile aynı istemci geçer (kontrol).
     let crypto = tls::client_crypto_with_key(certified(&a), b.public_key(), ALPN).unwrap();
     let conn = raw_connect(&ep, crypto, b.local_addr().unwrap())
@@ -148,6 +151,7 @@ async fn alpn_mismatch_is_rejected() {
         .await
     );
     assert!(b.accept_stats().handshake_failed.load(Ordering::Relaxed) >= 1);
+    assert_eq!(b.gate_stats().refused, 0);
 }
 
 /// Doğru (sabitlenmiş) SPKI, başka anahtarla imza: CertificateVerify sahiplik kanıtı tutmaz.
@@ -364,17 +368,26 @@ async fn forget_peer_and_renewed_identity() {
     let _acc = tokio::time::timeout(T5, b.accept()).await.unwrap().unwrap();
     drop(t);
 
+    // Tüm istemciler 127.0.0.1'den (aynı kaynak öneki) gelir: her girişimden önce önceki
+    // (başarısız) el sıkışmanın kapı yuvasının bırakılması beklenir; yoksa ret, anahtar
+    // reddi yerine önek başına 1 sınırından (`refuse` → `Busy`) gelebilir (T004-D3).
+    assert!(wait_gate_idle(&b, T5).await, "{:?}", b.gate_stats());
     // Eşi unut.
     b.set_pinned_peer(None);
-    assert!(a.dial_pinned(addr, b.public_key()).await.is_err());
+    let r = a.dial_pinned(addr, b.public_key()).await;
+    assert!(matches!(r, Err(NetError::RejectedByPeer)), "{r:?}");
 
     // A kimliğini yeniledi; B yeni anahtarı sabitledi → eski anahtar reddedilir.
     let a_new = endpoint(ident());
     b.set_pinned_peer(Some(a_new.public_key()));
     let old_again = endpoint(sv_net::identity::Identity::from_seed(a_seed).unwrap());
-    assert!(old_again.dial_pinned(addr, b.public_key()).await.is_err());
+    assert!(wait_gate_idle(&b, T5).await, "{:?}", b.gate_stats());
+    let r = old_again.dial_pinned(addr, b.public_key()).await;
+    assert!(matches!(r, Err(NetError::RejectedByPeer)), "{r:?}");
+    assert!(wait_gate_idle(&b, T5).await, "{:?}", b.gate_stats());
     let t2 = a_new.dial_pinned(addr, b.public_key()).await;
     assert!(t2.is_ok(), "{t2:?}");
+    assert_eq!(b.gate_stats().refused, 0);
 }
 
 async fn raw_pinned_to(

@@ -61,8 +61,6 @@ pub mod limits {
     pub const INVITE_DEFAULT_TTL_SECS: u32 = 5 * 60;
     /// Davetin azami ömrü (s).
     pub const INVITE_MAX_TTL_SECS: u32 = 15 * 60;
-    /// Bir davet için izin verilen hatalı Auth sayısı; aşılınca davet yanar.
-    pub const MAX_AUTH_FAILURES: u32 = 5;
     /// Bağlantı kurulduktan sonra Auth için süre (ms); dolunca bağlantı kapatılır.
     pub const AUTH_TIMEOUT_MS: u32 = 5_000;
     /// Kimliği doğrulanmamış, aynı anda bekleyen el sıkışma sayısı üst sınırı.
