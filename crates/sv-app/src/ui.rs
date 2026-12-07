@@ -162,7 +162,8 @@ fn idle(app: &mut SefaApp, ui: &mut egui::Ui) {
         );
     }
     if let (Some(_), port) = (app.handle.as_ref(), app.status.local_port) {
-        let ip = sv_engine::session::primary_lan_ip()
+        let ip = app
+            .lan_ip
             .map_or_else(|| String::from("?"), |ip| ip.to_string());
         ui.label(format!("Bu bilgisayarın adresi: {ip}:{port}"));
     }
@@ -188,6 +189,10 @@ fn listening(app: &mut SefaApp, ui: &mut egui::Ui) {
                 ui.label("Kopyalandı (pano geçmişine ve buluta alınmaz).");
             }
         });
+        ui.colored_label(
+            WARN,
+            "Davet kodu bu bilgisayarın ağ adresini içerir; yalnız kardeşinle paylaş.",
+        );
     } else {
         ui.label("Davet hazırlanıyor…");
     }

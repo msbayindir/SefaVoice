@@ -64,6 +64,9 @@ pub struct SefaApp {
     pub message: Option<(&'static str, bool)>,
     pub watch: MediaConfirmWatch,
     pub status: StatusView,
+    /// Birincil LAN adresi (önbellek; her karede soket açılmaz). Oturum başlarken ve ağ
+    /// değişiminde yenilenir. Loglanmaz.
+    pub lan_ip: Option<std::net::IpAddr>,
     pub ctx: egui::Context,
 }
 
@@ -83,6 +86,7 @@ impl SefaApp {
             message: None,
             watch: MediaConfirmWatch::default(),
             status: StatusView::default(),
+            lan_ip: None,
             ctx: ctx.clone(),
         }
     }
@@ -149,6 +153,7 @@ impl SefaApp {
         match started {
             Ok(h) => {
                 self.handle = Some(h);
+                self.refresh_lan_ip();
                 self.start_error = None;
                 // Ön açıklamadan önce girilmiş eş adresi (eşleşmiş arama) komuttan önce verilir.
                 let _ = self.apply_peer_address();
@@ -229,9 +234,18 @@ impl SefaApp {
             }
             SessionEvent::Ended(m) | SessionEvent::Notice(m) => self.message = Some((m, false)),
             SessionEvent::Error(m) => self.message = Some((m, true)),
+            SessionEvent::Engine(EngineEvent::NetworkChanged | EngineEvent::ResumedFromSleep) => {
+                self.refresh_lan_ip();
+            }
             SessionEvent::Engine(EngineEvent::AudioDeviceStateChanged { .. }) => {}
             SessionEvent::Engine(_) => {}
         }
+    }
+
+    /// LAN adresini yeniden belirler (yalnız oturum başında ve ağ değişiminde; UDP soketi
+    /// açar, paket göndermez).
+    fn refresh_lan_ip(&mut self) {
+        self.lan_ip = sv_engine::session::primary_lan_ip();
     }
 
     /// Oda kapanınca davet bellekten atılır. Pano temizlenmez (ADR-002 / REVIEW S-08).
