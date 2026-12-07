@@ -86,7 +86,7 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **Kullanıcı kararları 2026-12-07:** (1) T003'ün staged çalışmasını entegratörün commit etmesi **onaylandı** (`7eb31cd`, ana dalda `c5a5293`); (2) TX uyandırma istisnası **onaylandı** — `CLAUDE.md` gerçek zamanlı kurallarına yazıldı, pipeline `tx_wake_signal` çağırır. (3) SAC: kullanıcı önce ayarla çözmeyi, olmazsa kapatmayı düşünüyor; "kapatınca geri açmak için sıfırlama" konusu araştırılıyor (sonuç ADR-009 ekine yazılacak).
 
-**Sıradaki iş:** T003 birleştirme → CI → `sv-reviewer` → kabul. `sv-core` toplu sözleşme isteği (T004-SC) ve `pinned.rs` kararsız test düzeltmesi (T004-D3) **yapıldı** (`1868841`, CI 47746774904, ayrı inceleme). Sonra T005; başında: REVIEW T004-D11/D12 notları, T005 ikililerinde debug'da `assert_no_alloc::AllocDisabler` küresel ayırıcı, üçüncü taraf log hedefleri en çok DEBUG (T004-O8).
+**T003 ACCEPTED (kısmi)** (`43dc351`, CI 47796922055, 3 inceleme turu). **Sıradaki iş: T005** (pipeline + yerel QUIC loopback). T005'e taşınanlar: susma sözleşmesi (sıra artmaz, zaman damgası ilerler; son SILENCE 2–3 kez) — T003-D4; gerçek `rubato` ile kayma testi; T004-D11/D12; debug'da `assert_no_alloc::AllocDisabler` küresel ayırıcı; üçüncü taraf log hedefleri en çok DEBUG (T004-O8); TX uyandırma yolu (onaylı istisna); jitter belge/test yorumu düzeltmesi (T003-D1). SAC araştırması: [RESEARCH](RESEARCH.md) "Smart App Control".
 
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).

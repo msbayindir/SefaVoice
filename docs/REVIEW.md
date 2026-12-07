@@ -15,6 +15,11 @@ Bu dosya plan ve (ileride) kod incelemelerinin kaydıdır: önem, kanıt, Fable 
 | T002-D7 | DÜŞÜK | Açılış zaman aşımında COM'da takılan thread ayrık kalır (sınırlı, belgeli) | T011/T013 izleme | ERTELENDİ |
 | T002-Y3 | DÜŞÜK | Olaysız 2 s (100 ms × 20) sonrası `DeviceLost`: uyku/modern standby/Bluetooth HFP geçişinde yanlış alarm olasılığı; gerçek cihazda DOĞRULANMADI | T011 (yeniden açma + bu senaryoların elle testi) | AÇIK |
 | N9, N10 | ORTA | Plan denetimi düzeltmeleri (paralel görevlerin dosya bağımlılığı; `RxStage` alanları) yeniden denetlenmedi | T005 / T008 / T009 görev incelemeleri | AÇIK (doğrulama bekliyor) |
+| T003-GK | — | T003'te ölçülmeyenler: **gerçek konuşmayla** PLC oranı ve TOC histogramı (ölçümler sentetik sinyalle); libopus C tarafında allocation; **önbelleksiz** MSVC+cmake derlemesi (CI koşuları önbellekliydi; aynı `opusic-sys` 0.7.9 için temiz derleme kanıtı T000/S4'te) | T007 (gerçek ses), T013 (önbelleksiz CI koşusu) | AÇIK (DOĞRULANMADI) |
+| T003-D1 | DÜŞÜK | Jitter buffer, yüksek kayıpta gecikme: %50 kayıp + gecikme sıçramasında en büyük kalış 121–140 ms (taban 80–96), ortalama +8…+19 ms; %80'de 340–393 ms (frame'lerin ≈%1'i). Kayıpsızda değişmedi. Benzetim, gerçek ağ değil | T009 (uyarlamalı politika / hedefe geri çekme); belge ve test yorumu düzeltmesi T005 başında | ERTELENDİ |
+| T003-D3 | DÜŞÜK | Kimliği doğrulanmış ama hatalı eşten gelen "gelecek" sıra numaralı paket oynatmayı kalıcı öne itiyor (30 ms jitterde ≈%43 geç paket, kendini toparlamıyor). Doğru göndericiyle tetiklenmez | T009 (açıklığı ikinci en uzak paketle ölçme ya da yeniden tamponlama; testli) | ERTELENDİ |
+| T003-D4 | DÜŞÜK | Susma sözleşmesi: susmada sıra numarası artmaz, **zaman damgası ilerler**; ilerlemezse ve susma <200 ms ise cümle başı kırpılır (6 frame'e kadar). Son SILENCE paketinin 2–3 kez gönderilmesi önerisi | T005 (gönderici sözleşmesi + test) | AÇIK |
+| T003-D5 | DÜŞÜK | Halka taraması O(kapasite) (64'te sorun yok); kayma denetleyicisi gerçek `rubato` ile uçtan uca sınanmadı; `new_unvalidated_for_measurement` pub+`doc(hidden)` (ürün kodunda kullanılmıyor); yığın gelen taze paketlerde +1 frame atma; `sv-tools` manifestinde kullanılmayan `sv-dsp`/`sv-engine` | T005 (rubato testi, manifest), T009 (tarama) | ERTELENDİ |
 | T004-FZ | — | Fuzz kriteri (hedef başına ≥1 saat, 0 çökme): geliştirici raporuna dayanır, **bağımsızca yeniden koşulmadı**; derlem depoda (895 dosya) | T013 (uzun fuzz koşusu CI/elle) | AÇIK (DOĞRULANMADI) |
 | T004-PC | — | "Varsayılanda sıfır dış istek" paket yakalamayla **ÇALIŞTIRILMADI** (elle Windows testi) | Kullanıcının PC'sinde elle; T007 öncesi | AÇIK (kullanıcı bekleniyor) |
 | T004-O7 | ORTA | mDNS duyurusu/soketi bu görevde yok (yalnız örnek adı türetimi) | T006 | ERTELENDİ (kapsam kararı) |
@@ -28,7 +33,7 @@ Bu dosya plan ve (ileride) kod incelemelerinin kaydıdır: önem, kanıt, Fable 
 | T004-D12 | DÜŞÜK | `From<NetError> for TransportError` kayıplı: Auth reddi/sürüm uyuşmazlığı `NotConnected` görünür (güvenlik sonucu yok; UI yanlış neden gösterebilir). `wait_gate_idle` yalnız TLS öncesi kapıyı izler | T005/T006: UI hata metni `NetError`'dan üretilir ya da yüksüz karşılıklar için sözleşme isteği; yardımcıya belge notu | AÇIK |
 
 ## Kod incelemeleri
-Görev başına kayıtlar aşağıda: [T000](#t000--spike-incelemesi-2026-12-07), [T001](#t001--workspace-ci-sv-core-2026-12-06), [T002](#t002--ses-gç-ve-loopback-2026-12-07), [T004](#t004--kimlik-davet-güvenli-transport-2026-12-07).
+Görev başına kayıtlar aşağıda: [T000](#t000--spike-incelemesi-2026-12-07), [T001](#t001--workspace-ci-sv-core-2026-12-06), [T002](#t002--ses-gç-ve-loopback-2026-12-07), [T004](#t004--kimlik-davet-güvenli-transport-2026-12-07), [T003](#t003--codec-jitter-buffer-resampler-2026-12-07).
 
 ## Plan denetimi (2026-12-06)
 
@@ -187,3 +192,18 @@ Kanıt (GitHub `windows-latest`, PC-A/PC-B değil; sayılar tek koşu, ölçüm 
 Açık karar: TX uyandırma çağrısı (frame başına bir beklemesiz `unpark`) "sıcak yolda sistem çağrısı yok" kuralına dar istisna ister — **kullanıcı onayı bekliyor** ([ARCHITECTURE §2](ARCHITECTURE.md)); onaya kadar pipeline uyandırmayı çağırmaz.
 
 **Doğrulanamayan:** hedef başına 1 saatlik fuzz (T004-FZ); paket yakalama (T004-PC); DPAPI gidiş-dönüşü yalnız CI runner'ında koştu, kullanıcı PC'sinde değil; `alpn_mismatch` kararsızlığının kök nedeni.
+
+## T003 — codec, jitter buffer, resampler (2026-12-07)
+Uygulama: `sv-implementer` (ilk çalışma `7eb31cd` — izin sistemi ajanın commit'ini reddettiği için **kullanıcının açık onayıyla entegratör commit etti**; düzeltmeler `0f164ef`, `feaef43`; ana dalda `43dc351`). İnceleme: her turda **ayrı** `sv-reviewer`, 3 tur; her biri Linux'ta testleri kendi koştu (yüksüz 2 + yük altında 5 tur), kendi benzetim düzeneğini kurdu, CI logunu kendi okudu. **Sonuç: KRİTİK 0, YÜKSEK 0, ORTA 0 açık → kod kabul; ölçülmeyenler T003-GK.**
+
+Kanıt (GitHub `windows-latest`, PC-A/PC-B değil): CI 47796922055 (`43dc351`) yedi kapı + supply-chain yeşil; önceki 47789260165, 47793331674. Sayılar benzetimdir (sahte saat, sentetik sinyal), ölçüm değil: %5 kayıpta PLC oranı FEC kapalı %5,6 → Dayanıklı profil %2,2; kayıp frame'lerde SNR −0,3 → ≈10,5 dB.
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| 1.tur ORTA-1 | ORTA | Kayıp SILENCE paketi sonrası yeni konuşmanın ilk ~200 ms'i `Late` atılıyor | `heard_seq` (gerçekten çalınan son sıra): Idle'da taban oraya çekilir; zaman damgası sıçrayan yeni konuşma gizleme sürerken yakalanır (`0f164ef`). 3. turda gerileme yok | Kapalı; artığı T003-D4 |
+| 2.tur ORTA-A | ORTA | 1. tur düzeltmesi kayıplı ağda gecikme sınırını gevşetti (%50 kayıpta 80 → 300 ms) | Atma kararı açıklığa göre, yalnız bekleyen > hedef iken (`feaef43`): %50'de 140 ms, %0'da değişmedi | Kapalı; artığı T003-D1 |
+| DÜŞÜK-B | DÜŞÜK | Idle sonrası bayat tek paket çapa olup taze konuşmayı attırıyor | Oynatma başlamadan çapa taze pakete taşınır; testli | Kapalı |
+| DÜŞÜK-1,2,3,5,C | DÜŞÜK | Kullanılmayan `thiserror`; no_alloc kanaryası yok; sayaç boş yuvaları sayıyor; matris FEC1+plp0 satırını ölçemiyor; belge fazla iddialı | Düzeltildi; kanaryalar Windows CI'da geçti | Kapalı |
+| Süreç | — | Geliştirici crate `Cargo.toml` (dev-bağımlılık `assert_no_alloc`, `thiserror` kaldırma) ve `Cargo.lock` değiştirdi | Entegratör onayı (yeni bağımlılık yok) | Onaylandı |
+
+Doğrulananlar: sıcak yolda (encode/decode/FEC/PLC, jitter push/pop, resample/limiter) Rust tarafında 0 allocation, koruma alt süreç kanaryasıyla kanıtlı; bozuk/rastgele girdide panik ve sınırsız bellek yok (2 milyon işlemlik fuzz); aynı sıra uzayında çalınmış ses yeniden çalınmıyor (399 tohum); Opus kaynağı paketle gelen libopus, derleme zamanı indirme yok.

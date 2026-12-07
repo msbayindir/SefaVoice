@@ -1,6 +1,6 @@
 # T003 — Codec, sabit jitter buffer, resampler/limiter
 
-**Durum:** PLANNED
+**Durum:** ACCEPTED (kısmi) — 2026-12-07, `main-rqaht3` `43dc351`; gerçek konuşmayla ölçüm ve önbelleksiz MSVC derlemesi doğrulanmadı ([REVIEW](../REVIEW.md) "T003")
 
 ## Amaç
 Opus sarmalayıcısı, deterministik sabit hedefli jitter buffer, resampler/limiter temelleri ve çevrimdışı kayıp simülasyonu aracı.
