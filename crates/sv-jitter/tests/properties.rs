@@ -122,11 +122,14 @@ fn random_garbage_is_bounded_and_playout_is_monotonic() {
                     )
                 };
                 let after = jb.stats();
+                // Taşmada atlanan konumlar (atılan paketler + aradaki boşluklar).
+                let skipped = after.overflow_skipped - before.overflow_skipped;
                 let dropped = after.overflow_dropped - before.overflow_dropped;
+                assert!(dropped <= skipped, "seed {seed}");
                 match (out_seq, last_seq) {
                     (Some(s), Some(prev)) if state_before == BufferState::Playing => {
                         let step = s.wrapping_sub(prev);
-                        assert_eq!(u64::from(step), 1 + dropped, "seed {seed}");
+                        assert_eq!(u64::from(step), 1 + skipped, "seed {seed}");
                         monotonic_checks += 1;
                     }
                     _ => {}
@@ -314,6 +317,122 @@ fn flagged_gaps_never_trigger_plc() {
             s.resyncs >= 30,
             "her konuşma başında yeniden eşleme: {}",
             s.resyncs
+        );
+    }
+}
+
+/// ORTA-1: gönderici susmada sıra numarasını artırmaz; konuşma sonundaki `SILENCE` paketi
+/// rastgele kaybolur; eski paketlerin kopyaları rastgele yeniden gelir. Özellikler:
+/// (1) çalınan paket sıra numaraları kesin artandır — oynatılmış ses asla yeniden çalınmaz;
+/// (2) zaman damgası boşlukta ilerliyorsa ya da boşluk gizleme sınırını aşıyorsa yeni konuşmanın
+/// hiçbir paketi kırpılmaz (her gönderilen paket tam bir kez çalınır).
+#[test]
+fn lost_silence_packet_never_clips_next_talkspurt_or_replays_audio() {
+    fn pop(jb: &mut JitterBuffer, t: u64, played: &mut Vec<u16>) {
+        if let Playout::Packet { seq, .. } = jb.pop(t) {
+            played.push(seq);
+        }
+    }
+
+    for (seed, ts_advances_in_gap) in [(50u64, true), (51, false), (52, true), (53, false)] {
+        let mut rng = Rng(seed);
+        let mut jb =
+            JitterBuffer::new(JitterConfig::default(), Box::new(FixedPolicy::new(40, 60))).unwrap();
+        let max_conceal = u64::from(JitterConfig::default().max_conceal_frames);
+        let payload = [0xF8u8, 0x01];
+        let mut seq: u16 = rng.next() as u16;
+        let mut ts: u32 = rng.next() as u32;
+        let mut t = 0u64;
+        let mut history: Vec<(u16, u32)> = Vec::new();
+        let mut must_play: HashSet<u16> = HashSet::new();
+        let mut played: Vec<u16> = Vec::new();
+        let mut silence_lost_prev = false;
+        let mut prev_gap = u64::MAX;
+        let mut lost_silences = 0u64;
+
+        for _spurt in 0..60 {
+            // Bu konuşma kırpılmamalı mı?
+            let protected = !silence_lost_prev || ts_advances_in_gap || prev_gap >= max_conceal + 2;
+            let len = 5 + rng.below(50);
+            let mut silence_lost = false;
+            for i in 0..len {
+                let last = i + 1 == len;
+                let flags = if last {
+                    AudioFlags::SILENCE
+                } else {
+                    AudioFlags::empty()
+                };
+                if last && rng.chance(500) {
+                    silence_lost = true;
+                    lost_silences += 1;
+                } else {
+                    jb.push(
+                        &AudioPacket {
+                            flags,
+                            seq,
+                            timestamp: ts,
+                            payload: &payload,
+                        },
+                        t + rng.below(10_000),
+                    );
+                    history.push((seq, ts));
+                    if protected {
+                        must_play.insert(seq);
+                    }
+                }
+                // Eski paketin kopyası (ağ çoğaltması ya da yeniden oynatma denemesi).
+                if rng.chance(30) && history.len() > 3 {
+                    let (s, st) = history[rng.below(history.len() as u64 - 2) as usize];
+                    jb.push(
+                        &AudioPacket {
+                            flags: AudioFlags::empty(),
+                            seq: s,
+                            timestamp: st,
+                            payload: &payload,
+                        },
+                        t,
+                    );
+                }
+                pop(&mut jb, t, &mut played);
+                seq = seq.wrapping_add(1);
+                ts = ts.wrapping_add(960);
+                t += 20_000;
+            }
+            // Boşluk: sıra numarası artmaz; zaman damgası varyanta göre ilerler ya da durur.
+            let gap = 5 + rng.below(150);
+            for _ in 0..gap {
+                pop(&mut jb, t, &mut played);
+                if ts_advances_in_gap {
+                    ts = ts.wrapping_add(960);
+                }
+                t += 20_000;
+            }
+            silence_lost_prev = silence_lost;
+            prev_gap = gap;
+        }
+
+        // (1) Kesin artan: oynatılmış ses yeniden çalınmaz.
+        for w in played.windows(2) {
+            assert!(
+                (w[1].wrapping_sub(w[0]) as i16) > 0,
+                "seed {seed}: {} sonra {}",
+                w[0],
+                w[1]
+            );
+        }
+        // (2) Korunan konuşmaların her paketi çalındı.
+        let played_set: HashSet<u16> = played.iter().copied().collect();
+        let missing: Vec<_> = must_play.difference(&played_set).collect();
+        let s = jb.stats();
+        assert!(
+            missing.is_empty(),
+            "seed {seed}: kırpılan {missing:?} {s:?}"
+        );
+        assert!(lost_silences > 10, "senaryo kayıp SILENCE içermeli");
+        assert!(s.duplicate + s.late > 0, "kopyalar denenmeli");
+        println!(
+            "seed {seed} ts_gap {ts_advances_in_gap}: played {} lost_silences {lost_silences} {s:?}",
+            played.len()
         );
     }
 }

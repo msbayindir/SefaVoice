@@ -3165,7 +3165,6 @@ dependencies = [
  "opus",
  "opusic-sys",
  "sv-core",
- "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -11,10 +11,31 @@
 //!   (`SILENCE` bayraklı paketten sonraki boşluk: **kayıp sayılmaz, PLC çalışmaz**).
 //! - Geç (oynatılmış ya da gizlenmiş konuma ait) ve yinelenen paketler atılır; yeniden
 //!   sıralanan paketler kendi yuvalarına yerleşir.
-//! - Tampon hedef + fazlalığın üstüne çıkarsa ([`PlayoutAdjust::Accelerate`]) en eski frame'ler
-//!   atılır; ses biriktirilmez.
+//! - Tamponda **bekleyen paket sayısı** ([`JitterBuffer::buffered_frames`]) hedef +
+//!   fazlalığın üstüne çıkarsa ([`PlayoutAdjust::Accelerate`]) en eski paketler atılır; ses
+//!   biriktirilmez. Tek bir "çok ileri" paket birikim sayılmaz (en uzak sıra numarasına göre
+//!   ölçülen [`JitterBuffer::depth_frames`] yalnız istatistik/kayma içindir).
 //! - Ardışık [`JitterConfig::max_conceal_frames`] kayıptan sonra tampon boşsa akış durmuş
 //!   sayılır: `Idle`'a dönülür, sonraki paket yeniden tamponlanır.
+//!
+//! **Kayıp `SILENCE` paketi (gönderici susmada sıra numarasını artırmıyor):** son paket
+//! kaybolursa tampon bunu kayıp sanıp PLC çalar. Yeni konuşmanın kırpılmaması için:
+//! 1. *`Idle`'a dönüşte* taban, sesi gerçekten çıkışa verilen son frame'e (paket, `SILENCE`
+//!    yuvası, FEC ya da taşmada bilinçli atlanan) geri çekilir; yalnız gizlenen (hiç
+//!    çalınmamış) son koşu — en çok `max_conceal_frames` konum — yeni çapaya açılır.
+//! 2. *Gizleme koşusu sırasında* (oynatılıyor, tampon boş, son pop'lar kayıp) gelen paket,
+//!    çıkışa verilen son frame'den yeniyse ve zaman damgası sıra numarasının gerektirdiğinden
+//!    en az bir frame ileri sıçramışsa yeni konuşma sayılır ve yeniden eşlenir.
+//!
+//! Çıkışa verilmiş frame'ler ve gerisi her durumda "geç"tir: oynatılmış ses yeniden çalınmaz
+//! (yinelenen/yeniden oynatılan paketler `Late`/`Duplicate`). **Dürüst sınır:** (a) `Idle`'dan
+//! sonra, eski akışın gizlenmiş konumlarından birine ait gerçekten gecikmiş bir paket gelirse
+//! hiç çalınmamış ama bayat bir frame çapa olur ve çalınır (en çok `max_conceal_frames`
+//! geride; tekrar değildir). (b) Zaman damgası susmada ilerlemiyorsa ve susma
+//! `max_conceal_frames`'ten kısaysa yeni konuşmanın gizlenmiş konumlara düşen ilk paketleri
+//! hâlâ `Late` atılır (kural 2 zaman damgası sıçramasına dayanır). (c) Yeni konuşma tampon
+//! boşalmadan (susma < hedef gecikme) başlarsa zaman damgası tutarsız ilk paketler
+//! `TimestampMismatch` ile atılır; tampon boşalıp gizleme başlayınca kural 2 devreye girer.
 //!
 //! **Güvenlik:** yük uzunluğu ≤ [`MAX_OPUS_PAYLOAD`]; sıra farkı kapasiteyle, zaman damgası
 //! sıra numarasıyla tutarlılıkla denetlenir. Tüm bellek kurulumda ayrılır; kötü niyetli
@@ -234,8 +255,10 @@ pub struct JitterStats {
     pub concealed: u64,
     /// Sessizlik boşluğu frame'i (kayıp değil).
     pub silence_frames: u64,
-    /// Taşmada atılan frame (en eski).
+    /// Taşmada atılan gerçek paket (en eski; yalnız dolu yuvalar).
     pub overflow_dropped: u64,
+    /// Taşmada atlanan oynatma konumu: atılan paketler + aradaki boş (kayıp) konumlar.
+    pub overflow_skipped: u64,
     /// Akış durup `Idle`'a dönme sayısı.
     pub rebuffers: u64,
     /// Görülen en büyük derinlik (frame).
@@ -304,6 +327,9 @@ pub struct JitterBuffer {
     next_ts: u32,
     /// Bu sıra numarası ve gerisi "geç"tir (çalınan ya da gizlenen son frame).
     floor_seq: Option<u16>,
+    /// Sesi gerçekten çıkışa verilen (paket, `SILENCE` yuvası, FEC) ya da taşmada bilinçli
+    /// atlanan son sıra numarası. Bunun gerisi asla yeniden çalınmaz.
+    heard_seq: Option<u16>,
     in_silence: bool,
     consecutive_missing: u16,
     consecutive_late: u16,
@@ -350,6 +376,7 @@ impl JitterBuffer {
             next_seq: 0,
             next_ts: 0,
             floor_seq: None,
+            heard_seq: None,
             in_silence: false,
             consecutive_missing: 0,
             consecutive_late: 0,
@@ -378,6 +405,14 @@ impl JitterBuffer {
             silence,
         });
         self.update_jitter(arrival_us, packet.timestamp);
+
+        // Kayıp `SILENCE` paketinden sonra yeni konuşma (gizleme koşusu sırasında).
+        if self.is_talkspurt_resume(packet) {
+            self.consecutive_late = 0;
+            // Gizlenen konumlar hiç çalınmadı: taban, çıkışa verilen son frame'e iner.
+            self.floor_seq = self.heard_seq;
+            return self.resync(packet, arrival_us);
+        }
 
         // Oynatılmış/gizlenmiş konuma ait paket geçtir.
         let mut force_resync = false;
@@ -449,8 +484,9 @@ impl JitterBuffer {
 
         let depth = self.depth_frames();
         self.stats.max_depth_frames = self.stats.max_depth_frames.max(depth);
-        if self.policy.playout_adjust(self.frames_to_ms(depth)) == PlayoutAdjust::Accelerate {
-            self.drop_to_target(depth);
+        let buffered = self.buffered_frames();
+        if self.policy.playout_adjust(self.frames_to_ms(buffered)) == PlayoutAdjust::Accelerate {
+            self.drop_to_target(buffered);
         }
 
         let seq = self.next_seq;
@@ -472,6 +508,7 @@ impl JitterBuffer {
                 None => (AudioFlags::empty(), 0),
             };
             self.floor_seq = Some(seq);
+            self.heard_seq = Some(seq);
             self.consecutive_missing = 0;
             self.in_silence = flags.contains(AudioFlags::SILENCE);
             if len == 0 {
@@ -502,11 +539,14 @@ impl JitterBuffer {
             s.occupied && s.seq == next && s.len > 0 && s.flags.contains(AudioFlags::FEC)
         });
         if self.consecutive_missing >= self.max_conceal && self.depth_frames() == 0 {
-            // Akış durdu: sonraki paket yeniden tamponlanır.
+            // Akış durdu: sonraki paket yeniden tamponlanır. Gizlenen (hiç çalınmamış) konumlar
+            // yeni çapaya açılır: taban, çıkışa verilen son frame'e geri çekilir (ORTA-1).
             self.state = BufferState::Idle;
             self.stats.rebuffers = self.stats.rebuffers.saturating_add(1);
+            self.floor_seq = Some(self.idle_floor(seq));
         }
         if fec {
+            self.heard_seq = Some(seq);
             self.stats.fec_recovered = self.stats.fec_recovered.saturating_add(1);
             let next_payload = self.slots.get(next_idx).map_or(&[][..], Slot::payload);
             Playout::Fec {
@@ -531,6 +571,18 @@ impl JitterBuffer {
             }
         }
         max
+    }
+
+    /// Oynatma konumundan itibaren tamponda bekleyen (dolu yuva) frame sayısı. Taşma
+    /// kararı buna göre verilir: tek bir "çok ileri" paket birikim sayılmaz.
+    pub fn buffered_frames(&self) -> u32 {
+        let mut n = 0u32;
+        for slot in self.slots.iter().filter(|s| s.occupied) {
+            if seq_delta(slot.seq, self.next_seq) >= 0 {
+                n = n.saturating_add(1);
+            }
+        }
+        n
     }
 
     /// Derinlik (ms).
@@ -571,6 +623,7 @@ impl JitterBuffer {
         self.clear_slots();
         self.state = BufferState::Idle;
         self.floor_seq = None;
+        self.heard_seq = None;
         self.in_silence = false;
         self.consecutive_missing = 0;
         self.consecutive_late = 0;
@@ -651,11 +704,13 @@ impl JitterBuffer {
         PushOutcome::Accepted
     }
 
-    /// Derinliği hedefe indirene kadar en eski frame'leri atar.
-    fn drop_to_target(&mut self, mut depth: u32) {
+    /// Tamponda bekleyen frame sayısı hedefe inene kadar en eski frame'leri atar. Aradaki
+    /// boş konumlar (kayıplar) da atlanır ama sayılmaz: `overflow_dropped` yalnız gerçekten
+    /// atılan paketlerdir.
+    fn drop_to_target(&mut self, mut buffered: u32) {
         let target_frames = self.policy.target_delay_ms().div_ceil(self.frame_ms.max(1));
         let mut guard = self.slots.len();
-        while depth > target_frames && guard > 0 {
+        while buffered > target_frames && guard > 0 {
             guard = guard.saturating_sub(1);
             let seq = self.next_seq;
             let idx = self.slot_index(seq);
@@ -665,13 +720,56 @@ impl JitterBuffer {
             {
                 slot.occupied = false;
                 self.in_silence = slot.flags.contains(AudioFlags::SILENCE);
+                self.stats.overflow_dropped = self.stats.overflow_dropped.saturating_add(1);
+                buffered = buffered.saturating_sub(1);
             }
-            self.stats.overflow_dropped = self.stats.overflow_dropped.saturating_add(1);
+            self.stats.overflow_skipped = self.stats.overflow_skipped.saturating_add(1);
             self.floor_seq = Some(seq);
+            self.heard_seq = Some(seq);
             self.next_seq = seq.wrapping_add(1);
             self.next_ts = self.next_ts.wrapping_add(self.frame_samples);
-            depth = depth.saturating_sub(1);
         }
+    }
+
+    /// `Idle`'a dönerken yeni taban: gizlenen son koşu (en çok `max_conceal` frame) hiç
+    /// çalınmadığından tabanın dışında bırakılır; çıkışa verilmiş frame'ler (`heard_seq`)
+    /// tabanın içinde kalır. `seq`: son gizlenen konum.
+    fn idle_floor(&self, seq: u16) -> u16 {
+        let run = self.consecutive_missing.min(self.max_conceal);
+        let candidate = seq.wrapping_sub(run);
+        match self.heard_seq {
+            Some(h) if seq_delta(h, candidate) > 0 && seq_delta(seq, h) >= 0 => h,
+            _ => candidate,
+        }
+    }
+
+    /// Gizleme koşusu sırasında (son `SILENCE` paketi kaybolmuş olabilir) gelen paket yeni
+    /// bir konuşmanın başı mı? Koşullar: oynatılıyor, sessizlikte değil, son pop'lar kayıp ve
+    /// tampon boş; paket çıkışa verilmiş son frame'den yeni, en çok `max_conceal` geride ya
+    /// da kapasite içinde ileride; zaman damgası sıra numarasının gerektirdiğinden en az bir
+    /// frame **ileri** sıçramış (gönderici susmada zamanı ilerletti). Gerçekten geç kalmış
+    /// paketin zaman damgası tutarlıdır: yeniden eşleme yapmaz.
+    fn is_talkspurt_resume(&self, packet: &AudioPacket<'_>) -> bool {
+        if self.state != BufferState::Playing || self.in_silence || self.consecutive_missing == 0 {
+            return false;
+        }
+        if self
+            .heard_seq
+            .is_some_and(|h| seq_delta(packet.seq, h) <= 0)
+        {
+            return false;
+        }
+        let d = i32::from(seq_delta(packet.seq, self.next_seq));
+        let back_limit = i32::from(self.max_conceal).saturating_neg();
+        if d < back_limit || d >= self.capacity {
+            return false;
+        }
+        let fs = i32::try_from(self.frame_samples).unwrap_or(i32::MAX);
+        let expected = self.next_ts.wrapping_add_signed(d.saturating_mul(fs));
+        if timestamp_delta(packet.timestamp, expected) < fs {
+            return false;
+        }
+        self.depth_frames() == 0
     }
 
     /// RFC 3550 §6.4.1 varış jitter'i: J += (|D| − J) / 16 (µs, 4 bit kesirli).
@@ -979,14 +1077,108 @@ mod tests {
         assert_eq!(b.state(), BufferState::Idle);
         assert_eq!(b.stats().rebuffers, 1);
         assert!(matches!(b.pop(t + 20_000), Playout::Idle));
-        // Eski paket geç sayılır; yenisi yeniden tamponlanır.
-        assert_eq!(b.push(&pkt(5, AudioFlags::empty()), t), PushOutcome::Late);
+        // Oynatılmış paket geç sayılır; yenisi yeniden tamponlanır. (Gizlenen 1..=10
+        // konumları yeni çapaya açıktır: `lost_silence_packet_does_not_clip_*`.)
+        assert_eq!(b.push(&pkt(0, AudioFlags::empty()), t), PushOutcome::Late);
         assert_eq!(
             b.push(&pkt(500, AudioFlags::empty()), t),
             PushOutcome::Accepted
         );
         assert!(matches!(b.pop(t + 20_000), Playout::Buffering));
         assert_eq!(kind(&b.pop(t + 40_000)), ("pkt", Some(500)));
+    }
+
+    /// ORTA-1: gönderici susmada sıra numarasını artırmıyor; son (`SILENCE`) paket kayboldu.
+    /// Tampon PLC çalıp `Idle`'a döner; yeni konuşmanın ilk paketleri "geç" sayılmamalı.
+    #[test]
+    fn lost_silence_packet_does_not_clip_next_talkspurt_after_idle() {
+        let mut b = jb(40);
+        let mut t = 0u64;
+        for s in 0..5u16 {
+            b.push(&pkt(s, AudioFlags::empty()), t);
+            t += 20_000;
+        }
+        // seq 5 (SILENCE) ağda kayboldu; gönderici sustu (sıra numarası ilerlemiyor).
+        let mut pt = 40_000u64;
+        for s in 0..5u16 {
+            assert_eq!(kind(&b.pop(pt)), ("pkt", Some(s)));
+            pt += 20_000;
+        }
+        for s in 5..15u16 {
+            assert_eq!(kind(&b.pop(pt)), ("plc", Some(s)));
+            pt += 20_000;
+        }
+        assert_eq!(b.state(), BufferState::Idle);
+        // Oynatılmış ses yeniden çalınmaz.
+        assert_eq!(b.push(&pkt(4, AudioFlags::empty()), pt), PushOutcome::Late);
+        assert_eq!(b.push(&pkt(0, AudioFlags::empty()), pt), PushOutcome::Late);
+        // Yeni konuşma 6'dan sürer (zaman damgası sıra numarasıyla tutarlı: sıçrama yok).
+        let mut outcomes = vec![b.push(&pkt(6, AudioFlags::empty()), pt)];
+        let mut got = Vec::new();
+        for i in 1..=11u16 {
+            let at = pt + u64::from(i) * 20_000;
+            if 6 + i < 16 {
+                outcomes.push(b.push(&pkt(6 + i, AudioFlags::empty()), at));
+            }
+            got.push(kind(&b.pop(at)));
+        }
+        assert!(
+            outcomes.iter().all(|o| *o != PushOutcome::Late),
+            "{outcomes:?}"
+        );
+        let mut want = vec![("buf", None)];
+        want.extend((6..16u16).map(|s| ("pkt", Some(s))));
+        assert_eq!(got, want);
+        let s = b.stats();
+        assert_eq!(s.late, 2, "yalnız oynatılmış 4 ve 0 geç: {s:?}");
+        assert_eq!(s.rebuffers, 1);
+    }
+
+    /// ORTA-1 (Idle'dan önce): susma kısa, son `SILENCE` paket kayboldu; yeni konuşmanın
+    /// zaman damgası sıçradığı için gizleme koşusu sırasında yeniden eşlenir.
+    #[test]
+    fn lost_silence_packet_short_gap_resyncs_on_timestamp_jump() {
+        let mut b = jb(40);
+        for s in 0..3u16 {
+            b.push(&pkt(s, AudioFlags::empty()), u64::from(s) * 20_000);
+        }
+        let mut pt = 40_000u64;
+        for s in 0..3u16 {
+            assert_eq!(kind(&b.pop(pt)), ("pkt", Some(s)));
+            pt += 20_000;
+        }
+        // seq 3 (SILENCE) kayboldu; 3 frame gizlenir.
+        for s in 3..6u16 {
+            assert_eq!(kind(&b.pop(pt)), ("plc", Some(s)));
+            pt += 20_000;
+        }
+        // Yeni konuşma: sıra 4'ten sürer, zaman damgası 100 ms ileri sıçramış.
+        let mut p = pkt(4, AudioFlags::empty());
+        p.timestamp = p.timestamp.wrapping_add(5 * F);
+        assert_eq!(b.push(&p, pt), PushOutcome::Resynced);
+        let mut q = pkt(5, AudioFlags::empty());
+        q.timestamp = q.timestamp.wrapping_add(5 * F);
+        assert_eq!(b.push(&q, pt + 20_000), PushOutcome::Accepted);
+        assert!(matches!(b.pop(pt + 20_000), Playout::Buffering));
+        assert_eq!(kind(&b.pop(pt + 40_000)), ("pkt", Some(4)));
+        assert_eq!(kind(&b.pop(pt + 60_000)), ("pkt", Some(5)));
+        // Gerçekten geç (zaman damgası tutarlı) eski paket yeniden eşleme yapmaz.
+        let mut c = jb(40);
+        c.push(&pkt(0, AudioFlags::empty()), 0);
+        c.push(&pkt(1, AudioFlags::empty()), 20_000);
+        assert_eq!(kind(&c.pop(40_000)), ("pkt", Some(0)));
+        assert_eq!(kind(&c.pop(60_000)), ("pkt", Some(1)));
+        assert_eq!(kind(&c.pop(80_000)), ("plc", Some(2)));
+        assert_eq!(kind(&c.pop(100_000)), ("plc", Some(3)));
+        assert_eq!(
+            c.push(&pkt(2, AudioFlags::empty()), 100_000),
+            PushOutcome::Late
+        );
+        // Oynatılmış paket, zaman damgası sıçramış olsa da yeniden eşleme yapmaz.
+        let mut old = pkt(1, AudioFlags::empty());
+        old.timestamp = old.timestamp.wrapping_add(50 * F);
+        assert_eq!(c.push(&old, 100_000), PushOutcome::Late);
+        assert_eq!(c.stats().resyncs, 0);
     }
 
     #[test]
@@ -1023,6 +1215,50 @@ mod tests {
         assert_eq!(b.stats().overflow_dropped, 28);
         assert_eq!(b.depth_frames(), 1);
         assert_eq!(b.stats().max_depth_frames, 30);
+    }
+
+    /// DÜŞÜK-3: tek bir "çok ileri" paket hızlandırmayı tetiklememeli, arada bekleyen gerçek
+    /// paketler atılmamalı.
+    #[test]
+    fn single_far_ahead_packet_does_not_drop_buffered_frames() {
+        let mut b = jb(40);
+        for s in 0..3u16 {
+            b.push(&pkt(s, AudioFlags::empty()), 0);
+        }
+        assert_eq!(
+            b.push(&pkt(50, AudioFlags::empty()), 0),
+            PushOutcome::Accepted
+        );
+        assert_eq!(b.buffered_frames(), 4);
+        let got: Vec<_> = (0..3).map(|_| kind(&b.pop(40_000))).collect();
+        assert_eq!(
+            got,
+            vec![("pkt", Some(0)), ("pkt", Some(1)), ("pkt", Some(2))]
+        );
+        assert_eq!(b.stats().overflow_dropped, 0);
+    }
+
+    /// DÜŞÜK-3: gerçekten birikmişse en eski atılır; sayaç yalnız dolu yuvaları sayar.
+    #[test]
+    fn overflow_with_holes_counts_only_real_frames() {
+        let mut b = jb(40);
+        // 10 paket, aralarında kayıp (yalnız çift sıra numaraları): 380 ms yayılım.
+        for s in (0..20u16).step_by(2) {
+            b.push(&pkt(s, AudioFlags::empty()), 0);
+        }
+        assert_eq!(b.buffered_frames(), 10);
+        // Hedef 2 frame: en eski 8 gerçek paket (0..=14) atılır, 16 ve 18 kalır.
+        assert_eq!(kind(&b.pop(40_000)), ("plc", Some(15)));
+        assert_eq!(b.stats().overflow_dropped, 8);
+        assert_eq!(b.stats().overflow_skipped, 15);
+        assert_eq!(kind(&b.pop(60_000)), ("pkt", Some(16)));
+        assert_eq!(kind(&b.pop(80_000)), ("plc", Some(17)));
+        assert_eq!(kind(&b.pop(100_000)), ("pkt", Some(18)));
+        // Atılan (eski) paket yeniden gelirse çalınmaz.
+        assert_eq!(
+            b.push(&pkt(14, AudioFlags::empty()), 100_000),
+            PushOutcome::Late
+        );
     }
 
     #[test]
