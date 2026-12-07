@@ -22,6 +22,48 @@ use sv_dsp_core::resample::{FixedSide, ResamplerConfig, StreamResampler};
 #[global_allocator]
 static ALLOC: AllocDisabler = AllocDisabler;
 
+const CANARY_ENV: &str = "SV_DSP_CORE_ALLOC_CANARY";
+
+/// Yalnız [`alloc_guard_is_armed`] tarafından alt süreçte çalıştırılır: koruma altında bilinçli
+/// allocation yapar; koruma devredeyse süreç burada durur.
+#[test]
+#[ignore = "alt süreç kanaryası; alloc_guard_is_armed çalıştırır"]
+fn alloc_canary() {
+    if std::env::var_os(CANARY_ENV).is_some() {
+        let v = assert_no_alloc(|| std::hint::black_box(vec![1u8; 64]));
+        // Buraya ulaşılırsa koruma çalışmıyor demektir.
+        println!("CANARY-SURVIVED {}", v.len());
+    }
+}
+
+/// Bu dosyadaki "0 allocation" kanıtının kendisi doğru mu? Koruma altında allocation süreci
+/// gerçekten durdurmalı (alt süreç başarısız çıkar; Windows'ta da `abort` başarısız çıkış
+/// kodudur). Kanarya testi filtreyle bulunamazsa alt süreç başarıyla çıkar ve bu test düşer.
+#[test]
+fn alloc_guard_is_armed() {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "alloc_canary",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CANARY_ENV, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "kanarya hayatta kaldı: {stdout} {stderr}"
+    );
+    assert!(!stdout.contains("CANARY-SURVIVED"), "{stdout}");
+    // Alt süreç kanaryayı gerçekten başlattı (yanlış filtreyle "başarısız" sayılmasın).
+    assert!(stdout.contains("alloc_canary"), "{stdout} {stderr}");
+}
+
 #[test]
 fn dsp_hot_path_does_not_allocate() {
     // Kurulum (RT dışı).

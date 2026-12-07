@@ -286,7 +286,11 @@ struct Encoded {
 }
 
 fn encode_stream(pcm: &[f32], params: &EncoderParams) -> Result<Encoded, AnyError> {
-    let mut enc = OpusEncoder::new(params).map_err(|e| format!("encoder: {e}"))?;
+    let enc = OpusEncoder::new(params).map_err(|e| format!("encoder: {e}"))?;
+    encode_with(enc, pcm)
+}
+
+fn encode_with(mut enc: OpusEncoder, pcm: &[f32]) -> Result<Encoded, AnyError> {
     let mut payload = [0u8; MAX_OPUS_PAYLOAD];
     let mut dgram = [0u8; MAX_DATAGRAM_LEN];
     let mut out = Encoded {
@@ -607,16 +611,30 @@ fn run_matrix(pcm: &[f32]) -> Result<(), AnyError> {
                 dtx: false,
                 frame: FrameDuration::Ms20,
             };
-            // FEC=1 + plp=0 sv-core doğrulamasında reddedilir (ADR-004 Ek A tuzağı);
-            // ölçüm için ayrı kaydedilir.
-            let line = match encode_stream(pcm, &params) {
-                Ok(e) => hist_line(&e.hist),
-                Err(e) => format!("reddedildi: {e}"),
+            let line = match matrix_row(pcm, &params) {
+                Ok((h, false)) => hist_line(&h),
+                // FEC=1 + plp=0 ürün yolunda reddedilir (ADR-004 Ek A tuzağı); burada
+                // yalnız ölçüm için doğrulama bilinçli atlanır.
+                Ok((h, true)) => format!("{} [ürün doğrulaması atlandı]", hist_line(&h)),
+                Err(e) => format!("hata: {e}"),
             };
             println!("{kbps:>3}k FEC{} plp{plp:>2} | {line}", u8::from(fec));
         }
     }
     Ok(())
+}
+
+/// Matris satırı: ürün doğrulamasından geçmeyen ayarlar (ör. FEC=1 + plp=0) yalnız bu ölçüm
+/// yolunda `new_unvalidated_for_measurement` ile kodlanır. İkinci değer: doğrulama atlandı mı.
+fn matrix_row(pcm: &[f32], params: &EncoderParams) -> Result<(ModeHistogram, bool), AnyError> {
+    let skipped = params.validate().is_err();
+    let enc = if skipped {
+        OpusEncoder::new_unvalidated_for_measurement(params)
+    } else {
+        OpusEncoder::new(params)
+    }
+    .map_err(|e| format!("encoder: {e}"))?;
+    Ok((encode_with(enc, pcm)?.hist, skipped))
 }
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -780,6 +798,30 @@ mod tests {
             without.plc_rate
         );
         assert!(with.snr_lost_db > without.snr_lost_db);
+    }
+
+    #[test]
+    fn matrix_measures_fec_without_loss_estimate() {
+        // DÜŞÜK-5: FEC=1 + plp=0 satırı reddedilmez, ölçülür (ürün doğrulaması atlanarak).
+        let pcm = synthetic_speech(4, 5);
+        let bad = EncoderParams {
+            fec: true,
+            packet_loss_perc: 0,
+            ..profile::resilient(10, 40_000)
+        };
+        assert!(bad.validate().is_err());
+        assert!(
+            encode_stream(&pcm, &bad).is_err(),
+            "ürün yolu yine reddeder"
+        );
+        let (h, skipped) = matrix_row(&pcm, &bad).unwrap();
+        assert!(skipped);
+        assert_eq!(h.packets, (pcm.len() / FRAME) as u64);
+        // ADR-004 Ek A: plp=0 iken FEC=1 LBRR üretmez.
+        assert_eq!(h.lbrr, 0, "{h:?}");
+        let (g, skipped) = matrix_row(&pcm, &profile::resilient(10, 40_000)).unwrap();
+        assert!(!skipped);
+        assert!(g.lbrr > 0, "{g:?}");
     }
 
     #[test]

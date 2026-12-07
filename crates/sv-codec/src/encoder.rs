@@ -71,6 +71,20 @@ impl OpusEncoder {
     /// Encoder'ı kurar ve `params`'ı uygular. RT dışında çağrılır (libopus bellek ayırır).
     pub fn new(params: &EncoderParams) -> Result<Self, CodecError> {
         params.validate()?;
+        Self::build(params)
+    }
+
+    /// **Yalnız ölçüm aracı içindir** (`codec_sim --matrix`, ADR-004 "T003 kapısı"):
+    /// [`EncoderParams::validate`]'i bilinçli olarak atlar; böylece ürün yolunda reddedilen
+    /// ayarlar (ör. FEC=1 + `packet_loss_perc = 0`) histogram için ölçülebilir. libopus'un
+    /// kendi argüman denetimi sürer. Ürün kodunda [`OpusEncoder::new`] kullanılır;
+    /// [`EncoderControl::apply`] her zaman doğrular.
+    #[doc(hidden)]
+    pub fn new_unvalidated_for_measurement(params: &EncoderParams) -> Result<Self, CodecError> {
+        Self::build(params)
+    }
+
+    fn build(params: &EncoderParams) -> Result<Self, CodecError> {
         let mut inner = opus::Encoder::new(SAMPLE_RATE_HZ, Channels::Mono, Application::Voip)
             .map_err(|e| backend_error(&e))?;
         inner.set_vbr(true).map_err(|e| backend_error(&e))?;
@@ -248,6 +262,11 @@ mod tests {
         assert_eq!(enc.apply(&bad), Err(CodecError::FecWithoutLossEstimate));
         assert_eq!(enc.current(), profile::quality(), "hata sonrası değişmez");
         assert!(OpusEncoder::new(&bad).is_err());
+        // Ölçüm yolu doğrulamayı atlar; ürün `apply`'ı yine reddeder.
+        let mut m = OpusEncoder::new_unvalidated_for_measurement(&bad).unwrap();
+        assert_eq!(m.current(), bad);
+        assert!(m.encode(&[0.1; 960], &mut out).is_ok());
+        assert_eq!(m.apply(&bad), Err(CodecError::FecWithoutLossEstimate));
     }
 
     #[test]
