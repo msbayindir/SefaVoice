@@ -3162,6 +3162,7 @@ dependencies = [
 name = "sv-codec"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc",
  "opus",
  "opusic-sys",
  "sv-core",
@@ -3190,6 +3191,7 @@ dependencies = [
 name = "sv-dsp-core"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc",
  "rubato",
  "sv-core",
  "thiserror 2.0.21",
@@ -3217,6 +3219,7 @@ dependencies = [
 name = "sv-jitter"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc",
  "sv-core",
  "thiserror 2.0.21",
 ]

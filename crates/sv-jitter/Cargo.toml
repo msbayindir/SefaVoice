@@ -10,5 +10,8 @@ repository.workspace = true
 [dependencies]
 sv-core.workspace = true
 thiserror.workspace = true
+[dev-dependencies]
+# Sıcak yolda allocation yokluğu testi (tests/no_alloc.rs).
+assert_no_alloc.workspace = true
 [lints]
 workspace = true

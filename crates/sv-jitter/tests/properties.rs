@@ -1,0 +1,319 @@
+//! Özellik testleri (TEST_PLAN "Özellik"): rastgele paket dizilerinde sınırlı bellek,
+//! monoton oynatma, bayraklı boşlukta PLC çalışmaması. Tohumlu, deterministik; duvar saati yok.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::collections::{BTreeMap, HashSet};
+
+use sv_core::net::datagram::{AudioFlags, AudioPacket, MAX_OPUS_PAYLOAD};
+use sv_jitter::buffer::{
+    BufferState, JitterBuffer, JitterConfig, MAX_CAPACITY_FRAMES, Playout, PushOutcome,
+};
+use sv_jitter::policy::FixedPolicy;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn chance(&mut self, permille: u64) -> bool {
+        self.below(1000) < permille
+    }
+}
+
+fn seq_of(p: &Playout<'_>) -> Option<u16> {
+    match p {
+        Playout::Packet { seq, .. }
+        | Playout::Fec { seq, .. }
+        | Playout::Conceal { seq, .. }
+        | Playout::Silence { seq, .. } => Some(*seq),
+        Playout::Idle | Playout::Buffering => None,
+    }
+}
+
+/// Kötü niyetli/rastgele girdi: sıra, zaman damgası, bayrak, yük uzunluğu (aşırı büyük dahil)
+/// tamamen rastgele. Panik yok, derinlik kapasiteyi aşmaz, oynatma bir yeniden eşleme/taşma
+/// olmadıkça tam olarak +1 ilerler ve aynı paket bir koşuda iki kez çalınmaz.
+#[test]
+fn random_garbage_is_bounded_and_playout_is_monotonic() {
+    let big = [0x5Au8; MAX_OPUS_PAYLOAD + 200];
+    for (seed, capacity) in [(1u64, 4usize), (2, 64), (3, 1024), (4, 16)] {
+        let mut rng = Rng(seed);
+        let cfg = JitterConfig {
+            capacity_frames: capacity,
+            ..JitterConfig::default()
+        };
+        let mut jb = JitterBuffer::new(cfg, Box::new(FixedPolicy::new(40, 60))).unwrap();
+        let mut now = 0u64;
+        let mut last_seq: Option<u16> = None;
+        let mut played_in_run: HashSet<u16> = HashSet::new();
+        // Biraz yapı olsun diye çoğu paket bir "taban" etrafında üretilir.
+        let mut base: u16 = rng.next() as u16;
+        let mut monotonic_checks = 0u64;
+        for _ in 0..100_000 {
+            now += rng.below(25_000);
+            if rng.chance(3) {
+                base = rng.next() as u16;
+            }
+            let seq = if rng.chance(700) {
+                base.wrapping_add(rng.below(80) as u16).wrapping_sub(10)
+            } else {
+                rng.next() as u16
+            };
+            let ts = if rng.chance(700) {
+                u32::from(seq).wrapping_mul(960)
+            } else {
+                rng.next() as u32
+            };
+            let flags = AudioFlags::from_bits((rng.next() & 0x07) as u8).unwrap();
+            let len = match rng.below(10) {
+                0 => 0,
+                1 => MAX_OPUS_PAYLOAD + 1 + rng.below(199) as usize,
+                _ => 1 + rng.below(MAX_OPUS_PAYLOAD as u64) as usize,
+            };
+            let p = AudioPacket {
+                flags,
+                seq,
+                timestamp: ts,
+                payload: &big[..len],
+            };
+            let before = jb.stats();
+            let outcome = jb.push(&p, now);
+            if len > MAX_OPUS_PAYLOAD || (len == 0 && !flags.contains(AudioFlags::SILENCE)) {
+                assert!(matches!(outcome, PushOutcome::Rejected(_)), "{outcome:?}");
+            }
+            if outcome == PushOutcome::Resynced || jb.stats().resyncs != before.resyncs {
+                last_seq = None;
+                played_in_run.clear();
+            }
+            assert!(jb.depth_frames() as usize <= capacity);
+
+            if rng.chance(600) {
+                let state_before = jb.state();
+                let before = jb.stats();
+                let (out_seq, is_packet, idle) = {
+                    let out = jb.pop(now);
+                    if let Playout::Packet { payload, .. }
+                    | Playout::Fec {
+                        next_payload: payload,
+                        ..
+                    } = out
+                    {
+                        assert!(!payload.is_empty() && payload.len() <= MAX_OPUS_PAYLOAD);
+                    }
+                    (
+                        seq_of(&out),
+                        matches!(out, Playout::Packet { .. }),
+                        matches!(out, Playout::Idle | Playout::Buffering),
+                    )
+                };
+                let after = jb.stats();
+                let dropped = after.overflow_dropped - before.overflow_dropped;
+                match (out_seq, last_seq) {
+                    (Some(s), Some(prev)) if state_before == BufferState::Playing => {
+                        let step = s.wrapping_sub(prev);
+                        assert_eq!(u64::from(step), 1 + dropped, "seed {seed}");
+                        monotonic_checks += 1;
+                    }
+                    _ => {}
+                }
+                if out_seq.is_some() {
+                    last_seq = out_seq;
+                }
+                if idle {
+                    last_seq = None;
+                    played_in_run.clear();
+                }
+                if is_packet {
+                    assert!(
+                        played_in_run.insert(out_seq.unwrap()),
+                        "aynı paket bir koşuda iki kez çalındı"
+                    );
+                }
+                assert!(jb.depth_frames() as usize <= capacity);
+            }
+        }
+        let s = jb.stats();
+        println!("seed {seed} cap {capacity}: checks {monotonic_checks} {s:?}");
+        // Test gerçekten oynatma yollarından geçmeli (boş geçmesin).
+        assert!(monotonic_checks > 1_000, "{monotonic_checks}");
+        assert!(s.played > 100 && s.concealed > 0 && s.late > 0 && s.rejected > 0);
+        assert!(s.max_depth_frames as usize <= capacity.min(MAX_CAPACITY_FRAMES));
+        assert!(s.received + s.rejected >= s.accepted);
+    }
+}
+
+/// Gerçekçi ağ: sıralı gönderim, kayıp, yeniden sıralama, çoğaltma, jitter. Hedef gecikme
+/// jitter'den büyük olduğundan oynatma anından önce gelen her paket tam olarak bir kez
+/// çalınır; eksikler FEC/PLC ile tam sayılır.
+#[test]
+fn realistic_network_plays_every_timely_packet_exactly_once() {
+    for seed in 10..20u64 {
+        let mut rng = Rng(seed);
+        let mut jb =
+            JitterBuffer::new(JitterConfig::default(), Box::new(FixedPolicy::new(80, 100)))
+                .unwrap();
+        let frames = 5_000u64;
+        let start_seq: u16 = rng.next() as u16;
+        let start_ts: u32 = rng.next() as u32;
+        // (varış, sıra no, zaman damgası, fec bayrağı)
+        let mut arrivals: Vec<(u64, u16, u32, bool)> = Vec::new();
+        let mut sent: BTreeMap<u16, bool> = BTreeMap::new();
+        for k in 0..frames {
+            let seq = start_seq.wrapping_add(k as u16);
+            let ts = start_ts.wrapping_add((k as u32).wrapping_mul(960));
+            let fec = rng.chance(500);
+            if rng.chance(50) {
+                continue; // %5 kayıp
+            }
+            let t = k * 20_000 + 20_000 + rng.below(60_000); // 20 + 0..60 ms
+            arrivals.push((t, seq, ts, fec));
+            sent.insert(seq, fec);
+            if rng.chance(20) {
+                arrivals.push((t + rng.below(30_000), seq, ts, fec)); // çoğaltma
+            }
+        }
+        arrivals.sort_by_key(|a| a.0);
+        let first_arrival = arrivals[0].0;
+        let payload = [0xF8u8, 0x01, 0x02];
+        let mut idx = 0;
+        let mut now = first_arrival;
+        let mut played: Vec<u16> = Vec::new();
+        let mut outputs: Vec<(u16, &'static str)> = Vec::new();
+        let mut fec_ok = 0u64;
+        while outputs.len() < (frames - 10) as usize {
+            while idx < arrivals.len() && arrivals[idx].0 <= now {
+                let (t, seq, ts, fec) = arrivals[idx];
+                let flags = if fec {
+                    AudioFlags::FEC
+                } else {
+                    AudioFlags::empty()
+                };
+                jb.push(
+                    &AudioPacket {
+                        flags,
+                        seq,
+                        timestamp: ts,
+                        payload: &payload,
+                    },
+                    t,
+                );
+                idx += 1;
+            }
+            match jb.pop(now) {
+                Playout::Packet { seq, .. } => {
+                    played.push(seq);
+                    outputs.push((seq, "pkt"));
+                }
+                Playout::Fec { seq, .. } => {
+                    // FEC yalnız bir sonraki paket FEC bayraklıysa.
+                    assert_eq!(sent.get(&seq.wrapping_add(1)), Some(&true));
+                    fec_ok += 1;
+                    outputs.push((seq, "fec"));
+                }
+                Playout::Conceal { seq, .. } => outputs.push((seq, "plc")),
+                Playout::Silence { .. } => panic!("SILENCE bayrağı yokken sessizlik"),
+                Playout::Idle | Playout::Buffering => {}
+            }
+            now += 20_000;
+        }
+        // Çıktı kesintisiz ve +1 artan; her gönderilen paket en çok bir kez çalınır.
+        for w in outputs.windows(2) {
+            assert_eq!(w[1].0, w[0].0.wrapping_add(1));
+        }
+        let unique: HashSet<u16> = played.iter().copied().collect();
+        assert_eq!(unique.len(), played.len());
+        let s = jb.stats();
+        assert_eq!(s.late, 0, "hedef 80 ms > jitter 60 ms: geç paket olmamalı");
+        assert_eq!(s.overflow_dropped, 0);
+        assert!(s.duplicate > 0);
+        // Eksikler: çalınmayan her frame FEC ya da PLC'dir; FEC sayısı tutarlı.
+        let lost = outputs.iter().filter(|o| o.1 != "pkt").count() as u64;
+        assert_eq!(lost, s.lost());
+        assert_eq!(fec_ok, s.fec_recovered);
+        assert!(s.fec_recovered > 0 && s.concealed > 0);
+        for (seq, kind) in &outputs {
+            assert_eq!(*kind == "pkt", sent.contains_key(seq), "seq {seq}");
+        }
+    }
+}
+
+/// Konuşma aralıkları + susturma/DTX boşlukları (sıra numarası paket başına artar, zaman
+/// damgası boşlukta sıçrar). Ağda kayıp yokken hiç PLC çalışmamalı, kayıp sayılmamalı.
+#[test]
+fn flagged_gaps_never_trigger_plc() {
+    for seed in 30..40u64 {
+        let mut rng = Rng(seed);
+        let mut jb =
+            JitterBuffer::new(JitterConfig::default(), Box::new(FixedPolicy::new(40, 60))).unwrap();
+        let payload = [0xF8u8, 0x01];
+        let mut seq: u16 = rng.next() as u16;
+        let mut ts: u32 = rng.next() as u32;
+        let mut t = 0u64;
+        let mut silence_frames = 0u64;
+        for _spurt in 0..40 {
+            let len = 5 + rng.below(50);
+            for i in 0..len {
+                let flags = if i + 1 == len {
+                    AudioFlags::SILENCE
+                } else {
+                    AudioFlags::empty()
+                };
+                jb.push(
+                    &AudioPacket {
+                        flags,
+                        seq,
+                        timestamp: ts,
+                        payload: &payload,
+                    },
+                    t + rng.below(10_000),
+                );
+                let out = jb.pop(t);
+                assert!(!matches!(
+                    out,
+                    Playout::Conceal { .. } | Playout::Fec { .. }
+                ));
+                seq = seq.wrapping_add(1);
+                ts = ts.wrapping_add(960);
+                t += 20_000;
+            }
+            // Boşluk: gönderici susar (0.1–3 s); sıra numarası artmaz, zaman damgası ilerler.
+            let gap = 5 + rng.below(150);
+            for _ in 0..gap {
+                let out = jb.pop(t);
+                assert!(
+                    !matches!(out, Playout::Conceal { .. } | Playout::Fec { .. }),
+                    "{out:?}"
+                );
+                if matches!(out, Playout::Silence { .. }) {
+                    silence_frames += 1;
+                }
+                ts = ts.wrapping_add(960);
+                t += 20_000;
+            }
+        }
+        let s = jb.stats();
+        assert_eq!(s.lost(), 0, "seed {seed}: {s:?}");
+        assert_eq!(s.rebuffers, 0);
+        assert!(s.silence_frames >= silence_frames && silence_frames > 0);
+        assert!(
+            s.resyncs >= 30,
+            "her konuşma başında yeniden eşleme: {}",
+            s.resyncs
+        );
+    }
+}
