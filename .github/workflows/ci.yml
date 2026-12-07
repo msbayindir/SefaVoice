@@ -151,6 +151,18 @@ jobs:
           }
           if ($bad -gt 0) { exit 1 }
 
+      # T007 hazirligi: derlenmis programlar indirilebilsin. Yalniz onceki tum adimlar
+      # basariliysa (varsayilan `success()`): kirmizi derleme dagitilmaz.
+      - name: Derlenmis programlari yukle (sefavoice.exe, call.exe)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sefavoice-windows-x64
+          path: |
+            target/release/sefavoice.exe
+            target/release/call.exe
+          if-no-files-found: error
+          retention-days: 30
+
   supply-chain:
     name: supply-chain (cargo-deny, cargo-audit)
     runs-on: ubuntu-latest
