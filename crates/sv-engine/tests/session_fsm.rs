@@ -1182,6 +1182,7 @@ enum NetEv {
         from: usize,
         generation: u64,
         epoch: u64,
+        invited: bool,
     },
     /// Arayana sonuç.
     DialResult {
@@ -1209,10 +1210,14 @@ struct Duo {
 
 impl Duo {
     fn new(seed: u64) -> Self {
+        Self::with_stores(seed, store(Some(BIG_PEER)), store(Some(SMALL_PEER)))
+    }
+
+    fn with_stores(seed: u64, s0: Arc<MemoryStore>, s1: Arc<MemoryStore>) -> Self {
         let keys = [SMALL_PEER, BIG_PEER];
         let mut r = [
-            Rig::keyed(store(Some(keys[1])), cfg(), keys[0]),
-            Rig::keyed(store(Some(keys[0])), cfg(), keys[1]),
+            Rig::keyed(s0, cfg(), keys[0]),
+            Rig::keyed(s1, cfg(), keys[1]),
         ];
         let t = r[0].now;
         r[1].now = t;
@@ -1239,6 +1244,20 @@ impl Duo {
         self.net();
     }
 
+    fn dial(&mut self, side: usize, generation: u64, invited: bool) {
+        let at = self.now() + Duration::from_millis(5) + self.rng.ms(250);
+        let epoch = self.epoch[side];
+        self.queue.push((
+            at,
+            NetEv::Handshake {
+                from: side,
+                generation,
+                epoch,
+                invited,
+            },
+        ));
+    }
+
     /// Sürücü eylemlerini sahte ağa çevirir.
     fn net(&mut self) {
         for side in 0..2 {
@@ -1246,17 +1265,17 @@ impl Duo {
                 match a {
                     NetAction::SetListening(on) => self.listening[side] = on,
                     NetAction::CancelDials => self.epoch[side] += 1,
-                    NetAction::DialPinned { generation, .. } => {
-                        let at = self.now() + Duration::from_millis(5) + self.rng.ms(250);
-                        let epoch = self.epoch[side];
-                        self.queue.push((
-                            at,
-                            NetEv::Handshake {
-                                from: side,
-                                generation,
-                                epoch,
-                            },
-                        ));
+                    NetAction::DialPinned { generation, .. } => self.dial(side, generation, false),
+                    NetAction::DialInvite { generation, .. } => self.dial(side, generation, true),
+                    NetAction::HostInvite { .. } => {
+                        let code = invite_text(
+                            key(self.keys[side]),
+                            addr(),
+                            Duration::from_secs(300),
+                            unix_now(),
+                        );
+                        self.r[side].s.invite_created(Ok(code));
+                        self.r[side].pump();
                     }
                     _ => {}
                 }
@@ -1276,14 +1295,24 @@ impl Duo {
                     from,
                     generation,
                     epoch,
+                    invited,
                 } => {
                     if epoch != self.epoch[from] {
                         continue; // Arama el sıkışmadan önce iptal edildi.
                     }
                     let to = 1 - from;
                     let result = if self.listening[to] {
-                        let (dl, dp) = FakeLink::pinned(key(self.keys[to]), true);
-                        let (il, ip) = FakeLink::pinned(key(self.keys[from]), false);
+                        let ((dl, dp), (il, ip)) = if invited {
+                            (
+                                FakeLink::invited(key(self.keys[to]), true, [3, 1, 4, 1]),
+                                FakeLink::invited(key(self.keys[from]), false, [3, 1, 4, 1]),
+                            )
+                        } else {
+                            (
+                                FakeLink::pinned(key(self.keys[to]), true),
+                                FakeLink::pinned(key(self.keys[from]), false),
+                            )
+                        };
                         dp.0.lock().unwrap().remote = Some(ip.clone());
                         ip.0.lock().unwrap().remote = Some(dp.clone());
                         self.pairs.push((dp, ip));
@@ -1482,4 +1511,97 @@ fn cross_legs_converge_on_simultaneous_call_and_reconnect() {
             "tohum {seed}: yeniden bağlanma yolu çalışmadı"
         );
     }
+}
+
+/// REVIEW T006 DÜŞÜK-5: tek taraflı sabitleme. Eşleşme sırasında yol, A'nın onayı B'ye
+/// ulaşmadan ölür: A sabitler (Bağlı), B sabitlemez (geçici bağlantı iz bırakmadan kapanır).
+/// A 60 s yeniden bağlanmayı dener (B dinlemiyor) → "Yeni davet gerekli". Yeni davetle
+/// yeniden eşleşme iki tarafı da sabitler ve sonraki eşleşmiş arama bağlanır.
+#[test]
+fn one_sided_pin_leads_to_new_invite_and_re_pairing_recovers() {
+    let (sa, sb) = (store(None), store(None));
+    let before_b = blob(&sb);
+    let mut d = Duo::with_stores(7, sa.clone(), sb.clone());
+    let (a, b) = (0usize, 1usize);
+    let invite = || {
+        invite_text(
+            key(SMALL_PEER),
+            addr(),
+            Duration::from_secs(300),
+            unix_now(),
+        )
+    };
+
+    // Davet → iki tarafta BağlıGeçici.
+    d.cmd(a, SessionCommand::CreateRoom);
+    d.cmd(b, SessionCommand::JoinWithInvite(invite()));
+    d.run(Duration::from_millis(600));
+    assert_eq!(d.r[a].s.state(), SessionState::ConnectedProvisional);
+    assert_eq!(d.r[b].s.state(), SessionState::ConnectedProvisional);
+
+    // B onaylar (A'ya ulaşır); yol ölür; A onaylar (B'ye ulaşmaz) → yalnız A sabitler.
+    d.cmd(b, SessionCommand::ConfirmSas(true));
+    let open = d.open_pairs();
+    assert_eq!(open.len(), 1);
+    for p in [&open[0].0, &open[0].1] {
+        p.0.lock().unwrap().dead = true;
+    }
+    d.step(Duration::from_millis(10));
+    d.cmd(a, SessionCommand::ConfirmSas(true));
+    assert_eq!(d.r[a].s.state(), SessionState::Connected);
+    assert_eq!(pinned_in(&sa), Some([BIG_PEER; 32]));
+    assert_eq!(pinned_in(&sb), None);
+    for p in [&open[0].0, &open[0].1] {
+        p.push(TransportEvent::Closed {
+            code: None,
+            by_peer: false,
+        });
+    }
+    d.step(Duration::from_millis(10));
+    assert_eq!(d.r[b].s.state(), SessionState::Idle);
+    assert!(d.r[b].errors().contains(&text::PROVISIONAL_CLOSED));
+    assert_eq!(blob(&sb), before_b, "B'de iz yok");
+    assert_eq!(d.r[a].s.state(), SessionState::Reconnecting);
+
+    // A 60 s boyunca arar; B dinlemediği için ulaşamaz → Yeni davet gerekli.
+    d.run(Duration::from_secs(59));
+    assert_eq!(d.r[a].s.state(), SessionState::Reconnecting);
+    d.run(Duration::from_secs(2));
+    assert_eq!(d.r[a].s.state(), SessionState::NewInviteRequired);
+    assert!(d.r[a].errors().contains(&text::NEW_INVITE_REQUIRED));
+    // B'nin eşleşmiş araması: eşleşme yok.
+    d.cmd(b, SessionCommand::CallPairedPeer);
+    assert!(d.r[b].errors().contains(&text::NOT_PAIRED));
+
+    // Yeni davetle yeniden eşleşme: A'nın kayıtlı eşi aynı anahtar (değiştirme uyarısı yok).
+    d.cmd(a, SessionCommand::CreateRoom);
+    d.cmd(b, SessionCommand::JoinWithInvite(invite()));
+    d.run(Duration::from_millis(600));
+    assert_eq!(d.r[a].s.state(), SessionState::ConnectedProvisional);
+    assert!(d.r[a].has_event(|e| matches!(
+        e,
+        SessionEvent::SasPrompt {
+            replaces_pinned: false,
+            ..
+        }
+    )));
+    d.cmd(a, SessionCommand::ConfirmSas(true));
+    d.cmd(b, SessionCommand::ConfirmSas(true));
+    d.run(Duration::from_millis(200));
+    assert!(
+        d.converged(),
+        "{:?}/{:?}",
+        d.r[a].s.state(),
+        d.r[b].s.state()
+    );
+    assert_eq!(pinned_in(&sa), Some([BIG_PEER; 32]));
+    assert_eq!(pinned_in(&sb), Some([SMALL_PEER; 32]));
+
+    // Sonraki eşleşmiş arama iki taraftan da bağlanır.
+    d.cmd(b, SessionCommand::HangUp);
+    d.run(Duration::from_millis(500));
+    assert_eq!(d.r[a].s.state(), SessionState::Idle);
+    d.cmd(a, SessionCommand::CallPairedPeer);
+    d.cmd(b, SessionCommand::CallPairedPeer);
+    d.assert_converges(Duration::from_secs(20), "yeniden eşleşme sonrası arama", 7);
 }
