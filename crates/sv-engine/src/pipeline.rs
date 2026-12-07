@@ -392,31 +392,48 @@ impl RestartBudget {
     }
 }
 
-#[cfg(windows)]
-fn register_mmcss(
+/// MMCSS kaydının platformdan bağımsız kısmı (REVIEW T005-B10): istenmediyse kaydedici
+/// çağrılmaz; başarıda koruyucu döner (thread ömrü boyunca tutulur, düşünce kayıt bırakılır),
+/// başarısızlıkta durum ve ham hata kodu sayaca yazılır, thread normal öncelikle sürer.
+fn register_mmcss_with<G>(
     enabled: bool,
     metrics: &PipelineMetrics,
     rx: bool,
-) -> Option<sv_audio_io::mmcss::MmcssGuard> {
+    register: impl FnOnce() -> Result<G, i32>,
+) -> Option<G> {
     if !enabled {
+        metrics.set_mmcss(rx, MmcssStatus::NotRequested);
         return None;
     }
-    match sv_audio_io::mmcss::MmcssGuard::register(sv_audio_io::mmcss::MmcssTask::ProAudio) {
+    match register() {
         Ok(g) => {
+            metrics.set_mmcss_error(rx, 0);
             metrics.set_mmcss(rx, MmcssStatus::Registered);
             Some(g)
         }
-        Err(_) => {
+        Err(code) => {
+            metrics.set_mmcss_error(rx, code);
             metrics.set_mmcss(rx, MmcssStatus::Failed);
             None
         }
     }
 }
 
+#[cfg(windows)]
+fn register_mmcss(
+    enabled: bool,
+    metrics: &PipelineMetrics,
+    rx: bool,
+) -> Option<sv_audio_io::mmcss::MmcssGuard> {
+    register_mmcss_with(enabled, metrics, rx, || {
+        sv_audio_io::mmcss::MmcssGuard::register(sv_audio_io::mmcss::MmcssTask::ProAudio)
+    })
+}
+
+/// MMCSS yalnız Windows'ta vardır: başka platformda istenmiş sayılmaz.
 #[cfg(not(windows))]
 fn register_mmcss(_enabled: bool, metrics: &PipelineMetrics, rx: bool) -> Option<()> {
-    metrics.set_mmcss(rx, MmcssStatus::NotRequested);
-    None
+    register_mmcss_with(false, metrics, rx, || Ok(()))
 }
 
 struct TxThread {
@@ -1246,5 +1263,65 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.stop_inner();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicU32;
+
+    /// Kayıt koruyucusu yerine: düşünce "bırakıldı" sayar.
+    struct FakeGuard(Arc<AtomicU32>);
+
+    impl Drop for FakeGuard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn mmcss_registration_states_and_release() {
+        let m = PipelineMetrics::new(1, 1);
+        let released = Arc::new(AtomicU32::new(0));
+        let calls = AtomicU32::new(0);
+
+        // İstenmedi: kaydedici çağrılmaz.
+        let g = register_mmcss_with(false, &m, false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FakeGuard(Arc::clone(&released)))
+        });
+        assert!(g.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(m.snapshot().tx_mmcss, MmcssStatus::NotRequested);
+
+        // Başarı: koruyucu thread ömrü boyunca tutulur; düşünce kayıt bırakılır.
+        let g = register_mmcss_with(true, &m, false, || {
+            Ok::<_, i32>(FakeGuard(Arc::clone(&released)))
+        });
+        assert!(g.is_some());
+        let s = m.snapshot();
+        assert_eq!((s.tx_mmcss, s.tx_mmcss_error), (MmcssStatus::Registered, 0));
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        drop(g);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+
+        // Başarısızlık: durum ve ham hata kodu yazılır; RX ayrı.
+        let code = 0x8007_0005_u32 as i32; // E_ACCESSDENIED
+        let g = register_mmcss_with(true, &m, true, || Err::<FakeGuard, _>(code));
+        assert!(g.is_none());
+        let s = m.snapshot();
+        assert_eq!(s.rx_mmcss, MmcssStatus::Failed);
+        assert_eq!(s.rx_mmcss_error, 0x8007_0005);
+        assert_eq!(s.tx_mmcss, MmcssStatus::Registered);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn mmcss_is_not_requested_off_windows() {
+        let m = PipelineMetrics::new(1, 1);
+        assert!(register_mmcss(true, &m, false).is_none());
+        assert_eq!(m.snapshot().tx_mmcss, MmcssStatus::NotRequested);
     }
 }

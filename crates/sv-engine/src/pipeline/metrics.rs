@@ -99,6 +99,9 @@ pub struct PipelineMetrics {
     pub(crate) rx_restarts: AtomicU32,
     pub(crate) tx_mmcss: AtomicU8,
     pub(crate) rx_mmcss: AtomicU8,
+    /// Son MMCSS kayıt hatası (ham HRESULT; 0 = yok).
+    pub(crate) tx_mmcss_error: AtomicU32,
+    pub(crate) rx_mmcss_error: AtomicU32,
     pub(crate) events_dropped: AtomicU64,
     /// RT thread'lerinin **uyguladığı** medya durumu (bit alanı, [`AppliedMedia`]); denetleyici
     /// istenen durumla karşılaştırıp onay verir (REVIEW T005-B4).
@@ -178,6 +181,8 @@ impl PipelineMetrics {
             rx_restarts: AtomicU32::new(0),
             tx_mmcss: AtomicU8::new(0),
             rx_mmcss: AtomicU8::new(0),
+            tx_mmcss_error: AtomicU32::new(0),
+            rx_mmcss_error: AtomicU32::new(0),
             events_dropped: AtomicU64::new(0),
             media_applied: AtomicU8::new(0),
         }
@@ -246,6 +251,15 @@ impl PipelineMetrics {
     pub(crate) fn set_mmcss(&self, rx: bool, status: MmcssStatus) {
         let slot = if rx { &self.rx_mmcss } else { &self.tx_mmcss };
         slot.store(status.code(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_mmcss_error(&self, rx: bool, hresult: i32) {
+        let slot = if rx {
+            &self.rx_mmcss_error
+        } else {
+            &self.tx_mmcss_error
+        };
+        slot.store(hresult as u32, Ordering::Relaxed);
     }
 
     pub(crate) fn store_peer_report(&self, r: &ReceiverReport) {
@@ -342,6 +356,8 @@ impl PipelineMetrics {
             rx_restarts: self.rx_restarts.load(Ordering::Relaxed),
             tx_mmcss: MmcssStatus::from_code(self.tx_mmcss.load(Ordering::Relaxed)),
             rx_mmcss: MmcssStatus::from_code(self.rx_mmcss.load(Ordering::Relaxed)),
+            tx_mmcss_error: self.tx_mmcss_error.load(Ordering::Relaxed),
+            rx_mmcss_error: self.rx_mmcss_error.load(Ordering::Relaxed),
             events_dropped: l(&self.events_dropped),
         }
     }
@@ -447,6 +463,10 @@ pub struct PipelineSnapshot {
     pub tx_mmcss: MmcssStatus,
     /// RX MMCSS durumu.
     pub rx_mmcss: MmcssStatus,
+    /// TX MMCSS kayıt hatası (ham HRESULT, `u32` olarak; 0 = yok).
+    pub tx_mmcss_error: u32,
+    /// RX MMCSS kayıt hatası.
+    pub rx_mmcss_error: u32,
     /// Olay kuyruğu dolu olduğu için atılan pipeline olayı.
     pub events_dropped: u64,
 }

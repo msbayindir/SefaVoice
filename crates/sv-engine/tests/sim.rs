@@ -208,6 +208,109 @@ fn lost_silence_packets_do_not_clip_talkspurt_start() {
     assert!(sl.rx_concealed <= 10, "{}", sl.rx_concealed);
 }
 
+/// Kısa susmalar (60, 120, 180 ms; REVIEW T005-B10): SILENCE 2–3 kez aynı (seq, ts) ile
+/// gider, sonraki ses paketinin zaman damgası susma süresi kadar ilerler; SILENCE paketlerinin
+/// hepsi kaybolsa da konuşmanın yeniden başlangıcı kırpılmaz ve gecikmez.
+#[test]
+fn short_silences_with_lost_silence_packets_do_not_clip_restart() {
+    type Run = (
+        Vec<SentInfo>,
+        Vec<f32>,
+        sv_engine::pipeline::PipelineSnapshot,
+    );
+    fn run(silence_ms: u64, drop_silence: bool) -> Run {
+        let mut sim = SimCall::new(SimConfig {
+            signal: sine(0.3),
+            tap_seconds: 3,
+            link: LinkConfig {
+                drop: drop_silence.then_some((|p: &SentInfo, _| p.silence) as DropFn),
+                ..LinkConfig::default()
+            },
+            ..SimConfig::default()
+        });
+        sim.run_ms(1_000);
+        sim.tx_cmd(PipelineCommand::SetMuted(true));
+        sim.run_ms(silence_ms);
+        sim.tx_cmd(PipelineCommand::SetMuted(false));
+        sim.run_ms(1_000);
+        let snap = sim.metrics.snapshot();
+        (sim.sent(), sim.drain_tap(), snap)
+    }
+    for silence_ms in [60u64, 120, 180] {
+        let (sent, base, sb) = run(silence_ms, false);
+        let silence: Vec<_> = sent.iter().filter(|p| p.silence).collect();
+        assert!(
+            (2..=usize::from(SILENCE_REPEATS)).contains(&silence.len()),
+            "{silence_ms} ms: {} SILENCE",
+            silence.len()
+        );
+        let (sseq, sts) = (silence[0].seq, silence[0].ts);
+        assert!(silence.iter().all(|p| p.seq == sseq && p.ts == sts));
+        let pos = sent.iter().position(|p| p.silence).unwrap();
+        let before = sent[pos - 1];
+        let after = *sent[pos..].iter().find(|p| !p.silence).unwrap();
+        assert_eq!(sseq, before.seq.wrapping_add(1));
+        assert_eq!(
+            after.seq,
+            sseq.wrapping_add(1),
+            "seq yalnız gönderimde artar"
+        );
+        assert_eq!(sts, before.ts.wrapping_add(960));
+        // ts gerçek zamanla ilerler: susma süresi ± bir frame.
+        let gap = u64::from(after.ts.wrapping_sub(sts));
+        let want = silence_ms * 48;
+        assert!(
+            gap + 960 >= want && gap <= want + 960,
+            "{silence_ms} ms: ts boşluğu {gap}, beklenen ≈ {want}"
+        );
+        assert_eq!(
+            sb.rx_concealed, 0,
+            "{silence_ms} ms: kayıpsız susma PLC çalıştırdı"
+        );
+
+        let (_, lossy, sl) = run(silence_ms, true);
+        // Kırpılma yok: gönderilen her ses paketi iki koşuda da çalındı (geç/taşma/yeniden
+        // tamponlama yüzünden atılan yok).
+        assert_eq!(sl.rx_played, sb.rx_played, "{silence_ms} ms: {sl:?}");
+        assert_eq!(
+            sl.rx_late + sl.rx_overflow_dropped + sl.rx_rebuffers,
+            0,
+            "{sl:?}"
+        );
+        let cl = sl.rx_concealed;
+        // Çıkış gecikmeli: kayıpsız çıkıştaki susma penceresinin bittiği yerden ölç.
+        let quiet = window_rms(&base[RATE..], WIN)
+            .iter()
+            .position(|r| *r < 1e-3)
+            .unwrap()
+            * WIN
+            + RATE;
+        let from = quiet;
+        let b = first_loud_window(&base, from, 0.1).unwrap();
+        let l = first_loud_window(&lossy, from, 0.1).unwrap();
+        assert!(
+            l <= b + 2,
+            "{silence_ms} ms: kayıplı başlangıç {l} > kayıpsız {b} + 2 pencere"
+        );
+        let count = |x: &[f32]| {
+            window_rms(&x[from..RATE * 2], WIN)
+                .iter()
+                .filter(|r| **r > 0.1)
+                .count()
+        };
+        let (nb, nl) = (count(&base), count(&lossy));
+        assert!(
+            nl + 2 >= nb,
+            "{silence_ms} ms: konuşma kırpıldı {nl} < {nb}"
+        );
+        assert!(cl <= 10, "{silence_ms} ms: PLC {cl}");
+        eprintln!(
+            "{silence_ms} ms susma: SILENCE {}, ts boşluğu {gap}, başlangıç pencere kayıpsız {b} / kayıplı {l}, PLC kayıplı {cl}",
+            silence.len()
+        );
+    }
+}
+
 #[test]
 fn ptt_preroll_and_tail() {
     let mut sim = SimCall::new(SimConfig {
@@ -320,7 +423,13 @@ fn drift_run(cap_ppm: i32, ren_ppm: i32, seconds: u64) -> DriftOutcome {
 /// dönüşümü yoksa da kayma için çalışır). Gönderen saati alıcıdan ±500 ppm farklı.
 /// Denetimsiz 60 s'de ±30 ms birikir/boşalır (taşma ya da PLC); denetimle tampon sınırlı
 /// kalır, kayıp/taşma olmaz, düzeltme doğru yönde ve resampler'a gerçekten uygulanmış.
-/// Tam yakınsama (≈ 50 s zaman sabiti) T003 `drift_sim` 10 dk testinde gösterilir.
+/// Varsayılan kazançlarla (Kp = 20 ppm/ms, Ki = 0,1 ppm/(ms·s)) kapalı döngü kritik
+/// sönümlüdür ve **çift kutbu s = −0,01 1/s'dedir: zaman sabiti ≈ 100 s** (önceki "≈ 50 s"
+/// beyanı yanlıştı; REVIEW T005-B6). Sabit kayma `d` (ppm) için hata
+/// `e(t) = d·10⁻³·t·e^(−t/τ)` ms; tepe `t = τ`'da `d·0,1/e` ms: ±500 ppm → ≈ 18,4 ms,
+/// ±1000 ppm → ≈ 36,8 ms (2 s'lik ölçüm süzgeci tepeyi ≈ %3 artırır). Tepe 60 s'lik
+/// pipeline koşusunda görülmez; [`drift_transient_peak_matches_closed_loop_analysis`] gerçek
+/// `DriftController`'ı bir tesis modeliyle 1000 s koşturup tepeyi ölçer.
 #[test]
 fn drift_is_absorbed_by_single_resampler() {
     for (cap, ren, sign) in [(400, -100, 1.0), (-300, 200, -1.0)] {
@@ -329,10 +438,15 @@ fn drift_is_absorbed_by_single_resampler() {
         let (lo, hi) = tail
             .iter()
             .fold((u32::MAX, 0), |a, d| (a.0.min(*d), a.1.max(*d)));
+        let model = drift_model(f64::from(cap - ren), 60.0);
         eprintln!(
-            "kayma cap {cap} ren {ren} ppm: düzeltme {ppm:.0} ppm, oran {ratio:.6}, derinlik son 20 s {lo}..{hi} ms"
+            "kayma cap {cap} ren {ren} ppm: düzeltme {ppm:.0} ppm (model {:.0}), oran {ratio:.6}, derinlik son 20 s {lo}..{hi} ms",
+            model.corr_end_ppm
         );
         assert!(ppm * sign > 150.0, "düzeltme {ppm} ppm (yön {sign})");
+        // Not: pipeline'daki derinlik ölçümü frame adımlı (20 ms) ve başlangıç derinliği
+        // hedefte değil; 60 s'deki düzeltme modelden sapar (ölçülen 336/−202 ppm, model
+        // ±392 ppm). Model yalnız bilgi için yazdırılır; geçici tepe analiz testindedir.
         assert!(
             ((1.0 - ratio) * 1e6 - ppm).abs() < 50.0,
             "resampler oranı {ratio} düzeltmeyle uyuşmuyor ({ppm} ppm)"
@@ -348,6 +462,79 @@ fn drift_is_absorbed_by_single_resampler() {
         let min = wins.iter().copied().fold(f64::MAX, f64::min);
         assert!(min > 0.18, "kayma düzeltmesinde kesinti: {min}");
     }
+}
+
+struct DriftModel {
+    peak_err_ms: f64,
+    peak_t_s: f64,
+    corr_end_ppm: f64,
+}
+
+/// Gerçek `DriftController` (varsayılan kazançlar, 10 ms adım) + tesis modeli: RX tamponu
+/// `(d − düzeltme)·10⁻³` ms/s büyür. Pipeline'daki ile aynı denetleyici kodu.
+fn drift_model(d_ppm: f64, seconds: f64) -> DriftModel {
+    let mut c =
+        sv_jitter::drift::DriftController::new(sv_jitter::drift::DriftConfig::default()).unwrap();
+    let (dt, target) = (0.01, 50.0);
+    let mut depth = target;
+    let (mut peak, mut peak_t) = (0.0f64, 0.0);
+    let steps = (seconds / dt) as u64;
+    for i in 0..steps {
+        let _ = c.update(depth, target, dt);
+        depth += (d_ppm - c.correction_ppm()) * 1e-3 * dt;
+        let e = (depth - target).abs();
+        if e > peak {
+            peak = e;
+            peak_t = (i + 1) as f64 * dt;
+        }
+    }
+    DriftModel {
+        peak_err_ms: peak,
+        peak_t_s: peak_t,
+        corr_end_ppm: c.correction_ppm(),
+    }
+}
+
+/// REVIEW T005-B6: kayma denetleyicisinin geçici hatası analitik sınırla doğrulanır (kazanç
+/// değişmedi). Kritik sönümlü çift kutup τ = 1000/Kp·2 = 100 s; tepe `d·0,1/e` ms, `t ≈ τ`.
+#[test]
+fn drift_transient_peak_matches_closed_loop_analysis() {
+    let cfg = sv_jitter::drift::DriftConfig::default();
+    // Karakteristik denklem s² + 10⁻³·Kp·s + 10⁻³·Ki = 0; kritik sönüm: (10⁻³Kp)² = 4·10⁻³Ki.
+    let a = 1e-3 * cfg.kp_ppm_per_ms;
+    let b = 1e-3 * cfg.ki_ppm_per_ms_s;
+    assert!((a * a - 4.0 * b).abs() < 1e-12, "kritik sönüm değil");
+    let tau = 2.0 / a;
+    assert!((tau - 100.0).abs() < 1e-9, "τ = {tau} s");
+    for d in [500.0f64, -500.0, 1_000.0, -1_000.0] {
+        let m = drift_model(d, 1_000.0);
+        let analytic = d.abs() * 1e-3 * tau / core::f64::consts::E;
+        eprintln!(
+            "kayma {d:+.0} ppm: tepe hata {:.1} ms @ {:.0} s (analitik süzgeçsiz {analytic:.1} ms @ {tau:.0} s)",
+            m.peak_err_ms, m.peak_t_s
+        );
+        assert!(
+            m.peak_err_ms >= analytic && m.peak_err_ms <= analytic * 1.08,
+            "tepe {} ms, analitik {analytic} ms",
+            m.peak_err_ms
+        );
+        assert!(
+            (85.0..=115.0).contains(&m.peak_t_s),
+            "tepe zamanı {} s",
+            m.peak_t_s
+        );
+        // 10τ'da yakınsar: düzeltme kaymaya eşit (± %2).
+        assert!(
+            (m.corr_end_ppm - d).abs() < d.abs() * 0.02,
+            "{} ≠ {d}",
+            m.corr_end_ppm
+        );
+    }
+    // ±500 ppm tepesi ≈ 19 ms, ±1000 ppm ≈ 37–38 ms (REVIEW T005-B6 değerleri).
+    let p500 = drift_model(500.0, 400.0).peak_err_ms;
+    let p1000 = drift_model(1_000.0, 400.0).peak_err_ms;
+    assert!((18.0..=20.0).contains(&p500), "{p500}");
+    assert!((36.0..=40.0).contains(&p1000), "{p1000}");
 }
 
 #[test]
