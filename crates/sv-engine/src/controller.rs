@@ -273,6 +273,8 @@ impl Controller {
     /// İstenen ve uygulanan medya durumu (UI göstergesi bunu kullanır).
     pub fn media_status(&self) -> MediaStatus {
         let requested_tx_muted = self.effective_tx_muted();
+        // N5: önce sayaçlar (Acquire), sonra bitler: sayaçlar eşitse bitler son komutu yansıtır.
+        let in_sync = self.pipeline.as_ref().is_some_and(Pipeline::media_in_sync);
         let applied = self
             .pipeline
             .as_ref()
@@ -280,6 +282,7 @@ impl Controller {
             .unwrap_or_default();
         let pending = self.dirty.media || self.dirty.ptt_release;
         let confirmed = self.pipeline.is_some()
+            && in_sync
             && !pending
             && applied.tx_muted == requested_tx_muted
             && applied.tx_deafened == self.user_deafened

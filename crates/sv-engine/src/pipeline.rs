@@ -356,6 +356,18 @@ fn links<H>() -> (ControlLinks<H>, ThreadLinks<H>) {
     )
 }
 
+/// Medya komutu mu (N5: gönderilen/uygulanan sayaçlarında sayılır)? `SetDeafened` iki
+/// thread'e de gider ve ikisinde de sayılır.
+const fn is_media_command(cmd: &PipelineCommand) -> bool {
+    matches!(
+        cmd,
+        PipelineCommand::SetMuted(_)
+            | PipelineCommand::SetDeafened(_)
+            | PipelineCommand::SetPtt(_)
+            | PipelineCommand::PttGate(_)
+    )
+}
+
 /// Değişim komutu mu (uygulanınca geri dönüş kuyruğunda yer gerektirir)?
 fn needs_return_slot(cmd: &PipelineCommand) -> bool {
     !matches!(
@@ -571,6 +583,7 @@ impl TxThread {
                     let old = core::mem::replace(&mut io.front, new_front);
                     let _ = links.returned.push(Returned::Capture(old));
                 }
+                let mut media = 0u64;
                 while let Ok(cmd) = links.commands.peek() {
                     if needs_return_slot(cmd) && links.returned.slots() == 0 {
                         break;
@@ -578,6 +591,7 @@ impl TxThread {
                     let Ok(cmd) = links.commands.pop() else {
                         break;
                     };
+                    media += u64::from(is_media_command(&cmd));
                     match core.apply_command(cmd, state, metrics) {
                         tx::TxCommandOutcome::Applied => {}
                         tx::TxCommandOutcome::Retire(r) => {
@@ -590,6 +604,7 @@ impl TxThread {
                     }
                 }
                 metrics.publish_tx_media(state.muted, state.deafened, state.ptt_pressed);
+                metrics.add_media_applied(false, media);
                 let _ = core.process(io, state, metrics);
                 false
             });
@@ -714,6 +729,7 @@ impl RxThread {
                     let old = core::mem::replace(&mut io.back, new_back);
                     let _ = links.returned.push(Returned::Render(old));
                 }
+                let mut media = 0u64;
                 while let Ok(cmd) = links.commands.peek() {
                     if needs_return_slot(cmd) && links.returned.slots() == 0 {
                         break;
@@ -721,6 +737,7 @@ impl RxThread {
                     let Ok(cmd) = links.commands.pop() else {
                         break;
                     };
+                    media += u64::from(is_media_command(&cmd));
                     match core.apply_command(cmd, state) {
                         rx::RxCommandOutcome::Applied => {}
                         rx::RxCommandOutcome::Retire(r) => {
@@ -733,6 +750,7 @@ impl RxThread {
                     }
                 }
                 metrics.publish_rx_media(state.deafened);
+                metrics.add_media_applied(true, media);
                 let now_us = clock.now_100ns() / 10;
                 let _ = core.drain_network(io, metrics, now_us);
                 if woke {
@@ -764,6 +782,8 @@ pub struct Pipeline {
     stop: Arc<AtomicBool>,
     cfg: PipelineConfig,
     aec: Option<aec_ref::AecReferenceControl>,
+    /// Kuyruğa giren medya komutu sayısı `(tx, rx)` (N5).
+    media_sent: (u64, u64),
 }
 
 impl core::fmt::Debug for Pipeline {
@@ -857,6 +877,7 @@ impl Pipeline {
                 stop,
                 cfg,
                 aec: None,
+                media_sent: (0, 0),
             }),
             (_, _, rx_handle) => {
                 stop.store(true, Ordering::Release);
@@ -1160,6 +1181,8 @@ impl Pipeline {
                 }
                 let _ = self.tx.commands.push(PipelineCommand::SetDeafened(d));
                 let _ = self.rx.commands.push(PipelineCommand::SetDeafened(d));
+                self.media_sent.0 = self.media_sent.0.wrapping_add(1);
+                self.media_sent.1 = self.media_sent.1.wrapping_add(1);
                 Ok(())
             }
             PipelineCommand::Shutdown => {
@@ -1174,12 +1197,27 @@ impl Pipeline {
                     .map_err(|rtrb::PushError::Full(c)| c)
             }
             c @ PipelineCommand::ReopenDevice(_) => Err(c),
-            c => self
-                .tx
-                .commands
-                .push(c)
-                .map_err(|rtrb::PushError::Full(c)| c),
+            c => {
+                let media = is_media_command(&c);
+                self.tx
+                    .commands
+                    .push(c)
+                    .map_err(|rtrb::PushError::Full(c)| c)?;
+                if media {
+                    self.media_sent.0 = self.media_sent.0.wrapping_add(1);
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// Gönderilen her medya komutu (mute/deafen/PTT) RT thread'lerince uygulandı mı (N5).
+    /// Komutlar sıra taşımaz (sv-core sözleşmesi değişmeden): kuyruk FIFO olduğundan gönderilen
+    /// ve uygulanan **sayılar** eşitse son gönderilen durum uygulanmıştır. Uygulanan sayaç
+    /// durum bitlerinden sonra yayımlanır; önce sayaç okunur.
+    pub fn media_in_sync(&self) -> bool {
+        let (tx, rx) = self.metrics.media_applied_seq();
+        tx == self.media_sent.0 && rx == self.media_sent.1
     }
 
     /// Geri dönen nesneleri toplar ve **burada** (RT dışı) düşürür. Yanlış yönlenen komut

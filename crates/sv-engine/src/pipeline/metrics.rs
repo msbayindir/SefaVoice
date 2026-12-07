@@ -106,6 +106,10 @@ pub struct PipelineMetrics {
     /// RT thread'lerinin **uyguladığı** medya durumu (bit alanı, [`AppliedMedia`]); denetleyici
     /// istenen durumla karşılaştırıp onay verir (REVIEW T005-B4).
     pub(crate) media_applied: AtomicU8,
+    /// TX/RX'in uyguladığı medya komutu sayısı (N5): `media_applied` yayımlandıktan **sonra**
+    /// `Release` ile artar. Denetleyici gönderdiği sayıyla karşılaştırır (ABA önlemi).
+    pub(crate) tx_media_seq: AtomicU64,
+    pub(crate) rx_media_seq: AtomicU64,
 }
 
 /// RT thread'lerinin uyguladığı medya durumu (denetleyicinin onay kaynağı).
@@ -185,6 +189,8 @@ impl PipelineMetrics {
             rx_mmcss_error: AtomicU32::new(0),
             events_dropped: AtomicU64::new(0),
             media_applied: AtomicU8::new(0),
+            tx_media_seq: AtomicU64::new(0),
+            rx_media_seq: AtomicU64::new(0),
         }
     }
 
@@ -235,6 +241,27 @@ impl PipelineMetrics {
                     .fetch_and(!MEDIA_RX_DEAFENED, Ordering::Release);
             }
         }
+    }
+
+    /// Bu turda uygulanan medya komutlarını sayar (yayımdan sonra çağrılır; RT güvenli).
+    #[inline]
+    pub(crate) fn add_media_applied(&self, rx: bool, n: u64) {
+        if n > 0 {
+            let c = if rx {
+                &self.rx_media_seq
+            } else {
+                &self.tx_media_seq
+            };
+            c.fetch_add(n, Ordering::Release);
+        }
+    }
+
+    /// Uygulanan medya komutu sayıları `(tx, rx)` (N5).
+    pub fn media_applied_seq(&self) -> (u64, u64) {
+        (
+            self.tx_media_seq.load(Ordering::Acquire),
+            self.rx_media_seq.load(Ordering::Acquire),
+        )
     }
 
     /// RT thread'lerinin uyguladığı medya durumu.
