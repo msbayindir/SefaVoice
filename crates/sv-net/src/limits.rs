@@ -10,7 +10,8 @@
 //! | Eşzamanlı bekleyen el sıkışma | [`sv_core::net::limits::MAX_PENDING_HANDSHAKES`] = 4 | doluysa: başka önekten gelen yeni doğrulanmış `Incoming`, [`EVICT_MIN_AGE`]'den yaşlı **en eski** bekleyeni çıkarır; yoksa `refuse` |
 //! | Kaynak öneki başına bekleyen el sıkışma | [`MAX_PENDING_PER_PREFIX`] | önek: IPv4 adres, IPv6 /64 (IPv4-mapped → IPv4) |
 //! | El sıkışma süresi | [`HANDSHAKE_DEADLINE`] | dolunca bağlantı düşürülür |
-//! | Auth bekleyen (davet kipi) aday | toplam [`MAX_AWAITING_AUTH`], önek başına [`MAX_AWAITING_AUTH_PER_PREFIX`] | sabitlenmiş eş bu sınıra takılmaz |
+//! | Auth bekleyen (davet kipi) aday | toplam [`MAX_AWAITING_AUTH`], önek başına [`MAX_AWAITING_AUTH_PER_PREFIX`]; doluysa başka önekten gelen aday [`EVICT_MIN_AGE`]'den yaşlı **en eski** adayı çıkarır (N-1) | sabitlenmiş eş bu sınıra takılmaz |
+//! | Auth yuvası alındıktan sonra Hello + Auth | [`INVITE_AUTH_DEADLINE`] (2 s; sv-core `AUTH_TIMEOUT_MS` 5 s'nin içinde) | dolunca `AuthTimeout` |
 //! | Auth süresi | [`sv_core::net::limits::AUTH_TIMEOUT_MS`] = 5 s | |
 //! | quinn `max_incoming` / tampon | 16 / 8 KiB / toplam 64 KiB | `tls` modülü |
 //! | Kontrol mesajı hızı | 20/s, patlama 40 | aşım `RateLimited` ile kapatır |
@@ -40,6 +41,19 @@
 //! - Bütün yuvaları sürekli < 500 ms yaşta tutmak için saldırganın 4 yuvayı her 500 ms'de
 //!   tazelemesi, yani ≥ 8 doğrulanmış `Incoming`/s göndermesi gerekir; bu, kovanın tamamına
 //!   (10/s) yakındır ve aşağıdaki artık riskle aynı sınıftadır.
+//!
+//! ## Auth yuvalarında çıkarma (N-1)
+//! Aynı kural Auth bekleyen adaylara uygulanır: toplam (2) doluyken, Auth bekleyeni olmayan bir
+//! önekten TLS'i tamamlamış yeni aday gelirse [`EVICT_MIN_AGE`]'den yaşlı **en eski** aday
+//! `AuthTimeout` ile kapatılır ve yuvası yeni adaya verilir; genç olanlar korunur; önek başına 1
+//! aynen. Eşik aynı gerekçeyle 500 ms: meşru katılımcı `Hello` ve `Auth`'u TLS tamamlanır
+//! tamamlanmaz aynı uçuşta gönderir; sunucu yuvayı kendi el sıkışması bittiğinde (istemcinin
+//! `Finished`'ı geldiğinde) alır, `Hello`/`Auth` en geç ~½–1 RTT sonra gelir. Ek olarak yuva
+//! alındıktan sonra `Hello` + `Auth` [`INVITE_AUTH_DEADLINE`] (2 s) içinde gelmelidir: 500 ms'yi
+//! aşan RTT'li ve birkaç yeniden iletimli yolu kapsar; Auth göndermeyen bir yabancının yuvayı
+//! tutma süresini 5 s'den 2 s'ye indirir. Saldırgan çıkarmayı meşru katılımcıya karşı ancak
+//! meşru adayın Auth'u 500 ms içinde ulaşmazsa (yüksek RTT + kayıp) kullanabilir; meşru
+//! katılımcı yeniden dener ve yeni denemesi genç olduğundan korunur.
 //!
 //! **Artık risk (SECURITY #8, hacimsel DoS sınıfı):** adres sahipliğini kanıtlamış (gerçek
 //! adresli) bir saldırgan saniyede [`INCOMING_RATE_PER_SEC`]'ten fazla doğrulanmış Initial
@@ -71,8 +85,11 @@ pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(3);
 pub const MAX_AWAITING_AUTH: u32 = 2;
 /// Kaynak öneki başına Auth bekleyen aday.
 pub const MAX_AWAITING_AUTH_PER_PREFIX: u32 = 1;
-/// Havuz doluyken çıkarılabilecek bekleyen el sıkışmanın asgari yaşı (gerekçe modül belgesinde).
+/// Havuz doluyken çıkarılabilecek bekleyen el sıkışmanın / Auth adayının asgari yaşı
+/// (gerekçe modül belgesinde).
 pub const EVICT_MIN_AGE: Duration = Duration::from_millis(500);
+/// Davet adayının Auth yuvasını aldıktan sonra `Hello` + `Auth` için süresi.
+pub const INVITE_AUTH_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Kaynak öneki: IPv4 adres; IPv6 /64; IPv4-mapped IPv6 → IPv4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,6 +196,10 @@ pub struct GateStats {
     pub max_awaiting_auth: u32,
     /// Havuz doluyken yaşlı olduğu için çıkarılan bekleyen el sıkışma.
     pub evicted: u64,
+    /// Auth yuvaları doluyken yaşlı olduğu için çıkarılan aday.
+    pub auth_evicted: u64,
+    /// Şu an Auth bekleyen aday.
+    pub awaiting_auth: u32,
     /// Auth yuvası (toplam ya da önek başına) dolu olduğu için kapatılan aday.
     pub auth_slots_exhausted: u64,
 }
@@ -194,9 +215,17 @@ struct GateInner {
     next_id: u64,
     pending: HashMap<u64, PendingEntry>,
     pending_by_prefix: HashMap<SourcePrefix, u32>,
+    auth: HashMap<u64, PendingEntry>,
     auth_by_prefix: HashMap<SourcePrefix, u32>,
-    awaiting_auth: u32,
     stats: GateStats,
+}
+
+/// [`EVICT_MIN_AGE`]'den yaşlı en eski kayıt (eşitlikte küçük kimlik).
+fn oldest_evictable(map: &HashMap<u64, PendingEntry>, now: Instant) -> Option<u64> {
+    map.iter()
+        .filter(|(_, e)| now.saturating_duration_since(e.started) >= EVICT_MIN_AGE)
+        .min_by_key(|(id, e)| (e.started, **id))
+        .map(|(id, _)| *id)
 }
 
 fn dec(map: &mut HashMap<SourcePrefix, u32>, p: SourcePrefix) {
@@ -236,8 +265,8 @@ impl HandshakeGate {
                 next_id: 0,
                 pending: HashMap::new(),
                 pending_by_prefix: HashMap::new(),
+                auth: HashMap::new(),
                 auth_by_prefix: HashMap::new(),
-                awaiting_auth: 0,
                 stats: GateStats::default(),
             })),
         }
@@ -272,12 +301,7 @@ impl HandshakeGate {
             return Admission::Refuse;
         }
         if g.stats.pending >= MAX_PENDING_HANDSHAKES {
-            let victim = g
-                .pending
-                .iter()
-                .filter(|(_, e)| now.saturating_duration_since(e.started) >= EVICT_MIN_AGE)
-                .min_by_key(|(id, e)| (e.started, **id))
-                .map(|(id, _)| *id);
+            let victim = oldest_evictable(&g.pending, now);
             let Some(victim) = victim else {
                 g.stats.refused = g.stats.refused.saturating_add(1);
                 return Admission::Refuse;
@@ -312,21 +336,48 @@ impl HandshakeGate {
         })
     }
 
-    /// Davet kipinde Auth bekleme yuvası ister (toplam ve önek başına sınır); doluysa `None`.
-    pub fn try_auth_slot(&self, ip: IpAddr) -> Option<AuthSlot> {
+    /// Davet kipinde Auth bekleme yuvası ister (toplam ve önek başına sınır). Toplam doluysa ve
+    /// bu önekin adayı yoksa [`EVICT_MIN_AGE`]'den yaşlı en eski aday çıkarılır (iptal sinyali);
+    /// yoksa `None`.
+    pub fn try_auth_slot(&self, ip: IpAddr, now: Instant) -> Option<AuthSlot> {
         let mut g = self.lock();
         let prefix = SourcePrefix::of(ip);
         let n = g.auth_by_prefix.get(&prefix).copied().unwrap_or(0);
-        if g.awaiting_auth >= MAX_AWAITING_AUTH || n >= MAX_AWAITING_AUTH_PER_PREFIX {
+        if n >= MAX_AWAITING_AUTH_PER_PREFIX {
             g.stats.auth_slots_exhausted = g.stats.auth_slots_exhausted.saturating_add(1);
             return None;
         }
+        if g.stats.awaiting_auth >= MAX_AWAITING_AUTH {
+            let victim = oldest_evictable(&g.auth, now);
+            let Some(victim) = victim else {
+                g.stats.auth_slots_exhausted = g.stats.auth_slots_exhausted.saturating_add(1);
+                return None;
+            };
+            if let Some(e) = g.auth.remove(&victim) {
+                dec(&mut g.auth_by_prefix, e.prefix);
+                g.stats.awaiting_auth = g.stats.awaiting_auth.saturating_sub(1);
+                g.stats.auth_evicted = g.stats.auth_evicted.saturating_add(1);
+                e.cancel.notify_one();
+            }
+        }
+        let id = g.next_id;
+        g.next_id = g.next_id.wrapping_add(1);
+        let cancel = Arc::new(Notify::new());
+        g.auth.insert(
+            id,
+            PendingEntry {
+                prefix,
+                started: now,
+                cancel: cancel.clone(),
+            },
+        );
         g.auth_by_prefix.insert(prefix, n.saturating_add(1));
-        g.awaiting_auth = g.awaiting_auth.saturating_add(1);
-        g.stats.max_awaiting_auth = g.stats.max_awaiting_auth.max(g.awaiting_auth);
+        g.stats.awaiting_auth = g.stats.awaiting_auth.saturating_add(1);
+        g.stats.max_awaiting_auth = g.stats.max_awaiting_auth.max(g.stats.awaiting_auth);
         Some(AuthSlot {
             gate: self.clone(),
-            prefix,
+            id,
+            cancel,
         })
     }
 
@@ -339,10 +390,13 @@ impl HandshakeGate {
         }
     }
 
-    fn release_auth(&self, prefix: SourcePrefix) {
+    fn release_auth(&self, id: u64) {
         let mut g = self.lock();
-        g.awaiting_auth = g.awaiting_auth.saturating_sub(1);
-        dec(&mut g.auth_by_prefix, prefix);
+        // Çıkarılmış aday zaten bırakılmıştır.
+        if let Some(e) = g.auth.remove(&id) {
+            g.stats.awaiting_auth = g.stats.awaiting_auth.saturating_sub(1);
+            dec(&mut g.auth_by_prefix, e.prefix);
+        }
     }
 
     /// İzlenen önek kaydı sayısı (bekleyen el sıkışma + Auth yuvası; ≤ 4 + 2).
@@ -381,10 +435,19 @@ impl Drop for PendingSlot {
     }
 }
 
-/// Auth bekleme yuvası; düşerken bırakılır.
+/// Auth bekleme yuvası; düşerken bırakılır. Kapı adayı çıkarırsa [`AuthSlot::evicted`]
+/// tamamlanır; oturum görevi bağlantıyı `AuthTimeout` ile kapatmalıdır.
 pub struct AuthSlot {
     gate: HandshakeGate,
-    prefix: SourcePrefix,
+    id: u64,
+    cancel: Arc<Notify>,
+}
+
+impl AuthSlot {
+    /// Aday çıkarılınca tamamlanır.
+    pub async fn evicted(&self) {
+        self.cancel.notified().await;
+    }
 }
 
 impl core::fmt::Debug for AuthSlot {
@@ -395,7 +458,7 @@ impl core::fmt::Debug for AuthSlot {
 
 impl Drop for AuthSlot {
     fn drop(&mut self) {
-        self.gate.release_auth(self.prefix);
+        self.gate.release_auth(self.id);
     }
 }
 
@@ -518,9 +581,60 @@ mod tests {
         assert_eq!(gate.tracked_prefixes(), 0);
     }
 
+    /// N-1: Auth yuvaları doluyken başka önekten gelen aday, eşikten yaşlı en eski adayı çıkarır;
+    /// genç olanlar korunur; aynı önek çıkaramaz; çıkarılanın düşmesi çift bırakma yapmaz.
+    #[test]
+    fn full_auth_slots_evict_oldest_old_enough_and_counts_stay_consistent() {
+        let t0 = Instant::now();
+        let gate = HandshakeGate::new(t0);
+        let ip = |i: u8| IpAddr::from([127, 0, 0, i]);
+        let a = gate.try_auth_slot(ip(1), t0).unwrap();
+        let b = gate
+            .try_auth_slot(ip(2), t0 + Duration::from_millis(100))
+            .unwrap();
+        // Genç: korunur.
+        assert!(
+            gate.try_auth_slot(ip(3), t0 + Duration::from_millis(400))
+                .is_none()
+        );
+        // Aynı önek çıkaramaz (yaşlı olsa da).
+        let t1 = t0 + Duration::from_millis(700);
+        assert!(gate.try_auth_slot(ip(2), t1).is_none());
+        // Yeni önek: en eski (a) çıkarılır.
+        let c = gate.try_auth_slot(ip(3), t1).unwrap();
+        let st = gate.stats();
+        assert_eq!((st.awaiting_auth, st.auth_evicted), (2, 1), "{st:?}");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let w = Duration::from_millis(50);
+            assert!(tokio::time::timeout(w, a.evicted()).await.is_ok());
+            assert!(tokio::time::timeout(w, b.evicted()).await.is_err());
+            assert!(tokio::time::timeout(w, c.evicted()).await.is_err());
+        });
+        // Çıkarılanın düşmesi sayaçları değiştirmez.
+        drop(a);
+        assert_eq!(gate.stats().awaiting_auth, 2);
+        // Önek 1 serbest: b (100 ms) artık yaşlı → çıkarılır.
+        let d = gate
+            .try_auth_slot(ip(1), t0 + Duration::from_millis(800))
+            .unwrap();
+        assert_eq!(gate.stats().auth_evicted, 2);
+        drop(b);
+        drop(c);
+        drop(d);
+        let st = gate.stats();
+        assert_eq!(st.awaiting_auth, 0, "{st:?}");
+        assert_eq!(st.max_awaiting_auth, 2);
+        assert_eq!(gate.tracked_prefixes(), 0);
+    }
+
     #[test]
     fn same_64_counts_as_one_source() {
         let t0 = Instant::now();
+        let t_auth = t0;
         let gate = HandshakeGate::with_rate(1000, 1000, t0);
         let a: IpAddr = "2001:db8:5:6::1".parse().unwrap();
         let b: IpAddr = "2001:db8:5:6::2".parse().unwrap();
@@ -531,13 +645,13 @@ mod tests {
         };
         assert!(matches!(gate.admit(b, true, t0), Admission::Refuse));
         assert!(matches!(gate.admit(other, true, t0), Admission::Accept(_)));
-        let _x = gate.try_auth_slot(a).unwrap();
-        assert!(gate.try_auth_slot(b).is_none());
+        let _x = gate.try_auth_slot(a, t_auth).unwrap();
+        assert!(gate.try_auth_slot(b, t_auth).is_none());
         // IPv4-mapped ile düz IPv4 aynı kaynak.
         let m: IpAddr = "::ffff:10.1.2.3".parse().unwrap();
         let v4: IpAddr = "10.1.2.3".parse().unwrap();
-        let _y = gate.try_auth_slot(m).unwrap();
-        assert!(gate.try_auth_slot(v4).is_none());
+        let _y = gate.try_auth_slot(m, t_auth).unwrap();
+        assert!(gate.try_auth_slot(v4, t_auth).is_none());
     }
 
     #[test]
@@ -559,16 +673,17 @@ mod tests {
 
     #[test]
     fn auth_slots_bounded_total_and_per_prefix() {
-        let gate = HandshakeGate::new(Instant::now());
+        let t_auth = Instant::now();
+        let gate = HandshakeGate::new(t_auth);
         let p1 = IpAddr::from([127, 0, 0, 1]);
         let p2 = IpAddr::from([127, 0, 0, 2]);
         let p3 = IpAddr::from([127, 0, 0, 3]);
-        let a = gate.try_auth_slot(p1).unwrap();
-        assert!(gate.try_auth_slot(p1).is_none());
-        let _b = gate.try_auth_slot(p2).unwrap();
-        assert!(gate.try_auth_slot(p3).is_none());
+        let a = gate.try_auth_slot(p1, t_auth).unwrap();
+        assert!(gate.try_auth_slot(p1, t_auth).is_none());
+        let _b = gate.try_auth_slot(p2, t_auth).unwrap();
+        assert!(gate.try_auth_slot(p3, t_auth).is_none());
         drop(a);
-        assert!(gate.try_auth_slot(p3).is_some());
+        assert!(gate.try_auth_slot(p3, t_auth).is_some());
         assert_eq!(gate.stats().auth_slots_exhausted, 2);
     }
 }
