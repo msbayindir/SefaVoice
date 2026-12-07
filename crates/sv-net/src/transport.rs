@@ -70,7 +70,8 @@ use crate::error::NetError;
 use crate::identity::{Identity, parse_ed25519_spki};
 use crate::invite::{AuthDecision, HostInvite, InviteCode};
 use crate::limits::{
-    Admission, GateStats, HANDSHAKE_DEADLINE, HandshakeGate, control_rate_limiter,
+    Admission, AuthSlot, GateStats, HANDSHAKE_DEADLINE, HandshakeGate, INVITE_AUTH_DEADLINE,
+    control_rate_limiter,
 };
 
 /// Arayan tarafın ret nedenlerini ayırır (D3). TLS düzeyindeki ret nedeni ayırt **edilemez**:
@@ -200,8 +201,9 @@ impl TxQueuePolicy {
 
     /// [`Self::drop_count`]; `reference` üreticinin **denediği** son ses damgasıdır (kuyruk
     /// dolu olduğu için atılmış olsa da). Kuyruktakilerden daha yeniyse yaş ona göre ölçülür.
-    /// Kuyruktaki en yeniden [`MAX_REFERENCE_LEAD_SAMPLES`]'ten fazla ilerideki referans
-    /// süreksizlik sayılır ve yok sayılır (yanlışlıkla bütün kuyruğu atmamak için).
+    /// Referans kuyruktaki en yeniden [`MAX_REFERENCE_LEAD_SAMPLES`]'ten (5 s) fazla öndeyse
+    /// pompa o kadar süre durmuştur: kuyruktaki **her şey** bayattır ve tamamı atılır (N-2).
+    /// Geride (sarmalı farkın i32 yorumu negatif) referans yok sayılır.
     pub fn drop_count_with_reference(
         &self,
         timestamps: &[Option<u32>],
@@ -213,10 +215,13 @@ impl TxQueuePolicy {
         let newest = match (queued_newest, reference) {
             (Some(q), Some(r)) => {
                 let lead = r.wrapping_sub(q);
-                if i32::try_from(lead).is_ok_and(|l| l > 0) && lead <= MAX_REFERENCE_LEAD_SAMPLES {
-                    Some(r)
-                } else {
+                if !i32::try_from(lead).is_ok_and(|l| l > 0) {
                     Some(q)
+                } else if lead > MAX_REFERENCE_LEAD_SAMPLES {
+                    // N-2: pompa > 5 s durdu; kuyruktaki bütün ses bayat.
+                    return n;
+                } else {
+                    Some(r)
                 }
             }
             (q, _) => q,
@@ -684,14 +689,17 @@ async fn server_session(
         return Err(NetError::ProtocolViolation);
     };
     let class = shared.trust.classify(&peer);
-    let _auth_slot = match class {
+    let auth_slot = match class {
         PeerClass::Rejected => {
             conn.close(varint(CloseCode::AuthFailed), b"");
             return Err(NetError::ProtocolViolation);
         }
         PeerClass::Pinned => None,
         // Kaynak öneki yalnızca kapı sayacı için kullanılır; hiçbir yerde yazılmaz.
-        PeerClass::InviteCandidate => match shared.gate.try_auth_slot(conn.remote_address().ip()) {
+        PeerClass::InviteCandidate => match shared
+            .gate
+            .try_auth_slot(conn.remote_address().ip(), Instant::now())
+        {
             Some(s) => Some(s),
             None => {
                 conn.close(varint(CloseCode::Busy), b"");
@@ -701,7 +709,12 @@ async fn server_session(
     };
     // D8: Auth öncesi halka/thread yok; gelen datagramlar sayılıp atılır.
     let drain = PreAuthDrain::start(&conn);
-    let fut = server_handshake(&conn, shared, &peer, class);
+    // N-1: davet adayı Hello + Auth'u yuvayı aldıktan sonra INVITE_AUTH_DEADLINE içinde
+    // göndermeli; yuva çıkarılırsa (kapı, havuz doluyken) aday `AuthTimeout` ile kapanır.
+    let auth_deadline = auth_slot
+        .as_ref()
+        .and_then(|_| Instant::now().checked_add(INVITE_AUTH_DEADLINE));
+    let fut = server_handshake(&conn, shared, &peer, class, auth_slot, auth_deadline);
     let res = tokio::time::timeout(
         Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
         fut,
@@ -738,18 +751,48 @@ async fn server_session(
 
 type Handshaked = (quinn::SendStream, quinn::RecvStream, Capabilities);
 
+/// Auth öncesi bir adımı davet adayının süresi ve çıkarılmasıyla sınırlar (sabitlenmiş eşte
+/// yalnızca dış `AUTH_TIMEOUT_MS` geçerlidir). Çıkarma ve süre dolması `Timeout` döner.
+async fn pre_auth_step<T>(
+    fut: impl core::future::Future<Output = Result<T, NetError>>,
+    slot: Option<&AuthSlot>,
+    deadline: Option<Instant>,
+) -> Result<T, NetError> {
+    let bounded = async {
+        match deadline {
+            Some(d) => tokio::time::timeout_at(tokio::time::Instant::from_std(d), fut)
+                .await
+                .unwrap_or(Err(NetError::Timeout)),
+            None => fut.await,
+        }
+    };
+    match slot {
+        Some(s) => tokio::select! {
+            r = bounded => r,
+            () = s.evicted() => Err(NetError::Timeout),
+        },
+        None => bounded.await,
+    }
+}
+
 async fn server_handshake(
     conn: &quinn::Connection,
     shared: &EndpointShared,
     peer: &PublicKey,
     class: PeerClass,
+    auth_slot: Option<AuthSlot>,
+    auth_deadline: Option<Instant>,
 ) -> Result<(quinn::SendStream, quinn::RecvStream, Capabilities, ConnMode), NetError> {
-    let (mut send, mut recv) = conn
-        .accept_bi()
-        .await
-        .map_err(|_| NetError::ConnectFailed)?;
+    let slot = auth_slot.as_ref();
+    let (mut send, mut recv) = pre_auth_step(
+        async { conn.accept_bi().await.map_err(|_| NetError::ConnectFailed) },
+        slot,
+        auth_deadline,
+    )
+    .await?;
     let mut buf = [0u8; MAX_BODY_LEN];
-    let caps = match read_msg(&mut recv, &mut buf).await? {
+    let first = pre_auth_step(read_msg(&mut recv, &mut buf), slot, auth_deadline).await?;
+    let caps = match first {
         ControlMessage::Hello {
             major,
             capabilities,
@@ -767,10 +810,14 @@ async fn server_handshake(
         return Ok((send, recv, caps, ConnMode::Pinned));
     }
     // Davet kipi: tek Auth denemesi.
-    let tag = match read_msg(&mut recv, &mut buf).await? {
+    let second = pre_auth_step(read_msg(&mut recv, &mut buf), slot, auth_deadline).await?;
+    let tag = match second {
         ControlMessage::Auth { tag } => tag,
         _ => return Err(NetError::ProtocolViolation),
     };
+    // Karar anında verilir: yuva burada bırakılır (ret yolundaki kapanış beklemesi yuvayı
+    // tutmaz; karar sonrası çıkarma olmaz).
+    drop(auth_slot);
     let decision = match shared.trust.invite() {
         None => AuthDecision::Rejected(AuthResultCode::InviteRevoked),
         Some(invite) => {
@@ -1612,9 +1659,45 @@ mod tests {
         assert_eq!(p.drop_count_with_reference(&q, Some(1920 + 4800)), 3);
         // Referans 40 ms önde → yalnızca en eski (ts 0, 80 ms) atılır.
         assert_eq!(p.drop_count_with_reference(&q, Some(1920 + 1920)), 1);
-        // Süreksizlik (> 5 s önde) yok sayılır.
+        // Tam 5 s önde: referans geçerli, üçü de eski.
+        assert_eq!(
+            p.drop_count_with_reference(&q, Some(1920 + MAX_REFERENCE_LEAD_SAMPLES)),
+            3
+        );
+    }
+
+    /// N-2: pompa > 5 s durduktan sonra (referans sınırın ötesinde önde) kuyruktaki **bütün**
+    /// ses frame'leri bayattır; `target_depth` kadarı bile gönderilmez. Sarmalı damga ve
+    /// derin kuyrukta da geçerli; geride kalan referans hâlâ yok sayılır.
+    #[test]
+    fn pump_stalled_beyond_reference_bound_drops_whole_queue() {
+        let p = TxQueuePolicy::default();
+        let q = [Some(0), Some(960), Some(1920)];
         assert_eq!(
             p.drop_count_with_reference(&q, Some(1920 + MAX_REFERENCE_LEAD_SAMPLES + 1)),
+            q.len()
+        );
+        // Derinlik ve yaştan bağımsız: genç ama sınırdan çok gerideki kuyruk tamamen gider.
+        let deep: Vec<Option<u32>> = (0..p.capacity as u32).map(|i| Some(i * 960)).collect();
+        let newest = deep.last().copied().flatten().unwrap_or(0);
+        assert_eq!(
+            p.drop_count_with_reference(&deep, Some(newest.wrapping_add(10 * 48_000))),
+            deep.len()
+        );
+        // u32 sarmalı etrafında da.
+        let wrap = [Some(u32::MAX - 959), Some(u32::MAX)];
+        assert_eq!(
+            p.drop_count_with_reference(&wrap, Some(u32::MAX.wrapping_add(6 * 48_000))),
+            2
+        );
+        // Geride kalan referans (sarmalı fark negatif) yok sayılır → derinlik politikası.
+        assert_eq!(
+            p.drop_count_with_reference(&q, Some(0u32.wrapping_sub(1))),
+            0
+        );
+        // Damgasız (yalnız None) kuyrukta referans yaşa katkı vermez.
+        assert_eq!(
+            p.drop_count_with_reference(&[None, None], Some(1_000_000)),
             0
         );
     }

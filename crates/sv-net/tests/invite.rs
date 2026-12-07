@@ -22,6 +22,7 @@ use sv_net::auth::{compute_tag, pair_key};
 use sv_net::error::NetError;
 use sv_net::identity::Identity;
 use sv_net::invite::{HostInvite, InviteCode};
+use sv_net::limits::{EVICT_MIN_AGE, INVITE_AUTH_DEADLINE};
 use sv_net::tls;
 use sv_net::transport::{ConnMode, SvEndpoint, read_msg, write_msg};
 
@@ -433,14 +434,21 @@ async fn datagrams_before_auth_are_dropped() {
     drop(send);
 }
 
-/// Auth göndermeyen aday 5 s sonra kapatılır; aynı anda en çok 2 aday ve önek başına 1 aday
-/// Auth bekler (.2, .2 → ikincisi Busy; .3 → yuva; .4 → toplam sınır, Busy).
+/// Auth göndermeyen aday [`INVITE_AUTH_DEADLINE`] (2 s) sonra `AuthTimeout` ile kapatılır
+/// (dış 5 s değil); aynı anda en çok 2 aday ve önek başına 1 aday Auth bekler
+/// (.2, .2 → ikincisi Busy; .3 → yuva; .4 → toplam sınır). .4 geldiğinde .2 normalde
+/// [`EVICT_MIN_AGE`]'den gençtir → Busy; yük altında bağlantılar yavaşlar ve .2 yaşlanmışsa
+/// .4 onu çıkarır (N-1): o dal da kabul edilir ve sayaçlarla tutarlı olmalıdır.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auth_timeout_and_auth_slots() {
     let (h, code, addr) = host();
     let mut conns = Vec::new();
     let mut eps = Vec::new();
+    let mut slot3_at = None;
     for ip in [2u8, 2, 3, 4] {
+        if ip == 3 {
+            slot3_at = Some(Instant::now());
+        }
         let joiner = ident();
         let ep = raw_client(lo_ip(ip));
         let conn = raw_connect(
@@ -475,19 +483,27 @@ async fn auth_timeout_and_auth_slots() {
         .iter()
         .filter(|c| **c == Some(u64::from(CloseCode::AuthTimeout.code())))
         .count();
-    assert_eq!(
-        codes,
-        vec![
-            Some(u64::from(CloseCode::AuthTimeout.code())),
-            Some(u64::from(CloseCode::Busy.code())),
-            Some(u64::from(CloseCode::AuthTimeout.code())),
-            Some(u64::from(CloseCode::Busy.code())),
-        ]
-    );
-    assert_eq!((busy, timeout), (2, 2), "{codes:?}");
+    // .3'ün yuvası 2 s Auth süresiyle kapanır (5 s'lik dış süre değil).
+    let slot3_closed = slot3_at.unwrap().elapsed();
     let s = h.gate_stats();
+    let at = Some(u64::from(CloseCode::AuthTimeout.code()));
+    let bz = Some(u64::from(CloseCode::Busy.code()));
+    if s.auth_evicted == 0 {
+        assert_eq!(codes, vec![at, bz, at, bz]);
+        assert_eq!((busy, timeout), (2, 2), "{codes:?}");
+        assert_eq!(s.auth_slots_exhausted, 2);
+    } else {
+        // Yük altında: .4, yaşlanmış .2'yi çıkardı (o da AuthTimeout ile kapanır).
+        assert_eq!(s.auth_evicted, 1, "{s:?}");
+        assert_eq!(codes, vec![at, bz, at, at]);
+        assert_eq!(s.auth_slots_exhausted, 1);
+    }
+    assert!(
+        slot3_closed < INVITE_AUTH_DEADLINE + Duration::from_millis(1500),
+        "Auth alt süresi uygulanmadı: {slot3_closed:?}"
+    );
     assert_eq!(s.max_awaiting_auth, 2);
-    assert_eq!(s.auth_slots_exhausted, 2);
+    assert_eq!(s.awaiting_auth, 0, "yuva sızıntısı: {s:?}");
     // Yuvalar bırakıldı: meşru katılımcı geçer.
     let j = endpoint(ident());
     let r = j.dial_invite(addr, &code).await;
@@ -549,4 +565,123 @@ async fn unauthenticated_candidate_cannot_send_other_messages() {
     );
     assert_eq!(h.accept_stats().delivered.load(Ordering::Relaxed), 0);
     let _ = PublicKey::from_bytes([0; 32]);
+}
+
+/// Saldırgan: verilen önekten, yabancı anahtarla (davet açıkken TLS geçer) bağlanır, Hello
+/// gönderir, Auth **göndermez** ve bağlantı kapanana kadar yuvayı tutar; kapanınca hemen
+/// yeniden bağlanır (sürekli Auth-yuvası işgali).
+fn occupy_auth_slot(
+    from: SocketAddr,
+    addr: SocketAddr,
+    host_pk: PublicKey,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let ep = raw_client(from);
+        let stranger = ident();
+        loop {
+            let crypto = tls::client_crypto(&stranger, host_pk).unwrap();
+            let Some(conn) = raw_connect(&ep, crypto, addr).await else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            if let Ok((mut send, _recv)) = conn.open_bi().await {
+                let _ = write_msg(&mut send, &hello()).await;
+                let reason = conn.closed().await;
+                // Busy (kapı/önek sınırı) → kova hızına saygı için kısa bekleme.
+                if matches!(&reason, quinn::ConnectionError::ApplicationClosed(ac)
+                    if ac.error_code.into_inner() == u64::from(CloseCode::Busy.code()))
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    })
+}
+
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for t in &self.0 {
+            t.abort();
+        }
+    }
+}
+
+/// Sürekli işgalde meşru katılımcının sınırı.
+const AUTH_OCCUPY_LEGIT_BOUND: Duration = Duration::from_secs(2);
+
+/// N-1: 2 ve 3 önekten **sürekli** Auth-yuvası işgali (TLS geçer, Auth gönderilmez, kapanınca
+/// yeniden bağlanılır) altında meşru katılımcı başka bir önekten [`AUTH_OCCUPY_LEGIT_BOUND`]
+/// (2 s) içinde `first_use = true` ile girer: kapı, [`EVICT_MIN_AGE`]'den yaşlı en eski Auth
+/// bekleyeni çıkarır. Çıkarma kaldırılırsa saldırganlar yuvaları 2 s'lik Auth süresi boyunca
+/// tutar ve hemen geri alır; meşru katılımcı `Busy` alır ve test düşer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuous_auth_slot_occupation_does_not_block_legit_joiner() {
+    let mut evicted_total = 0u64;
+    for prefixes in [2u8, 3] {
+        for round in 0..3 {
+            let (h, code, addr) = host();
+            let attackers = AbortOnDrop(
+                (0..prefixes)
+                    .map(|i| occupy_auth_slot(lo_ip(20 + i), addr, code.host_public_key()))
+                    .collect(),
+            );
+            // İşgal kuruldu: iki Auth yuvası da dolu.
+            assert!(
+                wait_until(T5, || h.gate_stats().awaiting_auth == 2).await,
+                "işgal kurulamadı: {:?}",
+                h.gate_stats()
+            );
+            // Yuvalar yaşlanabilsin ve saldırganlar yeniden bağlanma döngüsüne girsin.
+            tokio::time::sleep(EVICT_MIN_AGE + Duration::from_millis(100)).await;
+
+            let j = endpoint_at(lo_ip(9), ident());
+            let t0 = Instant::now();
+            let mut attempts = 0u32;
+            let tj = loop {
+                attempts += 1;
+                match j.dial_invite(addr, &code).await {
+                    Ok(t) => break t,
+                    Err(e) => {
+                        assert!(
+                            t0.elapsed() < AUTH_OCCUPY_LEGIT_BOUND,
+                            "meşru katılımcı girmedi: {e:?} önek={prefixes} deneme={attempts} \
+                             kapı={:?}",
+                            h.gate_stats()
+                        );
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                }
+            };
+            let dt = t0.elapsed();
+            assert!(dt <= AUTH_OCCUPY_LEGIT_BOUND, "{dt:?}");
+            let th = tokio::time::timeout(T5, h.accept())
+                .await
+                .unwrap()
+                .unwrap()
+                .transport;
+            assert_eq!(
+                th.mode(),
+                ConnMode::Invited {
+                    session_id: *code.session_id(),
+                    first_use: true
+                }
+            );
+            assert!(same(&th.peer_public_key().unwrap(), &j.public_key()));
+            let s = h.gate_stats();
+            evicted_total += s.auth_evicted;
+            log_uncaptured(&format!(
+                "AUTHOCC prefixes={prefixes} round={round} legit={dt:?} attempts={attempts} \
+                 auth_evicted={} exhausted={} max_awaiting={}",
+                s.auth_evicted, s.auth_slots_exhausted, s.max_awaiting_auth
+            ));
+            // Sayaç tutarlılığı: hiçbir anda 2'den fazla Auth bekleyen yok.
+            assert!(s.max_awaiting_auth <= 2, "{s:?}");
+            drop(attackers);
+            drop(tj);
+        }
+    }
+    // Meşru girişler çıkarmayla oldu (işgal gerçekten sürekliydi).
+    assert!(evicted_total > 0);
 }
