@@ -161,11 +161,15 @@ mod imp {
 
     pub fn copy_secret(text: &str) -> Result<(), ClipboardError> {
         let [exclude, history, cloud] = formats()?;
-        let mut utf16: Vec<u16> = text.encode_utf16().collect();
-        utf16.push(0);
-        let mut bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
-        // Kopyaları sıfırla (sır).
-        utf16.iter_mut().for_each(|u| *u = 0);
+        // UTF-16LE + NUL, tek ayırmada (DÜŞÜK-G): kapasite önceden hesaplanır, yeniden ayırma
+        // olmaz; böylece sıfırlanmamış ara kopya kalmaz. Ara `Vec<u16>` de yok.
+        let units = text.encode_utf16().count().saturating_add(1);
+        let mut bytes: Vec<u8> = Vec::with_capacity(units.saturating_mul(2));
+        let start = bytes.as_ptr();
+        for u in text.encode_utf16().chain(core::iter::once(0)) {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        debug_assert_eq!(start, bytes.as_ptr(), "tampon yeniden ayrıldı");
         let owner = Owner::new()?;
         let r = (|| {
             let _open = Open::new(Some(&owner))?;
