@@ -1,5 +1,1054 @@
 //! Gerçek/sahte cihazla yerel ses loopback aracı. Sahibi: T002.
 //!
-//! T001 iskeleti: boş.
+//! Mikrofon → (mono, gerektiğinde basit doğrusal hız dönüşümü + kayma denetimi) → kulaklık.
+//! Ses kaydetmez, cihaz adı basmaz (yalnız `--show-names` ile, yerel konsola).
+//!
+//! ```text
+//! loopback --mode list                         # cihazlar (indeks, varsayılan, karışım biçimi)
+//! loopback --secs 600 --expect-clean           # 10 dk mikrofon→kulaklık; glitch varsa çıkış 2
+//! loopback --mode latency --secs 15            # klik ile gidiş-dönüş gecikmesi (kablo/akustik)
+//! loopback --stress-threads 8 --secs 120       # CPU yükü altında glitch sayımı
+//! loopback --backend fake --mode latency       # sahte cihaz + kablo (CI/Linux'ta da koşar)
+//! ```
+//! Ayrıntılı seçenekler: `loopback --help`. Çıktının sonundaki `summary` satırları
+//! PERFORMANCE.md'ye girilecek biçimdedir (donanım/Windows sürümü/cihaz elle eklenir).
+//!
+//! Gerçek zamanlı kurallar: köprü thread'inin döngü gövdesi debug'da `assert_no_alloc`
+//! içinde çalışır (bu ikili `AllocDisabler` kullanır); tüm tamponlar önceden ayrılır.
+//! Hız dönüşümü burada yalnız araç içindir (doğrusal); üründe pipeline'ın işidir (T003/T005).
 
-fn main() {}
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use sv_audio_io::fake::{FakeBackend, FakeConfig, FakePacing, FakeSignal};
+use sv_audio_io::processor::rt_section;
+use sv_audio_io::ring::{
+    CaptureConsumer, CapturePolicy, DEFAULT_CAPTURE_RING_MS, DEFAULT_RENDER_RING_MS,
+    RenderProducer, capture_ring, render_ring,
+};
+use sv_audio_io::stream::{FormatProbe, ThreadStream};
+use sv_audio_io::wake::ThreadWake;
+use sv_core::audio::{
+    AudioBackend, AudioStream, CaptureWiring, DeviceFormat, DeviceInfo, DeviceSelector, Direction,
+    RenderWiring, SampleFormat, StreamCategory, StreamOptions,
+};
+use sv_core::error::AudioError;
+use sv_core::metrics::HistogramSnapshot;
+use sv_core::signal::WakeSignal;
+
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+const HELP: &str = "\
+loopback — SefaVoice yerel ses loopback araci (T002)
+
+KULLANIM: loopback [SECENEKLER]
+
+  --backend wasapi|fake      arka uc (varsayilan: Windows'ta wasapi, digerlerinde fake)
+  --mode loop|latency|list   loop: mikrofon->kulaklik; latency: klik gecikmesi; list: cihazlar
+  --secs N                   sure (varsayilan 10)
+  --period-ms N              istenen periyot/tampon (varsayilan 10)
+  --category other|communications|gamechat   akis kategorisi (varsayilan other)
+  --raw                      RAW kip (sinyal isleme atlamali) iste
+  --no-duck-optout           SetDuckingPreference(TRUE) cagirma
+  --role default|communications   cihaz rolu (varsayilan default = konsol)
+  --capture-device N         --mode list indeksiyle yakalama cihazi
+  --render-device N          --mode list indeksiyle render cihazi
+  --show-names               list'te cihaz adlarini yerel konsola bas (log degil)
+  --target-ms N              render halkasi hedef dolulugu (varsayilan 20)
+  --gain-db X                loop kazanci (varsayilan 0)
+  --expect-clean             underrun/overrun/discontinuity/zaman asimi varsa cikis kodu 2
+  --stress-threads N         normal oncelikli N mesgul thread (CPU stresi)
+  --poll-ms N                kopru thread'i yoklama araligi (varsayilan 2)
+  --click-interval-ms N      latency: klik araligi (varsayilan 500)
+  --click-dbfs X             latency: klik seviyesi (varsayilan -30)
+  --threshold-dbfs X         latency: algilama esigi (varsayilan -45)
+  --fake-cable-ms N          fake: render->yakalama kablo gecikmesi (latency'de varsayilan 30)
+  --fake-drift-ppm N         fake: yakalama saat kaymasi
+  --fake-rate N              fake: ornekleme hizi (varsayilan 48000)
+  --fake-channels N          fake: kanal (varsayilan 2)
+  --fake-wav YOL             fake: yakalama kaynagi olarak WAV dosyasi (mono'ya indirilir)
+";
+
+// ---------------------------------------------------------------------------
+// Argümanlar
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendKind {
+    Wasapi,
+    Fake,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Loop,
+    Latency,
+    List,
+}
+
+#[derive(Debug, Clone)]
+struct Args {
+    backend: BackendKind,
+    mode: Mode,
+    secs: u64,
+    period_ms: u32,
+    category: StreamCategory,
+    raw: bool,
+    duck_optout: bool,
+    role_comm: bool,
+    capture_device: Option<usize>,
+    render_device: Option<usize>,
+    show_names: bool,
+    target_ms: u32,
+    gain_db: f32,
+    expect_clean: bool,
+    stress_threads: usize,
+    poll_ms: u32,
+    click_interval_ms: u32,
+    click_dbfs: f32,
+    threshold_dbfs: f32,
+    fake_cable_ms: Option<u32>,
+    fake_drift_ppm: i32,
+    fake_rate: u32,
+    fake_channels: u16,
+    fake_wav: Option<String>,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            backend: if cfg!(windows) {
+                BackendKind::Wasapi
+            } else {
+                BackendKind::Fake
+            },
+            mode: Mode::Loop,
+            secs: 10,
+            period_ms: 10,
+            category: StreamCategory::Other,
+            raw: false,
+            duck_optout: true,
+            role_comm: false,
+            capture_device: None,
+            render_device: None,
+            show_names: false,
+            target_ms: 20,
+            gain_db: 0.0,
+            expect_clean: false,
+            stress_threads: 0,
+            poll_ms: 2,
+            click_interval_ms: 500,
+            click_dbfs: -30.0,
+            threshold_dbfs: -45.0,
+            fake_cable_ms: None,
+            fake_drift_ppm: 0,
+            fake_rate: 48_000,
+            fake_channels: 2,
+            fake_wav: None,
+        }
+    }
+}
+
+fn parse_num<T: std::str::FromStr>(flag: &str, v: Option<String>) -> Result<T, String> {
+    let v = v.ok_or_else(|| format!("{flag}: deger eksik"))?;
+    v.parse::<T>()
+        .map_err(|_| format!("{flag}: gecersiz deger '{v}'"))
+}
+
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
+    let mut a = Args::default();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--backend" => {
+                a.backend = match it.next().as_deref() {
+                    Some("wasapi") => BackendKind::Wasapi,
+                    Some("fake") => BackendKind::Fake,
+                    other => return Err(format!("--backend: gecersiz {other:?}")),
+                }
+            }
+            "--mode" => {
+                a.mode = match it.next().as_deref() {
+                    Some("loop") => Mode::Loop,
+                    Some("latency") => Mode::Latency,
+                    Some("list") => Mode::List,
+                    other => return Err(format!("--mode: gecersiz {other:?}")),
+                }
+            }
+            "--category" => {
+                a.category = match it.next().as_deref() {
+                    Some("other") => StreamCategory::Other,
+                    Some("communications") => StreamCategory::Communications,
+                    Some("gamechat") => StreamCategory::GameChat,
+                    other => return Err(format!("--category: gecersiz {other:?}")),
+                }
+            }
+            "--role" => {
+                a.role_comm = match it.next().as_deref() {
+                    Some("default") => false,
+                    Some("communications") => true,
+                    other => return Err(format!("--role: gecersiz {other:?}")),
+                }
+            }
+            "--secs" => a.secs = parse_num(&flag, it.next())?,
+            "--period-ms" => a.period_ms = parse_num(&flag, it.next())?,
+            "--raw" => a.raw = true,
+            "--no-duck-optout" => a.duck_optout = false,
+            "--capture-device" => a.capture_device = Some(parse_num(&flag, it.next())?),
+            "--render-device" => a.render_device = Some(parse_num(&flag, it.next())?),
+            "--show-names" => a.show_names = true,
+            "--target-ms" => a.target_ms = parse_num(&flag, it.next())?,
+            "--gain-db" => a.gain_db = parse_num(&flag, it.next())?,
+            "--expect-clean" => a.expect_clean = true,
+            "--stress-threads" => a.stress_threads = parse_num(&flag, it.next())?,
+            "--poll-ms" => a.poll_ms = parse_num(&flag, it.next())?,
+            "--click-interval-ms" => a.click_interval_ms = parse_num(&flag, it.next())?,
+            "--click-dbfs" => a.click_dbfs = parse_num(&flag, it.next())?,
+            "--threshold-dbfs" => a.threshold_dbfs = parse_num(&flag, it.next())?,
+            "--fake-cable-ms" => a.fake_cable_ms = Some(parse_num(&flag, it.next())?),
+            "--fake-drift-ppm" => a.fake_drift_ppm = parse_num(&flag, it.next())?,
+            "--fake-rate" => a.fake_rate = parse_num(&flag, it.next())?,
+            "--fake-channels" => a.fake_channels = parse_num(&flag, it.next())?,
+            "--fake-wav" => a.fake_wav = Some(it.next().ok_or("--fake-wav: yol eksik")?),
+            other => return Err(format!("bilinmeyen secenek '{other}' (--help)")),
+        }
+    }
+    if !(1..=1_000).contains(&a.target_ms) || !(1..=100).contains(&a.poll_ms) {
+        return Err("--target-ms 1..=1000, --poll-ms 1..=100 olmali".into());
+    }
+    if a.click_interval_ms < 100 || a.stress_threads > 256 || !(-60.0..=24.0).contains(&a.gain_db) {
+        return Err(
+            "--click-interval-ms >= 100, --stress-threads <= 256, --gain-db -60..24".into(),
+        );
+    }
+    if a.click_dbfs > -6.0 {
+        return Err("--click-dbfs en fazla -6 (isitme guvenligi)".into());
+    }
+    Ok(Some(a))
+}
+
+// ---------------------------------------------------------------------------
+// Arka uç
+// ---------------------------------------------------------------------------
+
+enum Backend {
+    #[cfg(windows)]
+    Wasapi(sv_audio_io::wasapi_backend::WasapiBackend),
+    Fake(FakeBackend),
+}
+
+impl Backend {
+    fn list(&self, d: Direction) -> Result<Vec<DeviceInfo>, AudioError> {
+        match self {
+            #[cfg(windows)]
+            Self::Wasapi(b) => b.list_devices(d),
+            Self::Fake(b) => b.list_devices(d),
+        }
+    }
+
+    fn probe(&self, d: Direction, sel: &DeviceSelector) -> Result<DeviceFormat, AudioError> {
+        match self {
+            #[cfg(windows)]
+            Self::Wasapi(b) => b.mix_format(d, sel),
+            Self::Fake(b) => b.mix_format(d, sel),
+        }
+    }
+
+    fn open_capture(
+        &mut self,
+        o: &StreamOptions,
+        w: CaptureWiring,
+    ) -> Result<ThreadStream, AudioError> {
+        match self {
+            #[cfg(windows)]
+            Self::Wasapi(b) => b.open_capture_stream(o, w),
+            Self::Fake(b) => b.open_capture_stream(o, w),
+        }
+    }
+
+    fn open_render(
+        &mut self,
+        o: &StreamOptions,
+        w: RenderWiring,
+    ) -> Result<ThreadStream, AudioError> {
+        match self {
+            #[cfg(windows)]
+            Self::Wasapi(b) => b.open_render_stream(o, w),
+            Self::Fake(b) => b.open_render_stream(o, w),
+        }
+    }
+}
+
+fn load_wav_mono(path: &str) -> Result<Vec<f32>, String> {
+    let mut r = hound::WavReader::open(path).map_err(|e| format!("WAV acilamadi: {e}"))?;
+    let spec = r.spec();
+    let ch = usize::from(spec.channels.max(1));
+    let raw: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => r
+            .samples::<f32>()
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("WAV okunamadi: {e}"))?,
+        hound::SampleFormat::Int => {
+            let scale = 2f32.powi(i32::from(spec.bits_per_sample.clamp(1, 32)) - 1);
+            r.samples::<i32>()
+                .map(|s| s.map(|v| v as f32 / scale))
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("WAV okunamadi: {e}"))?
+        }
+    };
+    let mono: Vec<f32> = raw
+        .chunks(ch)
+        .map(|f| f.iter().sum::<f32>() / ch as f32)
+        .collect();
+    if mono.is_empty() {
+        return Err("WAV bos".into());
+    }
+    Ok(mono)
+}
+
+fn make_backend(a: &Args) -> Result<Backend, String> {
+    match a.backend {
+        BackendKind::Wasapi => {
+            #[cfg(windows)]
+            {
+                Ok(Backend::Wasapi(
+                    sv_audio_io::wasapi_backend::WasapiBackend::default(),
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                Err("wasapi arka ucu yalniz Windows'ta; --backend fake kullanin".into())
+            }
+        }
+        BackendKind::Fake => {
+            let f = DeviceFormat {
+                sample_rate_hz: a.fake_rate,
+                channels: a.fake_channels,
+                sample_format: SampleFormat::F32,
+            };
+            let signal = match (a.mode, a.fake_cable_ms, &a.fake_wav) {
+                (_, Some(ms), _) => FakeSignal::Cable { delay_ms: ms },
+                (Mode::Latency, None, _) => FakeSignal::Cable { delay_ms: 30 },
+                (_, None, Some(path)) => FakeSignal::Samples(load_wav_mono(path)?.into()),
+                _ => FakeSignal::Sine {
+                    freq_hz: 440.0,
+                    amplitude: 0.1,
+                },
+            };
+            let cfg = FakeConfig {
+                capture_format: f,
+                render_format: f,
+                period_ms: a.period_ms,
+                capture_drift_ppm: a.fake_drift_ppm,
+                render_drift_ppm: 0,
+                signal,
+                pacing: FakePacing::RealTime,
+            };
+            FakeBackend::new(cfg)
+                .map(Backend::Fake)
+                .map_err(|e| format!("sahte arka uc: {e}"))
+        }
+    }
+}
+
+fn selector(
+    backend: &Backend,
+    dir: Direction,
+    index: Option<usize>,
+    role_comm: bool,
+) -> Result<DeviceSelector, String> {
+    if let Some(i) = index {
+        let list = backend
+            .list(dir)
+            .map_err(|e| format!("{dir:?} listelenemedi: {e}"))?;
+        let d = list
+            .get(i)
+            .ok_or_else(|| format!("{dir:?} cihaz indeksi {i} yok ({} cihaz)", list.len()))?;
+        return Ok(DeviceSelector::Id(d.id.clone()));
+    }
+    Ok(if role_comm {
+        DeviceSelector::Communications
+    } else {
+        DeviceSelector::Default
+    })
+}
+
+fn fmt_str(f: &DeviceFormat) -> String {
+    format!(
+        "{}Hz/{}ch/{:?}",
+        f.sample_rate_hz, f.channels, f.sample_format
+    )
+}
+
+fn list_mode(backend: &Backend, show_names: bool) -> ExitCode {
+    for dir in [Direction::Capture, Direction::Render] {
+        match backend.list(dir) {
+            Ok(list) => {
+                println!("== {dir:?}: {} etkin uc nokta", list.len());
+                for (i, d) in list.iter().enumerate() {
+                    let f = backend
+                        .probe(dir, &DeviceSelector::Id(d.id.clone()))
+                        .map(|f| fmt_str(&f))
+                        .unwrap_or_else(|e| format!("({e})"));
+                    let def = if d.is_default { " [varsayilan]" } else { "" };
+                    println!("  [{i}]{def} {f}");
+                    if show_names {
+                        println!("       ad: {}", d.name.expose());
+                    }
+                }
+            }
+            Err(e) => println!("== {dir:?}: listelenemedi: {e}"),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Köprü (RT kurallarıyla: önceden ayrılmış tamponlar, döngüde allocation yok)
+// ---------------------------------------------------------------------------
+
+const MAX_LAT: usize = 1_024;
+
+struct Shared {
+    stop: AtomicBool,
+    started: AtomicBool,
+    iterations: AtomicU64,
+    stale_dropped: AtomicU64,
+    render_dropped: AtomicU64,
+    render_level: AtomicU64,
+    adj_ppm: AtomicI64,
+    clicks: AtomicU64,
+    onsets_unpaired: AtomicU64,
+    lat_count: AtomicU64,
+    lat_us: [AtomicU32; MAX_LAT],
+    resid_us: [AtomicU32; MAX_LAT],
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+            iterations: AtomicU64::new(0),
+            stale_dropped: AtomicU64::new(0),
+            render_dropped: AtomicU64::new(0),
+            render_level: AtomicU64::new(0),
+            adj_ppm: AtomicI64::new(0),
+            clicks: AtomicU64::new(0),
+            onsets_unpaired: AtomicU64::new(0),
+            lat_count: AtomicU64::new(0),
+            lat_us: core::array::from_fn(|_| AtomicU32::new(0)),
+            resid_us: core::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BridgeCfg {
+    mode: Mode,
+    cf: DeviceFormat,
+    rf: DeviceFormat,
+    target_ms: u32,
+    gain: f32,
+    poll: Duration,
+    click_interval_ms: u32,
+    click_amp: f32,
+    threshold: f32,
+}
+
+/// Doğrusal hız dönüştürücü (yalnız araç). `step` = girdi karesi / çıktı karesi.
+struct LinResampler {
+    step: f64,
+    pos: f64,
+    prev: f32,
+}
+
+impl LinResampler {
+    fn process(&mut self, input: &[f32], out: &mut [f32]) -> usize {
+        let mut n = 0;
+        for &x in input {
+            while self.pos < 1.0 {
+                let Some(o) = out.get_mut(n) else {
+                    return n;
+                };
+                *o = self.prev + (x - self.prev) * self.pos as f32;
+                n += 1;
+                self.pos += self.step;
+            }
+            self.pos -= 1.0;
+            self.prev = x;
+        }
+        n
+    }
+}
+
+/// Eşik + bekleme süreli başlangıç dedektörü (S6 spike'ından).
+struct OnsetDetector {
+    threshold: f32,
+    holdoff: u64,
+    since: u64,
+}
+
+impl OnsetDetector {
+    fn process(&mut self, x: &[f32]) -> Option<usize> {
+        let mut found = None;
+        for (i, s) in x.iter().enumerate() {
+            if self.since >= self.holdoff && s.abs() >= self.threshold {
+                if found.is_none() {
+                    found = Some(i);
+                }
+                self.since = 0;
+            } else {
+                self.since = self.since.saturating_add(1);
+            }
+        }
+        found
+    }
+}
+
+/// 1 kHz, 2 ms, Hann pencereli klik.
+fn click_sample(i: usize, rate: u32, amp: f32) -> f32 {
+    let len = (rate as usize) / 500;
+    if i >= len {
+        return 0.0;
+    }
+    let t = i as f32 / rate as f32;
+    let w = 0.5 - 0.5 * (core::f32::consts::TAU * i as f32 / len as f32).cos();
+    amp * w * (core::f32::consts::TAU * 1_000.0 * t).sin()
+}
+
+fn db_to_lin(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+struct Bridge {
+    cfg: BridgeCfg,
+    cap: CaptureConsumer,
+    ren: RenderProducer,
+    shared: Arc<Shared>,
+    origin: Instant,
+    cap_buf: Box<[f32]>,
+    mono_in: Box<[f32]>,
+    mono_out: Box<[f32]>,
+    ren_buf: Box<[f32]>,
+    rs: LinResampler,
+    base_step: f64,
+    level_ema: f64,
+    det: OnsetDetector,
+    since_click: u64,
+    click_phase: Option<usize>,
+    pending: Option<(u64, u32)>,
+}
+
+impl Bridge {
+    fn new(cfg: BridgeCfg, cap: CaptureConsumer, ren: RenderProducer, shared: Arc<Shared>) -> Self {
+        let cch = usize::from(cfg.cf.channels);
+        let rch = usize::from(cfg.rf.channels);
+        // Bir çekişte en çok 20 ms yakalama işlenir.
+        let chunk_frames = cfg.cf.interleaved_samples_for_ms(20) / cch;
+        let ratio = f64::from(cfg.rf.sample_rate_hz) / f64::from(cfg.cf.sample_rate_hz);
+        let out_frames = (chunk_frames as f64 * ratio * 1.01) as usize + 8;
+        let base_step = 1.0 / ratio;
+        let interval_frames =
+            u64::from(cfg.click_interval_ms) * u64::from(cfg.rf.sample_rate_hz) / 1_000;
+        let holdoff = u64::from(cfg.click_interval_ms) * u64::from(cfg.cf.sample_rate_hz) / 2_000;
+        Self {
+            cfg,
+            cap,
+            ren,
+            shared,
+            origin: Instant::now(),
+            cap_buf: vec![0.0; chunk_frames * cch].into_boxed_slice(),
+            mono_in: vec![0.0; chunk_frames].into_boxed_slice(),
+            mono_out: vec![0.0; out_frames].into_boxed_slice(),
+            ren_buf: vec![0.0; out_frames.max(cfg.rf.interleaved_samples_for_ms(1)) * rch]
+                .into_boxed_slice(),
+            rs: LinResampler {
+                step: base_step,
+                pos: 0.0,
+                prev: 0.0,
+            },
+            base_step,
+            level_ema: 0.0,
+            det: OnsetDetector {
+                threshold: cfg.threshold,
+                holdoff,
+                since: holdoff,
+            },
+            since_click: interval_frames,
+            click_phase: None,
+            pending: None,
+        }
+    }
+
+    fn now_100ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos() / 100).unwrap_or(u64::MAX)
+    }
+
+    /// Bir döngü adımı. RT gövdesi: allocation/kilit/log yok.
+    fn step(&mut self) {
+        let cch = usize::from(self.cfg.cf.channels);
+        let rch = usize::from(self.cfg.rf.channels);
+        let d = self.cap.discard_stale();
+        self.shared
+            .stale_dropped
+            .fetch_add(d.total() as u64, Ordering::Relaxed);
+        let now = self.now_100ns();
+        let avail_frames = (self.cap.available() / cch) as u64;
+        let mut popped_frames = 0u64;
+        let target = self.cfg.rf.interleaved_samples_for_ms(self.cfg.target_ms);
+        loop {
+            let n = self.cap.pop(&mut self.cap_buf);
+            if n == 0 {
+                break;
+            }
+            let frames = n / cch;
+            for (m, f) in self
+                .mono_in
+                .iter_mut()
+                .zip(self.cap_buf[..n].chunks_exact(cch))
+            {
+                *m = f.iter().sum::<f32>() / cch as f32 * self.cfg.gain;
+            }
+            let mono = &self.mono_in[..frames];
+            match self.cfg.mode {
+                Mode::Loop => {
+                    // Kayma denetimi: render halkası hedefin üstündeyse daha az çıktı üret.
+                    let level = self.ren.level() as f64;
+                    self.level_ema = if self.level_ema == 0.0 {
+                        level
+                    } else {
+                        self.level_ema * 0.98 + level * 0.02
+                    };
+                    let err = ((self.level_ema - target as f64) / target as f64).clamp(-1.0, 1.0);
+                    // P-denetim: %10 sapma ≈ 2000 ppm düzeltme; ±%0,5 ile sınırlı.
+                    let adj = (err * 0.02).clamp(-0.005, 0.005);
+                    self.rs.step = self.base_step * (1.0 + adj);
+                    self.shared
+                        .adj_ppm
+                        .store((adj * 1e6) as i64, Ordering::Relaxed);
+                    let m = self.rs.process(mono, &mut self.mono_out);
+                    for (o, v) in self.ren_buf.chunks_exact_mut(rch).zip(&self.mono_out[..m]) {
+                        o.fill(*v);
+                    }
+                    let dropped = self.ren.push_interleaved(&self.ren_buf[..m * rch]);
+                    self.shared
+                        .render_dropped
+                        .fetch_add(dropped as u64, Ordering::Relaxed);
+                }
+                Mode::Latency => {
+                    if let Some(j) = self.det.process(mono) {
+                        let j_abs = popped_frames + j as u64;
+                        let after = avail_frames.saturating_sub(j_abs);
+                        let t_onset = now.saturating_sub(
+                            after * 10_000_000 / u64::from(self.cfg.cf.sample_rate_hz),
+                        );
+                        let window = u64::from(self.cfg.click_interval_ms) * 10_000;
+                        match self.pending.take() {
+                            Some((t_push, resid))
+                                if t_onset > t_push && t_onset - t_push < window =>
+                            {
+                                let k =
+                                    self.shared.lat_count.fetch_add(1, Ordering::Relaxed) as usize;
+                                if let (Some(l), Some(r)) =
+                                    (self.shared.lat_us.get(k), self.shared.resid_us.get(k))
+                                {
+                                    l.store(
+                                        u32::try_from((t_onset - t_push) / 10).unwrap_or(u32::MAX),
+                                        Ordering::Relaxed,
+                                    );
+                                    r.store(resid, Ordering::Relaxed);
+                                }
+                            }
+                            other => {
+                                self.pending = other;
+                                self.shared.onsets_unpaired.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                Mode::List => {}
+            }
+            popped_frames += frames as u64;
+        }
+        if self.cfg.mode == Mode::Latency {
+            self.generate_clicks(target);
+        }
+        self.shared
+            .render_level
+            .store(self.ren.level() as u64, Ordering::Relaxed);
+        self.shared.iterations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Render halkasını hedefe kadar klik/sessizlikle doldurur; klik itme zamanını kaydeder.
+    fn generate_clicks(&mut self, target: usize) {
+        let rch = usize::from(self.cfg.rf.channels);
+        let rate = self.cfg.rf.sample_rate_hz;
+        let interval = u64::from(self.cfg.click_interval_ms) * u64::from(rate) / 1_000;
+        let clen = (rate as usize) / 500;
+        let block_frames = (self.cfg.rf.interleaved_samples_for_ms(1) / rch).max(1);
+        while self.ren.level() < target {
+            let level_frames = (self.ren.level() / rch) as u64;
+            let now = self.now_100ns();
+            for i in 0..block_frames {
+                if self.click_phase.is_none() && self.since_click >= interval {
+                    self.click_phase = Some(0);
+                    self.since_click = 0;
+                    self.shared.clicks.fetch_add(1, Ordering::Relaxed);
+                    // Klik örneği i kare sonra halkaya girer; halkadaki `level` kare önce çalınır.
+                    let t_push = now + i as u64 * 10_000_000 / u64::from(rate);
+                    let resid = (level_frames + i as u64) * 1_000_000 / u64::from(rate);
+                    self.pending = Some((t_push, u32::try_from(resid).unwrap_or(u32::MAX)));
+                }
+                let v = match self.click_phase {
+                    Some(p) => {
+                        let v = click_sample(p, rate, self.cfg.click_amp);
+                        self.click_phase = if p + 1 >= clen { None } else { Some(p + 1) };
+                        v
+                    }
+                    None => 0.0,
+                };
+                if let Some(f) = self.ren_buf.get_mut(i * rch..(i + 1) * rch) {
+                    f.fill(v);
+                }
+                self.since_click = self.since_click.saturating_add(1);
+            }
+            let dropped = self
+                .ren
+                .push_interleaved(&self.ren_buf[..block_frames * rch]);
+            if dropped > 0 {
+                self.shared
+                    .render_dropped
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+}
+
+fn spawn_bridge(
+    cfg: BridgeCfg,
+    cap: CaptureConsumer,
+    ren: RenderProducer,
+    shared: Arc<Shared>,
+) -> Result<(std::thread::JoinHandle<()>, Arc<ThreadWake>), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let sh = Arc::clone(&shared);
+    let h = std::thread::Builder::new()
+        .name("sv-loopback-bridge".into())
+        .spawn(move || {
+            let wake = Arc::new(ThreadWake::for_current_thread());
+            let mut b = Bridge::new(cfg, cap, ren, Arc::clone(&sh));
+            let _ = tx.send(Arc::clone(&wake));
+            while !sh.started.load(Ordering::Acquire) && !sh.stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            while !sh.stop.load(Ordering::Acquire) {
+                wake.wait(cfg.poll);
+                rt_section(|| b.step());
+            }
+        })
+        .map_err(|e| format!("kopru thread'i: {e}"))?;
+    let wake = rx
+        .recv()
+        .map_err(|_| "kopru thread'i basladi ama bitti".to_string())?;
+    Ok((h, wake))
+}
+
+fn spawn_stress(n: usize, stop: &Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
+    (0..n)
+        .filter_map(|i| {
+            let stop = Arc::clone(stop);
+            std::thread::Builder::new()
+                .name(format!("sv-stress-{i}"))
+                .spawn(move || {
+                    let mut x = 1u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..10_000 {
+                            x = std::hint::black_box(
+                                x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1),
+                            );
+                        }
+                    }
+                })
+                .ok()
+        })
+        .collect()
+}
+
+fn hist_str(h: &HistogramSnapshot) -> String {
+    let p = |pm| {
+        h.percentile_upper_bound_us(pm)
+            .map_or_else(|| "-".to_string(), |v| v.to_string())
+    };
+    format!(
+        "cb_p50_us<={} cb_p99_us<={} cb_p999_us<={} cb_max_us={}",
+        p(500),
+        p(990),
+        p(999),
+        h.max_us
+    )
+}
+
+fn run(a: &Args) -> Result<ExitCode, String> {
+    let mut backend = make_backend(a)?;
+    if a.mode == Mode::List {
+        return Ok(list_mode(&backend, a.show_names));
+    }
+    let csel = selector(&backend, Direction::Capture, a.capture_device, a.role_comm)?;
+    let rsel = selector(&backend, Direction::Render, a.render_device, a.role_comm)?;
+    let cf = backend
+        .probe(Direction::Capture, &csel)
+        .map_err(|e| format!("yakalama bicimi: {e}"))?;
+    let rf = backend
+        .probe(Direction::Render, &rsel)
+        .map_err(|e| format!("render bicimi: {e}"))?;
+    println!(
+        "capture format={} render format={}",
+        fmt_str(&cf),
+        fmt_str(&rf)
+    );
+    let (cp, cc) = capture_ring(&cf, DEFAULT_CAPTURE_RING_MS, CapturePolicy::default())
+        .map_err(|e| format!("yakalama halkasi: {e}"))?;
+    let (rp, rc) =
+        render_ring(&rf, DEFAULT_RENDER_RING_MS).map_err(|e| format!("render halkasi: {e}"))?;
+    let shared = Arc::new(Shared::new());
+    let cfg = BridgeCfg {
+        mode: a.mode,
+        cf,
+        rf,
+        target_ms: a.target_ms,
+        gain: db_to_lin(a.gain_db),
+        poll: Duration::from_millis(u64::from(a.poll_ms)),
+        click_interval_ms: a.click_interval_ms,
+        click_amp: db_to_lin(a.click_dbfs),
+        threshold: db_to_lin(a.threshold_dbfs),
+    };
+    let (bridge, wake) = spawn_bridge(cfg, cc, rp, Arc::clone(&shared))?;
+    let base = StreamOptions {
+        period_ms: a.period_ms,
+        category: a.category,
+        raw: a.raw,
+        opt_out_of_ducking: a.duck_optout,
+        ..StreamOptions::default()
+    };
+    let copts = StreamOptions {
+        device: csel,
+        ..base.clone()
+    };
+    let ropts = StreamOptions {
+        device: rsel,
+        ..base
+    };
+    let stop_all = |shared: &Shared, bridge: std::thread::JoinHandle<()>| {
+        shared.stop.store(true, Ordering::Release);
+        let _ = bridge.join();
+    };
+    let mut cap = match backend.open_capture(&copts, CaptureWiring { sink: Box::new(cp) }) {
+        Ok(s) => s,
+        Err(e) => {
+            stop_all(&shared, bridge);
+            return Err(format!("yakalama acilamadi: {e}"));
+        }
+    };
+    let mut ren = match backend.open_render(
+        &ropts,
+        RenderWiring {
+            source: Box::new(rc),
+            wake: Arc::clone(&wake) as Arc<dyn WakeSignal>,
+            wake_below_ms: (a.target_ms / 2).max(1),
+            reference: None,
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = cap.stop();
+            stop_all(&shared, bridge);
+            return Err(format!("render acilamadi: {e}"));
+        }
+    };
+    shared.started.store(true, Ordering::Release);
+    let stress_stop = Arc::new(AtomicBool::new(false));
+    let stress = spawn_stress(a.stress_threads, &stress_stop);
+    println!(
+        "mode={:?} backend={:?} secs={} period_ms={} category={:?} raw={} duck_optout={} stress_threads={} capture_mmcss={:?} render_mmcss={:?}",
+        a.mode,
+        a.backend,
+        a.secs,
+        a.period_ms,
+        a.category,
+        a.raw,
+        a.duck_optout,
+        stress.len(),
+        cap.metrics().mmcss(),
+        ren.metrics().mmcss()
+    );
+    let start = Instant::now();
+    let mut next = start + Duration::from_secs(1);
+    while start.elapsed() < Duration::from_secs(a.secs) {
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        next += Duration::from_secs(1);
+        let (ck, rk) = (cap.counters(), ren.counters());
+        println!(
+            "t={:>4}s cap[cb={} ovr={} disc={} miss={} to={}] ren[cb={} und={} miss={} to={}] ren_level_ms={:.1} stale={} ren_drop={} adj_ppm={} clicks={} lat_n={}",
+            start.elapsed().as_secs(),
+            ck.callbacks,
+            ck.overrun_samples,
+            ck.discontinuities,
+            ck.deadline_misses,
+            cap.metrics().event_timeouts(),
+            rk.callbacks,
+            rk.underruns,
+            rk.deadline_misses,
+            ren.metrics().event_timeouts(),
+            shared.render_level.load(Ordering::Relaxed) as f64 * 1000.0
+                / (f64::from(rf.sample_rate_hz) * f64::from(rf.channels)),
+            shared.stale_dropped.load(Ordering::Relaxed),
+            shared.render_dropped.load(Ordering::Relaxed),
+            shared.adj_ppm.load(Ordering::Relaxed),
+            shared.clicks.load(Ordering::Relaxed),
+            shared.lat_count.load(Ordering::Relaxed),
+        );
+        if !cap.is_running() || !ren.is_running() {
+            println!("UYARI: bir akis beklenmedik bicimde bitti");
+            break;
+        }
+    }
+    stress_stop.store(true, Ordering::Relaxed);
+    for h in stress {
+        let _ = h.join();
+    }
+    let (ck, rk) = (cap.counters(), ren.counters());
+    let (ch, rh) = (cap.histogram(), ren.histogram());
+    let (c_to, r_to) = (
+        cap.metrics().event_timeouts(),
+        ren.metrics().event_timeouts(),
+    );
+    let (c_err, r_err) = (cap.metrics().device_errors(), ren.metrics().device_errors());
+    let cap_res = cap.stop();
+    let ren_res = ren.stop();
+    stop_all(&shared, bridge);
+
+    println!("== summary");
+    println!(
+        "summary.config backend={:?} mode={:?} secs={} period_ms={} category={:?} raw={} duck_optout={} stress_threads={} target_ms={} capture_format={} render_format={}",
+        a.backend,
+        a.mode,
+        start.elapsed().as_secs(),
+        a.period_ms,
+        a.category,
+        a.raw,
+        a.duck_optout,
+        a.stress_threads,
+        a.target_ms,
+        fmt_str(&cf),
+        fmt_str(&rf)
+    );
+    println!(
+        "summary.capture callbacks={} overrun_samples={} discontinuities={} deadline_misses={} event_timeouts={} device_errors={} last_hr={:#010x} {} stop={:?}",
+        ck.callbacks,
+        ck.overrun_samples,
+        ck.discontinuities,
+        ck.deadline_misses,
+        c_to,
+        c_err.0,
+        c_err.1,
+        hist_str(&ch),
+        cap_res
+    );
+    println!(
+        "summary.render callbacks={} underruns={} deadline_misses={} event_timeouts={} device_errors={} last_hr={:#010x} {} stop={:?}",
+        rk.callbacks,
+        rk.underruns,
+        rk.deadline_misses,
+        r_to,
+        r_err.0,
+        r_err.1,
+        hist_str(&rh),
+        ren_res
+    );
+    println!(
+        "summary.bridge stale_dropped_samples={} render_dropped_samples={} iterations={}",
+        shared.stale_dropped.load(Ordering::Relaxed),
+        shared.render_dropped.load(Ordering::Relaxed),
+        shared.iterations.load(Ordering::Relaxed)
+    );
+    if a.mode == Mode::Latency {
+        let n = (shared.lat_count.load(Ordering::Relaxed) as usize).min(MAX_LAT);
+        let mut lat: Vec<u32> = shared.lat_us[..n]
+            .iter()
+            .map(|x| x.load(Ordering::Relaxed))
+            .collect();
+        let mut dev: Vec<u32> = shared.lat_us[..n]
+            .iter()
+            .zip(&shared.resid_us[..n])
+            .map(|(l, r)| {
+                l.load(Ordering::Relaxed)
+                    .saturating_sub(r.load(Ordering::Relaxed))
+            })
+            .collect();
+        lat.sort_unstable();
+        dev.sort_unstable();
+        let ms = |v: &[u32], q: usize| v.get(q).map_or(f64::NAN, |x| f64::from(*x) / 1000.0);
+        println!(
+            "summary.latency clicks={} paired={} unpaired_onsets={} roundtrip_ms(min/median/max)={:.2}/{:.2}/{:.2} device_path_ms(min/median/max)={:.2}/{:.2}/{:.2}",
+            shared.clicks.load(Ordering::Relaxed),
+            n,
+            shared.onsets_unpaired.load(Ordering::Relaxed),
+            ms(&lat, 0),
+            ms(&lat, n / 2),
+            ms(&lat, n.saturating_sub(1)),
+            ms(&dev, 0),
+            ms(&dev, n / 2),
+            ms(&dev, n.saturating_sub(1)),
+        );
+        println!(
+            "summary.latency_note roundtrip = render halkasina yazma -> yakalama halkasindan okuma (uygulama yolu); device_path = roundtrip - klik itildiginde render halkasinda bekleyen sure"
+        );
+        if n == 0 {
+            println!(
+                "UYARI: klik eslesmedi; --threshold-dbfs dusurun ya da --click-dbfs yukseltin (kulakligi cikarin)"
+            );
+        }
+    }
+    let glitches = ck.overrun_samples + ck.discontinuities + rk.underruns + c_to + r_to;
+    let clean = glitches == 0 && cap_res.is_ok() && ren_res.is_ok();
+    println!(
+        "summary.result {}",
+        if clean { "CLEAN" } else { "GLITCHES" }
+    );
+    Ok(if a.expect_clean && !clean {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            print!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("hata: {e}");
+            return ExitCode::from(64);
+        }
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+    match run(&args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("hata: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

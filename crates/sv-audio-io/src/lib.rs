@@ -1,9 +1,17 @@
 //! Windows ses G/Ç: `sv_core::audio::AudioBackend` uygulaması (wasapi), sahte cihaz, cihaz olayları.
 //!
-//! T001 iskeleti: modüller boştur; içerik sahip görevlerde yazılır. Modül listesi
-//! ve bu dosya entegratör sırasıyla değişir (ARCHITECTURE §1).
+//! T002: `wasapi_backend` ve `mmcss` yalnız Windows'ta derlenir; diğer modüller
+//! platformdan bağımsızdır. Modül listesi ve bu dosya entegratör sırasıyla değişir
+//! (ARCHITECTURE §1).
 
+pub mod convert;
 pub mod events;
 pub mod fake;
+pub mod hresult;
 pub mod mmcss;
+pub mod processor;
+pub mod ring;
+pub mod stats;
+pub mod stream;
+pub mod wake;
 pub mod wasapi_backend;
