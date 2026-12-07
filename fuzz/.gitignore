@@ -1,0 +1,5 @@
+target/
+artifacts/
+# Çalışma corpus'u büyür; küçültülmüş (merge) tohumlar `seeds/` altında tutulur.
+corpus/
+coverage/

@@ -1,0 +1,63 @@
+[package]
+name = "sv-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Ağ/disk ayrıştırıcıları için libFuzzer hedefleri (T004). Workspace üyesi değildir."
+
+# Kök workspace'e dahil değil: kendi workspace'i (kök `Cargo.toml`'a dokunmadan).
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# Yeni bağımlılık (entegratör onayı gerekir; yalnızca bu bağımsız crate'te): Apache-2.0/MIT/NCSA.
+libfuzzer-sys = "=0.4.13"
+# Workspace'te zaten olan bağımlılık (aynı sürüm aralığı): davet sağlama toplamını üretmek için.
+ring = "0.17"
+sv-core = { path = "../crates/sv-core" }
+sv-net = { path = "../crates/sv-net" }
+sv-secrets = { path = "../crates/sv-secrets" }
+
+[profile.release]
+debug = 1
+# Fuzz derlemesinde taşma denetimleri açık (mantık hatası = çökme).
+overflow-checks = true
+debug-assertions = true
+
+[[bin]]
+name = "datagram"
+path = "fuzz_targets/datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_frame"
+path = "fuzz_targets/control_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invite_text"
+path = "fuzz_targets/invite_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invite_binary"
+path = "fuzz_targets/invite_binary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secrets_record"
+path = "fuzz_targets/secrets_record.rs"
+test = false
+doc = false
+bench = false

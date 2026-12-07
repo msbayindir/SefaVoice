@@ -1,0 +1,403 @@
+//! Ön-yetki DoS sınırları: el sıkışma seli (sayısal sınırlar + tepe bellek), bekleyen yuva
+//! işgali altında meşru yeniden bağlanma (TEST_PLAN §7). Yalnızca loopback (127.0.0.0/8).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::*;
+use sv_core::net::limits::MAX_PENDING_HANDSHAKES;
+use sv_net::limits::{HANDSHAKE_DEADLINE, MAX_PENDING_PER_IP};
+use sv_net::tls;
+use sv_net::transport::SvEndpoint;
+
+/// Sayan ayırıcı: anlık ve tepe bayt.
+struct Counting;
+
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: Tüm işler `System`'e devredilir; yalnızca atomik sayaç güncellenir.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Çağıranın `GlobalAlloc::alloc` sözleşmesi aynen aktarılır.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            let now = CURRENT.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` bu ayırıcıdan aynı `layout` ile alınmıştır.
+        unsafe { System.dealloc(ptr, layout) };
+        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+const FLOOD: usize = 200;
+const FLOOD_IPS: u8 = 20;
+
+/// Sunucu alt süreci (yalnızca ebeveyn test tarafından `SV_FLOOD_CHILD=1` ile çalıştırılır):
+/// tepe bellek **yalnızca sunucu sürecinde** ölçülür (saldırgan istemciler ebeveynde).
+/// Protokol (stdout/stdin): `READY <addr> <pk-hex>` → ebeveyn sel + meşru bağlantı →
+/// stdin'e `EXIT` → `REPORT` satırı.
+#[test]
+#[ignore = "yalnızca handshake_flood testi alt süreç olarak çalıştırır"]
+fn flood_server_child() {
+    use std::io::{BufRead, Write};
+    if std::env::var("SV_FLOOD_CHILD").ok().as_deref() != Some("1") {
+        return;
+    }
+    let pk = from_hex(&std::env::var("SV_FLOOD_PEER").unwrap());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let b = endpoint(ident());
+        b.set_pinned_peer(Some(sv_core::redact::PublicKey::from_bytes(pk)));
+        b.set_listening(true);
+        let base = CURRENT.load(Ordering::Relaxed);
+        PEAK.store(base, Ordering::Relaxed);
+        let max_open = Arc::new(AtomicU64::new(0));
+        let b = Arc::new(b);
+        let sampler = tokio::spawn({
+            let (b, max_open) = (b.clone(), max_open.clone());
+            async move {
+                loop {
+                    max_open.fetch_max(b.open_connections() as u64, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        });
+        let acceptor = tokio::spawn({
+            let b = b.clone();
+            async move {
+                let mut held = Vec::new();
+                while let Ok(a) = b.accept().await {
+                    held.push(a);
+                }
+            }
+        });
+        println!(
+            "READY {} {}",
+            b.local_addr().unwrap(),
+            to_hex(b.public_key().as_bytes())
+        );
+        std::io::stdout().flush().unwrap();
+        tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line).unwrap();
+        })
+        .await
+        .unwrap();
+        sampler.abort();
+        acceptor.abort();
+        let s = b.gate_stats();
+        println!(
+            "REPORT peak_delta={} max_open={} max_pending={} ignored={} retried={} refused={} \
+             accepted={} handshake_failed={} delivered={}",
+            PEAK.load(Ordering::Relaxed).saturating_sub(base),
+            max_open.load(Ordering::Relaxed),
+            s.max_pending,
+            s.ignored,
+            s.retried,
+            s.refused,
+            s.accepted,
+            b.accept_stats().handshake_failed.load(Ordering::Relaxed),
+            b.accept_stats().delivered.load(Ordering::Relaxed),
+        );
+        std::io::stdout().flush().unwrap();
+    });
+}
+
+fn to_hex(b: &[u8; 32]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> [u8; 32] {
+    let mut pk = [0u8; 32];
+    for (i, b) in pk.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    pk
+}
+
+fn report_field(report: &str, key: &str) -> u64 {
+    report
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// 200 yabancı anahtarlı bağlantı girişimi (20 kaynak IP'den), davet yok; sunucu ayrı
+/// süreçte. Ölçülen: sunucu tepe bellek artışı, eşzamanlı bekleyen el sıkışma, açık bağlantı;
+/// sel bitince meşru sabitlenmiş eşin bağlanma süresi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handshake_flood_is_bounded_and_legit_peer_connects_after() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let a = ident();
+    let a_hex = to_hex(a.public_key().as_bytes());
+    let a_ep = endpoint_at(lo_ip(250), a);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "flood_server_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("SV_FLOOD_CHILD", "1")
+        .env("SV_FLOOD_PEER", &a_hex)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut line = String::new();
+    let (b_addr, b_pk) = loop {
+        line.clear();
+        assert!(
+            out.read_line(&mut line).unwrap() > 0,
+            "alt süreç READY yazmadı"
+        );
+        // libtest "test flood_server_child ... " önekini aynı satıra yazar.
+        if let Some(rest) = line.find("READY ").map(|i| &line[i + 6..]) {
+            let mut it = rest.split_whitespace();
+            let addr: SocketAddr = it.next().unwrap().parse().unwrap();
+            let pk = from_hex(it.next().unwrap());
+            break (addr, sv_core::redact::PublicKey::from_bytes(pk));
+        }
+    };
+
+    let started = Instant::now();
+    let mut tasks = Vec::new();
+    for i in 0..FLOOD {
+        let ip = 2 + (i % usize::from(FLOOD_IPS)) as u8;
+        tasks.push(tokio::spawn(async move {
+            let ep = raw_client(lo_ip(ip));
+            let stranger = ident();
+            let crypto = tls::client_crypto(&stranger, b_pk).unwrap();
+            let Ok(connecting) = ep.connect_with(client_cfg(crypto), b_addr, tls::SERVER_NAME)
+            else {
+                return false;
+            };
+            let ok = matches!(
+                tokio::time::timeout(Duration::from_secs(2), connecting).await,
+                Ok(Ok(c)) if raw_pinned_handshake(&c).await.is_some()
+            );
+            ep.close(0u32.into(), b"");
+            ok
+        }));
+    }
+    let mut delivered_to_stranger = 0;
+    for t in tasks {
+        if t.await.unwrap() {
+            delivered_to_stranger += 1;
+        }
+    }
+    let flood_time = started.elapsed();
+
+    // Meşru eş: jeton kovası dolarken birkaç denemede bağlanır.
+    let t0 = Instant::now();
+    let mut attempts = 0;
+    let legit = loop {
+        attempts += 1;
+        match a_ep.dial_pinned(b_addr, b_pk).await {
+            Ok(t) => break t,
+            Err(e) => {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(10),
+                    "meşru eş bağlanamadı: {e:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    };
+    let legit_time = t0.elapsed();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(legit);
+
+    writeln!(stdin, "EXIT").unwrap();
+    let report = loop {
+        line.clear();
+        assert!(
+            out.read_line(&mut line).unwrap() > 0,
+            "alt süreç REPORT yazmadı"
+        );
+        if let Some(i) = line.find("REPORT ") {
+            break line[i..].trim().to_string();
+        }
+    };
+    let _ = child.wait();
+    eprintln!(
+        "FLOOD n={FLOOD} ips={FLOOD_IPS} sel_süresi={flood_time:?} meşru_bağlantı={legit_time:?} \
+         deneme={attempts} sunucu: {report}"
+    );
+    assert_eq!(delivered_to_stranger, 0);
+    assert!(report_field(&report, "max_pending") <= u64::from(MAX_PENDING_HANDSHAKES));
+    assert!(report_field(&report, "ignored") > 0);
+    assert!(report_field(&report, "retried") > 0);
+    // Yalnızca meşru eş teslim edildi.
+    assert_eq!(report_field(&report, "delivered"), 1);
+    assert!(report_field(&report, "max_open") <= u64::from(MAX_PENDING_HANDSHAKES) + 2);
+    // Sunucu tepe bellek artışı (sel + meşru bağlantı): kaba üst sınır; değer rapora yazılır.
+    assert!(
+        report_field(&report, "peak_delta") < 16 * 1024 * 1024,
+        "{report}"
+    );
+}
+
+/// İlk paketi (Retry) geri ileten, sonra eşe hiçbir şey iletmeyen röle: sunucuda bekleyen
+/// el sıkışma yuvasını `HANDSHAKE_DEADLINE`'a kadar işgal eder.
+async fn stall_relay(back_ip: u8, target: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let front = Arc::new(tokio::net::UdpSocket::bind(lo()).await.unwrap());
+    let back = Arc::new(tokio::net::UdpSocket::bind(lo_ip(back_ip)).await.unwrap());
+    let front_addr = front.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut client: Option<SocketAddr> = None;
+        let mut down_sent = 0u32;
+        let mut a = [0u8; 2048];
+        let mut b = [0u8; 2048];
+        loop {
+            tokio::select! {
+                r = front.recv_from(&mut a) => {
+                    let Ok((n, from)) = r else { break };
+                    client = Some(from);
+                    let _ = back.send_to(&a[..n], target).await;
+                }
+                r = back.recv_from(&mut b) => {
+                    let Ok((n, _)) = r else { break };
+                    if down_sent == 0
+                        && let Some(c) = client
+                    {
+                        let _ = front.send_to(&b[..n], c).await;
+                    }
+                    down_sent += 1;
+                }
+            }
+        }
+    });
+    (front_addr, task)
+}
+
+/// İşgalci: düşünce röle ve istemci görevleri durdurulur.
+struct Occupier {
+    ep: quinn::Endpoint,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Occupier {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+        self.ep.close(0u32.into(), b"");
+    }
+}
+
+async fn occupy(target: SocketAddr, b_pk: sv_core::redact::PublicKey, back_ip: u8) -> Occupier {
+    let (front, relay) = stall_relay(back_ip, target).await;
+    let ep = raw_client(lo());
+    let crypto = tls::client_crypto(&ident(), b_pk).unwrap();
+    let connecting = ep
+        .connect_with(client_cfg(crypto), front, tls::SERVER_NAME)
+        .unwrap();
+    let h = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(10), connecting).await;
+    });
+    Occupier {
+        ep,
+        tasks: vec![relay, h],
+    }
+}
+
+/// Tek IP'den yuva işgali IP başına sınıra (2) takılır; başka IP'den meşru eş hemen bağlanır.
+/// İki IP'den 4 yuva işgal edilince meşru eş, yuvalar `HANDSHAKE_DEADLINE` sonunda boşalınca
+/// yeniden denemeyle bağlanır (süre ölçülür).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_slot_occupation_and_legit_reconnect() {
+    let a = ident();
+    let a_pk = a.public_key();
+    let a_ep = endpoint_at(lo_ip(9), a);
+    let b = endpoint(ident());
+    b.set_pinned_peer(Some(a_pk));
+    b.set_listening(true);
+    let b_addr = b.local_addr().unwrap();
+    let b_pk = b.public_key();
+
+    // Senaryo 1: saldırgan tek IP (127.0.0.2) üzerinden 3 yuva ister.
+    let mut hold = Vec::new();
+    for _ in 0..3 {
+        hold.push(occupy(b_addr, b_pk, 2).await);
+    }
+    assert!(
+        wait_until(Duration::from_secs(2), || b.gate_stats().pending
+            == MAX_PENDING_PER_IP)
+        .await
+    );
+    let s = b.gate_stats();
+    assert_eq!(s.pending, MAX_PENDING_PER_IP, "{s:?}");
+    let t0 = Instant::now();
+    let t = a_ep.dial_pinned(b_addr, b_pk).await;
+    assert!(t.is_ok(), "{t:?}");
+    eprintln!("tek-IP işgal altında meşru bağlantı: {:?}", t0.elapsed());
+    let _acc = b.accept().await.unwrap();
+    drop(t);
+    drop(hold);
+    assert!(
+        wait_until(HANDSHAKE_DEADLINE + Duration::from_secs(1), || b
+            .gate_stats()
+            .pending
+            == 0)
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
+    // Senaryo 2: iki IP'den 4 yuva (küresel sınır).
+    let mut hold = Vec::new();
+    for ip in [2u8, 2, 3, 3] {
+        hold.push(occupy(b_addr, b_pk, ip).await);
+    }
+    assert!(
+        wait_until(Duration::from_secs(2), || b.gate_stats().pending
+            == MAX_PENDING_HANDSHAKES)
+        .await
+    );
+    let t0 = Instant::now();
+    let mut attempts = 0;
+    let legit = loop {
+        attempts += 1;
+        match a_ep.dial_pinned(b_addr, b_pk).await {
+            Ok(t) => break t,
+            Err(_) => {
+                assert!(t0.elapsed() < Duration::from_secs(10));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    };
+    let waited = t0.elapsed();
+    eprintln!("4 yuva işgal altında meşru bağlantı: {waited:?}, deneme={attempts}");
+    assert!(attempts >= 2, "ilk deneme reddedilmeliydi");
+    assert!(waited <= HANDSHAKE_DEADLINE + Duration::from_secs(2));
+    assert!(b.gate_stats().refused >= 1);
+    drop(legit);
+    drop(hold);
+    let _: Option<SvEndpoint> = None;
+}

@@ -1,1 +1,1394 @@
 //! quinn tabanlı `Transport`, datagram kuyrukları, kontrol stream'i. Sahibi: T004.
+//!
+//! ## Yapı
+//! - [`SvEndpoint`]: tek UDP soketi; aynı anda sunucu (dinleme isteğe bağlı) ve istemci.
+//!   Dinlerken her `Incoming` [`HandshakeGate`]'ten geçer (token bucket, Retry, ≤4 bekleyen,
+//!   IP başına sınır), TLS [`HANDSHAKE_DEADLINE`] içinde bitmelidir.
+//! - TLS sonrası eşin anahtarı **yalnızca TLS oturumundan** alınır ve sınıflandırılır:
+//!   sabitlenmiş → Hello; davet adayı → Hello + **Auth** (5 s, bağlantı başına tek deneme).
+//! - [`QuicTransport`]: `sv_core::net::transport::Transport` uygulaması.
+//!
+//! ## Kontrol stream'i
+//! Bağlantıyı başlatan taraf tek çift yönlü stream'i açar; iki taraf da önce `Hello` yollar
+//! (sunucu, istemcinin `Hello`'sunu aldıktan sonra). TLS 1.3'te istemci, sunucunun istemci
+//! sertifikasını reddetmesinden önce "bağlandı" görür (S1): bu yüzden **istemci, sunucunun
+//! `Hello`'sunu (davet kipinde `AuthResult`'u) almadan bağlantıyı doğrulanmış saymaz**.
+//! Çerçeve: 2 B uzunluk öneki + gövde (≤1 KiB); uzunluk **okumadan/bellek ayırmadan önce**
+//! denetlenir; gövde sabit tampona okunur. El sıkışma sonrası `Hello`/`Auth`/`AuthResult`,
+//! sabitlenmiş kipte ya da ikinci kez `SasConfirmed`, bilinmeyen tip → `ProtocolViolation`;
+//! hız sınırı (20/s, patlama 40) aşımı → `RateLimited`.
+//!
+//! ## Ses datagramları (sıcak yol)
+//! - TX: pipeline `try_send` → `rtrb` SPSC (önceden ayrılmış yuvalar; allocation/kilit/sistem
+//!   çağrısı yok; dolu → yeni datagram `DroppedFull`). Tüketici ayrı bir OS thread'idir
+//!   ("pompa"); her uyanışta kuyruğu boşaltır, [`TxQueuePolicy`] ile **doluluk ve yaşa göre
+//!   en eskiyi atar** (T001-Y1), kalanı `Connection::send_datagram` ile verir (kilit ve
+//!   `Bytes` ayırması pompa thread'inde, RT thread'inde değil). `send_datagram_wait`
+//!   kullanılmaz. Pompa 2 ms aralıkla yoklar; pipeline isterse [`QuicTransport::tx_wake_signal`]
+//!   ile hemen uyandırır (izin verilen tek sistem çağrısı: `unpark`).
+//! - RX: tokio görevi `read_datagram` → boyut/biçim denetimi → **medya kapısı kapalıysa at**
+//!   (Auth/`Bağlı` öncesi) → `rtrb` SPSC (dolu → yeni datagram atılır, sayılır).
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rustls::pki_types::CertificateDer;
+use sv_core::error::TransportError;
+use sv_core::net::control::{
+    AuthResultCode, Capabilities, ControlMessage, FRAME_PREFIX_LEN, MAX_BODY_LEN, MAX_FRAME_LEN,
+    body_len_from_prefix,
+};
+use sv_core::net::datagram::{
+    DatagramHeader, DatagramKind, MAX_DATAGRAM_LEN, ReceiverReport, encode_receiver_report,
+    parse_datagram,
+};
+use sv_core::net::transport::{
+    DatagramChannels, DatagramReceiver, DatagramSender, PathStats, SendOutcome, Transport,
+    TransportEvent,
+};
+use sv_core::net::{CloseCode, PROTOCOL_MAJOR, PROTOCOL_MINOR, limits};
+use sv_core::redact::{LegId, PublicKey, SasWords, SessionId};
+use sv_core::signal::WakeSignal;
+use tokio::sync::mpsc;
+
+use crate::auth::{compute_tag, pair_key};
+use crate::error::NetError;
+use crate::identity::{Identity, parse_ed25519_spki};
+use crate::invite::{AuthDecision, HostInvite, InviteCode};
+use crate::limits::{
+    Admission, GateStats, HANDSHAKE_DEADLINE, HandshakeGate, control_rate_limiter,
+};
+use crate::tls;
+use crate::verifier::{PeerClass, ServerTrust, keys_equal};
+
+/// TX kuyruğu politikası (tüketici tarafı; ARCHITECTURE §2 taşma sözleşmesi + T001-Y1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxQueuePolicy {
+    /// SPSC kuyruk kapasitesi (yuva).
+    pub capacity: usize,
+    /// Tüketicinin bir uyanışta gönderdiği en çok datagram; fazlası **en eskiden** atılır.
+    pub target_depth: usize,
+    /// Kuyruktaki en yeni ses datagramından bu kadar (48 kHz örnek) eski olanlar atılır.
+    pub max_age_samples: u32,
+}
+
+impl Default for TxQueuePolicy {
+    fn default() -> Self {
+        Self {
+            capacity: 8,
+            target_depth: 3,
+            // 60 ms = 3 frame.
+            max_age_samples: 48 * 60,
+        }
+    }
+}
+
+impl TxQueuePolicy {
+    /// Bir uyanışta boşaltılan, eskiden yeniye sıralı `n` datagram için baştan atılacak sayı.
+    /// `timestamps[i]` ses datagramının 48 kHz zaman damgası (ses değilse `None`).
+    /// Yaş, kuyruktaki en yeni ses damgasına göre sarmalı (wrapping) farkla ölçülür; böylece
+    /// RT üreticisi saat okumaz.
+    pub fn drop_count(&self, timestamps: &[Option<u32>]) -> usize {
+        let n = timestamps.len();
+        let by_depth = n.saturating_sub(self.target_depth.max(1));
+        let newest = timestamps.iter().rev().find_map(|t| *t);
+        let by_age = match newest {
+            None => 0,
+            Some(newest) => timestamps
+                .iter()
+                .take_while(|t| match t {
+                    // Sarmalı fark; i32 yorumu ±12 saatlik pencereyi doğru sıralar.
+                    Some(ts) => {
+                        let age = newest.wrapping_sub(*ts);
+                        i32::try_from(age).is_ok_and(|a| a > 0) && age > self.max_age_samples
+                    }
+                    None => false,
+                })
+                .count(),
+        };
+        by_depth.max(by_age)
+    }
+}
+
+/// Uç nokta seçenekleri.
+#[derive(Debug, Clone, Copy)]
+pub struct EndpointOptions {
+    /// Gönderim tamponu hesabında azami ses bitrate'i (bps).
+    pub max_audio_bitrate_bps: u32,
+    /// `Hello`'da bildirilen yetenekler.
+    pub capabilities: Capabilities,
+    /// TX kuyruğu politikası.
+    pub tx_queue: TxQueuePolicy,
+    /// RX kuyruğu kapasitesi (yuva).
+    pub rx_queue_capacity: usize,
+}
+
+impl Default for EndpointOptions {
+    fn default() -> Self {
+        Self {
+            max_audio_bitrate_bps: tls::DEFAULT_MAX_AUDIO_BITRATE_BPS,
+            capabilities: Capabilities::RECEIVER_REPORT,
+            tx_queue: TxQueuePolicy::default(),
+            rx_queue_capacity: 16,
+        }
+    }
+}
+
+/// Kabul edilen bağlantının türü.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnMode {
+    /// Sabitlenmiş eş (Auth yok).
+    Pinned,
+    /// Davet kipi: Auth geçti; eş **geçici** (SAS onayı T006).
+    Invited {
+        /// Oturum kimliği (SAS bağlamı).
+        session_id: SessionId,
+        /// Daveti bu bağlantı mı bağladı (aksi halde aynı anahtarın ikinci bacağı).
+        first_use: bool,
+    },
+}
+
+/// Dinleyen tarafta kabul edilen bağlantı.
+#[derive(Debug)]
+pub struct Accepted {
+    /// Transport.
+    pub transport: QuicTransport,
+}
+
+/// El sıkışma sonuçlarının tanılama sayaçları (adres içermez).
+#[derive(Debug, Default)]
+pub struct AcceptStats {
+    /// TLS el sıkışması süresinde bitmedi ya da başarısız oldu.
+    pub handshake_failed: AtomicU64,
+    /// Hello/Auth aşaması başarısız (zaman aşımı, ihlal, ret).
+    pub auth_failed: AtomicU64,
+    /// Kabul edilip teslim edilen bağlantı.
+    pub delivered: AtomicU64,
+    /// Teslim kuyruğu dolu olduğu için `Busy` ile kapatılan.
+    pub busy: AtomicU64,
+}
+
+struct EndpointShared {
+    identity: Identity,
+    trust: Arc<ServerTrust>,
+    gate: HandshakeGate,
+    transport_cfg: Arc<quinn::TransportConfig>,
+    opts: EndpointOptions,
+    stats: AcceptStats,
+}
+
+/// Tek UDP soketli QUIC uç noktası.
+pub struct SvEndpoint {
+    endpoint: quinn::Endpoint,
+    shared: Arc<EndpointShared>,
+    server_config: quinn::ServerConfig,
+    accepted: tokio::sync::Mutex<mpsc::Receiver<QuicTransport>>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl core::fmt::Debug for SvEndpoint {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SvEndpoint")
+    }
+}
+
+impl Drop for SvEndpoint {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+        self.endpoint
+            .close(quinn::VarInt::from_u32(CloseCode::Normal.code()), b"");
+    }
+}
+
+fn io_err(e: &std::io::Error) -> NetError {
+    NetError::Io(e.kind())
+}
+
+fn varint(code: CloseCode) -> quinn::VarInt {
+    quinn::VarInt::from_u32(code.code())
+}
+
+/// Eşin Ed25519 anahtarı — **yalnızca** TLS oturumundan (RFC 7250 SPKI).
+pub fn peer_key_from_tls(conn: &quinn::Connection) -> Option<PublicKey> {
+    let any = conn.peer_identity()?;
+    let certs = any.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+    parse_ed25519_spki(certs.first()?.as_ref())
+}
+
+impl SvEndpoint {
+    /// Soketi bağlar (tokio çalışma zamanı içinde çağrılmalı). Başlangıçta **dinlemez**
+    /// ([`Self::set_listening`]); kalıcı dinleyici yok (ADR-002).
+    pub fn bind(
+        addr: SocketAddr,
+        identity: Identity,
+        opts: EndpointOptions,
+    ) -> Result<Self, NetError> {
+        let socket = std::net::UdpSocket::bind(addr).map_err(|e| io_err(&e))?;
+        Self::with_socket(socket, identity, opts, HandshakeGate::new(Instant::now()))
+    }
+
+    /// Verilen soket ve kapıyla (testler: farklı kapı hızı).
+    pub fn with_socket(
+        socket: std::net::UdpSocket,
+        identity: Identity,
+        opts: EndpointOptions,
+        gate: HandshakeGate,
+    ) -> Result<Self, NetError> {
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| NetError::Config)?;
+        let trust = Arc::new(ServerTrust::new());
+        let transport_cfg = Arc::new(tls::transport_config(opts.max_audio_bitrate_bps)?);
+        let server_crypto = tls::server_crypto(&identity, trust.clone())?;
+        let server_config = tls::quinn_server(server_crypto, transport_cfg.clone())?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| io_err(&e))?;
+        let shared = Arc::new(EndpointShared {
+            identity,
+            trust,
+            gate,
+            transport_cfg,
+            opts,
+            stats: AcceptStats::default(),
+        });
+        let (tx, rx) = mpsc::channel(4);
+        let accept_task = handle.spawn(accept_loop(endpoint.clone(), shared.clone(), tx));
+        Ok(Self {
+            endpoint,
+            shared,
+            server_config,
+            accepted: tokio::sync::Mutex::new(rx),
+            accept_task,
+        })
+    }
+
+    /// Yerel adres (yalnızca yerel kullanım; loglanmaz).
+    pub fn local_addr(&self) -> Result<SocketAddr, NetError> {
+        self.endpoint.local_addr().map_err(|e| io_err(&e))
+    }
+
+    /// Yerel açık anahtar.
+    pub fn public_key(&self) -> PublicKey {
+        self.shared.identity.public_key()
+    }
+
+    /// Sunucu tarafı güven durumu (sabitlenmiş eş, etkin davet).
+    pub fn trust(&self) -> &Arc<ServerTrust> {
+        &self.shared.trust
+    }
+
+    /// Kapı istatistikleri.
+    pub fn gate_stats(&self) -> GateStats {
+        self.shared.gate.stats()
+    }
+
+    /// Kabul aşaması sayaçları.
+    pub fn accept_stats(&self) -> &AcceptStats {
+        &self.shared.stats
+    }
+
+    /// Açık QUIC bağlantısı sayısı (el sıkışmadakiler dahil).
+    pub fn open_connections(&self) -> usize {
+        self.endpoint.open_connections()
+    }
+
+    /// Dinlemeyi açar/kapatır (oda açıkken, görüşmede ya da yeniden bağlanma penceresinde).
+    pub fn set_listening(&self, on: bool) {
+        self.endpoint
+            .set_server_config(on.then(|| self.server_config.clone()));
+    }
+
+    /// Sabitlenmiş eşi ayarlar ("eşi unut" → `None`). Etkin görüşmeyi sonlandırmak oturum
+    /// katmanının işidir.
+    pub fn set_pinned_peer(&self, key: Option<PublicKey>) {
+        self.shared.trust.set_pinned(key);
+    }
+
+    /// Yeni davetle hosting: davet oluşturur, bilinmeyen anahtarları (davet açıkken) kabul
+    /// eder ve dinlemeyi açar. Önceki davetin yerini alır.
+    pub fn host_invite(
+        &self,
+        candidates: sv_core::net::control::CandidateList,
+        ttl: Duration,
+    ) -> Result<(Arc<HostInvite>, InviteCode), NetError> {
+        let now_unix = unix_now();
+        let (host, code) =
+            HostInvite::create(self.public_key(), candidates, ttl, now_unix, Instant::now())?;
+        let host = Arc::new(host);
+        self.shared.trust.set_invite(Some(host.clone()));
+        self.set_listening(true);
+        Ok((host, code))
+    }
+
+    /// Etkin daveti iptal eder.
+    pub fn revoke_invite(&self) {
+        if let Some(i) = self.shared.trust.invite() {
+            i.revoke();
+        }
+        self.shared.trust.set_invite(None);
+    }
+
+    /// Sıradaki kabul edilmiş (TLS + Hello [+ Auth] geçmiş) bağlantı.
+    pub async fn accept(&self) -> Result<Accepted, NetError> {
+        let mut rx = self.accepted.lock().await;
+        match rx.recv().await {
+            Some(transport) => Ok(Accepted { transport }),
+            None => Err(NetError::EndpointClosed),
+        }
+    }
+
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        expected: PublicKey,
+    ) -> Result<quinn::Connection, NetError> {
+        let crypto = tls::client_crypto(&self.shared.identity, expected)?;
+        let cfg = tls::quinn_client(crypto, self.shared.transport_cfg.clone())?;
+        let connecting = self
+            .endpoint
+            .connect_with(cfg, addr, tls::SERVER_NAME)
+            .map_err(|_| NetError::ConnectFailed)?;
+        let conn = tokio::time::timeout(
+            Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
+            connecting,
+        )
+        .await
+        .map_err(|_| NetError::Timeout)?
+        .map_err(|_| NetError::ConnectFailed)?;
+        // Savunma derinliği: doğrulayıcı zaten sabitledi.
+        match peer_key_from_tls(&conn) {
+            Some(k) if keys_equal(&k, &expected) => Ok(conn),
+            _ => {
+                conn.close(varint(CloseCode::ProtocolViolation), b"");
+                Err(NetError::ConnectFailed)
+            }
+        }
+    }
+
+    /// Sabitlenmiş eşi arar (Auth yok; iki yönde TLS sabitlemesi). Sunucunun `Hello`'su
+    /// gelmeden başarılı sayılmaz.
+    pub async fn dial_pinned(
+        &self,
+        addr: SocketAddr,
+        peer: PublicKey,
+    ) -> Result<QuicTransport, NetError> {
+        let conn = self.connect(addr, peer).await?;
+        let core = ConnCore::start(conn, &self.shared.opts)?;
+        let fut = client_handshake(&core.conn, &self.shared, None);
+        let hs = tokio::time::timeout(
+            Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
+            fut,
+        )
+        .await
+        .map_err(|_| NetError::Timeout)
+        .and_then(|r| r);
+        match hs {
+            Ok((send, recv, caps)) => Ok(QuicTransport::finish(
+                core,
+                peer,
+                ConnMode::Pinned,
+                send,
+                recv,
+                caps,
+                true,
+            )),
+            Err(e) => {
+                core.close(CloseCode::ProtocolViolation);
+                Err(e)
+            }
+        }
+    }
+
+    /// Davetle katılır: host anahtarı davetten sabitlenir, `Auth` gönderilir, `AuthResult`
+    /// beklenir. Ret kodu (ör. davet zaten kullanılmış) [`NetError::AuthRejected`] olarak döner.
+    pub async fn dial_invite(
+        &self,
+        addr: SocketAddr,
+        invite: &InviteCode,
+    ) -> Result<QuicTransport, NetError> {
+        invite.check_expiry(unix_now())?;
+        let host = invite.host_public_key();
+        let conn = match self.connect(addr, host).await {
+            Ok(c) => c,
+            // Host bilinmeyen anahtarı TLS'te reddetti: davet artık yok (iptal/süre/yeniden başlatma).
+            Err(NetError::ConnectFailed) => {
+                return Err(NetError::AuthRejected(AuthResultCode::InviteRevoked));
+            }
+            Err(e) => return Err(e),
+        };
+        let core = ConnCore::start(conn, &self.shared.opts)?;
+        let fut = client_handshake(&core.conn, &self.shared, Some(invite));
+        let hs = tokio::time::timeout(
+            Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
+            fut,
+        )
+        .await
+        .map_err(|_| NetError::Timeout)
+        .and_then(|r| r);
+        match hs {
+            Ok((send, recv, caps)) => {
+                let mode = ConnMode::Invited {
+                    session_id: *invite.session_id(),
+                    first_use: true,
+                };
+                Ok(QuicTransport::finish(
+                    core, host, mode, send, recv, caps, true,
+                ))
+            }
+            Err(e) => {
+                let code = match e {
+                    NetError::AuthRejected(_) => CloseCode::AuthFailed,
+                    NetError::VersionMismatch => CloseCode::VersionMismatch,
+                    _ => CloseCode::ProtocolViolation,
+                };
+                core.close(code);
+                // TLS 1.3'te istemci, host istemci anahtarını reddetmeden önce "bağlandı"
+                // görebilir (S1); ret ilk stream işleminde `ConnectFailed`/`Closed` olarak
+                // görünür. Host bilinmeyen anahtarı yalnızca davet artık açık değilken reddeder.
+                if matches!(e, NetError::Closed(_) | NetError::ConnectFailed) {
+                    return Err(NetError::AuthRejected(AuthResultCode::InviteRevoked));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Ham quinn uç noktası (yalnızca testler/tanılama).
+    #[doc(hidden)]
+    pub fn raw_endpoint(&self) -> &quinn::Endpoint {
+        &self.endpoint
+    }
+}
+
+/// Unix saniye (sistem saati geri gitmişse 0).
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn accept_loop(
+    endpoint: quinn::Endpoint,
+    shared: Arc<EndpointShared>,
+    tx: mpsc::Sender<QuicTransport>,
+) {
+    while let Some(incoming) = endpoint.accept().await {
+        let ip = incoming.remote_address().ip();
+        match shared
+            .gate
+            .admit(ip, incoming.remote_address_validated(), Instant::now())
+        {
+            Admission::Ignore => incoming.ignore(),
+            Admission::Refuse => incoming.refuse(),
+            Admission::Retry => {
+                if incoming.may_retry() {
+                    let _ = incoming.retry();
+                } else {
+                    incoming.refuse();
+                }
+            }
+            Admission::Accept(slot) => {
+                let shared = shared.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::time::timeout(HANDSHAKE_DEADLINE, async {
+                        let connecting = incoming.accept().map_err(|_| NetError::ConnectFailed)?;
+                        connecting.await.map_err(|_| NetError::ConnectFailed)
+                    })
+                    .await;
+                    drop(slot);
+                    let conn = match res {
+                        Ok(Ok(conn)) => conn,
+                        _ => {
+                            shared
+                                .stats
+                                .handshake_failed
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    };
+                    match server_session(conn, &shared).await {
+                        Ok(transport) => match tx.try_send(transport) {
+                            Ok(()) => {
+                                shared.stats.delivered.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                shared.stats.busy.fetch_add(1, Ordering::Relaxed);
+                                let mut t = match e {
+                                    mpsc::error::TrySendError::Full(t)
+                                    | mpsc::error::TrySendError::Closed(t) => t,
+                                };
+                                Transport::close(&mut t, CloseCode::Busy);
+                            }
+                        },
+                        Err(_) => {
+                            shared.stats.auth_failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Sunucu: TLS sonrası sınıflandırma + Hello [+ Auth].
+async fn server_session(
+    conn: quinn::Connection,
+    shared: &Arc<EndpointShared>,
+) -> Result<QuicTransport, NetError> {
+    let Some(peer) = peer_key_from_tls(&conn) else {
+        conn.close(varint(CloseCode::ProtocolViolation), b"");
+        return Err(NetError::ProtocolViolation);
+    };
+    let class = shared.trust.classify(&peer);
+    let _auth_slot = match class {
+        PeerClass::Rejected => {
+            conn.close(varint(CloseCode::AuthFailed), b"");
+            return Err(NetError::ProtocolViolation);
+        }
+        PeerClass::Pinned => None,
+        PeerClass::InviteCandidate => match shared.gate.try_auth_slot() {
+            Some(s) => Some(s),
+            None => {
+                conn.close(varint(CloseCode::Busy), b"");
+                return Err(NetError::ProtocolViolation);
+            }
+        },
+    };
+    // Medya kapısı kapalı RX görevi TLS'ten hemen sonra başlar: Auth öncesi datagramlar atılır.
+    let core = ConnCore::start(conn, &shared.opts)?;
+    let fut = server_handshake(&core.conn, shared, &peer, class);
+    let res = tokio::time::timeout(
+        Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
+        fut,
+    )
+    .await
+    .unwrap_or(Err(NetError::Timeout));
+    match res {
+        Ok((send, recv, caps, mode)) => Ok(QuicTransport::finish(
+            core, peer, mode, send, recv, caps, false,
+        )),
+        Err(e) => {
+            let code = match e {
+                NetError::Timeout => CloseCode::AuthTimeout,
+                NetError::AuthRejected(_) => CloseCode::AuthFailed,
+                NetError::VersionMismatch => CloseCode::VersionMismatch,
+                _ => CloseCode::ProtocolViolation,
+            };
+            core.close(code);
+            Err(e)
+        }
+    }
+}
+
+type Handshaked = (quinn::SendStream, quinn::RecvStream, Capabilities);
+
+async fn server_handshake(
+    conn: &quinn::Connection,
+    shared: &EndpointShared,
+    peer: &PublicKey,
+    class: PeerClass,
+) -> Result<(quinn::SendStream, quinn::RecvStream, Capabilities, ConnMode), NetError> {
+    let (mut send, mut recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|_| NetError::ConnectFailed)?;
+    let mut buf = [0u8; MAX_BODY_LEN];
+    let caps = match read_msg(&mut recv, &mut buf).await? {
+        ControlMessage::Hello {
+            major,
+            capabilities,
+            ..
+        } => {
+            if major != PROTOCOL_MAJOR {
+                return Err(NetError::VersionMismatch);
+            }
+            capabilities
+        }
+        _ => return Err(NetError::ProtocolViolation),
+    };
+    write_msg(&mut send, &hello(&shared.opts)).await?;
+    if class == PeerClass::Pinned {
+        return Ok((send, recv, caps, ConnMode::Pinned));
+    }
+    // Davet kipi: tek Auth denemesi.
+    let tag = match read_msg(&mut recv, &mut buf).await? {
+        ControlMessage::Auth { tag } => tag,
+        _ => return Err(NetError::ProtocolViolation),
+    };
+    let decision = match shared.trust.invite() {
+        None => AuthDecision::Rejected(AuthResultCode::InviteRevoked),
+        Some(invite) => {
+            let k = pair_key(conn, invite.session_id())?;
+            let d = invite.authorize(peer, &k, &tag, Instant::now());
+            if let AuthDecision::Accepted { first } = d {
+                write_msg(
+                    &mut send,
+                    &ControlMessage::AuthResult {
+                        code: AuthResultCode::Accepted,
+                    },
+                )
+                .await?;
+                let mode = ConnMode::Invited {
+                    session_id: *invite.session_id(),
+                    first_use: first,
+                };
+                return Ok((send, recv, caps, mode));
+            }
+            d
+        }
+    };
+    let code = match decision {
+        AuthDecision::Rejected(c) => c,
+        AuthDecision::Accepted { .. } => AuthResultCode::AuthFailed,
+    };
+    write_msg(&mut send, &ControlMessage::AuthResult { code }).await?;
+    let _ = send.finish();
+    // Yanıt kaybolmasın (S1 dersi): eşin kapatmasını kısa süre bekle, sonra kapat.
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    Err(NetError::AuthRejected(code))
+}
+
+async fn client_handshake(
+    conn: &quinn::Connection,
+    shared: &EndpointShared,
+    invite: Option<&InviteCode>,
+) -> Result<Handshaked, NetError> {
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|_| NetError::ConnectFailed)?;
+    write_msg(&mut send, &hello(&shared.opts)).await?;
+    if let Some(invite) = invite {
+        // İki anahtar da TLS oturumundan: host = sunucunun sunduğu (sabitlenmiş), joiner = biz.
+        let host = peer_key_from_tls(conn).ok_or(NetError::ProtocolViolation)?;
+        let k = pair_key(conn, invite.session_id())?;
+        let tag = compute_tag(
+            invite.secret(),
+            &host,
+            &shared.identity.public_key(),
+            invite.session_id(),
+            &k,
+        );
+        write_msg(&mut send, &ControlMessage::Auth { tag }).await?;
+    }
+    let mut buf = [0u8; MAX_BODY_LEN];
+    let caps = match read_msg(&mut recv, &mut buf).await? {
+        ControlMessage::Hello {
+            major,
+            capabilities,
+            ..
+        } => {
+            if major != PROTOCOL_MAJOR {
+                return Err(NetError::VersionMismatch);
+            }
+            capabilities
+        }
+        _ => return Err(NetError::ProtocolViolation),
+    };
+    if invite.is_some() {
+        match read_msg(&mut recv, &mut buf).await? {
+            ControlMessage::AuthResult {
+                code: AuthResultCode::Accepted,
+            } => {}
+            ControlMessage::AuthResult { code } => return Err(NetError::AuthRejected(code)),
+            _ => return Err(NetError::ProtocolViolation),
+        }
+    }
+    Ok((send, recv, caps))
+}
+
+fn hello(opts: &EndpointOptions) -> ControlMessage {
+    ControlMessage::Hello {
+        major: PROTOCOL_MAJOR,
+        minor: PROTOCOL_MINOR,
+        capabilities: opts.capabilities,
+    }
+}
+
+/// Bir kontrol çerçevesi yazar.
+pub async fn write_msg(send: &mut quinn::SendStream, msg: &ControlMessage) -> Result<(), NetError> {
+    let mut frame = [0u8; MAX_FRAME_LEN];
+    let n = msg.encode_frame(&mut frame)?;
+    let bytes = frame.get(..n).ok_or(NetError::ProtocolViolation)?;
+    send.write_all(bytes)
+        .await
+        .map_err(|_| NetError::Closed(None))
+}
+
+/// Bir kontrol çerçevesi okur: önek **önce** denetlenir, gövde sabit tampona okunur.
+pub async fn read_msg(
+    recv: &mut quinn::RecvStream,
+    buf: &mut [u8; MAX_BODY_LEN],
+) -> Result<ControlMessage, NetError> {
+    let mut prefix = [0u8; FRAME_PREFIX_LEN];
+    recv.read_exact(&mut prefix)
+        .await
+        .map_err(|_| NetError::Closed(None))?;
+    let len = body_len_from_prefix(prefix)?;
+    let body = buf.get_mut(..len).ok_or(NetError::ProtocolViolation)?;
+    recv.read_exact(body)
+        .await
+        .map_err(|_| NetError::Closed(None))?;
+    Ok(ControlMessage::decode_body(body)?)
+}
+
+// ---------------------------------------------------------------------------------------
+// Bağlantı çekirdeği: paylaşılan durum, RX görevi, TX pompası, kapanış izleyici.
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Slot {
+    len: u16,
+    data: [u8; MAX_DATAGRAM_LEN],
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            data: [0; MAX_DATAGRAM_LEN],
+        }
+    }
+}
+
+impl Slot {
+    fn bytes(&self) -> &[u8] {
+        self.data.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+}
+
+/// Transport sayaçları (adres/içerik yok).
+#[derive(Debug, Default)]
+pub struct Counters {
+    /// quinn'e verilen datagram.
+    pub tx_given: AtomicU64,
+    /// TX kuyruğunda doluluk/yaş nedeniyle atılan (en eski).
+    pub tx_queue_dropped: AtomicU64,
+    /// Medya kapısı kapalıyken TX'te atılan.
+    pub tx_media_off: AtomicU64,
+    /// `send_datagram` hatası (boyut, bağlantı kapalı).
+    pub tx_send_error: AtomicU64,
+    /// RX'te atılan (biçim, medya kapısı, kuyruk dolu).
+    pub rx_dropped: AtomicU64,
+    /// RX'te medya kapısı kapalı olduğu için atılan (Auth/`Bağlı` öncesi).
+    pub rx_media_off: AtomicU64,
+    /// RX'te biçim/boyut denetiminden atılan.
+    pub rx_malformed: AtomicU64,
+    /// RX kuyruğu dolu olduğu için atılan (yeni datagram).
+    pub rx_queue_full: AtomicU64,
+    /// RX kuyruğuna verilen.
+    pub rx_delivered: AtomicU64,
+}
+
+struct Shared {
+    media_enabled: AtomicBool,
+    stop: AtomicBool,
+    counters: Counters,
+    closed: Mutex<Option<(Option<CloseCode>, bool)>>,
+    signal: Mutex<Option<Arc<dyn WakeSignal>>>,
+}
+
+impl Shared {
+    fn wake(&self) {
+        let s = self
+            .signal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(s) = s {
+            s.wake();
+        }
+    }
+
+    fn set_closed(&self, code: Option<CloseCode>, by_peer: bool) {
+        let mut g = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.is_none() {
+            *g = Some((code, by_peer));
+        }
+    }
+
+    fn closed(&self) -> Option<(Option<CloseCode>, bool)> {
+        *self.closed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct ConnCore {
+    conn: quinn::Connection,
+    shared: Arc<Shared>,
+    channels: Option<DatagramChannels>,
+    pump: Option<(JoinHandle<()>, std::thread::Thread)>,
+    rx_task: tokio::task::JoinHandle<()>,
+    watch_task: tokio::task::JoinHandle<()>,
+}
+
+impl ConnCore {
+    fn start(conn: quinn::Connection, opts: &EndpointOptions) -> Result<Self, NetError> {
+        let shared = Arc::new(Shared {
+            media_enabled: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            counters: Counters::default(),
+            closed: Mutex::new(None),
+            signal: Mutex::new(None),
+        });
+        let (rx_prod, rx_cons) = rtrb::RingBuffer::<Slot>::new(opts.rx_queue_capacity.max(1));
+        let (tx_prod, tx_cons) = rtrb::RingBuffer::<Slot>::new(opts.tx_queue.capacity.max(1));
+        let rx_task = tokio::spawn(rx_loop(conn.clone(), shared.clone(), rx_prod));
+        let watch_task = tokio::spawn(watch_close(conn.clone(), shared.clone()));
+        let pump_conn = conn.clone();
+        let pump_shared = shared.clone();
+        let policy = opts.tx_queue;
+        let handle = std::thread::Builder::new()
+            .name("sv-net-tx".into())
+            .spawn(move || tx_pump(pump_conn, pump_shared, tx_cons, policy))
+            .map_err(|e| io_err(&e))?;
+        let thread = handle.thread().clone();
+        let channels = DatagramChannels {
+            sender: Box::new(TxProducer { prod: tx_prod }),
+            receiver: Box::new(RxConsumer { cons: rx_cons }),
+        };
+        Ok(Self {
+            conn,
+            shared,
+            channels: Some(channels),
+            pump: Some((handle, thread)),
+            rx_task,
+            watch_task,
+        })
+    }
+
+    fn close(&self, code: CloseCode) {
+        self.shared.set_closed(Some(code), false);
+        self.conn.close(varint(code), b"");
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some((_, t)) = &self.pump {
+            t.unpark();
+        }
+        self.shared.wake();
+    }
+}
+
+impl Drop for ConnCore {
+    fn drop(&mut self) {
+        if self.shared.closed().is_none() {
+            self.close(CloseCode::Normal);
+        }
+        self.shared.stop.store(true, Ordering::Release);
+        self.rx_task.abort();
+        self.watch_task.abort();
+        if let Some((h, t)) = self.pump.take() {
+            t.unpark();
+            let _ = h.join();
+        }
+    }
+}
+
+async fn watch_close(conn: quinn::Connection, shared: Arc<Shared>) {
+    let err = conn.closed().await;
+    let (code, by_peer) = match err {
+        quinn::ConnectionError::ApplicationClosed(ac) => (
+            u32::try_from(ac.error_code.into_inner())
+                .ok()
+                .and_then(CloseCode::from_code),
+            true,
+        ),
+        quinn::ConnectionError::ConnectionClosed(_) | quinn::ConnectionError::Reset => (None, true),
+        _ => (None, false),
+    };
+    shared.set_closed(code, by_peer);
+    shared.stop.store(true, Ordering::Release);
+    shared.wake();
+}
+
+async fn rx_loop(conn: quinn::Connection, shared: Arc<Shared>, mut prod: rtrb::Producer<Slot>) {
+    let c = &shared.counters;
+    while let Ok(d) = conn.read_datagram().await {
+        let ok_shape = d.len() <= MAX_DATAGRAM_LEN && parse_datagram(&d).is_ok();
+        if !ok_shape {
+            c.rx_malformed.fetch_add(1, Ordering::Relaxed);
+            c.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if !shared.media_enabled.load(Ordering::Acquire) {
+            c.rx_media_off.fetch_add(1, Ordering::Relaxed);
+            c.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let mut slot = Slot::default();
+        let Some(dst) = slot.data.get_mut(..d.len()) else {
+            continue;
+        };
+        dst.copy_from_slice(&d);
+        slot.len = u16::try_from(d.len()).unwrap_or(0);
+        if prod.push(slot).is_err() {
+            c.rx_queue_full.fetch_add(1, Ordering::Relaxed);
+            c.rx_dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            c.rx_delivered.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Pompa yoklama aralığı.
+pub const PUMP_POLL: Duration = Duration::from_millis(2);
+
+fn tx_pump(
+    conn: quinn::Connection,
+    shared: Arc<Shared>,
+    mut cons: rtrb::Consumer<Slot>,
+    policy: TxQueuePolicy,
+) {
+    let cap = policy.capacity.max(1);
+    // Pompa thread'ine ait yerel tampon: bir kez ayrılır.
+    let mut batch: Vec<Slot> = vec![Slot::default(); cap];
+    let mut stamps: Vec<Option<u32>> = vec![None; cap];
+    let c = &shared.counters;
+    while !shared.stop.load(Ordering::Acquire) {
+        std::thread::park_timeout(PUMP_POLL);
+        let mut n = 0usize;
+        while n < cap {
+            let Ok(slot) = cons.pop() else { break };
+            let ts = match DatagramHeader::decode(slot.bytes()) {
+                Ok(h) if h.kind == DatagramKind::Audio => Some(h.timestamp),
+                _ => None,
+            };
+            if let (Some(b), Some(s)) = (batch.get_mut(n), stamps.get_mut(n)) {
+                *b = slot;
+                *s = ts;
+            }
+            n = n.saturating_add(1);
+        }
+        if n == 0 {
+            continue;
+        }
+        let drop_k = policy.drop_count(stamps.get(..n).unwrap_or(&[]));
+        c.tx_queue_dropped
+            .fetch_add(u64::try_from(drop_k).unwrap_or(0), Ordering::Relaxed);
+        let media = shared.media_enabled.load(Ordering::Acquire);
+        for slot in batch.get(drop_k..n).unwrap_or(&[]) {
+            if !media {
+                c.tx_media_off.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            match conn.send_datagram(Bytes::copy_from_slice(slot.bytes())) {
+                Ok(()) => {
+                    c.tx_given.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    c.tx_send_error.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+struct TxProducer {
+    prod: rtrb::Producer<Slot>,
+}
+
+impl DatagramSender for TxProducer {
+    fn try_send(&mut self, datagram: &[u8]) -> SendOutcome {
+        if datagram.is_empty() || datagram.len() > MAX_DATAGRAM_LEN || self.prod.is_abandoned() {
+            return SendOutcome::Rejected;
+        }
+        let Ok(mut chunk) = self.prod.write_chunk(1) else {
+            return SendOutcome::DroppedFull;
+        };
+        let (first, _) = chunk.as_mut_slices();
+        let Some(slot) = first.first_mut() else {
+            return SendOutcome::DroppedFull;
+        };
+        let Some(dst) = slot.data.get_mut(..datagram.len()) else {
+            return SendOutcome::Rejected;
+        };
+        dst.copy_from_slice(datagram);
+        slot.len = u16::try_from(datagram.len()).unwrap_or(0);
+        chunk.commit_all();
+        SendOutcome::Queued
+    }
+}
+
+struct RxConsumer {
+    cons: rtrb::Consumer<Slot>,
+}
+
+impl DatagramReceiver for RxConsumer {
+    fn try_recv(&mut self, out: &mut [u8; MAX_DATAGRAM_LEN]) -> Option<usize> {
+        let Ok(chunk) = self.cons.read_chunk(1) else {
+            return None;
+        };
+        let (first, _) = chunk.as_slices();
+        let slot = first.first()?;
+        let n = usize::from(slot.len);
+        let src = slot.data.get(..n)?;
+        out.get_mut(..n)?.copy_from_slice(src);
+        chunk.commit_all();
+        Some(n)
+    }
+}
+
+struct ThreadWake(std::thread::Thread);
+
+impl WakeSignal for ThreadWake {
+    fn wake(&self) {
+        self.0.unpark();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// QuicTransport
+// ---------------------------------------------------------------------------------------
+
+/// Gönderilmeyi bekleyen kontrol çerçevesi (sabit boy).
+struct Frame {
+    len: usize,
+    buf: [u8; MAX_FRAME_LEN],
+}
+
+/// Kontrol gönderim kuyruğu kapasitesi.
+pub const CONTROL_SEND_QUEUE: usize = 16;
+/// Olay kuyruğu kapasitesi. Hız sınırlayıcının patlama payından (40) büyüktür: tüketici
+/// yavaş olsa bile taşkın, okuyucu geri basınçla durmadan önce `RateLimited` ile yakalanır.
+/// Kuyruk dolarsa okuyucu bekler (stream akış denetimi eşi yavaşlatır); bellek sınırlıdır.
+pub const EVENT_QUEUE: usize = 64;
+
+/// Kurulmuş eş bağlantısı (`sv_core` `Transport`).
+pub struct QuicTransport {
+    core: ConnCore,
+    peer: PublicKey,
+    mode: ConnMode,
+    peer_caps: Capabilities,
+    initiated_locally: bool,
+    events: mpsc::Receiver<ControlMessage>,
+    ctrl_tx: mpsc::Sender<Frame>,
+    closed_reported: bool,
+    reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+impl core::fmt::Debug for QuicTransport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("QuicTransport")
+            .field("peer", &self.peer)
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+impl Drop for QuicTransport {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+    }
+}
+
+impl QuicTransport {
+    fn finish(
+        core: ConnCore,
+        peer: PublicKey,
+        mode: ConnMode,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        peer_caps: Capabilities,
+        initiated_locally: bool,
+    ) -> Self {
+        let (ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(CONTROL_SEND_QUEUE);
+        let reader = tokio::spawn(control_reader(
+            core.conn.clone(),
+            core.shared.clone(),
+            recv,
+            ev_tx,
+            matches!(mode, ConnMode::Invited { .. }),
+        ));
+        let writer = tokio::spawn(control_writer(send, ctrl_rx));
+        Self {
+            core,
+            peer,
+            mode,
+            peer_caps,
+            initiated_locally,
+            events: ev_rx,
+            ctrl_tx,
+            closed_reported: false,
+            reader,
+            writer,
+        }
+    }
+
+    /// Bağlantı türü.
+    pub fn mode(&self) -> ConnMode {
+        self.mode
+    }
+
+    /// Eşin `Hello`'da bildirdiği yetenekler.
+    pub fn peer_capabilities(&self) -> Capabilities {
+        self.peer_caps
+    }
+
+    /// Bu bağlantıyı yerel taraf mı başlattı (istemci rolü)?
+    pub fn initiated_locally(&self) -> bool {
+        self.initiated_locally
+    }
+
+    /// Medya kapısı: kapalıyken gelen/giden ses datagramları atılır. Oturum katmanı
+    /// `Bağlı`/`BağlıGeçici` (ve çapraz bağlantı tekilleştirmesi bitince) açar.
+    pub fn set_media_enabled(&self, on: bool) {
+        self.core.shared.media_enabled.store(on, Ordering::Release);
+    }
+
+    /// TX pompasını hemen uyandıran sinyal (pipeline `try_send` sonrası çağırabilir).
+    pub fn tx_wake_signal(&self) -> Option<Arc<dyn WakeSignal>> {
+        self.core
+            .pump
+            .as_ref()
+            .map(|(_, t)| Arc::new(ThreadWake(t.clone())) as Arc<dyn WakeSignal>)
+    }
+
+    /// Alıcı raporu datagramı gönderir (motor thread'i; medya kapısı açıkken).
+    pub fn send_receiver_report(&self, seq: u16, report: &ReceiverReport) -> Result<(), NetError> {
+        if !self.core.shared.media_enabled.load(Ordering::Acquire) {
+            return Err(NetError::ProtocolViolation);
+        }
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        let n = encode_receiver_report(seq, report, &mut buf)?;
+        let bytes = buf.get(..n).ok_or(NetError::ProtocolViolation)?;
+        self.core
+            .conn
+            .send_datagram(Bytes::copy_from_slice(bytes))
+            .map_err(|_| NetError::Closed(None))
+    }
+
+    /// Bacak kimliği (ADR-002 Ek A).
+    pub fn leg_id(&self) -> Result<LegId, NetError> {
+        crate::punch::leg_id(&self.core.conn)
+    }
+
+    /// Davet kipinde SAS kelimeleri (sabitlenmiş kipte `None`).
+    pub fn sas(&self) -> Option<SasWords> {
+        match self.mode {
+            ConnMode::Invited { session_id, .. } => {
+                crate::sas::derive_sas(&self.core.conn, &session_id).ok()
+            }
+            ConnMode::Pinned => None,
+        }
+    }
+
+    /// Transport sayaçları.
+    pub fn counters(&self) -> &Counters {
+        &self.core.shared.counters
+    }
+
+    /// Ham quinn bağlantısı (testler/tanılama).
+    #[doc(hidden)]
+    pub fn raw_connection(&self) -> &quinn::Connection {
+        &self.core.conn
+    }
+}
+
+async fn control_writer(mut send: quinn::SendStream, mut rx: mpsc::Receiver<Frame>) {
+    while let Some(f) = rx.recv().await {
+        let Some(bytes) = f.buf.get(..f.len) else {
+            continue;
+        };
+        if send.write_all(bytes).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn control_reader(
+    conn: quinn::Connection,
+    shared: Arc<Shared>,
+    mut recv: quinn::RecvStream,
+    events: mpsc::Sender<ControlMessage>,
+    invited: bool,
+) {
+    let mut buf = [0u8; MAX_BODY_LEN];
+    let mut bucket = control_rate_limiter(Instant::now());
+    let mut sas_seen = false;
+    let violation = |code: CloseCode| {
+        shared.set_closed(Some(code), false);
+        conn.close(varint(code), b"");
+        shared.wake();
+    };
+    loop {
+        let msg = match read_msg(&mut recv, &mut buf).await {
+            Ok(m) => m,
+            Err(NetError::Closed(_)) => break,
+            Err(_) => {
+                violation(CloseCode::ProtocolViolation);
+                break;
+            }
+        };
+        if !bucket.try_take(Instant::now()) {
+            violation(CloseCode::RateLimited);
+            break;
+        }
+        let allowed = match msg {
+            ControlMessage::Hello { .. }
+            | ControlMessage::Auth { .. }
+            | ControlMessage::AuthResult { .. } => false,
+            ControlMessage::SasConfirmed => {
+                let ok = invited && !sas_seen;
+                sas_seen = true;
+                ok
+            }
+            _ => true,
+        };
+        if !allowed {
+            violation(CloseCode::ProtocolViolation);
+            break;
+        }
+        if events.send(msg).await.is_err() {
+            break;
+        }
+        shared.wake();
+    }
+}
+
+impl Transport for QuicTransport {
+    fn take_datagram_channels(&mut self) -> Option<DatagramChannels> {
+        self.core.channels.take()
+    }
+
+    fn send_control(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
+        if let Some((code, _)) = self.core.shared.closed() {
+            return Err(TransportError::Closed(code));
+        }
+        let mut frame = Frame {
+            len: 0,
+            buf: [0u8; MAX_FRAME_LEN],
+        };
+        frame.len = message.encode_frame(&mut frame.buf)?;
+        self.ctrl_tx.try_send(frame).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => TransportError::ControlQueueFull,
+            mpsc::error::TrySendError::Closed(_) => TransportError::Closed(None),
+        })
+    }
+
+    fn poll_event(&mut self) -> Option<TransportEvent> {
+        if let Ok(m) = self.events.try_recv() {
+            return Some(TransportEvent::Control(m));
+        }
+        if !self.closed_reported
+            && let Some((code, by_peer)) = self.core.shared.closed()
+        {
+            self.closed_reported = true;
+            return Some(TransportEvent::Closed { code, by_peer });
+        }
+        None
+    }
+
+    fn set_event_signal(&mut self, signal: Arc<dyn WakeSignal>) {
+        *self
+            .core
+            .shared
+            .signal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(signal);
+    }
+
+    fn peer_public_key(&self) -> Option<PublicKey> {
+        Some(self.peer)
+    }
+
+    fn path_stats(&self) -> PathStats {
+        let s = self.core.conn.stats();
+        let c = &self.core.shared.counters;
+        let given = c.tx_given.load(Ordering::Relaxed);
+        PathStats {
+            rtt_us: u32::try_from(s.path.rtt.as_micros()).unwrap_or(u32::MAX),
+            min_rtt_us: u32::try_from(s.path.min_rtt.as_micros()).unwrap_or(u32::MAX),
+            cwnd_bytes: s.path.cwnd,
+            sent_packets: s.path.sent_packets,
+            lost_packets: s.path.lost_packets,
+            lost_bytes: s.path.lost_bytes,
+            congestion_events: s.path.congestion_events,
+            udp_tx_bytes: s.udp_tx.bytes,
+            udp_rx_bytes: s.udp_rx.bytes,
+            // Tamponda hâlâ bekleyen (≤ N) datagramlar da bu farka girer.
+            datagrams_dropped_send_buffer: given.saturating_sub(s.frame_tx.datagram),
+            datagrams_dropped_tx_queue: c.tx_queue_dropped.load(Ordering::Relaxed),
+            datagrams_dropped_rx: c.rx_dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    fn close(&mut self, code: CloseCode) {
+        if self.core.shared.closed().is_none() {
+            self.core.close(code);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tx_policy_depth_and_age() {
+        let p = TxQueuePolicy::default();
+        // Normal: 1–3 taze datagram → hiçbiri atılmaz.
+        assert_eq!(p.drop_count(&[Some(0)]), 0);
+        assert_eq!(p.drop_count(&[Some(0), Some(960), Some(1920)]), 0);
+        // Doluluk: 8 ardışık → hedef 3, en eski 5 atılır.
+        let ts: Vec<Option<u32>> = (0..8).map(|i| Some(i * 960)).collect();
+        assert_eq!(p.drop_count(&ts), 5);
+        // Yaş: 3 datagram ama en eskisi 100 ms geride → atılır.
+        assert_eq!(p.drop_count(&[Some(0), Some(4800 - 960), Some(4800)]), 1);
+        // Sarmalı zaman damgası.
+        let base = u32::MAX - 960;
+        assert_eq!(
+            p.drop_count(&[
+                Some(base),
+                Some(base.wrapping_add(960)),
+                Some(base.wrapping_add(1920))
+            ]),
+            0
+        );
+        // Ses olmayan öğeler yaşla atılmaz.
+        assert_eq!(p.drop_count(&[None, None]), 0);
+        assert_eq!(p.drop_count(&[]), 0);
+    }
+
+    #[test]
+    fn tx_producer_drops_new_when_full_and_rejects_bad_sizes() {
+        let (prod, mut cons) = rtrb::RingBuffer::<Slot>::new(4);
+        let mut tx = TxProducer { prod };
+        assert_eq!(tx.try_send(&[]), SendOutcome::Rejected);
+        assert_eq!(
+            tx.try_send(&[0u8; MAX_DATAGRAM_LEN + 1]),
+            SendOutcome::Rejected
+        );
+        for i in 0..4u8 {
+            assert_eq!(tx.try_send(&[i; 10]), SendOutcome::Queued);
+        }
+        assert_eq!(tx.try_send(&[9; 10]), SendOutcome::DroppedFull);
+        // Kuyrukta en eski dördü var (yeni düştü); tüketici sırayla görür.
+        for i in 0..4u8 {
+            let s = cons.pop().unwrap();
+            assert_eq!(s.bytes(), &[i; 10]);
+        }
+        assert!(cons.pop().is_err());
+    }
+
+    #[test]
+    fn rx_consumer_copies_exact_length() {
+        let (mut prod, cons) = rtrb::RingBuffer::<Slot>::new(2);
+        let mut rx = RxConsumer { cons };
+        let mut out = [0u8; MAX_DATAGRAM_LEN];
+        assert_eq!(rx.try_recv(&mut out), None);
+        let mut s = Slot::default();
+        s.data[..3].copy_from_slice(&[1, 2, 3]);
+        s.len = 3;
+        prod.push(s).unwrap();
+        assert_eq!(rx.try_recv(&mut out), Some(3));
+        assert_eq!(&out[..3], &[1, 2, 3]);
+    }
+}
