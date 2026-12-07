@@ -1,6 +1,6 @@
 # T006 — Oturum durum makinesi, eşleşme ve iki PC LAN görüşmesi
 
-**Durum:** PLANNED
+**Durum:** IN_PROGRESS (2026-12-07)
 
 ## Amaç
 Oturum durum makinesini, davetle eşleşme ve zorunlu çift taraflı SAS onayı akışını ve asgari bir arayüzü kurmak; iki fiziksel PC arasında LAN'da şifreli çift yönlü görüşme yapmak.
