@@ -1,7 +1,8 @@
 //! Sır deposu: `SecretStore` trait'i, DPAPI (CurrentUser) uygulaması, bellek içi sahte.
 //!
-//! T001 iskeleti: modüller boştur; içerik sahip görevlerde yazılır. Modül listesi
-//! ve bu dosya entegratör sırasıyla değişir (ARCHITECTURE §1).
+//! Kimlik tohumu + en çok 1 sabitlenmiş eş tek kayıtta tutulur (ADR-008). DPAPI uygulaması
+//! yalnızca Windows'ta derlenir; diğer platformlarda `DpapiStore` `Unsupported` döner ve
+//! depo mantığı `MemoryStore` ile sınanır. Ağ, log ve telemetri yoktur.
 
 pub mod dpapi;
 pub mod memory;

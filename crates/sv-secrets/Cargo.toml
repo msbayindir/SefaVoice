@@ -11,6 +11,10 @@ repository.workspace = true
 sv-core.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
+
+# DPAPI yalnız Windows'ta; Linux'ta (bulut CI/geliştirme) depo mantığı ve bellek içi sahte
+# derlenir ve test edilir.
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",

@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod congestion;
 pub mod discovery;
+pub mod error;
 pub mod identity;
 pub mod impair;
 pub mod invite;
