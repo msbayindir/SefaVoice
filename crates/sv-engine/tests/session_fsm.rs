@@ -38,6 +38,13 @@ struct LinkState {
     events: VecDeque<TransportEvent>,
     closed: Option<CloseCode>,
     media: bool,
+    /// İki oturumlu benzetimde bağlantının öbür ucu (kapanış ve kontrol iletileri oraya
+    /// yansır).
+    remote: Option<Probe>,
+    /// Öbür uç kapattı (kod).
+    peer_closed: Option<CloseCode>,
+    /// Yol öldü: hiçbir şey karşıya ulaşmaz.
+    dead: bool,
 }
 
 #[derive(Clone)]
@@ -110,11 +117,17 @@ impl Transport for FakeLink {
         None
     }
     fn send_control(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
-        let mut s = self.st.0.lock().unwrap();
-        if let Some(c) = s.closed {
-            return Err(TransportError::Closed(Some(c)));
+        let remote = {
+            let mut s = self.st.0.lock().unwrap();
+            if let Some(c) = s.closed.or(s.peer_closed) {
+                return Err(TransportError::Closed(Some(c)));
+            }
+            s.sent.push(*message);
+            if s.dead { None } else { s.remote.clone() }
+        };
+        if let Some(r) = remote {
+            r.push(TransportEvent::Control(*message));
         }
-        s.sent.push(*message);
         Ok(())
     }
     fn poll_event(&mut self) -> Option<TransportEvent> {
@@ -128,9 +141,27 @@ impl Transport for FakeLink {
         PathStats::default()
     }
     fn close(&mut self, code: CloseCode) {
-        let mut s = self.st.0.lock().unwrap();
-        if s.closed.is_none() {
+        let remote = {
+            let mut s = self.st.0.lock().unwrap();
+            if s.closed.is_some() {
+                return;
+            }
             s.closed = Some(code);
+            if s.dead || s.peer_closed.is_some() {
+                None
+            } else {
+                s.remote.clone()
+            }
+        };
+        if let Some(r) = remote {
+            let mut rs = r.0.lock().unwrap();
+            if rs.closed.is_none() && rs.peer_closed.is_none() {
+                rs.peer_closed = Some(code);
+                rs.events.push_back(TransportEvent::Closed {
+                    code: Some(code),
+                    by_peer: true,
+                });
+            }
         }
     }
 }
@@ -212,7 +243,10 @@ impl Rig {
         Self::with(store, cfg())
     }
     fn with(store: Arc<MemoryStore>, cfg: SessionConfig) -> Self {
-        let s = Session::new(cfg, store, key(LOCAL), None).unwrap();
+        Self::keyed(store, cfg, LOCAL)
+    }
+    fn keyed(store: Arc<MemoryStore>, cfg: SessionConfig, local: u8) -> Self {
+        let s = Session::new(cfg, store, key(local), None).unwrap();
         Self {
             s,
             now: Instant::now(),
@@ -791,24 +825,36 @@ fn smaller_key_dials_immediately_larger_waits_grace() {
     assert!(r.last_dial_generation().is_none());
     r.advance(Duration::from_millis(1100));
     assert!(r.last_dial_generation().is_some());
-    // Arama başarısız → pencere içinde yeniden dener.
+    // Arama başarısız → pencere içinde yeniden dener; büyük anahtarlı taraf yinelemede de
+    // `dial_grace` kadar fazladan bekler (ORTA-1).
     let g = r.last_dial_generation().unwrap();
     r.s.dial_result(g, Err(NetError::Timeout), r.now);
     r.pump();
     r.take_actions();
     r.advance(Duration::from_millis(2100));
+    assert!(r.last_dial_generation().is_none());
+    r.advance(Duration::from_millis(3000));
     assert!(r.last_dial_generation().is_some());
+    let g2 = r.last_dial_generation().unwrap();
     // Gelen sabit bağlantı → Bağlı (Doğrulanıyor üzerinden).
     let (l, p) = FakeLink::pinned(key(SMALL_PEER), false);
     r.incoming(l);
     assert_eq!(r.s.state(), SessionState::Connected);
     assert!(r.states.contains(&SessionState::Authenticating));
     assert!(p.media());
+    // Süren arama iptal edilmez; geç gelen bacak tekilleştirilir: tercih edilmeyen
+    // (büyük anahtarın başlattığı) bacak `DuplicateLeg` ile kapanır, asla `Normal` ile değil.
     assert!(
-        r.actions
+        !r.actions
             .iter()
             .any(|a| matches!(a, NetAction::CancelDials))
     );
+    let (late, pl) = FakeLink::pinned(key(SMALL_PEER), true);
+    r.s.dial_result(g2, Ok(late), r.now);
+    r.pump();
+    assert_eq!(pl.closed(), Some(CloseCode::DuplicateLeg));
+    assert!(p.closed().is_none());
+    assert_eq!(r.s.state(), SessionState::Connected);
 }
 
 #[test]
@@ -1108,4 +1154,332 @@ fn provisional_times_out_and_can_be_closed_after_local_confirm() {
     r.tick();
     r.advance(Duration::from_secs(200));
     assert_eq!(r.s.state(), SessionState::Connected);
+}
+
+// ---------------------------------------------------------------------------
+// ORTA-1: iki oturumlu çapraz bacak benzetimi (sahte ağ, sahte saat, rastgele sıralama)
+// ---------------------------------------------------------------------------
+
+/// Küçük, tohumlu, belirlenimci sayı üreteci (bağımlılık yok).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+    fn ms(&mut self, max: u64) -> Duration {
+        Duration::from_millis(self.next() % (max + 1))
+    }
+}
+
+enum NetEv {
+    /// El sıkışma tamamlanır (dinlemiyorsa arayana hata döner).
+    Handshake {
+        from: usize,
+        generation: u64,
+        epoch: u64,
+    },
+    /// Arayana sonuç.
+    DialResult {
+        side: usize,
+        generation: u64,
+        epoch: u64,
+        result: Result<FakeLink, NetError>,
+    },
+    /// Aranana gelen bağlantı.
+    Incoming { side: usize, link: FakeLink },
+}
+
+/// İki [`Session`] ve aralarında sahte ağ. Taraf 0 küçük (0x10), taraf 1 büyük (0x90)
+/// anahtarlıdır.
+struct Duo {
+    r: [Rig; 2],
+    keys: [u8; 2],
+    listening: [bool; 2],
+    /// `CancelDials` sayacı: iptalden önce başlamış aramaların sonucu gelmez.
+    epoch: [u64; 2],
+    queue: Vec<(Instant, NetEv)>,
+    pairs: Vec<(Probe, Probe)>,
+    rng: Lcg,
+}
+
+impl Duo {
+    fn new(seed: u64) -> Self {
+        let keys = [SMALL_PEER, BIG_PEER];
+        let mut r = [
+            Rig::keyed(store(Some(keys[1])), cfg(), keys[0]),
+            Rig::keyed(store(Some(keys[0])), cfg(), keys[1]),
+        ];
+        let t = r[0].now;
+        r[1].now = t;
+        for rig in &mut r {
+            rig.s.set_peer_address(PeerAddr::new(addr()));
+        }
+        Self {
+            r,
+            keys,
+            listening: [false; 2],
+            epoch: [0; 2],
+            queue: Vec::new(),
+            pairs: Vec::new(),
+            rng: Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1)),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.r[0].now
+    }
+
+    fn cmd(&mut self, side: usize, c: SessionCommand) {
+        self.r[side].cmd(c);
+        self.net();
+    }
+
+    /// Sürücü eylemlerini sahte ağa çevirir.
+    fn net(&mut self) {
+        for side in 0..2 {
+            for a in self.r[side].take_actions() {
+                match a {
+                    NetAction::SetListening(on) => self.listening[side] = on,
+                    NetAction::CancelDials => self.epoch[side] += 1,
+                    NetAction::DialPinned { generation, .. } => {
+                        let at = self.now() + Duration::from_millis(5) + self.rng.ms(250);
+                        let epoch = self.epoch[side];
+                        self.queue.push((
+                            at,
+                            NetEv::Handshake {
+                                from: side,
+                                generation,
+                                epoch,
+                            },
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn deliver(&mut self) {
+        loop {
+            let now = self.now();
+            let Some(i) = self.queue.iter().position(|(t, _)| *t <= now) else {
+                return;
+            };
+            let (_, ev) = self.queue.swap_remove(i);
+            match ev {
+                NetEv::Handshake {
+                    from,
+                    generation,
+                    epoch,
+                } => {
+                    if epoch != self.epoch[from] {
+                        continue; // Arama el sıkışmadan önce iptal edildi.
+                    }
+                    let to = 1 - from;
+                    let result = if self.listening[to] {
+                        let (dl, dp) = FakeLink::pinned(key(self.keys[to]), true);
+                        let (il, ip) = FakeLink::pinned(key(self.keys[from]), false);
+                        dp.0.lock().unwrap().remote = Some(ip.clone());
+                        ip.0.lock().unwrap().remote = Some(dp.clone());
+                        self.pairs.push((dp, ip));
+                        let at = now + self.rng.ms(40);
+                        self.queue
+                            .push((at, NetEv::Incoming { side: to, link: il }));
+                        Ok(dl)
+                    } else {
+                        Err(NetError::ConnectFailed)
+                    };
+                    let at = now + self.rng.ms(40);
+                    self.queue.push((
+                        at,
+                        NetEv::DialResult {
+                            side: from,
+                            generation,
+                            epoch,
+                            result,
+                        },
+                    ));
+                }
+                NetEv::DialResult {
+                    side,
+                    generation,
+                    epoch,
+                    result,
+                } => {
+                    if epoch != self.epoch[side] {
+                        // Görev iptal edildi: bağlantı düşer (sv-net `Normal` ile kapatır).
+                        if let Ok(mut l) = result {
+                            l.close(CloseCode::Normal);
+                        }
+                        continue;
+                    }
+                    let t = self.r[side].now;
+                    self.r[side].s.dial_result(generation, result, t);
+                    self.r[side].pump();
+                }
+                NetEv::Incoming { side, link } => self.r[side].incoming(link),
+            }
+            self.net();
+        }
+    }
+
+    fn step(&mut self, d: Duration) {
+        for rig in &mut self.r {
+            rig.advance(d);
+        }
+        self.net();
+        self.deliver();
+    }
+
+    fn run(&mut self, d: Duration) {
+        let end = self.now() + d;
+        while self.now() < end {
+            self.step(Duration::from_millis(10));
+        }
+    }
+
+    /// İki uç da açık olan bağlantı çiftleri.
+    fn open_pairs(&self) -> Vec<(Probe, Probe)> {
+        self.pairs
+            .iter()
+            .filter(|(a, b)| {
+                [a, b].iter().all(|p| {
+                    let s = p.0.lock().unwrap();
+                    s.closed.is_none() && s.peer_closed.is_none() && !s.dead
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Yol ölür: iki uç da (rastgele aralıkla) kapanışı yerel olarak fark eder.
+    fn kill_path(&mut self) {
+        for (a, b) in self.open_pairs() {
+            for p in [&a, &b] {
+                p.0.lock().unwrap().dead = true;
+            }
+            a.push(TransportEvent::Closed {
+                code: None,
+                by_peer: false,
+            });
+            let gap = self.rng.ms(300);
+            self.run(gap);
+            b.push(TransportEvent::Closed {
+                code: None,
+                by_peer: false,
+            });
+        }
+    }
+
+    fn converged(&self) -> bool {
+        self.r
+            .iter()
+            .all(|r| r.s.state() == SessionState::Connected)
+            && self.open_pairs().len() == 1
+    }
+
+    /// `limit` içinde yakınsar ve sonra 3 s kararlı kalır.
+    fn assert_converges(&mut self, limit: Duration, what: &str, seed: u64) {
+        let end = self.now() + limit;
+        while !self.converged() && self.now() < end {
+            self.step(Duration::from_millis(10));
+        }
+        assert!(
+            self.converged(),
+            "{what} (tohum {seed}): yakınsamadı: durumlar {:?}/{:?}, açık çift {}",
+            self.r[0].s.state(),
+            self.r[1].s.state(),
+            self.open_pairs().len()
+        );
+        self.run(Duration::from_secs(3));
+        assert!(self.converged(), "{what} (tohum {seed}): kararlı değil");
+        let (a, b) = self.open_pairs().remove(0);
+        assert!(
+            a.media() && b.media(),
+            "{what} (tohum {seed}): ses açık değil"
+        );
+    }
+
+    /// Görüşmeyi bitiren ileti ya da hata yok; tekilleştirilen bacak `Normal` ile kapanmaz.
+    fn assert_clean(&self, what: &str, seed: u64) {
+        for (i, r) in self.r.iter().enumerate() {
+            let bad: Vec<_> = r
+                .events
+                .iter()
+                .filter(|e| matches!(e, SessionEvent::Ended(_) | SessionEvent::Error(_)))
+                .collect();
+            assert!(bad.is_empty(), "{what} (tohum {seed}) taraf {i}: {bad:?}");
+        }
+        let view: Vec<_> = self
+            .pairs
+            .iter()
+            .map(|(a, b)| {
+                let (a, b) = (a.0.lock().unwrap(), b.0.lock().unwrap());
+                // Karşı tarafın gördüğü kapanış kodu (zaten kapanmış bağlantıyı yerelde
+                // yeniden kapatmak karşıya ulaşmaz).
+                (a.dead, a.peer_closed, b.peer_closed)
+            })
+            .collect();
+        let normal = view.iter().any(|(dead, a, b)| {
+            !dead && (*a == Some(CloseCode::Normal) || *b == Some(CloseCode::Normal))
+        });
+        assert!(
+            !normal,
+            "{what} (tohum {seed}): karşı taraf canlı bacağın Normal ile kapandığını gördü; \
+             çiftler (ölü, arayanın gördüğü, arananın gördüğü) {view:?}"
+        );
+    }
+}
+
+/// ORTA-1: iki taraf aynı anda (ya da 0–4 s arayla) eşleşmiş aramayı başlatır, sonra yol
+/// iki kez ölür (ikincisinde iki taraf da "Yeniden bağlan"a basar). Her turda tek bacakta
+/// yakınsanır; "karşı taraf kapattı" ya da bağlantı kaybı iletisi çıkmaz.
+#[test]
+fn cross_legs_converge_on_simultaneous_call_and_reconnect() {
+    for seed in 0..40u64 {
+        let mut d = Duo::new(seed);
+        // Eşzamanlı arama; ikinci taraf bazen `dial_grace`'ten (3 s) geç basar.
+        let first = (seed % 2) as usize;
+        let offset = match seed % 4 {
+            0 => Duration::ZERO,
+            1 => d.rng.ms(300),
+            2 => d.rng.ms(4000),
+            _ => Duration::from_millis(3000) + d.rng.ms(1500),
+        };
+        d.cmd(first, SessionCommand::CallPairedPeer);
+        d.run(offset);
+        d.cmd(1 - first, SessionCommand::CallPairedPeer);
+        d.assert_converges(Duration::from_secs(20), "eşzamanlı arama", seed);
+        d.assert_clean("eşzamanlı arama", seed);
+
+        // Yol ölür → YenidenBağlanıyor → iki taraf da arar (küçük hemen, büyük bekler).
+        d.kill_path();
+        d.assert_converges(Duration::from_secs(20), "yeniden bağlanma", seed);
+        d.assert_clean("yeniden bağlanma", seed);
+
+        // Yol yine ölür; bu kez iki taraf da (rastgele anda) "Yeniden bağlan"a basar.
+        d.kill_path();
+        d.step(Duration::from_millis(10));
+        let (x, y) = (d.rng.ms(200), d.rng.ms(200));
+        d.run(x);
+        if d.r[0].s.state() == SessionState::Reconnecting {
+            d.cmd(0, SessionCommand::ReconnectNow);
+        }
+        d.run(y);
+        if d.r[1].s.state() == SessionState::Reconnecting {
+            d.cmd(1, SessionCommand::ReconnectNow);
+        }
+        d.assert_converges(Duration::from_secs(20), "ReconnectNow", seed);
+        d.assert_clean("ReconnectNow", seed);
+        assert!(
+            d.r.iter()
+                .all(|r| r.states.contains(&SessionState::Reconnecting)),
+            "tohum {seed}: yeniden bağlanma yolu çalışmadı"
+        );
+    }
 }

@@ -510,6 +510,9 @@ pub struct Session<L: PeerLink> {
     /// Eşin son bilinen adresi (yalnız bellekte; ADR-002 adaylar T010).
     peer_addr: Option<PeerAddr>,
     generation: u64,
+    /// Sonucu henüz gelmemiş sabit-kip aramanın kuşağı. Aynı anda en çok bir sabit-kip
+    /// arama: küçük anahtarlı taraf iki bacak açarsa iki uç farklı bacağı tutabilirdi.
+    dial_pending: Option<u64>,
     identity_stale: bool,
     media_on: bool,
     actions: VecDeque<NetAction>,
@@ -561,6 +564,7 @@ impl<L: PeerLink> Session<L> {
             redial_at: None,
             peer_addr: None,
             generation: 0,
+            dial_pending: None,
             identity_stale: false,
             media_on: false,
             actions: VecDeque::new(),
@@ -666,7 +670,9 @@ impl<L: PeerLink> Session<L> {
             SessionCommand::ConfirmSas(ok) => self.confirm_sas(ok, now),
             SessionCommand::ReconnectNow => {
                 if self.state == SessionState::Reconnecting && self.active.is_none() {
-                    self.dial_pinned_now();
+                    // Çapraz bacak kuralı burada da: büyük anahtarlı taraf bekler.
+                    self.schedule_redial(now, Duration::ZERO);
+                    self.run_timers(now);
                 }
             }
             SessionCommand::HangUp => self.hang_up(now, ByeReason::Hangup),
@@ -698,8 +704,20 @@ impl<L: PeerLink> Session<L> {
     /// sürüyorsa hemen aranır.
     pub fn set_peer_address(&mut self, addr: PeerAddr) {
         self.peer_addr = Some(addr);
-        if self.state == SessionState::Connecting && self.call.is_some() && self.active.is_none() {
-            self.dial_pinned_now();
+        if self.state == SessionState::Connecting && self.active.is_none() {
+            let smaller = self.pinned.is_some_and(|p| self.local_is_smaller(&p));
+            let (window, grace) = (self.cfg.call_window, self.cfg.dial_grace);
+            let Some(call) = self.call.as_mut() else {
+                return;
+            };
+            if smaller {
+                call.dial_at = None;
+                self.dial_pinned_now();
+            } else if call.dial_at.is_none() {
+                // Büyük anahtarlı taraf: aramanın başlangıcından `dial_grace` sonra.
+                call.dial_at =
+                    Some(call.deadline.checked_sub(window).unwrap_or(call.deadline) + grace);
+            }
         }
     }
 
@@ -837,11 +855,40 @@ impl<L: PeerLink> Session<L> {
         self.me.local.cmp_lexicographic(peer) == core::cmp::Ordering::Less
     }
 
+    /// Çapraz bacak kuralı (ADR-002 Ek A): küçük anahtarlı taraf `base` sonra arar, büyük
+    /// anahtarlı taraf ayrıca `dial_grace` bekler (karşı tarafın bacağı önce gelsin). Her
+    /// arama yolu (ilk arama, yineleme, `YenidenBağlanıyor`, `ReconnectNow`) buradan geçer.
+    fn dial_delay(&self, base: Duration) -> Duration {
+        match self.pinned {
+            Some(peer) if !self.local_is_smaller(&peer) => base + self.cfg.dial_grace,
+            _ => base,
+        }
+    }
+
+    /// `YenidenBağlanıyor`da sıradaki aramayı kurallı gecikmeyle planlar (daha erken bir
+    /// plan varsa korunur).
+    fn schedule_redial(&mut self, now: Instant, base: Duration) {
+        let at = now + self.dial_delay(base);
+        self.redial_at = Some(self.redial_at.map_or(at, |t| t.min(at)));
+    }
+
+    /// Bekleyen aramaları iptal eder; sonuçları artık gelmez.
+    fn cancel_dials(&mut self) {
+        self.actions.push_back(NetAction::CancelDials);
+        self.dial_pending = None;
+        let _ = self.next_generation();
+    }
+
     fn dial_pinned_now(&mut self) {
         let (Some(addr), Some(key)) = (self.peer_addr, self.pinned) else {
             return;
         };
+        if self.dial_pending.is_some() {
+            // Önceki arama sürüyor; sonucu gelince gerekirse yinelenir.
+            return;
+        }
         let generation = self.next_generation();
+        self.dial_pending = Some(generation);
         self.actions.push_back(NetAction::DialPinned {
             generation,
             addr,
@@ -943,8 +990,7 @@ impl<L: PeerLink> Session<L> {
         self.reconnect_deadline = None;
         self.redial_at = None;
         self.reconnect_probe_at = None;
-        self.actions.push_back(NetAction::CancelDials);
-        let _ = self.next_generation();
+        self.cancel_dials();
     }
 
     fn forget_peer(&mut self, now: Instant) {
@@ -1008,9 +1054,19 @@ impl<L: PeerLink> Session<L> {
 
     /// Sürücü: arama sonucu.
     pub fn dial_result(&mut self, generation: u64, result: Result<L, NetError>, now: Instant) {
+        if self.dial_pending == Some(generation) {
+            self.dial_pending = None;
+        }
         if generation != self.generation {
             if let Ok(mut l) = result {
-                l.close(CloseCode::Normal);
+                if l.link_kind() == LinkKind::Pinned {
+                    // Çapraz bağlantıda geç gelen bacak: karşı taraf onu tutmuş olabilir.
+                    // Tekilleştirme kuralından geçer (tutulmayan bacak `DuplicateLeg` ile
+                    // kapanır, asla `Normal` ile değil).
+                    self.link_up(l, now);
+                } else {
+                    l.close(CloseCode::Normal);
+                }
             }
             return;
         }
@@ -1028,14 +1084,16 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         let fatal = matches!(e, NetError::PeerKeyMismatch | NetError::RejectedByPeer);
+        // Eş de bizi arayabilir; pencere içinde yeniden dene (büyük anahtarlı taraf ayrıca
+        // bekler).
+        let retry_at = now + self.dial_delay(self.cfg.redial_interval);
         if let Some(call) = self.call.as_mut() {
             if fatal {
                 self.call = None;
                 self.go(SessionState::Idle);
                 self.emit(SessionEvent::Error(net_error_text(e)));
             } else {
-                // Eş de bizi arayabilir; pencere içinde yeniden dene.
-                call.dial_at = Some(now + self.cfg.redial_interval);
+                call.dial_at = Some(retry_at);
             }
             return;
         }
@@ -1047,7 +1105,7 @@ impl<L: PeerLink> Session<L> {
                 self.emit(SessionEvent::Error(net_error_text(e)));
             } else if self.active.is_none() {
                 // Pencere içinde yeniden dene (tam üstel geri çekilme T010).
-                self.redial_at = Some(now + self.cfg.redial_interval);
+                self.schedule_redial(now, self.cfg.redial_interval);
             }
         }
     }
@@ -1142,7 +1200,8 @@ impl<L: PeerLink> Session<L> {
             _ => false,
         };
         if !accept {
-            link.close(CloseCode::Normal);
+            // `Normal` değil: karşı tarafa "kapattı" dedirtmez; arayan yeniden dener.
+            link.close(CloseCode::Busy);
             return;
         }
         if self.room_expires.is_some() {
@@ -1152,7 +1211,8 @@ impl<L: PeerLink> Session<L> {
         self.reconnect_deadline = None;
         self.redial_at = None;
         self.reconnect_probe_at = None;
-        self.actions.push_back(NetAction::CancelDials);
+        // Süren aramalar iptal edilmez (yarıda kesilen bir bağlantı karşı tarafta `Normal`
+        // kapanış gibi görünebilir); kuşak ilerler, geç gelen bacak tekilleştirilir.
         let _ = self.next_generation();
         self.peer_addr = link.remote_addr().or(self.peer_addr);
         self.active = Some(Active {
@@ -1363,10 +1423,15 @@ impl<L: PeerLink> Session<L> {
             }
             self.reconnect_probe_at = None;
             // Çapraz bağlantıda karşı taraf bu bacağı kapattıysa diğeri gelmek üzeredir;
-            // aksi halde (adres biliniyorsa) eşzamanlı arama.
-            if !duplicate {
-                self.dial_pinned_now();
-            }
+            // gelmezse bekleme sonunda aranır. Aksi halde (adres biliniyorsa) küçük
+            // anahtarlı taraf hemen, büyük olan `dial_grace` sonra arar.
+            let base = if duplicate {
+                self.cfg.dial_grace
+            } else {
+                Duration::ZERO
+            };
+            self.schedule_redial(now, base);
+            self.run_timers(now);
             return;
         }
         self.cancel_all();
@@ -1402,8 +1467,7 @@ impl<L: PeerLink> Session<L> {
         if let Some(call) = self.call {
             if now >= call.deadline {
                 self.call = None;
-                self.actions.push_back(NetAction::CancelDials);
-                let _ = self.next_generation();
+                self.cancel_dials();
                 self.go(SessionState::Idle);
                 self.emit(SessionEvent::Notice(text::FIREWALL));
                 self.emit(SessionEvent::Engine(EngineEvent::Notice(
@@ -1412,6 +1476,7 @@ impl<L: PeerLink> Session<L> {
             } else if let Some(at) = call.dial_at
                 && now >= at
                 && self.active.is_none()
+                && self.dial_pending.is_none()
             {
                 if let Some(c) = self.call.as_mut() {
                     c.dial_at = None;
@@ -1434,13 +1499,13 @@ impl<L: PeerLink> Session<L> {
                 self.reconnect_deadline = None;
                 self.reconnect_probe_at = None;
                 self.drop_active(CloseCode::Normal);
-                self.actions.push_back(NetAction::CancelDials);
-                let _ = self.next_generation();
+                self.cancel_dials();
                 self.go(SessionState::NewInviteRequired);
                 self.emit(SessionEvent::Ended(text::NEW_INVITE_REQUIRED));
             } else if let Some(at) = self.redial_at
                 && now >= at
                 && self.active.is_none()
+                && self.dial_pending.is_none()
             {
                 self.redial_at = None;
                 self.dial_pinned_now();

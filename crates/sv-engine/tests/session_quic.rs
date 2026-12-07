@@ -360,3 +360,80 @@ fn end_to_end_with_fake_audio_backend_starts_and_stops_pipeline() {
     a.shutdown();
     b.shutdown();
 }
+
+/// İki tutamacı davetle eşleştirir (iki taraf onaylar), görüşmeyi kapatır.
+fn pair_and_hang_up(a: &SessionHandle, b: &SessionHandle) {
+    let _ = invite_to_prompts(a, b);
+    a.command(SessionCommand::ConfirmSas(true));
+    b.command(SessionCommand::ConfirmSas(true));
+    wait_state(a, SessionState::Connected);
+    wait_state(b, SessionState::Connected);
+    a.command(SessionCommand::HangUp);
+    wait_state(a, SessionState::Idle);
+    wait_state(b, SessionState::Idle);
+    while a.try_event().is_some() || b.try_event().is_some() {}
+}
+
+/// Görüşmeyi bitiren beklenmedik ileti yok.
+fn assert_no_end(h: &SessionHandle, round: usize, what: &str) {
+    while let Some(e) = h.try_event() {
+        assert!(
+            !matches!(e, SessionEvent::Ended(_) | SessionEvent::Error(_)),
+            "tur {round} ({what}): {e:?}"
+        );
+    }
+}
+
+/// ORTA-1: eşleşmiş iki gerçek tutamaç (loopback QUIC) aynı anda `CallPairedPeer` yapar;
+/// 20 turun hepsinde tek bacakta Bağlı'ya yakınsar ve kararlı kalır ("karşı taraf kapattı"
+/// yok). Her 5 turda bir ağ değişimi olayıyla `YenidenBağlanıyor` yolu da sürülür.
+#[test]
+fn simultaneous_paired_calls_converge_over_real_quic() {
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(31, &sa);
+    let b = start(32, &sb);
+    pair_and_hang_up(&a, &b);
+    let addr_of = |h: &SessionHandle, last: u8| {
+        SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)),
+            h.status().local_port,
+        )
+    };
+    a.set_peer_address(addr_of(&b, 32));
+    b.set_peer_address(addr_of(&a, 31));
+    for round in 0..20usize {
+        // Aynı an (iki komut arka arkaya) ya da birkaç ms arayla, sıra değişerek.
+        let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        x.command(SessionCommand::CallPairedPeer);
+        if round % 3 == 1 {
+            std::thread::sleep(Duration::from_millis((round as u64 * 7) % 40));
+        }
+        y.command(SessionCommand::CallPairedPeer);
+        wait_state(&a, SessionState::Connected);
+        wait_state(&b, SessionState::Connected);
+        // Çapraz bacak tekilleştirmesi bitene kadar kararlı kalmalı.
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
+        assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
+        assert_no_end(&a, round, "arama");
+        assert_no_end(&b, round, "arama");
+        if round % 5 == 4 {
+            // Yeniden bağlanma yolu: ağ değişimi → YenidenBağlanıyor → bağlantı sağ → Bağlı.
+            a.engine_event(sv_core::engine::EngineEvent::NetworkChanged);
+            b.engine_event(sv_core::engine::EngineEvent::NetworkChanged);
+            wait_state(&a, SessionState::Reconnecting);
+            wait_state(&a, SessionState::Connected);
+            wait_state(&b, SessionState::Connected);
+            assert_no_end(&a, round, "yeniden bağlanma");
+            assert_no_end(&b, round, "yeniden bağlanma");
+        }
+        assert!(a.status().media_on && b.status().media_on, "tur {round}");
+        y.command(SessionCommand::HangUp);
+        wait_state(&a, SessionState::Idle);
+        wait_state(&b, SessionState::Idle);
+        while a.try_event().is_some() || b.try_event().is_some() {}
+    }
+    a.shutdown();
+    b.shutdown();
+}
