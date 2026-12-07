@@ -11,10 +11,14 @@
 //!   (`SILENCE` bayraklı paketten sonraki boşluk: **kayıp sayılmaz, PLC çalışmaz**).
 //! - Geç (oynatılmış ya da gizlenmiş konuma ait) ve yinelenen paketler atılır; yeniden
 //!   sıralanan paketler kendi yuvalarına yerleşir.
-//! - Tamponda **bekleyen paket sayısı** ([`JitterBuffer::buffered_frames`]) hedef +
-//!   fazlalığın üstüne çıkarsa ([`PlayoutAdjust::Accelerate`]) en eski paketler atılır; ses
-//!   biriktirilmez. Tek bir "çok ileri" paket birikim sayılmaz (en uzak sıra numarasına göre
-//!   ölçülen [`JitterBuffer::depth_frames`] yalnız istatistik/kayma içindir).
+//! - **Taşma:** gecikmenin ölçüsü **açıklıktır** ([`JitterBuffer::depth_frames`]: oynatma
+//!   konumundan en uzak tamponlu pakete sıra farkı; politikaya bu verilir). Açıklık hedef +
+//!   fazlalığı aşarsa ([`PlayoutAdjust::Accelerate`]) **ve** bekleyen paket sayısı
+//!   ([`JitterBuffer::buffered_frames`]) hedefi aşıyorsa en eski konumlar atlanır; açıklık ya da
+//!   bekleyen sayısı hedefe inince durulur. Ses biriktirilmez; tek bir "çok ileri" paket tek
+//!   başına tetiklemez, ama bekleyenler hedefi aşıyorsa en eskiler hedefe kadar atılır.
+//!   Bilinen sınır: çok yüksek kayıpta (≈%80) kalan "hedef kadar" paket arasında büyük delik
+//!   olabilir; gecikme o kadar paket oynayana dek hedef + fazlalığı aşabilir.
 //! - Ardışık [`JitterConfig::max_conceal_frames`] kayıptan sonra tampon boşsa akış durmuş
 //!   sayılır: `Idle`'a dönülür, sonraki paket yeniden tamponlanır.
 //!
@@ -27,15 +31,22 @@
 //!    çıkışa verilen son frame'den yeniyse ve zaman damgası sıra numarasının gerektirdiğinden
 //!    en az bir frame ileri sıçramışsa yeni konuşma sayılır ve yeniden eşlenir.
 //!
-//! Çıkışa verilmiş frame'ler ve gerisi her durumda "geç"tir: oynatılmış ses yeniden çalınmaz
-//! (yinelenen/yeniden oynatılan paketler `Late`/`Duplicate`). **Dürüst sınır:** (a) `Idle`'dan
-//! sonra, eski akışın gizlenmiş konumlarından birine ait gerçekten gecikmiş bir paket gelirse
-//! hiç çalınmamış ama bayat bir frame çapa olur ve çalınır (en çok `max_conceal_frames`
-//! geride; tekrar değildir). (b) Zaman damgası susmada ilerlemiyorsa ve susma
-//! `max_conceal_frames`'ten kısaysa yeni konuşmanın gizlenmiş konumlara düşen ilk paketleri
-//! hâlâ `Late` atılır (kural 2 zaman damgası sıçramasına dayanır). (c) Yeni konuşma tampon
-//! boşalmadan (susma < hedef gecikme) başlarsa zaman damgası tutarsız ilk paketler
-//! `TimestampMismatch` ile atılır; tampon boşalıp gizleme başlayınca kural 2 devreye girer.
+//! Aynı sıra uzayında (göndericinin sıra numarası keyfî sıçramadığı sürece) çıkışa verilmiş
+//! frame'ler ve gerisi "geç"tir: oynatılmış ses yeniden çalınmaz (yinelenen/yeniden oynatılan
+//! paketler `Late`/`Duplicate`). Yeniden eşlemeden sonra eski sıra uzayından gelen kopyalar
+//! için bu garanti yoktur (yeni uzayın tabanına göre değerlendirilirler). **Dürüst sınır:**
+//! (a) `Idle`'dan sonra, eski akışın gizlenmiş konumlarından birine ait gerçekten gecikmiş bir
+//! paket gelirse hiç çalınmamış ama bayat bir frame çapa olur (en çok `max_conceal_frames`
+//! geride; tekrar değildir). Oynatma başlamadan açıklığı taşma eşiğini aşan daha yeni bir
+//! paket gelirse çapa o pakete taşınır: bayat paketler ve aradaki konumlar taşmada atılmış
+//! sayılır (`overflow_dropped`/`overflow_skipped`), sonradan gelen bayat paketler `Late`'tir;
+//! bayat paket taze çapadan sonra gelirse çapayı eşiği aşacak kadar geri alamaz (`Late`).
+//! Eşik aşılmazsa (ya da oynatma başladıysa) bayat frame çalınır. (b) Zaman damgası susmada
+//! ilerlemiyorsa ve susma `max_conceal_frames`'ten kısaysa yeni konuşmanın gizlenmiş
+//! konumlara düşen ilk paketleri hâlâ `Late` atılır (kural 2 zaman damgası sıçramasına
+//! dayanır). (c) Yeni konuşma tampon boşalmadan (susma < hedef gecikme) başlarsa zaman
+//! damgası tutarsız ilk paketler `TimestampMismatch` ile atılır; tampon boşalıp gizleme
+//! başlayınca kural 2 devreye girer.
 //!
 //! **Güvenlik:** yük uzunluğu ≤ [`MAX_OPUS_PAYLOAD`]; sıra farkı kapasiteyle, zaman damgası
 //! sıra numarasıyla tutarlılıkla denetlenir. Tüm bellek kurulumda ayrılır; kötü niyetli
@@ -133,7 +144,8 @@ pub enum PushOutcome {
     /// Tampona alındı.
     Accepted,
     /// Akış bu paketle yeniden eşlendi (sessizlik boşluğundan sonra yeni konuşma ya da
-    /// büyük sıra sıçraması); paket tampona alındı.
+    /// büyük sıra sıçraması ya da oynatma başlamadan bayat çapanın atlanması); paket tampona
+    /// alındı.
     Resynced,
     /// Oynatma konumunun gerisinde: atıldı.
     Late,
@@ -330,6 +342,9 @@ pub struct JitterBuffer {
     /// Sesi gerçekten çıkışa verilen (paket, `SILENCE` yuvası, FEC) ya da taşmada bilinçli
     /// atlanan son sıra numarası. Bunun gerisi asla yeniden çalınmaz.
     heard_seq: Option<u16>,
+    /// `Idle`'a dönüşte gizlenen son konum. Taban–bu konum arası hiç çalınmamış ama bayat
+    /// olabilir (kural 1); yalnız oynatma başlayana kadar anlamlıdır (`Buffering`).
+    stale_window_end: Option<u16>,
     in_silence: bool,
     consecutive_missing: u16,
     consecutive_late: u16,
@@ -377,6 +392,7 @@ impl JitterBuffer {
             next_ts: 0,
             floor_seq: None,
             heard_seq: None,
+            stale_window_end: None,
             in_silence: false,
             consecutive_missing: 0,
             consecutive_late: 0,
@@ -445,12 +461,20 @@ impl JitterBuffer {
             // Sessizlik boşluğundan sonra yeni konuşma: konum yeniden eşlenir (kayıp değil).
             return self.resync(packet, arrival_us);
         }
+        if ts_ok && (1..self.capacity).contains(&d) && self.anchor_is_stale(d) {
+            return self.reanchor_past_stale(packet, d, arrival_us);
+        }
         if d < 0 {
-            // Yalnız tamponlama sırasında: yeniden sıralanmış erken paket, çapayı geri alır.
+            // Yalnız tamponlama sırasında: yeniden sıralanmış erken paket, çapayı geri alır
+            // (gizlenmiş penceredeki bayat paket açıklığı taşırıyorsa geri almaz: DÜŞÜK-B).
             let back = d.unsigned_abs();
             let span = self.depth_frames().saturating_add(back);
             let buffering = matches!(self.state, BufferState::Buffering { .. });
-            if buffering && ts_ok && i64::from(span) <= i64::from(self.capacity) {
+            if buffering
+                && ts_ok
+                && i64::from(span) <= i64::from(self.capacity)
+                && !self.is_stale_rollback(packet.seq, span)
+            {
                 self.next_seq = packet.seq;
                 self.next_ts = packet.timestamp;
                 return self.store(packet);
@@ -478,15 +502,21 @@ impl JitterBuffer {
                     return Playout::Buffering;
                 }
                 self.state = BufferState::Playing;
+                self.stale_window_end = None;
             }
             BufferState::Playing => {}
         }
 
         let depth = self.depth_frames();
         self.stats.max_depth_frames = self.stats.max_depth_frames.max(depth);
-        let buffered = self.buffered_frames();
-        if self.policy.playout_adjust(self.frames_to_ms(buffered)) == PlayoutAdjust::Accelerate {
-            self.drop_to_target(buffered);
+        // Taşma: gecikmenin gerçek ölçüsü açıklıktır (kayıplı ağda dolu yuva sayısı gecikmeyi
+        // eksik gösterir); ama yalnız hedeften fazla paket bekliyorsa (tek aykırı ileri paket
+        // tek başına tetiklemez).
+        if self.exceeds_span(depth) {
+            let buffered = self.buffered_frames();
+            if buffered > self.target_frames() {
+                self.drop_to_target(depth, buffered);
+            }
         }
 
         let seq = self.next_seq;
@@ -544,6 +574,7 @@ impl JitterBuffer {
             self.state = BufferState::Idle;
             self.stats.rebuffers = self.stats.rebuffers.saturating_add(1);
             self.floor_seq = Some(self.idle_floor(seq));
+            self.stale_window_end = Some(seq);
         }
         if fec {
             self.heard_seq = Some(seq);
@@ -624,6 +655,7 @@ impl JitterBuffer {
         self.state = BufferState::Idle;
         self.floor_seq = None;
         self.heard_seq = None;
+        self.stale_window_end = None;
         self.in_silence = false;
         self.consecutive_missing = 0;
         self.consecutive_late = 0;
@@ -677,6 +709,7 @@ impl JitterBuffer {
 
     fn resync(&mut self, packet: &AudioPacket<'_>, arrival_us: u64) -> PushOutcome {
         self.stats.resyncs = self.stats.resyncs.saturating_add(1);
+        self.stale_window_end = None;
         self.anchor(packet, arrival_us);
         PushOutcome::Resynced
     }
@@ -704,14 +737,25 @@ impl JitterBuffer {
         PushOutcome::Accepted
     }
 
-    /// Tamponda bekleyen frame sayısı hedefe inene kadar en eski frame'leri atar. Aradaki
-    /// boş konumlar (kayıplar) da atlanır ama sayılmaz: `overflow_dropped` yalnız gerçekten
-    /// atılan paketlerdir.
-    fn drop_to_target(&mut self, mut buffered: u32) {
-        let target_frames = self.policy.target_delay_ms().div_ceil(self.frame_ms.max(1));
+    /// Hedef gecikme (frame, yukarı yuvarlanmış).
+    fn target_frames(&self) -> u32 {
+        self.policy.target_delay_ms().div_ceil(self.frame_ms.max(1))
+    }
+
+    /// Bu açıklık (frame) politikaya göre taşma mı (`Accelerate`)?
+    fn exceeds_span(&self, span: u32) -> bool {
+        self.policy.playout_adjust(self.frames_to_ms(span)) == PlayoutAdjust::Accelerate
+    }
+
+    /// En eski konumları atlar; açıklık **ya da** bekleyen paket sayısı hedefe inince durur.
+    /// Aradaki boş konumlar (kayıplar) da atlanır: `overflow_skipped` atlanan konumları,
+    /// `overflow_dropped` yalnız gerçekten atılan paketleri sayar.
+    fn drop_to_target(&mut self, mut span: u32, mut buffered: u32) {
+        let target_frames = self.target_frames();
         let mut guard = self.slots.len();
-        while buffered > target_frames && guard > 0 {
+        while span > target_frames && buffered > target_frames && guard > 0 {
             guard = guard.saturating_sub(1);
+            span = span.saturating_sub(1);
             let seq = self.next_seq;
             let idx = self.slot_index(seq);
             if let Some(slot) = self.slots.get_mut(idx)
@@ -729,6 +773,46 @@ impl JitterBuffer {
             self.next_seq = seq.wrapping_add(1);
             self.next_ts = self.next_ts.wrapping_add(self.frame_samples);
         }
+    }
+
+    /// DÜŞÜK-B: oynatma başlamadan, çapa `Idle` öncesi gizlenmiş penceredeyken (kural 1) `d`
+    /// ileride gelen paket açıklığı taşma eşiğinin üstüne çıkarıyor mu?
+    fn anchor_is_stale(&self, d: i32) -> bool {
+        let Some(end) = self.stale_window_end else {
+            return false;
+        };
+        if !matches!(self.state, BufferState::Buffering { .. }) || seq_delta(self.next_seq, end) > 0
+        {
+            return false;
+        }
+        let span_if = u32::try_from(d).unwrap_or(0).saturating_add(1);
+        self.exceeds_span(self.depth_frames().max(span_if))
+    }
+
+    /// DÜŞÜK-B (ters sıra): oynatma başlamadan gizlenmiş penceredeki bayat paket, çapayı
+    /// açıklık taşma eşiğini aşacak kadar geri alacak mı? Öyleyse paket geçtir.
+    fn is_stale_rollback(&self, seq: u16, span: u32) -> bool {
+        self.stale_window_end
+            .is_some_and(|end| seq_delta(seq, end) <= 0 && self.exceeds_span(span))
+    }
+
+    /// DÜŞÜK-B: bayat çapa ve aradaki konumlar atlanır (taşmada atılmış sayılır), akış yeni
+    /// paketle yeniden eşlenir. Atlanan konumlar tabanın içine alınır: sonradan gelen bayat
+    /// paketler `Late`'tir. Çıkışa verilmiş ses zaten tabanın gerisindedir.
+    fn reanchor_past_stale(
+        &mut self,
+        packet: &AudioPacket<'_>,
+        d: i32,
+        arrival_us: u64,
+    ) -> PushOutcome {
+        let stale = u64::from(self.buffered_frames());
+        let skipped = u64::from(d.unsigned_abs());
+        self.stats.overflow_dropped = self.stats.overflow_dropped.saturating_add(stale);
+        self.stats.overflow_skipped = self.stats.overflow_skipped.saturating_add(skipped);
+        let last_skipped = packet.seq.wrapping_sub(1);
+        self.floor_seq = Some(last_skipped);
+        self.heard_seq = Some(last_skipped);
+        self.resync(packet, arrival_us)
     }
 
     /// `Idle`'a dönerken yeni taban: gizlenen son koşu (en çok `max_conceal` frame) hiç
@@ -1217,25 +1301,40 @@ mod tests {
         assert_eq!(b.stats().max_depth_frames, 30);
     }
 
-    /// DÜŞÜK-3: tek bir "çok ileri" paket hızlandırmayı tetiklememeli, arada bekleyen gerçek
-    /// paketler atılmamalı.
+    /// DÜŞÜK-3: tek bir "çok ileri" paket hızlandırmayı tek başına tetiklememeli: bekleyen
+    /// paket sayısı hedefi aşmıyorsa hiçbir şey atılmaz. (2. inceleme ORTA-A: açıklık
+    /// kuralıyla, bekleyenler hedefi aşıyorsa en eskiler **hedefe kadar** atılır, altına değil.)
     #[test]
     fn single_far_ahead_packet_does_not_drop_buffered_frames() {
-        let mut b = jb(40);
-        for s in 0..3u16 {
+        // Hedef 60 ms = 3 frame: 0, 1 ve aykırı 50 → 3 bekleyen, hedefi aşmıyor.
+        let mut b = jb(60);
+        for s in 0..2u16 {
             b.push(&pkt(s, AudioFlags::empty()), 0);
         }
         assert_eq!(
             b.push(&pkt(50, AudioFlags::empty()), 0),
             PushOutcome::Accepted
         );
-        assert_eq!(b.buffered_frames(), 4);
-        let got: Vec<_> = (0..3).map(|_| kind(&b.pop(40_000))).collect();
+        assert_eq!((b.buffered_frames(), b.depth_frames()), (3, 51));
+        let got: Vec<_> = (0..3).map(|_| kind(&b.pop(60_000))).collect();
         assert_eq!(
             got,
-            vec![("pkt", Some(0)), ("pkt", Some(1)), ("pkt", Some(2))]
+            vec![("pkt", Some(0)), ("pkt", Some(1)), ("plc", Some(2))]
         );
         assert_eq!(b.stats().overflow_dropped, 0);
+        assert_eq!(b.stats().overflow_skipped, 0);
+
+        // Hedef 40 ms = 2 frame: 0, 1, 2 ve aykırı 50 → 4 bekleyen; açıklık eşiği aşıldığı
+        // için en eski 2 paket atılır, bekleyen sayısı hedefin (2) altına inmez.
+        let mut b = jb(40);
+        for s in 0..3u16 {
+            b.push(&pkt(s, AudioFlags::empty()), 0);
+        }
+        b.push(&pkt(50, AudioFlags::empty()), 0);
+        assert_eq!(kind(&b.pop(40_000)), ("pkt", Some(2)));
+        assert_eq!(b.stats().overflow_dropped, 2);
+        assert_eq!(b.stats().overflow_skipped, 2);
+        assert_eq!(b.buffered_frames(), 1);
     }
 
     /// DÜŞÜK-3: gerçekten birikmişse en eski atılır; sayaç yalnız dolu yuvaları sayar.
@@ -1259,6 +1358,120 @@ mod tests {
             b.push(&pkt(14, AudioFlags::empty()), 100_000),
             PushOutcome::Late
         );
+    }
+
+    /// DÜŞÜK-B (2. inceleme): 0–9 çalındı, 10–29 kesintide kayboldu, tampon `Idle`'a döndü.
+    /// 400 ms geç gelen bayat 10 ile taze 30 birlikte gelir (iki sırayla da). Oynatma
+    /// başlamadan çapa taze pakete taşınmalı: 30, 31, … PLC'siz ve taşmasız çalınır; bayat
+    /// paketler (sonradan gelen 11 dahil) ve çalınmış ses yeniden çalınmaz. Sıra numarası
+    /// sarması da denenir.
+    #[test]
+    fn stale_anchor_moves_to_fresh_packet_before_playout() {
+        for base in [0u16, 65_530] {
+            for stale_first in [true, false] {
+                // Zaman damgası sıra numarasıyla birlikte sarar (u32 sınırına yakın).
+                let p = |i: u16| AudioPacket {
+                    flags: AudioFlags::empty(),
+                    seq: base.wrapping_add(i),
+                    timestamp: (u32::MAX - 20 * F).wrapping_add(u32::from(i) * F),
+                    payload: &PAYLOAD,
+                };
+                let mut b = jb(40);
+                let mut got = Vec::new();
+                let mut pushes = Vec::new();
+                for k in 0..60u16 {
+                    let t = u64::from(k) * 20_000;
+                    if k < 10 {
+                        b.push(&p(k), t);
+                    }
+                    if k == 30 {
+                        let order = if stale_first { [10, 30] } else { [30, 10] };
+                        for i in order {
+                            pushes.push((i, b.push(&p(i), t)));
+                        }
+                    }
+                    if k == 31 {
+                        // Kesintiden kalan başka bir bayat paket ve çalınmış ses.
+                        pushes.push((11, b.push(&p(11), t)));
+                        pushes.push((5, b.push(&p(5), t)));
+                    }
+                    if k > 30 {
+                        b.push(&p(k), t);
+                    }
+                    let (name, seq) = kind(&b.pop(t));
+                    got.push((name, seq.map(|s| s.wrapping_sub(base))));
+                }
+                let ctx = format!("base {base} stale_first {stale_first}");
+                // 0–9 çalınır, 10–19 gizlenir, ardından Idle.
+                let mut want: Vec<(&str, Option<u16>)> = vec![("buf", None), ("buf", None)];
+                want.extend((0..10).map(|s| ("pkt", Some(s))));
+                want.extend((10..20).map(|s| ("plc", Some(s))));
+                want.extend((22..30).map(|_| ("idle", None)));
+                // Yeniden tamponlama (40 ms), sonra 30'dan kesintisiz.
+                want.extend([("buf", None), ("buf", None)]);
+                want.extend((30..58).map(|s| ("pkt", Some(s))));
+                assert_eq!(got, want, "{ctx}");
+                let late: Vec<_> = pushes
+                    .iter()
+                    .filter(|(_, o)| *o == PushOutcome::Late)
+                    .map(|(i, _)| *i)
+                    .collect();
+                let s = b.stats();
+                if stale_first {
+                    assert_eq!(
+                        pushes[..2],
+                        [(10, PushOutcome::Accepted), (30, PushOutcome::Resynced)],
+                        "{ctx}"
+                    );
+                    assert_eq!(late, vec![11, 5], "{ctx}");
+                    // Bayat çapa taşmada atılmış sayılır; 10..=29 konumları atlandı.
+                    assert_eq!((s.overflow_dropped, s.overflow_skipped), (1, 20), "{ctx}");
+                } else {
+                    assert_eq!(
+                        pushes[..2],
+                        [(30, PushOutcome::Accepted), (10, PushOutcome::Late)],
+                        "{ctx}"
+                    );
+                    assert_eq!(late, vec![10, 11, 5], "{ctx}");
+                    assert_eq!((s.overflow_dropped, s.overflow_skipped), (0, 0), "{ctx}");
+                }
+                assert_eq!(s.concealed, 10, "{ctx}: {s:?}");
+            }
+        }
+    }
+
+    /// DÜŞÜK-B sınırı: gizlenmiş pencereden alınan çapa, açıklık eşiğini aşmayan yeni
+    /// paketlerle normal çalınır (kural 1 — kayıp `SILENCE` sonrası yeni konuşma — bozulmaz).
+    #[test]
+    fn stale_window_anchor_without_overflow_plays_normally() {
+        let mut b = jb(40);
+        b.push(&pkt(0, AudioFlags::empty()), 0);
+        let mut t = 40_000;
+        assert_eq!(kind(&b.pop(t)), ("pkt", Some(0)));
+        for _ in 1..=10u16 {
+            t += 20_000;
+            b.pop(t);
+        }
+        assert_eq!(b.state(), BufferState::Idle);
+        // 3 ve 5 (pencere içinde) birlikte: açıklık 3 frame, eşik (100 ms = 5) aşılmaz.
+        assert_eq!(
+            b.push(&pkt(3, AudioFlags::empty()), t),
+            PushOutcome::Accepted
+        );
+        assert_eq!(
+            b.push(&pkt(5, AudioFlags::empty()), t),
+            PushOutcome::Accepted
+        );
+        assert_eq!(
+            b.push(&pkt(4, AudioFlags::empty()), t),
+            PushOutcome::Accepted
+        );
+        assert!(matches!(b.pop(t + 20_000), Playout::Buffering));
+        for s in 3..=5u16 {
+            assert_eq!(kind(&b.pop(t + 40_000)), ("pkt", Some(s)));
+        }
+        assert_eq!(b.stats().resyncs, 0);
+        assert_eq!(b.stats().overflow_dropped, 0);
     }
 
     #[test]
