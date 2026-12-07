@@ -1,6 +1,6 @@
 # T004 — Kimlik, davet ve güvenli transport (LAN)
 
-**Durum:** PLANNED
+**Durum:** ACCEPTED (kısmi) — 2026-12-07, `main-rqaht3` `323d998`; fuzz ≥1 saat bağımsız doğrulanmadı, paket yakalama çalıştırılmadı ([REVIEW](../REVIEW.md) "T004")
 
 ## Amaç
 Kimlik anahtarı ve sır deposu, davet biçimi, TLS doğrulayıcıları, Auth, quinn tabanlı `Transport`, tohumlu bozma katmanı ve sentetik uçtan uca test.

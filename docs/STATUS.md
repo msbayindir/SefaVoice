@@ -1,6 +1,6 @@
 # SefaVoice — durum
 
-Son güncelleme: 2026-12-06 (bulut oturumu) · Aşama: **T001 kabul edildi; sıradaki T002 ∥ T003 ∥ T004.** Çalışma dalı `main-rqaht3` (bulut oturumu yalnız buna push edebilir; CI `main-*` dallarında koşar). DFN3/tract workspace'ten çıkarıldı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)). Kullanıcının toplu kodlama onayı (T000–T014) geçerli; durulacak yerler: SAC, iki-PC testleri, modem/firewall, dış servis, ücret. Ayrıntı [HANDOFF](HANDOFF.md) "Güncel devir".
+Son güncelleme: 2026-12-06 (bulut oturumu) · Aşama: **T001, T002 (kısmi), T004 (kısmi) kabul edildi; T003 kodu yazıldı ama kaydı kullanıcı kararını bekliyor; sıradaki T003 incelemesi → T005.** Çalışma dalı `main-rqaht3` (bulut oturumu yalnız buna push edebilir; CI `main-*` dallarında koşar). DFN3/tract workspace'ten çıkarıldı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)). Kullanıcının toplu kodlama onayı (T000–T014) geçerli; durulacak yerler: SAC, iki-PC testleri, modem/firewall, dış servis, ücret. Ayrıntı [HANDOFF](HANDOFF.md) "Güncel devir".
 
 Ürün kodu yok. Ortam (PC-A): Ryzen 7 7800X3D, 31 GB RAM, rustc 1.100.1, cmake 4.4.4, MSVC 14.50 (VS 2026), Windows SDK 10.0.26100. Rust ve cmake 2026-12-06'da kullanıcı onayıyla winget üzerinden kuruldu. Depo `git init` edildi, commit yok.
 
@@ -11,8 +11,8 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T000 | Risk spike'ları S1–S6 | **ACCEPTED (kısmi)** — S1, S2, S4, S5 karar kuralları sonuçlandı; **S3 ve S6 sonuçsuz** (gerçek GPU/ses cihazı yok) | 3 × `sv-implementer`; 2 × `sv-reviewer` (KRİTİK 0, YÜKSEK 0) | `main` `958a198` (`t000/net`, `t000/dsp`, `t000/win` birleştirildi) | Yalnız CI runner'ı, PC-A/PC-B değil: [spikes/README.md](../spikes/README.md) | PC-A'da Smart App Control → yerel derleme/koşu yok ([ADR-009 Ek A](adr/ADR-009-paketleme.md)); derleme/test GitHub Actions'ta (gizli depo `msbayindir/SefaVoice`) | Devredilenler: S6 gerçek cihaz → T002'nin ilk işi; S3 gerçek GPU/tray → T006/T011; S1 gerçek LAN → T006, iki-NAT → T010; S2 gerçek ağ → T007 |
 | T001 | Workspace, CI, `sv-core` sözleşmeleri | **ACCEPTED** | `sv-implementer`; `sv-reviewer` 2 tur (KRİTİK 0, YÜKSEK 0) | `main-rqaht3` `7d9d5ed` | Ölçüm yok. CI 47718798761 (windows-latest, PC-A/PC-B değil): 7 kapı + dumpbin + olumsuz örnekler geçti | — | Ertelenenler [REVIEW](REVIEW.md): T001-O1 (T010), Y1 (T002/T004/T005), Y2, Y3 (T006), D12 (T013) |
 | T002 | Ses G/Ç + yerel loopback | **ACCEPTED (kısmi)** — kod kabul; **gerçek cihaz kriterleri ÇALIŞTIRILMADI** | `sv-implementer`; `sv-reviewer` 2 tur (KRİTİK 0, YÜKSEK 0) | `main-rqaht3` `b3e23f2` | Gerçek cihaz ölçümü yok. CI 47725688983 (windows-latest, ses cihazı yok): 7 kapı; sahte arka uçla 55 + 4 test | Kullanıcının PC'sinde elle test (SAC kararına bağlı) | [REVIEW](REVIEW.md) T002-GC; T005'i engellemez, M1'i (T007) engeller |
-| T003 | Codec, jitter buffer, resampler | IN_PROGRESS | `sv-implementer` (ayrı worktree) | — | — | T001 | — |
-| T004 | Kimlik, davet, güvenli transport | IN_PROGRESS | `sv-implementer` (ayrı worktree) | — | — | T001 | — |
+| T003 | Codec, jitter buffer, resampler | IN_PROGRESS — kod worktree'de hazır (staged, **commit edilmedi**); CI ve inceleme YAPILMADI | `sv-implementer` (ayrı worktree `worktree-agent-ae8da403a122f0bf2`) | — | — | **Kullanıcı kararı:** izin sistemi ajanın commit'ini reddetti; entegratörün onun yerine commit etmesi onay bekliyor | — |
+| T004 | Kimlik, davet, güvenli transport | **ACCEPTED (kısmi)** — kod kabul; 1 saatlik fuzz bağımsız DOĞRULANMADI, paket yakalama ÇALIŞTIRILMADI | `sv-implementer`; `sv-reviewer` 2 tam + 1 dar tur (KRİTİK 0, YÜKSEK 0) | `main-rqaht3` `323d998` | Gerçek ağ ölçümü yok. CI 47741849440 (windows-latest, PC-A/PC-B değil): 7 kapı + supply-chain; sel/işgal/TX gecikme sayıları [REVIEW](REVIEW.md) "T004" | — | [REVIEW](REVIEW.md): T004-FZ, PC, O7, O8, D1–D10, SC; açık karar: TX uyandırma istisnası (kullanıcı) |
 | T005 | Pipeline + yerel QUIC loopback | PLANNED | — | — | — | T002–T004 | — |
 | T006 | Durum makinesi, eşleşme, asgari UI, LAN görüşmesi | PLANNED | — | — | — | T005 | — |
 | T007 | İnternet görüşmesi — M1 kapısı | PLANNED | — | — | — | T006; ağ türü kontrolü (PLAN §7.2) | — |
@@ -30,4 +30,4 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 - Engelleyici değil: ikinci PC'nin işlemcisi; iki tarafın kulaklık/mikrofon türü.
 
 ## Açık denetim kalemleri
-[REVIEW.md](REVIEW.md) "Açık kalemler": N7 (yüksek) ve N8–N11 (orta) düzeltmeleri plana yazıldı, bağımsız doğrulama T000/S1 ve T004 incelemesinde.
+[REVIEW.md](REVIEW.md) "Açık kalemler": N7 ve N8 T004 incelemesinde kapandı; N9, N10 T005/T008/T009 incelemesinde doğrulanacak.

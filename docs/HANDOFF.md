@@ -82,7 +82,11 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **Nerede kaldık:** T000 ACCEPTED (kısmi). **T001 ACCEPTED** (`main-rqaht3` `7d9d5ed`, CI 47718798761; kayıt [REVIEW](REVIEW.md) "T001"). `sv-core` sözleşmeleri **donduruldu**: bundan sonraki her değişiklik entegratör sırasından geçen "sözleşme değişikliği isteği"dir. Önceden onaylı istekler: `ByeReason::SasRejected` (T006), yanıt kodu biçimi (T010).
 
-**Sıradaki iş:** T002 ∥ T003 ∥ T004 → her biri için ayrı `sv-reviewer` → triage → kabul → T005.
+**Güncelleme 2026-12-07:** T002 ACCEPTED (kısmi; gerçek cihaz testleri kullanıcıda), **T004 ACCEPTED (kısmi)** (`323d998`, CI 47741849440). **T003:** kod worktree `.claude/worktrees/agent-ae8da403a122f0bf2` içinde staged, commit YOK — izin sistemi ajanın commit'ini reddetti; entegratörün onun yerine commit etmesi **kullanıcı onayı bekliyor** (onaysız yapılmaz). Bulut konteyneri geri alınırsa bu worktree kaybolur ve T003 yeniden yazılır.
+
+**Kullanıcıdan beklenen iki karar:** (1) T003 commit'i (yukarıda); (2) TX uyandırma istisnası ([ARCHITECTURE §2](ARCHITECTURE.md)) — onaylanırsa `CLAUDE.md` gerçek zamanlı kurallarına dar istisna yazılır ve pipeline `tx_wake_signal` çağırır; onaya kadar çağırmaz.
+
+**Sıradaki iş:** T003 birleştirme → CI → `sv-reviewer` → kabul. Sonra T005; başında entegratör sırasından: `sv-core` toplu sözleşme isteği (REVIEW T004-SC), `pinned.rs` kararsız test düzeltmesi (T004-D3), T005 ikililerinde debug'da `assert_no_alloc::AllocDisabler` küresel ayırıcı, üçüncü taraf log hedefleri en çok DEBUG (T004-O8).
 
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).

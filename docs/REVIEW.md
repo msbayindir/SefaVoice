@@ -5,7 +5,6 @@ Bu dosya plan ve (ileride) kod incelemelerinin kaydıdır: önem, kanıt, Fable 
 ## Açık kalemler
 | ID | Önem | Kalem | Nerede kapanacak | Durum |
 |---|---|---|---|---|
-| N7 | YÜKSEK | İki yönlü davette çapraz bağlantı ile davet tüketimi: düzeltme plana yazıldı, bağımsızca yeniden doğrulanmadı | T000/S1 geçme ölçütü + T004 incelemesi | AÇIK (doğrulama bekliyor) |
 | T001-O1 | ORTA | İki yönlü davetin **yanıt kodu** bayt biçimi `sv-core`'da yok (yalnız opak `SessionCommand::AcceptInviteResponse`) | T010 (tel protokolüne ekleme; sözleşme değişikliği isteği) | ERTELENDİ |
 | T001-Y1 | DÜŞÜK | Taşma sözleşmesi: tüketici durup uyanınca en çok `hedef` kadar (≈40–80 ms) bayat ses bir kez işlenebilir | Yakalama tarafı T002'de **kapandı** (testli); kalan: T004/T005 (TX kuyruğu): tüketici doluluğa **ek olarak yaşa göre** de atar; test edilir | AÇIK |
 | T001-Y3 | DÜŞÜK | `ByeReason`'da SAS reddi için ayrı neden yok (UI "kardeşin onaylamadı" diyemez) | T006 başında sözleşme değişikliği isteği (`ByeReason::SasRejected`) — önceden onaylı | AÇIK |
@@ -15,10 +14,19 @@ Bu dosya plan ve (ileride) kod incelemelerinin kaydıdır: önem, kanıt, Fable 
 | T002-D2 | DÜŞÜK | Yakalama QPC zaman damgası ve discontinuity bayrağı halkada atılıyor (AEC referans hizası ve gecikme aracı cihaz zamanını alamıyor) | T005 (pipeline) / T008 (AEC) — `sv-core` sözleşme değişikliği isteğiyle | ERTELENDİ |
 | T002-D7 | DÜŞÜK | Açılış zaman aşımında COM'da takılan thread ayrık kalır (sınırlı, belgeli) | T011/T013 izleme | ERTELENDİ |
 | T002-Y3 | DÜŞÜK | Olaysız 2 s (100 ms × 20) sonrası `DeviceLost`: uyku/modern standby/Bluetooth HFP geçişinde yanlış alarm olasılığı; gerçek cihazda DOĞRULANMADI | T011 (yeniden açma + bu senaryoların elle testi) | AÇIK |
-| N8–N11 | ORTA | Düzeltmeler plana yazıldı, yeniden denetlenmedi | T004 / T005 görev incelemeleri | AÇIK (doğrulama bekliyor) |
+| N9, N10 | ORTA | Plan denetimi düzeltmeleri (paralel görevlerin dosya bağımlılığı; `RxStage` alanları) yeniden denetlenmedi | T005 / T008 / T009 görev incelemeleri | AÇIK (doğrulama bekliyor) |
+| T004-FZ | — | Fuzz kriteri (hedef başına ≥1 saat, 0 çökme): geliştirici raporuna dayanır, **bağımsızca yeniden koşulmadı**; derlem depoda (895 dosya) | T013 (uzun fuzz koşusu CI/elle) | AÇIK (DOĞRULANMADI) |
+| T004-PC | — | "Varsayılanda sıfır dış istek" paket yakalamayla **ÇALIŞTIRILMADI** (elle Windows testi) | Kullanıcının PC'sinde elle; T007 öncesi | AÇIK (kullanıcı bekleniyor) |
+| T004-O7 | ORTA | mDNS duyurusu/soketi bu görevde yok (yalnız örnek adı türetimi) | T006 | ERTELENDİ (kapsam kararı) |
+| T004-O8 | ORTA | quinn TRACE düzeyinde IP:port basabilir | T005/T013: üçüncü taraf log hedefleri en çok DEBUG; log kanaryası | ERTELENDİ |
+| T004-D1 | DÜŞÜK | Auth yuvalarında "genç tutma": saldırgan ≈4 doğrulanmış el sıkışma/s ile iki yuvayı 500 ms'den genç tutup meşru katılımcıyı olasılıksal geciktirebilir (kilitleme değil) | SECURITY #8'e yazıldı; T010'da `MAX_AWAITING_AUTH` 3–4 değerlendirilir | KABUL EDİLEN ARTIK RİSK |
+| T004-D2 | DÜŞÜK | Ret sonrası ≤2 s kapanış beklemesindeki bağlantılar yuva sayılmıyor; üst sınır yalnız kova (≈20–30 bağlantı) | T006 (bekleme 500 ms'ye kısaltma ya da sınır) | AÇIK |
+| T004-D3 | DÜŞÜK | Kararsız test `pinned.rs` `alpn_mismatch_is_rejected` (Linux, yük altında 7 koşuda 1; olası neden önek başına 1 sınırı — kanıtlanmadı). Ürün davranışı doğru | T005 başında test düzeltmesi (başka `lo_ip` ya da `pending==0` bekleme) | AÇIK |
+| T004-D4…D10 | DÜŞÜK | 2. tur ertelenenleri: D4/D9/D10 (T006), D5 sabit pencereli tıkanıklık denetleyicisi (T009), D7 anahtar sıfırlama sınırı (SECURITY notu) | Yanında yazılı | ERTELENDİ |
+| T004-SC | — | `sv-core` sözleşme değişikliği toplu isteği: `limits::MAX_AUTH_FAILURES` kaldır/belgele; `AuthResultCode::InviteRevoked` belgesi; `TransportError`'da `PeerKeyMismatch`/`RejectedByPeer` karşılıkları | T005 başında entegratör sırası | AÇIK |
 
 ## Kod incelemeleri
-Görev başına kayıtlar aşağıda: [T000](#t000--spike-incelemesi-2026-12-07), [T001](#t001--workspace-ci-sv-core-2026-12-06), [T002](#t002--ses-gç-ve-loopback-2026-12-07).
+Görev başına kayıtlar aşağıda: [T000](#t000--spike-incelemesi-2026-12-07), [T001](#t001--workspace-ci-sv-core-2026-12-06), [T002](#t002--ses-gç-ve-loopback-2026-12-07), [T004](#t004--kimlik-davet-güvenli-transport-2026-12-07).
 
 ## Plan denetimi (2026-12-06)
 
@@ -157,3 +165,23 @@ Kanıt (GitHub `windows-latest`, ses cihazı YOK, PC-A/PC-B değil): CI 47725042
 
 Doğrulananlar: RT yolunda (WASAPI döngüsü, işlemciler, halka, dönüşüm, köprü) allocation/kilit/log bulunmadı; `assert_no_alloc` tüm cycle gövdesini sarıyor ve korumanın devrede olduğu alt süreç kanaryasıyla kanıtlı (sınır: release'te kapalı, COM/OS heap'ini görmez); unsafe yalnız FFI'da (COM, QPC, MMCSS, `WaitForSingleObject`), SAFETY gerekçeleri doğru; taşma sözleşmesi ve T001-Y1'in yakalama tarafı testli; cihaz adı/kimliği loglanmıyor, ses diske yazılmıyor. **Doğrulanamayan:** `wasapi_list_and_probe_without_opening` CI'da hangi daldan geçti (runner'da uç nokta yok).
 
+
+## T004 — kimlik, davet, güvenli transport (2026-12-07)
+Uygulama: `sv-implementer` (ayrı worktree; `ca5e45c`, `a11c4e7`, `7d3b17e`, `8c00c79`, `7045e05`, `cb55615`; ana dalda son birleştirme `323d998`). İnceleme: ayrı `sv-reviewer`, 2 tam tur + 1 dar tur (N-1/N-2); Linux'ta testleri kendi koştu (yüksüz 2 + yük altında 5 tur), CI loglarını kendi okudu. **Sonuç: KRİTİK 0, YÜKSEK 0, ORTA 0 açık (O7/O8 kapsam kararıyla ertelendi) → kod kabul; iki kriter doğrulanmadı (T004-FZ, T004-PC).**
+
+Kanıt (GitHub `windows-latest`, PC-A/PC-B değil; sayılar tek koşu, ölçüm değil gösterge): CI 47741849440 (`323d998`) — yedi kapı + supply-chain yeşil. Önceki koşular 47737241132 ve 47738840948: el sıkışma seli (200 deneme, 20 adres) bellek tepe farkı ≈346 KB, CPU 78 ms (sınır 2 MiB / 1000 ms); sahte adresli sel altında meşru bağlantı en kötü 7,35 ms; sürekli yuva işgali altında meşru katılımcı 4,5–6,9 ms; TX gecikmesi (kuyruğa giriş → alıcı, yerel döngü, n=500) uyandırmasız p50 8,3 / p99 16,2 ms, uyandırmalı p50 0,30 / p99 0,37 ms.
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| N7 (plan) | YÜKSEK | İki yönlü davette çapraz bağlantı ile davet tüketimi | Davet kipinde bacak seçimi = tüm bacaklarda en küçük `leg_id` ([ADR-002 Ek B](adr/ADR-002-baglanti-ve-davet.md)); yerel döngü, bozulmuş ağ ve iki bacaklı davet testleriyle doğrulandı | **Kapalı** |
+| N8 (plan) | ORTA | Role göre TLS kuralları; yanıt kodu | İki rolde sabitleme testli; yanıt kodu biçimi T001-O1 olarak T010'da | Kapalı (artığı T001-O1) |
+| Y1, O1–O6 | YÜKSEK/ORTA | 1. tur: Auth öncesi DoS (durumsuz Retry, kova yalnız doğrulanmışa, önek başına sınır), hata ayrımı (`PeerKeyMismatch`/`RejectedByPeer`), bayat ses, bellek/CPU sınırının sayıyla sabitlenmesi | Düzeltildi (`8c00c79`); "5 hata daveti yakar" kuralı kaldırıldı ([SECURITY §4](SECURITY.md)) | Kapalı |
+| O3 | ORTA | Bekleyen el sıkışma havuzu işgali | Dolu havuzda ≥500 ms yaşlı en eski bekleyen, başka önekten gelen lehine çıkarılır (`7045e05`) | Kapalı |
+| N-1 | ORTA | Auth yuvaları (2) işgal edilebiliyor | Aynı çıkarma kuralı + davet kipinde 2 s Auth alt süresi; yuva Auth okununca bırakılır; yarım Auth daveti bağlayamaz (3. turda doğrulandı) | Kapalı; artığı T004-D1, D2 |
+| N-2 | DÜŞÜK | Pompa durunca bayat ses | Referans >5 s öndeyse kuyruğun tamamı atılır; sarma testli | Kapalı (T001-Y1'in TX tarafı transportta kapandı; pipeline tarafı T005) |
+| N-4 | — | Geliştirici `Cargo.lock`'u değiştirdi | Entegratör onayı: yalnız görev bağımlılıklarının kilit kayıtları | Onaylandı |
+| O7, O8, D1–D10 | ORTA/DÜŞÜK | mDNS, quinn TRACE, artık riskler, kararsız test | Ertelendi | "Açık kalemler" |
+
+Açık karar: TX uyandırma çağrısı (frame başına bir beklemesiz `unpark`) "sıcak yolda sistem çağrısı yok" kuralına dar istisna ister — **kullanıcı onayı bekliyor** ([ARCHITECTURE §2](ARCHITECTURE.md)); onaya kadar pipeline uyandırmayı çağırmaz.
+
+**Doğrulanamayan:** hedef başına 1 saatlik fuzz (T004-FZ); paket yakalama (T004-PC); DPAPI gidiş-dönüşü yalnız CI runner'ında koştu, kullanıcı PC'sinde değil; `alpn_mismatch` kararsızlığının kök nedeni.
