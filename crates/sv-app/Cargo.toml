@@ -31,6 +31,7 @@ windows = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 [lints]
 workspace = true

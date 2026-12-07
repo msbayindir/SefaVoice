@@ -258,13 +258,11 @@ impl Controller {
     /// denetleyicininkiyle uyuşmuyorsa pipeline durdurulur ve
     /// [`ControllerError::StartStateMismatch`] döner: aksi hâlde ilk komut ulaşana kadar
     /// susturulmamış/PTT'siz mikrofon açık kalabilirdi. Oturum kodu [`Self::start_pipeline`]
-    /// kullanır.
+    /// kullanır. Dışarıda kurulan pipeline için denetim, cihaz açılmadan **önce**
+    /// [`Self::check_start_config`] ile yapılmalıdır (REVIEW T006 DÜŞÜK-3); buradaki denetim
+    /// son savunmadır.
     pub fn attach(&mut self, pipeline: Pipeline) -> Result<(), ControllerError> {
-        let matches = {
-            let cfg = pipeline.config();
-            cfg.media == self.media_start() && cfg.ptt.clamped() == self.ptt.clamped()
-        };
-        if !matches {
+        if self.check_start_config(pipeline.config()).is_err() {
             pipeline.shutdown();
             return Err(ControllerError::StartStateMismatch);
         }
@@ -294,6 +292,17 @@ impl Controller {
         }
     }
 
+    /// Pipeline yapılandırmasının başlangıç medya durumu ve PTT ayarı denetleyicininkiyle
+    /// uyuşuyor mu. Cihaz/thread açılmadan önce çağrılır (REVIEW T006 DÜŞÜK-3): uyuşmayan
+    /// yapılandırmayla mikrofon hiç açılmaz.
+    pub fn check_start_config(&self, cfg: &PipelineConfig) -> Result<(), ControllerError> {
+        if cfg.media == self.media_start() && cfg.ptt.clamped() == self.ptt.clamped() {
+            Ok(())
+        } else {
+            Err(ControllerError::StartStateMismatch)
+        }
+    }
+
     /// Pipeline'ı **istenen medya durumuyla** başlatır ve bağlar (REVIEW T005-N6): thread'ler
     /// ilk örnekten itibaren susturulmuş/sağır başlar; `start` ile `attach` arasında ses
     /// gitmez. Yeniden başlatmada da son istenen durum kullanılır. Bağlı pipeline varsa önce
@@ -308,6 +317,8 @@ impl Controller {
         self.stop_pipeline();
         cfg.media = self.media_start();
         cfg.ptt = self.ptt;
+        // Cihaz açılmadan önce (yukarıda yapılandırma denetleyiciden kuruldu; savunma).
+        self.check_start_config(&cfg)?;
         let p =
             Pipeline::start(backend, channels, net_wake, cfg).map_err(ControllerError::Pipeline)?;
         self.attach(p)

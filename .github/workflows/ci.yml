@@ -94,6 +94,12 @@ jobs:
         if: success() || failure()
         run: cargo test -p sv-engine --test denormal --locked --offline -- --nocapture
 
+      # T006 ORTA-5: pano testinin sonucu (ya da "ATLANDI: neden" satiri) Windows logunda
+      # gorunsun diye ayri, --nocapture ile. (Ayni test yukaridaki `cargo test` adiminda da kosar.)
+      - name: Pano dislama bicimleri raporu (sv-app clipboard --nocapture)
+        if: success() || failure()
+        run: cargo test -p sv-app --locked --offline clipboard -- --nocapture
+
       # T005-B8/N9: sahte cihazla tam yol (pipeline + QUIC loopback) release'de. Paylasimli
       # runner gurultusune karsi kural: 3 denemede en az 2 CLEAN. DIRTY denemeler
       # ::warning:: ile isaretlenir; her denemenin summary.* satirlari loga basilir.

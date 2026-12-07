@@ -21,8 +21,11 @@ use sv_engine::session::{
 };
 use sv_secrets::store::SecretStore;
 
-use crate::clipboard::{Clipboard, Written};
+use crate::clipboard::Clipboard;
 use crate::ui;
+
+/// Komut kuyruğu doluyken gösterilir.
+const BUSY_TEXT: &str = "Uygulama şu an meşgul; işlem alınamadı. Lütfen tekrar deneyin.";
 
 /// Uygulamanın başlangıç girdileri.
 pub struct Startup {
@@ -57,13 +60,16 @@ pub struct SefaApp {
     /// Ön açıklamadan sonra yapılacak ilk ağ işlemi.
     pub pending: Option<SessionCommand>,
     pub invite: Option<SecretString>,
-    pub invite_copied: Option<Written>,
+    pub invite_copied: bool,
     pub invite_input: String,
     pub peer_addr_input: String,
     pub sas: Option<SasPrompt>,
     pub message: Option<(&'static str, bool)>,
     pub watch: MediaConfirmWatch,
     pub status: StatusView,
+    /// Birincil LAN adresi (önbellek; her karede soket açılmaz). Oturum başlarken ve ağ
+    /// değişiminde yenilenir. Loglanmaz.
+    pub lan_ip: Option<std::net::IpAddr>,
     pub ctx: egui::Context,
 }
 
@@ -76,13 +82,14 @@ impl SefaApp {
             start_error: None,
             pending: None,
             invite: None,
-            invite_copied: None,
+            invite_copied: false,
             invite_input: String::new(),
             peer_addr_input: String::new(),
             sas: None,
             message: None,
             watch: MediaConfirmWatch::default(),
             status: StatusView::default(),
+            lan_ip: None,
             ctx: ctx.clone(),
         }
     }
@@ -149,6 +156,7 @@ impl SefaApp {
         match started {
             Ok(h) => {
                 self.handle = Some(h);
+                self.refresh_lan_ip();
                 self.start_error = None;
                 // Ön açıklamadan önce girilmiş eş adresi (eşleşmiş arama) komuttan önce verilir.
                 let _ = self.apply_peer_address();
@@ -169,8 +177,11 @@ impl SefaApp {
     }
 
     pub fn send(&mut self, cmd: SessionCommand) {
-        if let Some(h) = self.handle.as_ref() {
-            h.command(cmd);
+        if let Some(h) = self.handle.as_ref()
+            && !h.command(cmd)
+        {
+            // Sınırlı kuyruk dolu: komut atıldı (UI bloke olmaz).
+            self.message = Some((BUSY_TEXT, true));
         }
     }
 
@@ -181,12 +192,13 @@ impl SefaApp {
             return true;
         }
         match text.parse::<std::net::SocketAddr>() {
-            Ok(a) => {
-                if let Some(h) = self.handle.as_ref() {
-                    h.set_peer_address(a);
+            Ok(a) => match self.handle.as_ref() {
+                Some(h) if !h.set_peer_address(a) => {
+                    self.message = Some((BUSY_TEXT, true));
+                    false
                 }
-                true
-            }
+                _ => true,
+            },
             Err(_) => {
                 self.message = Some(("Adres biçimi: 192.168.1.20:47820", true));
                 false
@@ -206,7 +218,7 @@ impl SefaApp {
             }
             SessionEvent::InviteReady(code) => {
                 self.invite = Some(code);
-                self.invite_copied = None;
+                self.invite_copied = false;
             }
             SessionEvent::SasPrompt {
                 words,
@@ -229,17 +241,24 @@ impl SefaApp {
             }
             SessionEvent::Ended(m) | SessionEvent::Notice(m) => self.message = Some((m, false)),
             SessionEvent::Error(m) => self.message = Some((m, true)),
+            SessionEvent::Engine(EngineEvent::NetworkChanged | EngineEvent::ResumedFromSleep) => {
+                self.refresh_lan_ip();
+            }
             SessionEvent::Engine(EngineEvent::AudioDeviceStateChanged { .. }) => {}
             SessionEvent::Engine(_) => {}
         }
     }
 
-    /// Oda kapanınca davet bellekten atılır; pano hâlâ bizim yazdığımızdaysa temizlenir.
+    /// LAN adresini yeniden belirler (yalnız oturum başında ve ağ değişiminde; UDP soketi
+    /// açar, paket göndermez).
+    fn refresh_lan_ip(&mut self) {
+        self.lan_ip = sv_engine::session::primary_lan_ip();
+    }
+
+    /// Oda kapanınca davet bellekten atılır. Pano temizlenmez (ADR-002 / REVIEW S-08).
     fn drop_invite(&mut self) {
         self.invite = None;
-        if let Some(w) = self.invite_copied.take() {
-            Clipboard::clear_if_unchanged(w);
-        }
+        self.invite_copied = false;
     }
 
     pub fn copy_invite(&mut self) {
@@ -247,7 +266,7 @@ impl SefaApp {
             return;
         };
         match Clipboard::copy_secret(code.expose()) {
-            Ok(w) => self.invite_copied = Some(w),
+            Ok(()) => self.invite_copied = true,
             Err(_) => {
                 self.message = Some(("Pano kullanılamadı; kodu elle seçip kopyalayın.", true));
             }

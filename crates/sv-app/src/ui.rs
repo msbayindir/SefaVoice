@@ -79,6 +79,12 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
                 sas(app, ui);
                 ui.separator();
                 media(app, ui);
+                ui.separator();
+                // Yerel onaydan sonra da görünür: onaysız kapanış iz bırakmaz.
+                if ui.button("Kapat (eşleşmeden çık)").clicked() {
+                    app.send(SessionCommand::HangUp);
+                }
+                ui.label("Onay 2 dakika içinde tamamlanmazsa bağlantı kendiliğinden kapanır.");
             }
             SessionState::Connected | SessionState::Reconnecting => {
                 media(app, ui);
@@ -156,7 +162,8 @@ fn idle(app: &mut SefaApp, ui: &mut egui::Ui) {
         );
     }
     if let (Some(_), port) = (app.handle.as_ref(), app.status.local_port) {
-        let ip = sv_engine::session::primary_lan_ip()
+        let ip = app
+            .lan_ip
             .map_or_else(|| String::from("?"), |ip| ip.to_string());
         ui.label(format!("Bu bilgisayarın adresi: {ip}:{port}"));
     }
@@ -178,10 +185,14 @@ fn listening(app: &mut SefaApp, ui: &mut egui::Ui) {
             if ui.button("Daveti kopyala").clicked() {
                 app.copy_invite();
             }
-            if app.invite_copied.is_some() {
+            if app.invite_copied {
                 ui.label("Kopyalandı (pano geçmişine ve buluta alınmaz).");
             }
         });
+        ui.colored_label(
+            WARN,
+            "Davet kodu bu bilgisayarın ağ adresini içerir; yalnız kardeşinle paylaş.",
+        );
     } else {
         ui.label("Davet hazırlanıyor…");
     }

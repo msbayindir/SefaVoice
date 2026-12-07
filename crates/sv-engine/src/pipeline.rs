@@ -819,6 +819,9 @@ pub struct Pipeline {
     stop: Arc<AtomicBool>,
     cfg: PipelineConfig,
     aec: Option<aec_ref::AecReferenceControl>,
+    /// Susturma açılış kesimi (T005-D1): pipeline ömrü boyunca tek; yeniden açılan yakalama
+    /// uçları da bunu paylaşır (REVIEW T006 DÜŞÜK-1).
+    privacy_cut: Arc<CaptureCut>,
     /// Kuyruğa giren medya komutu sayısı `(tx, rx)` (N5).
     media_sent: (u64, u64),
 }
@@ -847,6 +850,7 @@ impl Pipeline {
         cfg: PipelineConfig,
     ) -> Result<Self, PipelineError> {
         cfg.validate()?;
+        let privacy_cut = front.privacy_cut();
         let metrics = Arc::new(PipelineMetrics::new(cfg.tx_deadline_us, cfg.rx_deadline_us));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx_ctl, tx_links) = links::<CaptureFrontEnd>();
@@ -915,6 +919,7 @@ impl Pipeline {
                 cfg,
                 aec: None,
                 media_sent: (0, 0),
+                privacy_cut,
             }),
             (_, _, rx_handle) => {
                 stop.store(true, Ordering::Release);
@@ -1081,7 +1086,8 @@ impl Pipeline {
                 if let Some(mut s) = self.capture_stream.take() {
                     let _ = s.stop();
                 }
-                let (fmt, front, producer) = Self::build_capture(backend, &cfg)?;
+                let (fmt, mut front, producer) = Self::build_capture(backend, &cfg)?;
+                front.share_privacy_cut(Arc::clone(&self.privacy_cut));
                 let sink_parts = (front.overrun_counter(), front.privacy_cut());
                 self.tx
                     .handover
@@ -1175,7 +1181,14 @@ impl Pipeline {
         }
     }
 
+    /// Pipeline'ın tek susturma açılış kesimi (yeniden açılışlarda değişmez).
+    pub fn privacy_cut(&self) -> Arc<CaptureCut> {
+        Arc::clone(&self.privacy_cut)
+    }
+
     /// Yeni yakalama ucunu TX'e verir (sahte cihaz ve testler için; bkz. [`Self::reopen`]).
+    /// Çağıran, yakalama ucunu kurmadan önce `front.share_privacy_cut(p.privacy_cut())`
+    /// çağırmalıdır; aksi halde yeni uç ayrı bir kesim kullanır.
     pub fn hand_over_capture(&mut self, front: CaptureFrontEnd) -> Result<(), PipelineError> {
         self.tx
             .handover
