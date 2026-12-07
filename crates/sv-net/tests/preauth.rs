@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use sv_core::net::limits::MAX_PENDING_HANDSHAKES;
-use sv_net::limits::{HANDSHAKE_DEADLINE, MAX_PENDING_PER_IP};
+use sv_net::limits::{
+    HANDSHAKE_DEADLINE, INCOMING_BURST, INCOMING_RATE_PER_SEC, MAX_PENDING_PER_IP,
+};
 use sv_net::tls;
 use sv_net::transport::SvEndpoint;
 
@@ -256,7 +258,17 @@ async fn handshake_flood_is_bounded_and_legit_peer_connects_after() {
     assert!(report_field(&report, "retried") > 0);
     // Yalnızca meşru eş teslim edildi.
     assert_eq!(report_field(&report, "delivered"), 1);
-    assert!(report_field(&report, "max_open") <= u64::from(MAX_PENDING_HANDSHAKES) + 2);
+    // Açık bağlantı sayısı (kapanıp boşalmayı bekleyenler dahil) kabul edilenle sınırlı;
+    // kapının işlediği her karar (Retry/Accept/Refuse) bir jeton harcar → toplam,
+    // kova kapasitesi + hız × süre ile sınırlı.
+    let accepted = report_field(&report, "accepted");
+    assert!(report_field(&report, "max_open") <= accepted, "{report}");
+    let secs = started.elapsed().as_secs() + 2;
+    let decided = accepted + report_field(&report, "retried") + report_field(&report, "refused");
+    assert!(
+        decided <= u64::from(INCOMING_BURST) + u64::from(INCOMING_RATE_PER_SEC) * secs,
+        "{report}"
+    );
     // Sunucu tepe bellek artışı (sel + meşru bağlantı): kaba üst sınır; değer rapora yazılır.
     assert!(
         report_field(&report, "peak_delta") < 16 * 1024 * 1024,
