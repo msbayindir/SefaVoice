@@ -223,9 +223,14 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     let SessionEvent::Error(msg) = e else {
         unreachable!()
     };
-    // Host davet kullanılınca daveti iptal eder; katılımcı TLS reddini görür (nedenleri ayırt
-    // edilemez, ileti üçünü de söyler).
+    // Host davet kullanılınca daveti iptal eder; katılımcı (yerel süre denetimi geçmişken)
+    // TLS reddini görür: kullanılmış ya da iptal; başkası kullanmış olabilir uyarısı.
     assert_eq!(msg, text::INVITE_NOT_OPEN);
+    assert_eq!(
+        msg,
+        "Bu davet zaten kullanılmış ya da iptal edilmiş. Siz kullanmadıysanız başkası \
+         kullanmış olabilir; davet sahibine haber verin."
+    );
     assert_eq!(a.status().state, SessionState::Connected);
     c.shutdown();
 

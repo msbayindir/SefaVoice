@@ -298,8 +298,9 @@ pub mod text {
     pub const INVITE_USED: &str = "Bu davet kodu zaten kullanılmış. Yeni bir davet isteyin.";
     /// Davet süresi dolmuş.
     pub const INVITE_EXPIRED: &str = "Davet kodunun süresi dolmuş. Yeni bir davet isteyin.";
-    /// Davet host'ta artık açık değil (nedeni ayırt edilemez).
-    pub const INVITE_NOT_OPEN: &str = "Bu davet artık geçerli değil: zaten kullanılmış, süresi dolmuş ya da iptal edilmiş olabilir. Yeni bir davet isteyin.";
+    /// Davet host'ta artık açık değil. Süre yerelde denetlenip geçtiği için kalan nedenler
+    /// kullanım ya da iptaldir (host yeniden başlaması da iptal sayılır); ayırt edilemez.
+    pub const INVITE_NOT_OPEN: &str = "Bu davet zaten kullanılmış ya da iptal edilmiş. Siz kullanmadıysanız başkası kullanmış olabilir; davet sahibine haber verin.";
     /// Anahtar uyuşmuyor.
     pub const KEY_MISMATCH: &str = "Karşı tarafın kimliği beklenenden farklı (anahtar uyuşmuyor). Güvenlik için bağlantı kurulmadı.";
     /// Güvenlik duvarı.
@@ -371,8 +372,9 @@ pub fn net_error_text(e: &NetError) -> &'static str {
 }
 
 /// Davetle katılma bağlamında `NetError` → UI metni. Host anahtarımızı TLS'te reddettiyse
-/// ([`NetError::RejectedByPeer`]) davet host'ta artık açık değildir; kullanılmış / süresi
-/// dolmuş / iptal **ayırt edilemez** (sv-net belgesi), metin bunu söyler.
+/// ([`NetError::RejectedByPeer`]) davet host'ta artık açık değildir. Arama yalnız yerel süre
+/// denetimi geçince yapılır; bu yüzden kalan nedenler kullanım ya da iptaldir (sv-net
+/// bunları ayırt edemez) ve metin başkasının kullanmış olabileceğini söyler.
 pub fn join_error_text(e: &NetError) -> &'static str {
     match e {
         NetError::RejectedByPeer => text::INVITE_NOT_OPEN,
