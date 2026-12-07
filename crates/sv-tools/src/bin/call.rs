@@ -250,6 +250,12 @@ fn device_backend(
     }
 }
 
+/// Uç nokta seçenekleri: TX kuyruğu politikasının **tek kaynağı** (pipeline aynı değeri
+/// buradan alır; N11).
+fn endpoint_options() -> EndpointOptions {
+    EndpointOptions::default()
+}
+
 fn pipeline_config(a: &Args) -> PipelineConfig {
     PipelineConfig {
         encoder: if a.resilient {
@@ -259,6 +265,7 @@ fn pipeline_config(a: &Args) -> PipelineConfig {
         },
         ..PipelineConfig::default()
     }
+    .for_transport(&endpoint_options())
 }
 
 // ---------------------------------------------------------------------------
@@ -373,16 +380,8 @@ struct LocalPair {
 }
 
 async fn local_pair() -> Result<LocalPair, NetError> {
-    let a = SvEndpoint::bind(
-        loopback_any(),
-        Identity::generate()?,
-        EndpointOptions::default(),
-    )?;
-    let b = SvEndpoint::bind(
-        loopback_any(),
-        Identity::generate()?,
-        EndpointOptions::default(),
-    )?;
+    let a = SvEndpoint::bind(loopback_any(), Identity::generate()?, endpoint_options())?;
+    let b = SvEndpoint::bind(loopback_any(), Identity::generate()?, endpoint_options())?;
     a.set_pinned_peer(Some(b.public_key()));
     b.set_pinned_peer(Some(a.public_key()));
     b.set_listening(true);
@@ -584,6 +583,8 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
     let mut null_a = fake_backend(FakeSignal::Silence)?;
     let mut null_b = fake_backend(FakeSignal::Silence)?;
     let cfg = pipeline_config(a);
+    cfg.check_transport(&endpoint_options())
+        .map_err(|e| format!("pipeline: {e}"))?;
 
     let ca = ta.take_datagram_channels().ok_or("A kanallari")?;
     let cb = tb.take_datagram_channels().ok_or("B kanallari")?;
@@ -691,12 +692,12 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
         Mode::Listen => SvEndpoint::bind(
             a.bind,
             Identity::generate().map_err(|e| describe_net_error(&e))?,
-            EndpointOptions::default(),
+            endpoint_options(),
         ),
         _ => SvEndpoint::bind(
             loopback_unspecified_for(a),
             Identity::generate().map_err(|e| describe_net_error(&e))?,
-            EndpointOptions::default(),
+            endpoint_options(),
         ),
     }
     .map_err(|e| describe_net_error(&e).to_string())?;
@@ -767,14 +768,12 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
     )?;
     let ch = transport.take_datagram_channels().ok_or("kanallar")?;
     // Denetleyici pipeline'ı istenen medya durumuyla başlatır (N6: kapalı-güvenli başlangıç).
+    let cfg = pipeline_config(a);
+    cfg.check_transport(&endpoint_options())
+        .map_err(|e| format!("pipeline: {e}"))?;
     let mut ctl = Controller::new();
-    ctl.start_pipeline(
-        &mut *dev,
-        ch,
-        transport.tx_wake_signal(),
-        pipeline_config(a),
-    )
-    .map_err(|e| format!("pipeline: {e}"))?;
+    ctl.start_pipeline(&mut *dev, ch, transport.tx_wake_signal(), cfg)
+        .map_err(|e| format!("pipeline: {e}"))?;
     let _ = ctl.announce_media_state(&mut transport);
     let s0 = ctl.pipeline().map(Pipeline::snapshot).unwrap_or_default();
     let p0 = transport.path_stats();

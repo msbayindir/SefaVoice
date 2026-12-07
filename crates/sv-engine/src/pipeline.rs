@@ -198,8 +198,11 @@ pub struct PipelineConfig {
     pub liveness_ms: u32,
     /// Yeniden başlatma bütçesi.
     pub restart: RestartPolicy,
-    /// Ağ pompasının TX kuyruğu politikası (`EndpointOptions::tx_queue` ile aynı olmalı);
-    /// PTT ön-kaydının üst sınırı bundan türetilir ([`tx::preroll_cap_frames`]).
+    /// Ağ pompasının TX kuyruğu politikası; PTT ön-kaydının üst sınırı bundan türetilir
+    /// ([`tx::preroll_cap_frames`]). **Tek kaynak (N11):** transport'un gerçek değeri
+    /// `QuicTransport`'tan okunamadığından (sv-net erişimci sunmuyor) uç noktaya verilen
+    /// `EndpointOptions`'tan [`Self::for_transport`] ile alınır ve bağlamada
+    /// [`Self::check_transport`] ile denetlenir (uyumsuzluk = yapılandırma hatası).
     pub tx_queue: sv_net::transport::TxQueuePolicy,
     /// AEC referans tesisatı ([`aec_ref`]). `None` (varsayılan): render'a referans ucu
     /// verilmez, maliyet sıfır. T008 açar ve okuyucuyu [`Pipeline::take_aec_reference`] ile
@@ -238,7 +241,34 @@ impl Default for PipelineConfig {
 }
 
 impl PipelineConfig {
+    /// TX kuyruğu politikasını uç noktanın seçeneklerinden alır (tek kaynak; N11).
+    #[must_use]
+    pub const fn for_transport(mut self, opts: &sv_net::transport::EndpointOptions) -> Self {
+        self.tx_queue = opts.tx_queue;
+        self
+    }
+
+    /// Pipeline'ın bildiği TX kuyruğu politikası, datagram uçlarını veren uç noktanınkiyle
+    /// aynı mı (N11). Değilse PTT ön-kayıt sınırı yanlış hesaplanır (pompa ön-kaydı atar):
+    /// yapılandırma hatası.
+    pub fn check_transport(
+        &self,
+        opts: &sv_net::transport::EndpointOptions,
+    ) -> Result<(), PipelineError> {
+        if self.tx_queue == opts.tx_queue {
+            Ok(())
+        } else {
+            Err(PipelineError::Config(
+                "tx_queue differs from transport EndpointOptions",
+            ))
+        }
+    }
+
     fn validate(&self) -> Result<(), PipelineError> {
+        let q = self.tx_queue;
+        if q.capacity == 0 || q.target_depth == 0 || q.target_depth > q.capacity {
+            return Err(PipelineError::Config("invalid tx_queue policy"));
+        }
         if self.render_target_ms == 0 || self.render_target_ms >= self.render_ring_ms {
             return Err(PipelineError::Config(
                 "render target must be below ring capacity",
@@ -1376,6 +1406,43 @@ mod tests {
         assert_eq!(s.rx_mmcss, MmcssStatus::Failed);
         assert_eq!(s.rx_mmcss_error, 0x8007_0005);
         assert_eq!(s.tx_mmcss, MmcssStatus::Registered);
+    }
+
+    /// N11: TX kuyruğu politikası uç noktadan alınır; uyumsuzluk yapılandırma hatasıdır.
+    #[test]
+    fn tx_queue_comes_from_transport_options_and_mismatch_is_rejected() {
+        use sv_net::transport::{EndpointOptions, TxQueuePolicy};
+        let opts = EndpointOptions {
+            tx_queue: TxQueuePolicy {
+                capacity: 16,
+                target_depth: 5,
+                max_age_samples: 48 * 100,
+            },
+            ..EndpointOptions::default()
+        };
+        let base = PipelineConfig::default();
+        assert!(matches!(
+            base.check_transport(&opts),
+            Err(PipelineError::Config(_))
+        ));
+        let cfg = base.for_transport(&opts);
+        assert_eq!(cfg.tx_queue, opts.tx_queue);
+        assert!(cfg.check_transport(&opts).is_ok());
+        assert!(cfg.validate().is_ok());
+        assert!(
+            PipelineConfig::default()
+                .check_transport(&EndpointOptions::default())
+                .is_ok()
+        );
+        let bad = PipelineConfig {
+            tx_queue: TxQueuePolicy {
+                capacity: 2,
+                target_depth: 3,
+                max_age_samples: 0,
+            },
+            ..PipelineConfig::default()
+        };
+        assert!(matches!(bad.validate(), Err(PipelineError::Config(_))));
     }
 
     #[cfg(not(windows))]
