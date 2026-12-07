@@ -92,6 +92,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T006 ACCEPTED (kısmi)** (`411be85`, CI 47877745272, 3 inceleme turu). `sefavoice.exe` Windows CI'da derleniyor (17,9 MB, VC/UCRT'siz). İki-PC kriterleri ÇALIŞTIRILMADI (T006-GC; adımlar [T006 "Elle test"](tasks/T006-oturum-ve-lan-gorusmesi.md)). **Sıradaki iş: T007 (M1)** — kullanıcı + kardeşi, SAC kararı ve [PLAN §7.2](PLAN.md) ağ kontrolü gerekir; **durma noktası**. T008–T011 plan gereği T007'yi bekler. Açık kullanıcı kararı: **T006-O3** (kardeşin son adresi DPAPI kaydında saklansın mı; öneri evet). T007/T010/T011/T012/T013 görev dosyalarına devir ekleri yazıldı. Derlenmiş programlar her yeşil CI koşusunda `sefavoice-windows-x64` artifact'ı olarak yüklenir (30 gün saklanır; ilk koşu 47880103110, `9a94f14`); kullanıcı GitHub → Actions → koşu → Artifacts'tan indirir (GitHub oturumu gerekir).
 
+**SAC (kullanıcı kararı ve gözlemi, 2026-12-07, PC-A):** kullanıcı Akıllı Uygulama Denetimi'ni **kapattı**. Kullanıcının ekran görüntüsü: "Kapalı" seçili, "Açık" seçeneği hâlâ seçilebilir (gri değil), "Değerlendirme" gri; kullanıcı kapatıp yeniden açabildiğini bildirdi. Windows sürümü/yapı numarası kaydedilmedi. `sefavoice.exe`'nin bu PC'de çalıştığı henüz DOĞRULANMADI (kullanıcı deneyecek). İmzalama: kendi imzamız SAC'de geçmez; ücretli imza kararı T013'e ertelendi (kullanıcıya bildirildi).
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
