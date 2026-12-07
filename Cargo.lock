@@ -3207,6 +3207,7 @@ dependencies = [
  "sv-dsp-core",
  "sv-jitter",
  "sv-net",
+ "sv-secrets",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
