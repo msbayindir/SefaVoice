@@ -3,8 +3,10 @@
 //! T006 asgari arayüzü (eframe + glow). Tam arayüz T012, paketleme sertleştirmesi
 //! (`SetDefaultDllDirectories`, `/DEPENDENTLOADFLAG`) T013'te yazılır.
 //!
-//! - Kimlik ve sabitlenmiş eş: `%APPDATA%\SefaVoice\secrets.bin` (DPAPI, ADR-008). Taşınabilir
-//!   kipte (`SefaVoice.portable` işaret dosyası exe'nin yanında) veri `SefaVoice-data\` altındadır.
+//! - Kimlik ve sabitlenmiş eş: `%APPDATA%\SefaVoice\secrets.bin` (DPAPI, ADR-008), **her zaman**
+//!   — taşınabilir kipte de (T011 M3). Taşınabilir kipte (`SefaVoice.portable` işaret dosyası
+//!   exe'nin yanında) yalnız sır içermeyen veri (`settings.toml`, güvenlik duvarı notu işareti)
+//!   `SefaVoice-data\` altındadır.
 //! - Ayar dosyası `settings.toml` (T011; sır/adres içermez). Tek örnek: ikinci başlatma ilk
 //!   örneğe yalnız "göster" iletir ve çıkar.
 //! - Uygulama güvenlik duvarı kuralı eklemez, yönetici izni istemez; ilk dinlemeden önce
@@ -70,6 +72,8 @@ fn load_settings(loc: Option<&DataLocation>) -> SettingsFile {
     loaded.file
 }
 
+/// Güvenlik duvarı notu işareti: yalnız "not gösterildi" bilgisi (`1`), sır değil; ayarlarla
+/// birlikte taşınır.
 fn firewall_marker() -> Option<PathBuf> {
     data_dir().map(|d| d.join("firewall-note-seen"))
 }
@@ -81,12 +85,13 @@ fn mark_firewall_note_seen() {
     }
 }
 
+/// Sır deposu her zaman `%APPDATA%\SefaVoice` altındadır (taşınabilir kipte de; T011 M3).
 #[cfg(windows)]
 fn secret_store() -> Option<Arc<dyn SecretStore>> {
-    let dir = data_dir()?;
+    let dir = settings_store::secrets_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     Some(Arc::new(sv_secrets::dpapi::DpapiStore::new(
-        dir.join("secrets.bin"),
+        dir.join(settings_store::SECRETS_FILE),
     )))
 }
 

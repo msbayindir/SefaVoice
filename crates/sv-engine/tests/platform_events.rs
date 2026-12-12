@@ -220,6 +220,71 @@ fn suspend_while_ptt_held_closes_gate_and_resume_does_not_reopen_it() {
     );
 }
 
+/// H1 (fail closed), end to end into the TX core: every way of losing input while PTT is held
+/// (elevated foreground, desktop switch / lock / PTT watchdog = `InputLost`, failed hotkey
+/// registration) closes the gate — only the 180 ms tail follows. Inputs that do not lose the key
+/// (leaving an elevated window, tray present, a still-held watchdog check = no input at all)
+/// never release it: audio continues while held.
+#[test]
+fn every_input_loss_closes_the_gate_and_nothing_else_does() {
+    let press = HubInput::Hotkey {
+        binding: Binding::Ptt,
+        pressed: true,
+    };
+    for loss in [
+        HubInput::ElevatedForeground(true),
+        HubInput::InputLost,
+        HubInput::HotkeyRegistration { ok: false },
+    ] {
+        let mut sim = ptt_sim();
+        let mut hub = EventHub::new(ptt_only(), HubConfig::default());
+        let mut rec = Rec::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        sim.run_ms(500);
+        feed(&mut hub, &mut rec, &mut sim, press, at(500));
+        sim.run_ms(500);
+        feed(&mut hub, &mut rec, &mut sim, loss, at(1_000));
+        // A second report of the same loss adds no edge.
+        feed(&mut hub, &mut rec, &mut sim, loss, at(1_001));
+        sim.run_ms(1_000);
+        assert_eq!(rec.ptt, vec![true, false], "{loss:?}");
+        let sent = sim.sent();
+        let audio: Vec<_> = sent.iter().filter(|p| !p.silence).collect();
+        let loss_ts = 48_000u32;
+        assert_eq!(
+            audio.iter().filter(|p| p.ts >= loss_ts).count(),
+            9,
+            "{loss:?}: only the tail after the forced release"
+        );
+    }
+
+    // Held, and nothing is lost: no spurious release, audio continues for the whole second.
+    let mut sim = ptt_sim();
+    let mut hub = EventHub::new(ptt_only(), HubConfig::default());
+    let mut rec = Rec::default();
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    sim.run_ms(500);
+    feed(&mut hub, &mut rec, &mut sim, press, at(500));
+    for (i, ev) in [
+        HubInput::ElevatedForeground(false),
+        HubInput::TrayAvailable(true),
+        HubInput::HotkeyRegistration { ok: true },
+        press, // auto-repeat
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sim.run_ms(200);
+        feed(&mut hub, &mut rec, &mut sim, ev, at(700 + 200 * i as u64));
+    }
+    sim.run_ms(700);
+    assert_eq!(rec.ptt, vec![true], "no spurious release edge");
+    let audio = sim.sent().iter().filter(|p| !p.silence).count();
+    assert!(audio >= 74, "gate closed while held: {audio} frames");
+}
+
 /// Mute/deafen/tray/show do not touch the PTT gate; quit releases a held key first.
 #[test]
 fn toggles_and_tray_never_open_the_gate() {
@@ -360,6 +425,26 @@ fn controller_ptt_sink_follows_hub_edges() {
         let mut out = ToController(&mut c, Vec::new());
         hub.input(HubInput::InputLost, now, &mut out);
         assert_eq!(out.1, vec![true]);
+    }
+    assert!(wait_until(t5, || !c.media_status().applied.ptt_pressed));
+    // H1: press again, then an elevated window takes the foreground → the real gate closes.
+    {
+        let mut out = ToController(&mut c, Vec::new());
+        hub.input(
+            HubInput::Hotkey {
+                binding: Binding::Ptt,
+                pressed: true,
+            },
+            now,
+            &mut out,
+        );
+        assert_eq!(out.1, vec![true]);
+    }
+    assert!(wait_until(t5, || c.media_status().applied.ptt_pressed));
+    {
+        let mut out = ToController(&mut c, Vec::new());
+        hub.input(HubInput::ElevatedForeground(true), now, &mut out);
+        assert_eq!(out.1, vec![true], "release accepted by the controller");
     }
     assert!(wait_until(t5, || !c.media_status().applied.ptt_pressed));
     c.stop_pipeline();

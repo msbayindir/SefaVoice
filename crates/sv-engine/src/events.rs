@@ -26,7 +26,10 @@
 //!   retried there, the press is not — late-opening microphone is not fail-safe). Pre-roll
 //!   (~20 ms) and tail (~150–200 ms) are applied by the TX pipeline from `PttConfig`; this
 //!   module only produces clean press/release edges (auto-repeat suppressed, release forced on
-//!   suspend / session lock / input loss / rebinding).
+//!   suspend / session lock / desktop switch / elevated foreground / failed registration /
+//!   PTT watchdog / rebinding / quit — **every way of losing input ends with the gate closed**).
+//!   [`PttForwarder`] retries a rejected release on the app thread and stops when the session
+//!   is gone.
 //! - **Mute/deafen hotkeys** do not bypass the controller: they become
 //!   `SessionCommand::SetMuted`/`SetDeafened` (the controller applies them to the pipeline *and*
 //!   announces them to the peer). [`MediaToggle`] resolves "toggle" against the last request so
@@ -35,7 +38,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sv_core::audio::Direction;
@@ -85,8 +88,23 @@ pub enum HubInput {
         pressed: bool,
     },
     /// Input may have been lost (session locked, raw input re-registered, focus to a secure
-    /// desktop): every held key is treated as released.
+    /// desktop, the PTT watchdog found the key up): every held key is treated as released.
     InputLost,
+    /// The foreground window belongs to an elevated process (`true`) / no longer (`false`).
+    /// Raw Input from it does not reach this non-elevated process (UIPI), so a held key's
+    /// release may never arrive: `true` releases everything (fail closed), like
+    /// [`Self::InputLost`]. Also reported in [`HotkeyStatus`].
+    ElevatedForeground(bool),
+    /// Result of (re)registering the hotkeys with the OS (Raw Input). `ok = false` while a
+    /// hotkey is bound: hotkeys do not work (in PTT mode the microphone stays closed); reported
+    /// in [`HotkeyStatus`] so the UI can show a hint (T012).
+    HotkeyRegistration {
+        /// Registration succeeded (or nothing needed registering).
+        ok: bool,
+    },
+    /// The tray icon exists (`true`) / is gone (`false`, e.g. the platform thread stopped).
+    /// `false` shows the window: a hidden window without a tray icon could not be brought back.
+    TrayAvailable(bool),
     /// The system is suspending (`PBT_APMSUSPEND`).
     Suspending,
     /// The system resumed (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`; duplicates are
@@ -118,6 +136,30 @@ pub trait HubOutput {
     fn show_window(&mut self);
     /// Quit the application.
     fn quit(&mut self);
+    /// Hotkey health changed (for a UI hint; T012). Default: ignored.
+    fn hotkey_status(&mut self, _status: HotkeyStatus) {}
+}
+
+/// Hotkey health, for a UI hint (T012). Default: healthy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HotkeyStatus {
+    /// Registering the bound hotkeys with the OS failed: they do not work.
+    pub registration_failed: bool,
+    /// The foreground application runs elevated: hotkeys may not reach SefaVoice.
+    pub elevated_foreground: bool,
+}
+
+impl HotkeyStatus {
+    const fn bits(self) -> u8 {
+        (self.registration_failed as u8) | ((self.elevated_foreground as u8) << 1)
+    }
+
+    const fn from_bits(b: u8) -> Self {
+        Self {
+            registration_failed: b & 1 != 0,
+            elevated_foreground: b & 2 != 0,
+        }
+    }
 }
 
 /// Hub timing.
@@ -282,6 +324,7 @@ pub struct EventHub {
     last_resume: Option<Instant>,
     /// Pending network burst: (first notification, last notification).
     net_pending: Option<(Instant, Instant)>,
+    status: HotkeyStatus,
 }
 
 impl EventHub {
@@ -293,6 +336,25 @@ impl EventHub {
             suspended: false,
             last_resume: None,
             net_pending: None,
+            status: HotkeyStatus::default(),
+        }
+    }
+
+    /// Current hotkey health.
+    pub const fn hotkey_status(&self) -> HotkeyStatus {
+        self.status
+    }
+
+    fn set_status(&mut self, status: HotkeyStatus, out: &mut dyn HubOutput) {
+        if status != self.status {
+            self.status = status;
+            out.hotkey_status(status);
+        }
+    }
+
+    fn release_all(&mut self, out: &mut dyn HubOutput) {
+        if let Some(a) = self.router.release_all() {
+            Self::emit_hotkey(a, out);
         }
     }
 
@@ -330,16 +392,36 @@ impl EventHub {
                     Self::emit_hotkey(a, out);
                 }
             }
-            HubInput::InputLost => {
-                if let Some(a) = self.router.release_all() {
-                    Self::emit_hotkey(a, out);
+            HubInput::InputLost => self.release_all(out),
+            HubInput::ElevatedForeground(elevated) => {
+                // Fail closed: the key-up from an elevated window may never reach us.
+                if elevated {
+                    self.release_all(out);
+                }
+                let s = HotkeyStatus {
+                    elevated_foreground: elevated,
+                    ..self.status
+                };
+                self.set_status(s, out);
+            }
+            HubInput::HotkeyRegistration { ok } => {
+                if !ok {
+                    self.release_all(out);
+                }
+                let s = HotkeyStatus {
+                    registration_failed: !ok,
+                    ..self.status
+                };
+                self.set_status(s, out);
+            }
+            HubInput::TrayAvailable(available) => {
+                if !available {
+                    out.show_window();
                 }
             }
             HubInput::Suspending => {
                 // The key-up may never arrive across a sleep: release first (privacy).
-                if let Some(a) = self.router.release_all() {
-                    Self::emit_hotkey(a, out);
-                }
+                self.release_all(out);
                 // A pending network burst is superseded by the resume (the session refreshes
                 // candidates on `ResumedFromSleep`).
                 self.net_pending = None;
@@ -382,9 +464,7 @@ impl EventHub {
             HubInput::Tray(TrayCommand::ToggleMute) => out.toggle_mute(),
             HubInput::Tray(TrayCommand::ToggleDeafen) => out.toggle_deafen(),
             HubInput::Tray(TrayCommand::Quit) => {
-                if let Some(a) = self.router.release_all() {
-                    Self::emit_hotkey(a, out);
-                }
+                self.release_all(out);
                 out.quit();
             }
         }
@@ -447,6 +527,9 @@ struct MailShared {
     deafen_toggles: AtomicU32,
     show: AtomicBool,
     quit: AtomicBool,
+    /// [`HotkeyStatus`] bits and a "changed since the last drain" flag.
+    hotkey_status: AtomicU8,
+    hotkey_status_changed: AtomicBool,
     /// The event ring was full: the reader emits a safe "resync" set instead.
     overflowed: AtomicBool,
     overflow_count: AtomicU64,
@@ -549,6 +632,16 @@ impl HubOutput for MailboxWriter {
         self.shared.quit.store(true, Ordering::Release);
         self.dirty = true;
     }
+
+    fn hotkey_status(&mut self, status: HotkeyStatus) {
+        self.shared
+            .hotkey_status
+            .store(status.bits(), Ordering::Release);
+        self.shared
+            .hotkey_status_changed
+            .store(true, Ordering::Release);
+        self.dirty = true;
+    }
 }
 
 /// What the reader found.
@@ -564,6 +657,8 @@ pub struct MailBatch {
     pub show: bool,
     /// Quit.
     pub quit: bool,
+    /// Hotkey health, if it changed since the last drain.
+    pub hotkey_status: Option<HotkeyStatus>,
     /// Engine events in arrival order (after an overflow: followed by the resync set).
     pub events: Vec<EngineEvent>,
 }
@@ -576,14 +671,17 @@ impl MailBatch {
             && self.deafen_toggles == 0
             && !self.show
             && !self.quit
+            && self.hotkey_status.is_none()
             && self.events.is_empty()
     }
 }
 
-/// Events that recover every engine-visible state after an overflow: candidate refresh and a
-/// reopen of both streams. (Only reached if the app did not drain 64 coalesced events.)
-pub const RESYNC_EVENTS: [EngineEvent; 3] = [
+/// Events that recover every engine-visible state after an overflow: candidate refresh (also
+/// after a lost resume notification) and a reopen of both streams. (Only reached if the app
+/// did not drain 64 coalesced events.)
+pub const RESYNC_EVENTS: [EngineEvent; 4] = [
     EngineEvent::NetworkChanged,
+    EngineEvent::ResumedFromSleep,
     EngineEvent::AudioDevice {
         direction: Direction::Capture,
         change: DeviceChange::DefaultChanged,
@@ -615,6 +713,13 @@ impl MailboxReader {
             deafen_toggles: self.shared.deafen_toggles.swap(0, Ordering::AcqRel),
             show: self.shared.show.swap(false, Ordering::AcqRel),
             quit: self.shared.quit.swap(false, Ordering::AcqRel),
+            hotkey_status: self
+                .shared
+                .hotkey_status_changed
+                .swap(false, Ordering::AcqRel)
+                .then(|| {
+                    HotkeyStatus::from_bits(self.shared.hotkey_status.load(Ordering::Acquire))
+                }),
             events,
         }
     }
@@ -733,6 +838,81 @@ impl MediaToggle {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// PTT forwarding to the session (app thread)
+// ---------------------------------------------------------------------------------------------
+
+/// Outcome of offering a PTT edge to the session (`SessionHandle::try_set_ptt_gate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateSend {
+    /// Queued for the session thread.
+    Accepted,
+    /// The bounded control queue is full (transient): a release must be retried.
+    Full,
+    /// The session thread is gone: nothing transmits any more, the gate counts as closed and
+    /// nothing is retried.
+    Closed,
+}
+
+/// App-side PTT forwarding: a rejected **release** is retried (the microphone must not stay
+/// open), a rejected **press** is not (a late-opening microphone is not fail-safe), and a
+/// session that is gone ends the retry (no endless repaint loop, REVIEW T011 L3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PttForwarder {
+    release_pending: bool,
+}
+
+impl PttForwarder {
+    /// A release is waiting for a retry (the caller schedules another call soon).
+    pub const fn release_pending(&self) -> bool {
+        self.release_pending
+    }
+
+    /// No session: nothing to release.
+    pub fn reset(&mut self) {
+        self.release_pending = false;
+    }
+
+    fn release(&mut self, send: &mut dyn FnMut(bool) -> GateSend) {
+        self.release_pending = send(false) == GateSend::Full;
+    }
+
+    /// Applies the PTT level from the mailbox (`None`: no new edge; a pending release is
+    /// retried).
+    pub fn edge(&mut self, pressed: Option<bool>, send: &mut dyn FnMut(bool) -> GateSend) {
+        match pressed {
+            Some(true) => {
+                // A pending release goes first (order kept); while it is still rejected the
+                // press is not sent.
+                if self.release_pending {
+                    self.release(send);
+                }
+                if !self.release_pending {
+                    let _ = send(true);
+                }
+            }
+            Some(false) => self.release(send),
+            None if self.release_pending => self.release(send),
+            None => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Window visibility vs. tray (app thread)
+// ---------------------------------------------------------------------------------------------
+
+/// The window may be hidden (start hidden / close to tray) only if the user wants it **and** a
+/// tray icon really exists; otherwise it could never be brought back.
+pub const fn may_hide_window(tray_active: bool, wanted: bool) -> bool {
+    tray_active && wanted
+}
+
+/// A hidden window must be shown again once the tray icon is gone.
+pub const fn must_reveal_window(hidden: bool, tray_active: bool) -> bool {
+    hidden && !tray_active
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -761,6 +941,12 @@ mod tests {
         }
         fn quit(&mut self) {
             self.out.push("quit".into());
+        }
+        fn hotkey_status(&mut self, s: HotkeyStatus) {
+            self.out.push(format!(
+                "status:reg_failed={},elevated={}",
+                s.registration_failed, s.elevated_foreground
+            ));
         }
     }
 
@@ -1091,6 +1277,227 @@ mod tests {
         );
         m.reset();
         assert!(m.toggle(false, t0 + Duration::from_secs(20)));
+    }
+
+    /// H1: every way of losing input ends with the gate closed; no spurious release edges.
+    #[test]
+    fn elevated_foreground_and_desktop_switch_close_the_gate() {
+        let t0 = Instant::now();
+        let mut hub = EventHub::new(ALL, HubConfig::default());
+        let mut rec = Rec::default();
+        // Press → an elevated window takes the foreground → released.
+        hub.input(key(Binding::Ptt, true), t0, &mut rec);
+        hub.input(HubInput::ElevatedForeground(true), t0, &mut rec);
+        assert_eq!(
+            rec.out,
+            [
+                "ptt:true",
+                "ptt:false",
+                "status:reg_failed=false,elevated=true"
+            ]
+        );
+        assert!(!hub.router().ptt_held());
+        // The real key-up arriving later is a stray up; leaving the elevated window releases
+        // nothing (no spurious edge).
+        hub.input(key(Binding::Ptt, false), t0, &mut rec);
+        hub.input(HubInput::ElevatedForeground(false), t0, &mut rec);
+        hub.input(HubInput::ElevatedForeground(true), t0, &mut rec);
+        assert_eq!(
+            rec.out[3..],
+            [
+                "status:reg_failed=false,elevated=false",
+                "status:reg_failed=false,elevated=true"
+            ]
+        );
+        assert!(hub.hotkey_status().elevated_foreground);
+        // Press → desktop switch (UAC / secure desktop; the platform shell reports it as
+        // InputLost) → released exactly once.
+        let mut rec = Rec::default();
+        hub.input(key(Binding::Ptt, true), t0, &mut rec);
+        hub.input(HubInput::InputLost, t0, &mut rec);
+        hub.input(HubInput::InputLost, t0, &mut rec);
+        assert_eq!(rec.out, ["ptt:true", "ptt:false"]);
+        // Toggles held across the loss do not fire again and do not re-fire on release.
+        let mut rec = Rec::default();
+        hub.input(key(Binding::Mute, true), t0, &mut rec);
+        hub.input(HubInput::ElevatedForeground(false), t0, &mut rec);
+        hub.input(HubInput::ElevatedForeground(true), t0, &mut rec);
+        hub.input(key(Binding::Mute, false), t0, &mut rec);
+        assert_eq!(rec.out.iter().filter(|s| *s == "mute").count(), 1);
+        assert!(
+            !rec.out.iter().any(|s| s.starts_with("ptt")),
+            "{:?}",
+            rec.out
+        );
+    }
+
+    #[test]
+    fn registration_failure_releases_and_is_reported() {
+        let t0 = Instant::now();
+        let mut hub = EventHub::new(ALL, HubConfig::default());
+        let mut rec = Rec::default();
+        hub.input(HubInput::HotkeyRegistration { ok: true }, t0, &mut rec);
+        assert!(rec.out.is_empty(), "healthy is the default: {:?}", rec.out);
+        hub.input(key(Binding::Ptt, true), t0, &mut rec);
+        hub.input(HubInput::HotkeyRegistration { ok: false }, t0, &mut rec);
+        hub.input(HubInput::HotkeyRegistration { ok: false }, t0, &mut rec);
+        assert_eq!(
+            rec.out,
+            [
+                "ptt:true",
+                "ptt:false",
+                "status:reg_failed=true,elevated=false"
+            ]
+        );
+        hub.input(HubInput::HotkeyRegistration { ok: true }, t0, &mut rec);
+        assert_eq!(
+            rec.out.last().unwrap(),
+            "status:reg_failed=false,elevated=false"
+        );
+    }
+
+    #[test]
+    fn tray_loss_shows_the_window() {
+        let t0 = Instant::now();
+        let mut hub = EventHub::new(HotkeyBindings::default(), HubConfig::default());
+        let mut rec = Rec::default();
+        hub.input(HubInput::TrayAvailable(true), t0, &mut rec);
+        assert!(rec.out.is_empty());
+        hub.input(HubInput::TrayAvailable(false), t0, &mut rec);
+        assert_eq!(rec.out, ["show"]);
+    }
+
+    #[test]
+    fn mailbox_delivers_hotkey_status_once() {
+        let (mut tx, mut rx) = mailbox(None);
+        assert_eq!(rx.drain().hotkey_status, None);
+        let s = HotkeyStatus {
+            registration_failed: true,
+            elevated_foreground: false,
+        };
+        tx.hotkey_status(s);
+        let b = rx.drain();
+        assert!(!b.is_empty());
+        assert_eq!(b.hotkey_status, Some(s));
+        assert!(rx.drain().is_empty());
+        let s = HotkeyStatus {
+            registration_failed: false,
+            elevated_foreground: true,
+        };
+        tx.hotkey_status(s);
+        assert_eq!(rx.drain().hotkey_status, Some(s));
+    }
+
+    #[test]
+    fn resync_covers_resume_network_and_both_streams() {
+        assert!(RESYNC_EVENTS.contains(&EngineEvent::ResumedFromSleep));
+        assert!(RESYNC_EVENTS.contains(&EngineEvent::NetworkChanged));
+        for direction in [Direction::Capture, Direction::Render] {
+            assert!(RESYNC_EVENTS.contains(&EngineEvent::AudioDevice {
+                direction,
+                change: DeviceChange::DefaultChanged
+            }));
+        }
+    }
+
+    /// L3: a full queue retries the release; a gone session ends the retry (no endless loop)
+    /// and counts as closed; a press is never retried and never overtakes a pending release.
+    #[test]
+    fn ptt_forwarder_retries_release_until_accepted_or_session_gone() {
+        let mut sent = Vec::new();
+        let mut f = PttForwarder::default();
+        let mut reply = GateSend::Full;
+        f.edge(Some(false), &mut |p| {
+            sent.push(p);
+            reply
+        });
+        assert!(f.release_pending());
+        // A press while the release is still rejected: not sent.
+        f.edge(Some(true), &mut |p| {
+            sent.push(p);
+            reply
+        });
+        assert_eq!(sent, [false, false]);
+        assert!(f.release_pending());
+        // Retry on the next poll; accepted.
+        reply = GateSend::Accepted;
+        f.edge(None, &mut |p| {
+            sent.push(p);
+            reply
+        });
+        assert!(!f.release_pending());
+        f.edge(None, &mut |p| {
+            sent.push(p);
+            reply
+        });
+        assert_eq!(sent, [false, false, false], "nothing more once accepted");
+        // Pending release then press, both accepted: release first, then press.
+        reply = GateSend::Full;
+        f.edge(Some(false), &mut |p| {
+            sent.push(p);
+            reply
+        });
+        reply = GateSend::Accepted;
+        f.edge(Some(true), &mut |p| {
+            sent.push(p);
+            reply
+        });
+        assert_eq!(sent[3..], [false, false, true]);
+        // Session gone: the release is not retried forever.
+        sent.clear();
+        f.edge(Some(false), &mut |p| {
+            sent.push(p);
+            GateSend::Closed
+        });
+        assert!(!f.release_pending(), "disconnected must not loop");
+        f.edge(None, &mut |p| {
+            sent.push(p);
+            GateSend::Closed
+        });
+        assert_eq!(sent, [false]);
+        // A rejected press is never retried.
+        sent.clear();
+        f.edge(Some(true), &mut |p| {
+            sent.push(p);
+            GateSend::Full
+        });
+        f.edge(None, &mut |p| {
+            sent.push(p);
+            GateSend::Accepted
+        });
+        assert_eq!(sent, [true]);
+        f.edge(Some(false), &mut |_| GateSend::Full);
+        f.reset();
+        assert!(!f.release_pending());
+    }
+
+    /// M1: hidden only with a real tray icon; shown again once it is gone.
+    #[test]
+    fn window_hides_only_with_a_tray_and_reappears_without_one() {
+        assert!(may_hide_window(true, true));
+        assert!(!may_hide_window(false, true), "no tray: never hide");
+        assert!(!may_hide_window(true, false));
+        assert!(must_reveal_window(true, false));
+        assert!(!must_reveal_window(true, true));
+        assert!(!must_reveal_window(false, false));
+    }
+
+    /// L7: an even count refreshes the trust window, so a quick single toggle after it
+    /// toggles the last request, not the stale published state.
+    #[test]
+    fn media_toggle_even_count_then_quick_single_toggle() {
+        let t0 = Instant::now();
+        let mut m = MediaToggle::default();
+        // Published state stays `false` (the session has not published yet).
+        assert!(m.toggle(false, t0)); // request: muted
+        assert_eq!(
+            m.toggle_n(false, 2, t0 + Duration::from_millis(900)),
+            None,
+            "even: no change"
+        );
+        // 1.5 s after the first toggle (beyond TOGGLE_TRUST from it) but 600 ms after the
+        // even pair: the base is still the last request (muted) → unmute.
+        assert!(!m.toggle(false, t0 + Duration::from_millis(1_500)));
     }
 
     #[test]

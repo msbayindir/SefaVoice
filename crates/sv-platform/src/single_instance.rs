@@ -8,14 +8,31 @@
 //!   nothing else: no invite text, no arguments. The server reads at most [`MAX_REQUEST`] bytes
 //!   per message; anything that is not exactly [`SHOW_REQUEST`] (longer, shorter, different,
 //!   multi-part) is rejected and the connection is closed.
-//! - Threat notes: another local user cannot open the pipe (DACL) and remote clients are
-//!   rejected. A process of the *same* user could squat the names first. **Fail closed:** the
-//!   server creates the pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE` and a single instance, so if
-//!   the name already exists `CreateNamedPipeW` fails, [`pipe_server`] returns
-//!   [`PipeServer::FailClosed`] and the server thread returns **without connecting or reading
-//!   anything** (the app still runs; logged as a warning without the name). A second
-//!   instance's "show" would then reach the squatter, which only ever receives the fixed
-//!   request (nothing secret is sent).
+//! - Threat notes: another local user cannot open **our** pipe (DACL) and remote clients are
+//!   rejected. But pipe names live in one machine-wide namespace and user SIDs are not secret:
+//!   **any local user** (and any process of the same user) can pre-create
+//!   `\\.\pipe\SefaVoice.<our SID>` with its own DACL before we start. Defences:
+//!   - **Server fails closed:** we create the pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE` and a
+//!     single instance, so if the name already exists `CreateNamedPipeW` fails,
+//!     [`pipe_server`] returns [`PipeServer::FailClosed`] and the server thread returns
+//!     **without connecting or reading anything** (the app still runs; logged as a warning
+//!     without the name).
+//!   - **Client cannot be impersonated:** the second instance opens the pipe with
+//!     `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` ([`PIPE_CLIENT_FLAGS`]), so a
+//!     squatting server can at most *identify* the user, never impersonate them.
+//!   - **Client verifies the server:** before writing, the second instance reads the server
+//!     process (`GetNamedPipeServerProcessId`) and compares its token user SID with its own;
+//!     if they differ or cannot be read, nothing is sent ([`client_may_send`]). Only then does
+//!     it call `AllowSetForegroundWindow` for that process (so the first instance may take the
+//!     foreground without winit's injected-Alt workaround) and write the fixed request. The
+//!     request carries nothing secret anyway.
+//!   - The mutex lives in the session-local `Local\` namespace; a process of another user in
+//!     the *same* session (e.g. `runas`) could pre-create it and make SefaVoice exit as a
+//!     "second instance" (denial of service only; nothing is sent to it unverified).
+//! - Shutdown never waits for the server thread (L2): it may sit in a blocking
+//!   `ConnectNamedPipe`/`ReadFile` (e.g. a client that connects and never writes). The guard sets
+//!   the stop flag, cancels the thread's pending synchronous I/O (`CancelSynchronousIo`,
+//!   best effort) and detaches the thread; the process exit ends it.
 //!
 //! The parser and the name builders are pure and unit-tested on every OS; the Win32 shell is
 //! `cfg(windows)`.
@@ -68,6 +85,17 @@ pub const PIPE_MODE: u32 = 0x4 | 0x2 | 0x8;
 /// Pipe instances (one: a squatter cannot add a second instance next to ours, and we cannot
 /// add one next to a squatter's).
 pub const PIPE_MAX_INSTANCES: u32 = 1;
+/// Client `dwFlagsAndAttributes`: `SECURITY_SQOS_PRESENT` (0x0010_0000) |
+/// `SECURITY_IDENTIFICATION` (`SecurityIdentification << 16` = 0x0001_0000): the server may
+/// identify but never impersonate the client. Checked against the `windows` constants at
+/// compile time.
+pub const PIPE_CLIENT_FLAGS: u32 = 0x0010_0000 | 0x0001_0000;
+
+/// Whether the second instance may write "show" to the pipe server. `same_user`: the pipe
+/// server process runs as the current user (`None`: could not be determined). Fail closed.
+pub const fn client_may_send(same_user: Option<bool>) -> bool {
+    matches!(same_user, Some(true))
+}
 
 /// What the first instance's server does after trying to create its pipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +149,8 @@ mod win {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
 
+    use std::os::windows::io::AsRawHandle as _;
+
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, GENERIC_WRITE,
         GetLastError, HANDLE, HLOCAL, LocalFree,
@@ -130,23 +160,31 @@ mod win {
         SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, FlushFileBuffers,
-        OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE,
+        FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT, WriteFile,
     };
+    use windows::Win32::System::IO::CancelSynchronousIo;
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, WaitNamedPipeW,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+        PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+        WaitNamedPipeW,
     };
-    use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     use windows::core::{HSTRING, PWSTR};
 
     use super::{
-        IpcRequest, MAX_REQUEST, PIPE_MAX_INSTANCES, PIPE_MODE, PIPE_OPEN_MODE, PipeServer,
-        SHOW_REQUEST, mutex_name, parse_request, pipe_name, pipe_sddl, pipe_server,
+        IpcRequest, MAX_REQUEST, PIPE_CLIENT_FLAGS, PIPE_MAX_INSTANCES, PIPE_MODE, PIPE_OPEN_MODE,
+        PipeServer, SHOW_REQUEST, client_may_send, mutex_name, parse_request, pipe_name, pipe_sddl,
+        pipe_server,
     };
 
     // The pure constants (tested on every OS) are exactly the flags passed to Win32.
@@ -159,6 +197,7 @@ mod win {
                 | PIPE_WAIT.0
                 | PIPE_REJECT_REMOTE_CLIENTS.0
     );
+    const _: () = assert!(PIPE_CLIENT_FLAGS == SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
 
     /// Error (no names, SIDs or paths inside).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -213,44 +252,31 @@ mod win {
     pub struct PrimaryGuard {
         _mutex: OwnedHandle,
         stop: Arc<AtomicBool>,
-        pipe: Option<String>,
         server: Option<JoinHandle<()>>,
     }
 
     impl Drop for PrimaryGuard {
         fn drop(&mut self) {
+            // L2: never wait for the server thread. It may be blocked in `ConnectNamedPipe` or
+            // in `ReadFile` on a client that never writes; joining could hang the exit. Stop
+            // flag + best-effort cancellation of its blocking call, then detach: the thread
+            // owns only its pipe handle and the `on_show` closure (which posts through a proxy
+            // that is dead by now), and process exit ends it.
             self.stop.store(true, Ordering::Release);
-            // Unblock `ConnectNamedPipe` by connecting once (sends nothing).
-            if let Some(name) = self.pipe.as_deref() {
-                let _ = connect(name);
-            }
             if let Some(t) = self.server.take() {
-                let _ = t.join();
+                let h = HANDLE(t.as_raw_handle());
+                // SAFETY: `h` is the live thread handle owned by `t` (not closed before `t` is
+                // dropped below); cancelling its synchronous I/O has no other effect. Failure
+                // (nothing pending) is harmless.
+                let _ = unsafe { CancelSynchronousIo(h) };
+                drop(t);
             }
         }
     }
 
     /// Current user's string SID.
     fn user_sid() -> Option<String> {
-        let mut token = HANDLE::default();
-        // SAFETY: pseudo handle of the current process; `token` receives a new handle that is
-        // wrapped and closed below.
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
-        let token = OwnedHandle(token);
-        let mut buf = [0u64; 64]; // 512 bytes, 8-aligned: enough for TOKEN_USER + SID
-        let mut len = 0u32;
-        // SAFETY: `buf` is writable for `size_of_val(&buf)` bytes and outlives the call; `len`
-        // receives the used size.
-        unsafe {
-            GetTokenInformation(
-                token.0,
-                TokenUser,
-                Some(buf.as_mut_ptr().cast()),
-                u32::try_from(core::mem::size_of_val(&buf)).ok()?,
-                &mut len,
-            )
-        }
-        .ok()?;
+        let buf = sid_bytes()?;
         // SAFETY: on success the buffer starts with a TOKEN_USER (8-aligned buffer) whose SID
         // pointer points into the same buffer, which is alive here.
         let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
@@ -280,7 +306,19 @@ mod win {
         let mutex = OwnedHandle(m);
         if existed {
             drop(mutex);
-            let notified = connect(&pname).is_some_and(|h| write_show(&h));
+            let notified = connect(&pname).is_some_and(|h| {
+                let server = server_pid(&h);
+                let same = server.and_then(|pid| process_user_is(pid, &sid_bytes()?));
+                if !client_may_send(same) {
+                    tracing::warn!("single instance: pipe server not verified; nothing sent");
+                    return false;
+                }
+                if let Some(pid) = server {
+                    // SAFETY: plain call; lets the verified first instance take the foreground.
+                    let _ = unsafe { AllowSetForegroundWindow(pid) };
+                }
+                write_show(&h)
+            });
             return Ok(Instance::Secondary { notified });
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -296,9 +334,65 @@ mod win {
         Ok(Instance::Primary(PrimaryGuard {
             _mutex: mutex,
             stop,
-            pipe: server.is_some().then_some(pname),
             server,
         }))
+    }
+
+    /// Process id of the pipe server (`None` on failure).
+    fn server_pid(h: &OwnedHandle) -> Option<u32> {
+        let mut pid = 0u32;
+        // SAFETY: valid client pipe handle owned by `h`; `pid` is a local.
+        unsafe { GetNamedPipeServerProcessId(h.0, &mut pid) }.ok()?;
+        (pid != 0).then_some(pid)
+    }
+
+    /// Token user SID of a process, as raw bytes in an 8-aligned buffer (`None` on failure).
+    fn token_user_sid(token: &OwnedHandle) -> Option<[u64; 64]> {
+        let mut buf = [0u64; 64]; // 512 bytes, 8-aligned: enough for TOKEN_USER + SID
+        let mut len = 0u32;
+        // SAFETY: `buf` is writable for `size_of_val(&buf)` bytes and outlives the call; `len`
+        // receives the used size.
+        unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                u32::try_from(core::mem::size_of_val(&buf)).ok()?,
+                &mut len,
+            )
+        }
+        .ok()?;
+        Some(buf)
+    }
+
+    /// The current process' token user (TOKEN_USER buffer).
+    fn sid_bytes() -> Option<[u64; 64]> {
+        let mut token = HANDLE::default();
+        // SAFETY: pseudo handle of the current process; `token` receives a new handle that is
+        // wrapped and closed below.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+        token_user_sid(&OwnedHandle(token))
+    }
+
+    /// Whether process `pid` runs as the user in `ours` (a TOKEN_USER buffer). `None`: the
+    /// process or its token could not be opened.
+    fn process_user_is(pid: u32, ours: &[u64; 64]) -> Option<bool> {
+        // SAFETY: plain call; the handle is wrapped and closed.
+        let process = OwnedHandle(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?,
+        );
+        let mut token = HANDLE::default();
+        // SAFETY: valid process handle; `token` receives a new handle wrapped below.
+        unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.ok()?;
+        let theirs = token_user_sid(&OwnedHandle(token))?;
+        // SAFETY: both buffers start with a TOKEN_USER (8-aligned) whose SID pointer points
+        // into the same buffer; both buffers are alive for the comparison.
+        let same = unsafe {
+            let a = &*ours.as_ptr().cast::<TOKEN_USER>();
+            let b = &*theirs.as_ptr().cast::<TOKEN_USER>();
+            EqualSid(a.User.Sid, b.User.Sid).is_ok()
+        };
+        Some(same)
     }
 
     fn connect(name: &str) -> Option<OwnedHandle> {
@@ -312,7 +406,8 @@ mod win {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                Default::default(),
+                // Identification only: a squatting server cannot impersonate us (M2).
+                FILE_FLAGS_AND_ATTRIBUTES(PIPE_CLIENT_FLAGS),
                 None,
             )
         }
@@ -474,6 +569,22 @@ mod tests {
         // Message mode + remote clients rejected; one instance.
         assert_eq!(PIPE_MODE, 0x4 | 0x2 | 0x8);
         assert_eq!(PIPE_MAX_INSTANCES, 1);
+    }
+
+    /// M2: the client opens with identification-level SQOS and writes only to a server
+    /// verified to run as the same user.
+    #[test]
+    fn client_is_identification_only_and_verifies_the_server() {
+        assert_ne!(PIPE_CLIENT_FLAGS & 0x0010_0000, 0, "SECURITY_SQOS_PRESENT");
+        assert_eq!(
+            PIPE_CLIENT_FLAGS & 0x0003_0000,
+            0x0001_0000,
+            "SECURITY_IDENTIFICATION, not impersonation/delegation"
+        );
+        assert_eq!(PIPE_CLIENT_FLAGS & !0x001F_0000, 0, "no other flags");
+        assert!(client_may_send(Some(true)));
+        assert!(!client_may_send(Some(false)), "other user's server");
+        assert!(!client_may_send(None), "unknown server: fail closed");
     }
 
     #[test]
