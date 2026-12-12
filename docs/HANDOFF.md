@@ -128,6 +128,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T010-B kapandı (2026-12-12):** düzeltme `d866a9d`/`dbb09d6`; dar inceleme KABUL; Windows CI 48989920013 tam yeşil. **Kullanıcıya önerilen paket artık bu koşunun `sefavoice-windows-x64` çıktısı.** Açık kod işi yok; bekleyen: kullanıcı + kardeşinin iki-ev denemesi (T007/M1; T006-GC + T010-GC; adımlar T010 görev dosyası "Elle test"). M1 sonucuna göre: T008 ∥ T009 ∥ T011. Ertelenen küçükler: T010-B-D1, T010-D-IPv6, T010-U.
 
+**Sıra değişikliği (2026-12-12, entegratör kararı):** kullanıcı Windows PC'sinden uzakta (Mac'te) — iki-ev denemesi şimdilik yapılamıyor; "gürültü engelleme oldu mu" diye sordu (yanıt: henüz yok). M1 beklenmeden **T008 kademe A** (klasik gürültü azaltma zinciri, `Ham`/`Hafif`) başlatıldı; AI/AEC/dinleme kademe B'de, M1'den sonra. Risk: ilk gerçek görüşmede ses sorunu çıkarsa zincir de şüpheli olur → `Ham` kipi UI'dan seçilebilir kalır.
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).

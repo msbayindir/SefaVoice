@@ -1,6 +1,6 @@
 # T008 — DSP zinciri ve AI gürültü bastırma bake-off'u
 
-**Durum:** PLANNED
+**Durum:** IN_PROGRESS — kademe A (2026-12-12)
 
 ## Amaç
 Giden ve gelen ses işleme zincirlerini kurmak; `Ham` / `Hafif` / `Yüksek (AI)` kiplerini sağlamak; AI adayını kontrollü A/B ve ölçümle seçmek.
@@ -16,6 +16,13 @@ T007. T012 bunu bekler. T009, T010, T011 ile paralel.
 
 ## Yetkili dosyalar/modüller
 `crates/sv-dsp/**`, `crates/sv-ai/**`, `models/**`, `crates/sv-tools/src/bin/dsp_eval.rs`. `pipeline.rs`'e **yazılmaz**; `TxStage` / `RxStage` / `NoiseSuppressor` kullanılır.
+
+### Kapsam ve sıra kararı (entegratör, 2026-12-12 — bağlayıcı)
+Kullanıcı Windows PC'sinden uzakta; M1 (T007) koşulamıyor. Beklemek yerine T008 **iki kademeye** bölündü (plan sapması: "T007 kabul edilmiş" önkoşulu kademe A için kaldırıldı):
+- **Kademe A (şimdi):** klasik zincir — `Ham` ve `Hafif` kipleri (HPF → tek NS motoru [sonora NS; nnnoiseless karşılaştırma adayı] → AGC2 → limiter), giden zincir; gelen zincir geçirgen. Varsayılan `Hafif`. Devir eklerinin tümü (denormal, gecikme beyanı, susturma/gizlilik). `dsp_eval` yalnız **sentetik** sinyallerle (gerçek değerlendirme kümesi yok; ViSQOL/DNSMOS bu kademede yok). AEC3 bu kademede **bağlanmaz** (varsayılan kapalı; kademe B). Yeni bağımlılık yok (`sonora`, `nnnoiseless` zaten workspace'te); `Cargo.lock` değişmemeli.
+- **Kademe B (M1'den sonra):** AI bake-off, AEC, kör dinleme, iki PC'de süre ölçümü, model lisansları.
+- **Ek yetkili dosyalar (kademe A):** `crates/sv-app/src/**` (yalnız zincir fabrikalarının bağlanması ve "Gürültü azaltma" aç/kapa kutusu), `crates/sv-engine/tests/**` (gizlilik/gecikme testleri), `crates/sv-tools/src/bin/call.rs` (yalnız `--ns ham|hafif` bayrağı; varsayılan davranışı CI için değişmeyecekse). `pipeline*` ve `sv-core` **yasak**; sözleşme yetmiyorsa dur ve bildir.
+- Kademe A kabulü: kod + CI; gerçek cihazda dinleme ve süre ölçümü **T008-GC** olarak kullanıcıya kalır.
 
 ## İlgili ADR
 [005](../adr/ADR-005-dsp-ve-ai.md), [009](../adr/ADR-009-paketleme.md)
