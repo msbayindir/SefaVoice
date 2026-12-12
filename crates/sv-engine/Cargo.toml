@@ -7,6 +7,15 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[features]
+default = []
+# Yalnız testler: doğrulamayı atlayan yardımcıları (ör.
+# `SessionHandle::set_invite_extra_candidates_unchecked`) release test derlemesinde de açar:
+# `cargo test --release -p sv-engine --features test-util`. Debug derlemede (`cargo test`
+# varsayılanı) bu yardımcılar özellik olmadan da vardır; ürün (release) derlemesinde yoktur.
+test-util = []
+
 [dependencies]
 sv-core.workspace = true
 sv-audio-io.workspace = true
