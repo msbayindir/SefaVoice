@@ -2993,3 +2993,192 @@ fn key_mismatch_with_addresses_left_is_not_fatal() {
     assert_eq!(rest.len(), 10 - MAX_CANDIDATES);
     assert!(rest.iter().all(|a| !first_round.contains(a)), "{rest:?}");
 }
+
+// ---------------------------------------------------------------------------
+// T010-B dar inceleme düzeltmeleri (ORTA-1, DÜŞÜK-1, DÜŞÜK-2)
+// ---------------------------------------------------------------------------
+
+/// Elenene kadar arar: `addrs` içindeki `bad` başka anahtarla yanıt verir, tur o hatayla biter.
+fn dial_round_with_mismatch(r: &mut Rig, bad: &[&str], err: NetError) -> Vec<SocketAddr> {
+    let (g, addrs) = pinned_dial_addrs(r).expect("DialPinned yok");
+    for b in bad {
+        r.s.dial_addr_mismatch(g, PeerAddr::new(sock(b)));
+    }
+    r.s.dial_result(g, Err(err), r.now);
+    r.pump();
+    addrs
+}
+
+/// ORTA-1: eş kimliğini yeniledi; kayıtlı X adresi yeni anahtarla yanıt verdiği için elendi.
+/// Davetle (biz host, yanıt kodu adresi X, eş gelen bağlantıyla Y'den) yeni anahtarla yeniden
+/// eşleşince eleme temizlenir: X kayıtta önce gelir ve sonraki aramada aranır.
+#[test]
+fn re_pairing_with_new_key_clears_skipped_addresses() {
+    const NEW_KEY: u8 = 0x95; // LOCAL (0x50) küçük: karar veren biziz.
+    let x = "203.0.113.9:51000";
+    let st = store_with_addrs(BIG_PEER, &[x]);
+    let mut r = Rig::with(st.clone(), t010_cfg());
+    r.cmd(SessionCommand::CallPairedPeer);
+    dial_round_with_mismatch(&mut r, &[x], NetError::PeerKeyMismatch);
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert!(r.errors().contains(&text::KEY_MISMATCH));
+    assert_eq!(r.s.skipped_addr_count(), 1);
+
+    r.cmd(SessionCommand::CreateRoom);
+    r.s.invite_created(Ok(SecretString::new("x".into())));
+    r.pump();
+    r.cmd(SessionCommand::AcceptInviteResponse(response_text(
+        key(LOCAL),
+        key(NEW_KEY),
+        sock(x),
+    )));
+    let nat_src = sock("198.51.100.66:61000");
+    let (l, p) = FakeLink::invited(key(NEW_KEY), false, [1, 2, 3, 4]);
+    r.incoming(l.leg(2).at(nat_src));
+    for _ in 0..20 {
+        r.advance(Duration::from_millis(100));
+    }
+    assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
+    r.cmd(SessionCommand::ConfirmSas(true));
+    p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(pinned_in(&st), Some([NEW_KEY; 32]));
+    r.cmd(SessionCommand::HangUp);
+    r.take_actions();
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (_, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert!(addrs.contains(&sock(x)), "X aranmadı: {addrs:?}");
+    assert_eq!(addrs.first(), Some(&sock(x)));
+    assert_eq!(stored(st.as_ref()), vec![sock(x), nat_src]);
+    assert_eq!(r.s.skipped_addr_count(), 0);
+}
+
+/// DÜŞÜK-1: tüm kayıtlı adresler bu süreçte elendiyse kullanıcının "Ara"sı elemeyi temizler ve
+/// kayıtlı adresleri yeniden dener. Otomatik yeniden bağlanma turu temizlemez.
+#[test]
+fn user_call_retries_skipped_addresses_but_reconnect_does_not() {
+    let list = ["192.168.1.21:47000", "192.168.1.22:47000"];
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.cmd(SessionCommand::CallPairedPeer);
+    dial_round_with_mismatch(&mut r, &list, NetError::PeerKeyMismatch);
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert_eq!(r.s.skipped_addr_count(), 2);
+    r.take_actions();
+    r.cmd(SessionCommand::CallPairedPeer);
+    assert!(!r.errors().contains(&text::WAITING_FOR_PEER));
+    let (_, addrs) = pinned_dial_addrs(&r).expect("yeniden denenmedi");
+    assert_eq!(addrs, vec![sock(list[0]), sock(list[1])]);
+    assert_eq!(r.s.skipped_addr_count(), 0);
+
+    // Yeniden bağlanma: bağlıyken bir adres elenir, yol ölür; otomatik turlar elenen adresi
+    // aramaz (temizleme yok).
+    let (mut r, p) = connected_decider(&list);
+    p.push(TransportEvent::Closed {
+        code: None,
+        by_peer: false,
+    });
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Reconnecting);
+    let mut found = None;
+    for _ in 0..200 {
+        found = pinned_dial_addrs(&r);
+        if found.is_some() {
+            break;
+        }
+        r.advance(Duration::from_millis(100));
+    }
+    let (g, _) = found.unwrap();
+    r.take_actions();
+    r.s.dial_addr_mismatch(g, PeerAddr::new(sock(list[1])));
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    for _ in 0..3 {
+        let (g, _) = next_pinned_dial(&mut r);
+        let (_, addrs) = pinned_dial_addrs(&r).unwrap();
+        assert!(!addrs.contains(&sock(list[1])), "{addrs:?}");
+        r.s.dial_result(g, Err(NetError::Timeout), r.now);
+        r.pump();
+    }
+    assert_eq!(r.s.skipped_addr_count(), 1);
+}
+
+/// DÜŞÜK-2: eşi unutmak ve kimliği yenilemek elemeyi temizler.
+#[test]
+fn forget_and_renew_clear_skipped_addresses() {
+    let list = ["192.168.1.21:47000", "192.168.1.22:47000"];
+    for cmd in [SessionCommand::ForgetPeer, SessionCommand::RenewIdentity] {
+        let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+        r.cmd(SessionCommand::CallPairedPeer);
+        dial_round_with_mismatch(&mut r, &list[..1], NetError::Timeout);
+        assert_eq!(r.s.skipped_addr_count(), 1);
+        r.cmd(SessionCommand::HangUp);
+        r.cmd(cmd);
+        assert_eq!(r.s.skipped_addr_count(), 0);
+    }
+}
+
+/// DÜŞÜK-2: elenen adreste bizim aramamız başarılı olursa adres elemeden düşer ve yeniden
+/// adres halkasına girer.
+#[test]
+fn successful_dial_to_skipped_address_restores_it() {
+    let list = ["192.168.1.21:47000", "192.168.1.22:47000"];
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.cmd(SessionCommand::CallPairedPeer);
+    dial_round_with_mismatch(&mut r, &list[..1], NetError::Timeout);
+    let (g, _) = next_pinned_dial(&mut r);
+    let (_, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(addrs, vec![sock(list[1])], "elenen adres atlanır");
+    // Elle verilen adresle X'e ulaşılır (eş artık orada).
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    r.cmd(SessionCommand::HangUp);
+    r.s.set_peer_address(PeerAddr::new(sock(list[0])));
+    r.take_actions();
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(addrs, vec![sock(list[0])]);
+    let (l, _p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.at(sock(list[0]))), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(r.s.skipped_addr_count(), 0);
+    r.cmd(SessionCommand::HangUp);
+    r.take_actions();
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (_, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(addrs.len(), 2, "{addrs:?}");
+    assert!(addrs.contains(&sock(list[0])) && addrs.contains(&sock(list[1])));
+}
+
+/// DÜŞÜK-2: eleme listesi en çok 16 adres tutar; 17. eleme **en eskisini** düşürür ve o adres
+/// yeniden aranır.
+#[test]
+fn skipped_address_list_is_bounded_and_drops_the_oldest() {
+    let list = ["192.168.1.21:47000", "192.168.1.22:47000"];
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = pinned_dial_addrs(&r).unwrap();
+    // İlk eleme kayıtlı adres; 15 tane daha (kayıtta olmayan) → toplam 16.
+    r.s.dial_addr_mismatch(g, PeerAddr::new(sock(list[0])));
+    for i in 0..15u8 {
+        r.s.dial_addr_mismatch(g, PeerAddr::new(sock(&format!("198.51.100.{i}:47000"))));
+    }
+    assert_eq!(r.s.skipped_addr_count(), 16);
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    let (g, _) = next_pinned_dial(&mut r);
+    let (_, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert!(!addrs.contains(&sock(list[0])), "16 elemede hâlâ atlanmalı");
+    // 17. eleme: en eski (kayıtlı adres) düşer.
+    r.s.dial_addr_mismatch(g, PeerAddr::new(sock("198.51.100.200:47000")));
+    assert_eq!(r.s.skipped_addr_count(), 16);
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    let (_, _) = next_pinned_dial(&mut r);
+    let (_, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert!(
+        addrs.contains(&sock(list[0])),
+        "en eski eleme düşmedi: {addrs:?}"
+    );
+}
