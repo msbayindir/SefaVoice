@@ -8,6 +8,10 @@
 //!
 //! Zaman dışarıdan verilir (`dt_s`); duvar saati kullanılmaz. Allocation yapmaz.
 //!
+//! **Ayar noktası (T009):** kayma katsayılarının tek yeri [`DriftConfig::default`]'tur. T009'da
+//! değiştirilmedi: uyarlamalı hedefle 60 dk ±200 ppm benzetiminde (`tests/adaptive_drift_sim.rs`)
+//! 10 s'lik ortalama derinlik hedefin ±10 ms içinde kaldı; gerçek iki-PC ayarı T009-GC'dedir.
+//!
 //! ```
 //! use sv_jitter::drift::{DriftConfig, DriftController};
 //!
