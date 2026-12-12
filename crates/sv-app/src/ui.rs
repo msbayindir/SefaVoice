@@ -77,6 +77,7 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
                 ui.label(m);
             }
         }
+        noise_reduction(app, ui);
         ui.separator();
 
         match st.state {
@@ -322,6 +323,20 @@ fn sas(app: &mut SefaApp, ui: &mut egui::Ui) {
     });
     if let Some(ok) = decision {
         app.confirm_sas(ok);
+    }
+}
+
+/// "Gürültü azaltma" kutusu (T008): açık = `Hafif` (varsayılan), kapalı = `Ham`.
+fn noise_reduction(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let mut on = app.noise_reduction;
+    if ui
+        .checkbox(&mut on, "Gürültü azaltma")
+        .on_hover_text(
+            "Fan, uğultu ve oda gürültüsünü azaltır. Sesiniz tuhaf gelirse kapatıp deneyin.",
+        )
+        .changed()
+    {
+        app.set_noise_reduction(on);
     }
 }
 

@@ -418,6 +418,120 @@ fn end_to_end_with_fake_audio_backend_starts_and_stops_pipeline() {
     b.shutdown();
 }
 
+/// T008: `start_with_chains` ile verilen DSP zinciri kurucuları görüşme başlayınca gerçekten
+/// pipeline'a girer (sayaç aşaması TX/RX bloklarını sayar); `Hafif` (sonora) zinciri ve
+/// gelen zincir sahte cihazla akar.
+#[test]
+fn end_to_end_chain_factories_install_dsp_chain() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use sv_audio_io::fake::{FakeBackend, FakeConfig, FakePacing, FakeSignal};
+    use sv_core::audio::AudioFrame;
+    use sv_core::pipeline::{NsMode, RxContext, RxStage, StageStatus, TxChain, TxContext, TxStage};
+    use sv_dsp::chain::{DspConfig, DspControl, build_rx_chain, populate_tx_chain};
+    use sv_engine::session::{BackendFactory, ChainFactories, ChainFactoryMaker};
+
+    struct Count(Arc<AtomicU64>);
+    impl TxStage for Count {
+        fn name(&self) -> &'static str {
+            "count"
+        }
+        fn process(&mut self, _b: &mut AudioFrame, _c: &TxContext) -> StageStatus {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            StageStatus::Processed
+        }
+    }
+    impl RxStage for Count {
+        fn name(&self) -> &'static str {
+            "count"
+        }
+        fn process(&mut self, _b: &mut AudioFrame, _c: &RxContext) -> StageStatus {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            StageStatus::Processed
+        }
+    }
+    fn fake() -> BackendFactory {
+        Box::new(|| {
+            let b = FakeBackend::new(FakeConfig {
+                signal: FakeSignal::Sine {
+                    freq_hz: 440.0,
+                    amplitude: 0.2,
+                },
+                pacing: FakePacing::RealTime,
+                ..FakeConfig::default()
+            })
+            .ok()?;
+            Some(Box::new(b) as Box<dyn sv_engine::pipeline::DeviceBackend>)
+        })
+    }
+    let tx_blocks = Arc::new(AtomicU64::new(0));
+    let rx_blocks = Arc::new(AtomicU64::new(0));
+    let built = Arc::new(AtomicU64::new(0));
+    let control = DspControl::new(NsMode::Light);
+    let maker: ChainFactoryMaker = {
+        let (tx_blocks, rx_blocks, built) = (tx_blocks.clone(), rx_blocks.clone(), built.clone());
+        Arc::new(move || {
+            let (txc, rxc, b, ctl) = (
+                tx_blocks.clone(),
+                rx_blocks.clone(),
+                built.clone(),
+                control.clone(),
+            );
+            ChainFactories {
+                tx: Some(Box::new(move |_ctx| {
+                    let mut chain = Box::new(TxChain::new());
+                    populate_tx_chain(&mut chain, &DspConfig::default(), &ctl).ok()?;
+                    chain.post_ns.push(Box::new(Count(txc.clone()))).ok()?;
+                    b.fetch_add(1, Ordering::Relaxed);
+                    Some(chain)
+                })),
+                rx: Some(Box::new(move |_after_restart| {
+                    let mut chain = build_rx_chain();
+                    chain.stages.push(Box::new(Count(rxc.clone()))).ok()?;
+                    Some(chain)
+                })),
+            }
+        })
+    };
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let mut ca = runtime_cfg(33);
+    let mut cb = runtime_cfg(34);
+    ca.session.pipeline.capture_timebase = sv_engine::pipeline::CaptureTimebase::Unknown;
+    cb.session.pipeline.capture_timebase = sv_engine::pipeline::CaptureTimebase::Unknown;
+    ca.session.pipeline.mmcss = false;
+    cb.session.pipeline.mmcss = false;
+    let a =
+        SessionHandle::start_with_chains(ca, sa.clone(), Some(fake()), None, Some(maker)).unwrap();
+    let b = SessionHandle::start(cb, sb.clone(), Some(fake()), None).unwrap();
+    let _ = invite_to_prompts(&a, &b);
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    let end = Instant::now() + T10;
+    while Instant::now() < end
+        && (tx_blocks.load(Ordering::Relaxed) < 50 || rx_blocks.load(Ordering::Relaxed) < 50)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(built.load(Ordering::Relaxed) >= 1);
+    assert!(
+        tx_blocks.load(Ordering::Relaxed) >= 50,
+        "TX zinciri çalışmadı: {}",
+        tx_blocks.load(Ordering::Relaxed)
+    );
+    assert!(
+        rx_blocks.load(Ordering::Relaxed) >= 50,
+        "RX zinciri çalışmadı: {}",
+        rx_blocks.load(Ordering::Relaxed)
+    );
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    a.shutdown();
+    b.shutdown();
+}
+
 /// İki tutamacı davetle eşleştirir (iki taraf onaylar), görüşmeyi kapatır.
 fn pair_and_hang_up(a: &SessionHandle, b: &SessionHandle) {
     let _ = invite_to_prompts(a, b);
