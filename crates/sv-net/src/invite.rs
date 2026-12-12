@@ -1143,6 +1143,36 @@ mod tests {
         assert!(h.expected_joiner().is_none());
     }
 
+    /// DÜŞÜK-4: MAC host anahtarını bağlar. Aynı sır ve aynı oturum kimliğiyle, ama farklı
+    /// host anahtarıyla kurulmuş davet yanıtı reddeder (yanıt başka bir host'a aktarılamaz).
+    #[test]
+    fn response_mac_binds_host_key() {
+        let (h, code, now) = make(300);
+        let r = response(&code);
+        assert!(r.verify(&h.secret, &h.host_pk));
+        let other_host = PublicKey::from_bytes([0x42; 32]);
+        assert!(!r.verify(&h.secret, &other_host));
+        let twin = HostInvite {
+            session_id: h.session_id,
+            host_pk: other_host,
+            secret: InviteSecret::new(*h.secret.expose()),
+            expires: h.expires,
+            state: Mutex::new(State {
+                status: Status::Active,
+                bound: None,
+                failures: 0,
+                expected_joiner: None,
+            }),
+        };
+        assert_eq!(
+            twin.accept_response(&r, now),
+            Err(NetError::InvalidResponse)
+        );
+        assert!(twin.expected_joiner().is_none());
+        // Asıl davet aynı yanıtı kabul eder.
+        h.accept_response(&r, now).unwrap();
+    }
+
     #[test]
     fn response_tampering_breaks_mac() {
         let (h, code, now) = make(300);

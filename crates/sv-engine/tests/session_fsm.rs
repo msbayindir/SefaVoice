@@ -257,9 +257,11 @@ fn pinned_in(s: &MemoryStore) -> Option<[u8; 32]> {
         .map(|p| *p.public_key.as_bytes())
 }
 
-/// Bu dosyadaki sahte bağlantıların bacak kimliği yoktur (eski tekilleştirme kuralı);
+/// Bu dosyadaki sahte bağlantıların çoğunun bacak kimliği yoktur (eski tekilleştirme kuralı);
 /// büyük anahtarlı tarafın bekleme süresi (`dial_grace`) T010 öncesi değerle sınanır. T010
-/// varsayılanı (iki taraf aynı anda arar, `KeepLeg`) `session_legs.rs`'de sınanır.
+/// varsayılanı (iki taraf aynı anda arar, `KeepLeg`) bu dosyada bacak kimlikli sahte
+/// bağlantılarla (`FakeLink::leg`, ör. `cross_legs_converge_with_keep_leg`) ve
+/// `session_quic.rs`'de gerçek QUIC ile sınanır.
 fn cfg() -> SessionConfig {
     SessionConfig {
         dial_grace: Duration::from_secs(3),
@@ -896,7 +898,7 @@ fn smaller_key_dials_immediately_larger_waits_grace() {
     r.cmd(SessionCommand::CallPairedPeer);
     assert!(r.actions.iter().any(|a| matches!(
         a,
-        NetAction::DialPinned { addr: a2, key: k, .. } if a2.expose() == addr() && k.as_bytes() == &[BIG_PEER; 32]
+        NetAction::DialPinned { addrs, key: k, .. } if addrs.first().map(PeerAddr::expose) == Some(addr()) && k.as_bytes() == &[BIG_PEER; 32]
     )));
     // Yerel büyük (eş 0x10): önce dinler, 3 s sonra arar.
     let mut r = Rig::new(store(Some(SMALL_PEER)));
@@ -1188,7 +1190,7 @@ fn event_debug_does_not_leak_invite_or_words() {
     assert!(!d.contains("baza") && !d.contains("köme"));
     let a = NetAction::DialPinned {
         generation: 1,
-        addr: PeerAddr::new(addr()),
+        addrs: vec![PeerAddr::new(addr())],
         key: key(1),
     };
     assert!(!format!("{a:?}").contains("192.168"));
@@ -1803,8 +1805,8 @@ impl SecretStore for CountingStore {
 fn last_pinned_dial(r: &Rig) -> Option<(u64, SocketAddr)> {
     r.actions.iter().rev().find_map(|a| match a {
         NetAction::DialPinned {
-            generation, addr, ..
-        } => Some((*generation, addr.expose())),
+            generation, addrs, ..
+        } => addrs.first().map(|a| (*generation, a.expose())),
         _ => None,
     })
 }
@@ -1873,18 +1875,41 @@ fn pinned_connect_stores_address_once_and_restart_dials_it_without_input() {
     assert_eq!(r.s.state(), SessionState::Connected);
     assert_eq!(st.counts().1, saves1, "değişmeyen adres yeniden yazıldı");
 
-    // Yol değişti: eş yeni adresten bağlanır → yeni adres başa, eskisi ikinci (tek yazım).
+    // Yol değişti: eş yeni adresten **bizi arar** → gelen bağlantının kaynak adresi (NAT'ın
+    // geçici eşlemesi olabilir) kararlı adresin önüne geçmez: sona eklenir (tek yazım) ve
+    // sonraki aramanın hedefi kararlı adres kalır (ORTA-2/O3).
     p.push(TransportEvent::Closed {
         code: None,
         by_peer: false,
     });
     r.tick();
     assert_eq!(r.s.state(), SessionState::Reconnecting);
-    let (l, _p2) = FakeLink::pinned(key(BIG_PEER), false);
+    let (l, p2) = FakeLink::pinned(key(BIG_PEER), false);
     r.incoming(l.at(sock("203.0.113.9:47001")));
     assert_eq!(r.s.state(), SessionState::Connected);
-    assert_eq!(stored(&st.inner), vec![sock("203.0.113.9:47001"), addr()]);
+    assert_eq!(stored(&st.inner), vec![addr(), sock("203.0.113.9:47001")]);
     assert_eq!(st.counts().1, saves1 + 1);
+
+    // Bizim aradığımız (başarıyla aranmış) adres başa geçer. Yeniden bağlanırken başlamış
+    // arama sürücüde zaman aşımıyla biter (bayat kuşak).
+    if let Some((g, _)) = last_pinned_dial(&r) {
+        r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    }
+    r.take_actions();
+    p2.push(TransportEvent::Closed {
+        code: None,
+        by_peer: false,
+    });
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Reconnecting);
+    let (g, a) = pending_or_next_dial(&mut r);
+    assert_eq!(a, addr(), "kararlı adres önce aranır");
+    let (l, _p3) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.at(sock("203.0.113.9:47001"))), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(stored(&st.inner), vec![sock("203.0.113.9:47001"), addr()]);
+    assert_eq!(st.counts().1, saves1 + 2);
 }
 
 #[test]
@@ -2685,4 +2710,171 @@ fn connection_mode_reflects_real_link() {
     });
     r.tick();
     assert_eq!(r.s.connection_mode(), ConnectionMode::Unknown);
+}
+
+// ---------------------------------------------------------------------------
+// T010 1. inceleme düzeltmeleri (ORTA-2: O3, D1, D4)
+// ---------------------------------------------------------------------------
+
+fn pinned_dial_addrs(r: &Rig) -> Option<(u64, Vec<SocketAddr>)> {
+    r.actions.iter().rev().find_map(|a| match a {
+        NetAction::DialPinned {
+            generation, addrs, ..
+        } => Some((*generation, addrs.iter().map(PeerAddr::expose).collect())),
+        _ => None,
+    })
+}
+
+/// D4: sabit kipte tüm kayıtlı adresler tek aramada listelenir (sürücü kademeli paralel dener);
+/// birincil hedef önce, elle girilen adres tek başına.
+#[test]
+fn pinned_dial_lists_all_stored_addresses_primary_first() {
+    let list = [
+        "192.168.1.21:47000",
+        "192.168.1.22:47000",
+        "192.168.1.23:47000",
+    ];
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(addrs, list.iter().map(|a| sock(a)).collect::<Vec<_>>());
+    // Başarısız tur: sonraki turun birincil hedefi sıradaki adres, liste yine tam.
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    let (_, a) = next_pinned_dial(&mut r);
+    assert_eq!(a, sock(list[1]));
+    let (_, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(addrs.len(), 3);
+    r.cmd(SessionCommand::HangUp);
+
+    // Elle girilen adres: yalnız o.
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.s.set_peer_address(PeerAddr::new(sock("198.51.100.4:47000")));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (_, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(addrs, vec![sock("198.51.100.4:47000")]);
+}
+
+/// D1: başka anahtarla yanıt veren adres elenir ve arama kalan adreslerle sürer; tüm adresler
+/// tükenince ölümcül ("anahtar uyuşmuyor") hata. Elenen adresler yalnız bellekten çıkar.
+#[test]
+fn key_mismatch_drops_that_address_and_continues_until_exhausted() {
+    let list = [
+        "192.168.1.21:47000",
+        "192.168.1.22:47000",
+        "192.168.1.23:47000",
+    ];
+    let st = store_with_addrs(BIG_PEER, &list);
+    let mut r = Rig::new(st.clone());
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = pinned_dial_addrs(&r).unwrap();
+    // Sürücü: ilk adres yanlış anahtar, diğerleri yanıtsız.
+    r.s.dial_addr_mismatch(PeerAddr::new(sock(list[0])));
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connecting);
+    assert!(!r.errors().contains(&text::KEY_MISMATCH));
+    let (g, a) = next_pinned_dial(&mut r);
+    let (_, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert!(!addrs.contains(&sock(list[0])), "elenen adres yine arandı");
+    assert_eq!(addrs.len(), 2);
+    assert_ne!(a, sock(list[0]));
+    // Kalan iki adres de yanlış anahtar: sürücü tek `PeerKeyMismatch` verir → ölümcül.
+    r.s.dial_result(g, Err(NetError::PeerKeyMismatch), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert!(r.errors().contains(&text::KEY_MISMATCH));
+    // Kayıt değişmedi (eleme yalnız bellekte; DPAPI yazımı yok).
+    assert_eq!(stored(st.as_ref()).len(), 3);
+}
+
+/// D1: turdaki tüm adresler yanlış anahtar → adres kalmaz → ölümcül; `RejectedByPeer` adres
+/// kalsa bile ölümcüldür; elle girilen adreste yanlış anahtar ölümcüldür (elenmez).
+#[test]
+fn key_mismatch_of_all_addresses_and_rejection_are_fatal() {
+    let list = ["192.168.1.21:47000", "192.168.1.22:47000"];
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(addrs.len(), 2);
+    r.s.dial_result(g, Err(NetError::PeerKeyMismatch), r.now);
+    r.pump();
+    // Turda aranan tüm adresler elendi → adres kalmadı → ölümcül.
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert!(r.errors().contains(&text::KEY_MISMATCH));
+
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = pinned_dial_addrs(&r).unwrap();
+    r.s.dial_result(g, Err(NetError::RejectedByPeer), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert!(!r.errors().is_empty());
+
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    r.s.set_peer_address(PeerAddr::new(sock("198.51.100.4:47000")));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = pinned_dial_addrs(&r).unwrap();
+    r.s.dial_addr_mismatch(PeerAddr::new(sock("198.51.100.4:47000")));
+    r.s.dial_result(g, Err(NetError::PeerKeyMismatch), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert!(r.errors().contains(&text::KEY_MISMATCH));
+}
+
+/// O3, katılımcı: host'un iki yönlü davetle açtığı (gelen) bacağın kaynak adresi eşleşmede
+/// davetteki adresin **arkasına** yazılır.
+#[test]
+fn joiner_pairing_stores_invite_address_before_incoming_source() {
+    let st = store(None);
+    let mut r = Rig::with(st.clone(), t010_cfg());
+    let code = invite_text(
+        key(SMALL_PEER),
+        addr(),
+        Duration::from_secs(300),
+        unix_now(),
+    );
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    let nat_src = sock("198.51.100.77:40000");
+    let (l, p) = FakeLink::invited(key(SMALL_PEER), false, [5, 6, 7, 8]);
+    r.incoming(l.host(false).leg(3).at(nat_src));
+    p.push(TransportEvent::Control(ControlMessage::KeepLeg {
+        leg: leg_id(3),
+    }));
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
+    r.cmd(SessionCommand::ConfirmSas(true));
+    p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(stored(st.as_ref()), vec![addr(), nat_src]);
+}
+
+/// O3, host: yanıt kodundaki adres kararlıdır; katılımcının (gelen) bacağının kaynak adresi
+/// arkasına yazılır.
+#[test]
+fn host_pairing_stores_response_address_before_incoming_source() {
+    let st = store(None);
+    let mut r = Rig::with(st.clone(), t010_cfg());
+    let joiner_addr = sock("203.0.113.9:51000");
+    r.cmd(SessionCommand::CreateRoom);
+    r.s.invite_created(Ok(SecretString::new("x".into())));
+    r.pump();
+    r.cmd(SessionCommand::AcceptInviteResponse(response_text(
+        key(LOCAL),
+        key(BIG_PEER),
+        joiner_addr,
+    )));
+    let nat_src = sock("198.51.100.66:61000");
+    let (l, p) = FakeLink::invited(key(BIG_PEER), false, [1, 2, 3, 4]);
+    r.incoming(l.leg(2).at(nat_src));
+    for _ in 0..20 {
+        r.advance(Duration::from_millis(100));
+    }
+    assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
+    r.cmd(SessionCommand::ConfirmSas(true));
+    p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(stored(st.as_ref()), vec![joiner_addr, nat_src]);
 }

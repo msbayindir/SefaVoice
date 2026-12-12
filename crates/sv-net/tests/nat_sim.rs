@@ -80,9 +80,16 @@ async fn punch(host_nat: Option<NatKind>, joiner_nat: Option<NatKind>) -> Option
     let host = ep(&net, host_in);
     let joiner = ep(&net, joiner_in);
 
-    // Dış adresler (QUIC ile aynı soketten STUN).
-    let host_pub = host.stun_query(stun).await.unwrap();
-    let joiner_pub = joiner.stun_query(stun).await.unwrap();
+    // Dış adresler (QUIC ile aynı soketten STUN). NAT'sız uçta iç adres özeldir (10/8) ve
+    // STUN sonucu olarak reddedilir (DÜŞÜK-3); orada uç doğrudan kendi adresini kullanır.
+    let host_pub = match host_nat {
+        Some(_) => host.stun_query(stun).await.unwrap(),
+        None => host_in,
+    };
+    let joiner_pub = match joiner_nat {
+        Some(_) => joiner.stun_query(stun).await.unwrap(),
+        None => joiner_in,
+    };
     if host_nat.is_some() {
         assert_eq!(host_pub.ip(), ip(198, 51, 100, 1));
     }

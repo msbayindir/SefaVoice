@@ -20,7 +20,8 @@ pub const ALPN: &[u8] = b"sefavoice/1";
 pub const PROTOCOL_MAJOR: u8 = 1;
 
 /// Protokol ikincil sürümü. Yalnızca bilgi amaçlıdır; yetenekler `Hello` bayraklarıyla bildirilir.
-pub const PROTOCOL_MINOR: u8 = 0;
+/// 1: `KeepLeg` çapraz bacak tekilleştirmesi ([`control::Capabilities::KEEP_LEG`], T010).
+pub const PROTOCOL_MINOR: u8 = 1;
 
 /// Davet kipinde Auth anahtarı türetme etiketi: `K = exporter(label, context = oturum_kimliği, 32 B)`.
 pub const EXPORTER_LABEL_PAIR: &[u8] = b"EXPORTER-SefaVoice-pair-v1";

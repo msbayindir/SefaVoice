@@ -13,7 +13,9 @@
 //! bağlantıyı [`super::CloseCode::ProtocolViolation`] ile kapatır (yok sayma yoktur). Bu
 //! yüzden protokol v1'e sonradan eklenen her yeni tip **yalnızca** eş `Hello`'da ilgili
 //! [`Capabilities`] bitini bildirdiyse gönderilir; biti bildirmeyen eşe asla gönderilmez.
-//! Aşağıdaki tablo v1 taban kümesidir ve yetenek biti gerektirmez.
+//! Aşağıdaki tablo v1 taban kümesidir ve yetenek biti gerektirmez; tek istisna kullanım
+//! kuralıdır: `KeepLeg` ile tekilleştirme yalnız iki uç da [`Capabilities::KEEP_LEG`]
+//! bildirdiyse uygulanır (v1.0 eşi ayrıştırır ama göndermez/beklemez).
 //!
 //! | Tip | Mesaj | Gövde (tip baytından sonra) |
 //! |---|---|---|
@@ -96,8 +98,13 @@ impl Capabilities {
     pub const FEC: Self = Self(1 << 1);
     /// Opus DTX gönderebilir.
     pub const DTX: Self = Self(1 << 2);
+    /// Çapraz bacak tekilleştirmesini `KeepLeg` ile yapar (ADR-002 Ek A; v1.1, T010).
+    /// Biti bildirmeyen eş (v1.0) `KeepLeg` göndermez ve beklemez: iki uç da biti
+    /// bildirmedikçe oturum tek bacak kuralına (T006) düşer. Eski eşler bilinmeyen biti
+    /// korur ve yok sayar; tel biçimi değişmez.
+    pub const KEEP_LEG: Self = Self(1 << 3);
     /// Bu sürümün tanıdığı tüm bitler.
-    pub const KNOWN: Self = Self(0b111);
+    pub const KNOWN: Self = Self(0b1111);
 
     /// Ham değerden oluşturur (tüm bitler korunur).
     pub const fn from_bits(bits: u32) -> Self {
