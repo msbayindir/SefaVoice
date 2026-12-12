@@ -1,6 +1,6 @@
 # T009 — Uyarlamalı jitter buffer, bitrate/FEC ve saat kayması
 
-**Durum:** IN_PROGRESS (2026-12-12)
+**Durum:** FIX_REQUIRED (2026-12-12, 1. düzeltme turu sürüyor)
 
 ## Amaç
 Ağ koşullarına göre jitter buffer hedefini, Opus profilini/bitrate'ini ve FEC'i uyarlamak; iki makinenin saat kaymasını telafi etmek; oyun pingini korumak için trafiği sınırlı tutmak.
@@ -51,7 +51,7 @@ Karşıdan gelen rapor güvenilmeyen girdidir: değerler sınırlandırılır, k
 ## Kabul kriterleri
 - [ ] %1/3/5/10 rastgele ve burst kayıpta PLC oranı ≤ enjekte kayıp + 1 puan; FEC açıkken daha düşük (sayılarla).
 - [ ] Underrun 0; hiçbir kuyruk yapılandırılmış sınırını aşmıyor (iddia testleri).
-- [ ] Bozma kalkınca 5 s içinde bitrate toparlanmaya başlıyor; salınım yok (histerezis testi).
+- [ ] Bozma kalkınca bitrate toparlanmaya başlıyor: ≈30 s'den kısa bozulmadan sonra ≤5 s; uzun darboğazdan sonra ≤ `up_hold_max_ms` (16 s) + 3 s; salınım yok (histerezis testi). *(Entegratör kararı 2026-12-12, plan sapması — gerekçe [REVIEW](../REVIEW.md) T009 O3.)*
 - [ ] 60 dk iki-PC testinde jitter buffer derinliği hedefin ±10 ms içinde.
 - [ ] Ölçülen tel bitrate her profilde raporlandı; oyun pingine etkisi için T013'e girdi sağlandı.
 - [ ] ViSQOL/SI-SDR alt eşik önerisi sayıyla teslim edildi.

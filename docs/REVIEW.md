@@ -381,3 +381,29 @@ Uygulama: `sv-implementer` (`f32abd7`, birleştirme `162e881`). **1. inceleme (a
 İncelemecinin çalıştırdıkları (Linux bulut kabı, 4 vCPU; sentetik): fmt/clippy 0 (özellikli ve özelliksiz); 570 test × 3 tur (1 yük altında); deny (çevrim içi)/audit 0; `call --ns none|raw|light --expect-clean` 9/9 CLEAN; `dsp_eval` özellikli/özelliksiz; kendi 3-thread'li `assert_no_alloc` sondası sonora için temiz; nnnoiseless ürün grafiğinde ve Linux release ikililerinde yok (`cargo tree` boş, `strings` 0); lisans dosyası kaynakla bayt bayt aynı; ±8 kırpma +18 dBFS altındaki sinyale dokunmuyor; 13 mutasyon. Windows: CI 49018963148 (`5fb5fe3`) build + supply-chain **yeşil**; yeni `--ns light` adımı koştu, 2/2 CLEAN, `deadline_miss=0`. Windows ikilileri ayrıca incelenmedi. Gerçek cihaz: ÇALIŞTIRILMADI (T008-GC).
 
 **Karar (entegratör, 2026-12-12): T008 kademe A ACCEPTED (kısmi).** Kademe B (AI bake-off, AEC, dinleme) M1'den sonra.
+
+## T009 — uyarlamalı ağ (2026-12-12)
+Uygulama: `sv-implementer` (`6f8259d`, birleştirme `facb0a6`); bağlama adımı T009-W (birleştirme `f1dfd9d`: `ChainFactories` jitter/adapt alanları, `call --adapt`, 2,5 s rapor tazelik penceresi). **1. inceleme (ayrı `sv-reviewer`, aralık `ad7babf..facb0a6`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 4, DÜŞÜK 4.**
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı, 4 vCPU; **benzetim**, gerçek ağ değil): fmt/clippy 0; 600 test (2. tur 4 çekirdek yük altında, T011 dahil 629); deny (çevrim içi)/audit 0; matris ve denetleyici testleri 11/11; sv-jitter 3 tur aynı çıktı (tohum sabit); 27 mutasyon (20 öldü, 7 yaşadı). Windows/gerçek ağ/dinleme: ÇALIŞTIRILMADI (T009-GC). Spike sonuçları (neteq, DRED) depoda değil; incelemeci doğrulayamadı.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| O1 | ORTA | Eski eş raporu her saniye yeniden kullanılıyor; rapor kesilirse hız 32 kbps'te takılı kalır | T009-W'de 2,5 s tazelik penceresiyle giderildi; 1. düzeltme turunda matrisin aynı kuralı modellemesi |
+| O2 | ORTA | "Sabit kip = T003 davranışı" yalnız varsayılan değerlerde doğru (`FixedPolicy(100,60)` esnetme yapıyor) | 1. düzeltme turu: esnetme açık tercih, `FixedPolicy` asla |
+| O3 | ORTA | Kabul kriteri 3 (5 s içinde toparlanma) uzun darboğazdan sonra sağlanmıyor (30 s) | **Entegratör kararı (plan sapması):** kriter "≈30 s'den kısa bozulmadan sonra ≤5 s; uzun darboğazdan sonra ≤ `up_hold_max_ms` + 3 s" olarak değişti; üst sınır 30 → 16 s; başarılı yoklama beklemeyi yarılar. Gerekçe: öncelik sırası (oyun pingi/gecikme > dayanıklılık); sık yoklama kalıcı darboğazda 100–250 ms kuyruk sıçraması üretir. Asıl değer T009-GC'de gerçek ağda ayarlanır |
+| O4 | ORTA | Tıkanıklık bittikten sonra jitter hedefi ≈40 s boyunca ≈+160 ms kalıyor | 1. düzeltme turu: farka orantılı hızlı küçültme |
+| D1–D4 | DÜŞÜK | Test boşlukları (bekleme süresi, 48 kbps ara basamak, esnetme kredisi, plp); esnetme artefaktı ölçülmüyor; kayma belgesindeki ±10 ms iddiası yalnız düşük jitter'da doğru; TX yeniden başlarsa parametre komutu kaybolabilir | 1. düzeltme turu |
+
+## T011 — Windows platformu (2026-12-12)
+Uygulama: `sv-implementer` (birleştirme `636f7f7`). **1. inceleme (ayrı `sv-reviewer`, aralık `facb0a6..636f7f7`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, ORTA 3, DÜŞÜK 7.**
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı): fmt/clippy 0; 658 test × 2; yeni testler 3× + 3× yük altında; `sv-platform`/`sv-audio-io` msvc hedefi için clippy (yalnız tür denetimi); deny (çevrim içi)/audit 0; 47 mutasyon (43 öldü, 1 eşdeğer, 4 gerçek boşluk). Windows CI 49031130590 (`636f7f7`) build + supply-chain **yeşil** (CI'da 667 test); **hiçbir test Win32 kabuğunu (pencere, Raw Input, kanal, tray) çalıştırmıyor**. Gerçek donanım/oyun: ÇALIŞTIRILMADI (T011-GC).
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| Y1 | YÜKSEK | PTT basılıyken yükseltilmiş pencereye ya da güvenli masaüstüne (UAC) geçilirse bırakma olayı gelmez; mikrofon açık kalır | 1. düzeltme turu: `InputLost` + masaüstü değişimi kancası + basılı tutma bekçisi; her girdi kaybı kapalı kapıyla biter |
+| O1 | ORTA | Tray simgesi oluşturulamasa da pencere gizlenebiliyor | 1. düzeltme turu |
+| O2 | ORTA | İkinci örneğin kanal istemcisi kimliğe bürünmeyi sınırlamıyor; adı her yerel kullanıcı önceden alabilir | 1. düzeltme turu (`SECURITY_IDENTIFICATION`) |
+| O3 | ORTA | Taşınabilir kip `secrets.bin`'i de exe klasörüne taşıyor (devralınan ACL) | **Entegratör kararı:** sırlar her zaman `%APPDATA%\SefaVoice` altında; taşınabilir kip yalnız sır içermeyen dosyaları taşır ([SECURITY §2](SECURITY.md)) |
+| D1–D7 | DÜŞÜK | Kapanış sırası; çıkışta kanal thread'i takılabilir; oturum thread'i ölürse 10 ms'lik döngü; Raw Input/winit sıra bağımlılığı; öne getirmede sahte Alt; yeniden eşitleme boşlukları; 4 test boşluğu | 1. düzeltme turu |

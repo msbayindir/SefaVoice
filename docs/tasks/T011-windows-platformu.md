@@ -1,6 +1,6 @@
 # T011 — Windows platformu: cihaz olayları, güç/ağ, PTT, tray
 
-**Durum:** IN_PROGRESS (2026-12-12)
+**Durum:** FIX_REQUIRED (2026-12-12, 1. düzeltme turu sürüyor)
 
 ## Amaç
 Ses cihazı değişimlerine, uyku/uyanmaya ve ağ değişimine dayanıklılık; oyun odaktayken çalışan push-to-talk ve kısayollar; tray simgesi; tek örnek.
