@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use common::*;
 use sv_core::net::control::{Candidate, CandidateList};
+// Yalnız `debug_assertions` ile derlenen STUN testi kullanır (sürüm derlemesi uyarısız).
+#[cfg(debug_assertions)]
 use sv_core::net::transport::Transport;
 use sv_net::discovery::stun::{
     MAX_STUN_MESSAGE_LEN, StunConfig, encode_binding_success, looks_like_stun, transaction_id,
@@ -228,20 +230,57 @@ async fn response_without_invite_is_rejected() {
 
 // --- STUN (aynı soket, yerel sahte sunucu) ---
 
+/// Sahte sunucu davranışı. Geri döngü eşlemesi döndüren davranışlar yalnız
+/// `debug_assertions` ile derlenen testlerde kullanılır (test izni; bkz.
+/// `stun_test_endpoint`), bu yüzden aynı koşulla kapılıdır.
 #[derive(Clone, Copy)]
 enum Fake {
     /// Doğru yanıt (gördüğü kaynak adresi).
+    #[cfg(debug_assertions)]
     Honest,
     /// Başka porttan yanıt (kaynak doğrulaması).
+    #[cfg(debug_assertions)]
     WrongSource,
     /// Yanlış işlem kimliği.
+    #[cfg(debug_assertions)]
     WrongTxid,
     /// Hiç yanıt vermez.
+    #[cfg(debug_assertions)]
     Silent,
     /// İlk isteği yutar, ikincisine yanıt verir (yeniden gönderim).
+    #[cfg(debug_assertions)]
     DropFirst,
     /// Gördüğü kaynak yerine bu adresi "dış adres" diye döndürür.
     Mapped(SocketAddr),
+}
+
+/// İsteği değiştirir; `true`: yanıt verme.
+#[cfg(debug_assertions)]
+fn tweak(kind: Fake, seen: usize, txid: &mut [u8; 12]) -> bool {
+    match kind {
+        Fake::Silent => true,
+        Fake::DropFirst => seen == 1,
+        Fake::WrongTxid => {
+            txid[0] ^= 0xFF;
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn tweak(_: Fake, _: usize, _: &mut [u8; 12]) -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
+fn wrong_source(kind: Fake) -> bool {
+    matches!(kind, Fake::WrongSource)
+}
+
+#[cfg(not(debug_assertions))]
+fn wrong_source(_: Fake) -> bool {
+    false
 }
 
 /// Yerel sahte STUN sunucusu; aldığı istek sayısını döndüren görev.
@@ -262,22 +301,16 @@ async fn fake_stun(kind: Fake) -> (SocketAddr, tokio::task::JoinHandle<usize>) {
             seen += 1;
             let mut txid = transaction_id(req).unwrap();
             let mut out = [0u8; MAX_STUN_MESSAGE_LEN];
-            match kind {
-                Fake::Silent => continue,
-                Fake::DropFirst if seen == 1 => continue,
-                Fake::WrongTxid => txid[0] ^= 0xFF,
-                _ => {}
+            if tweak(kind, seen, &mut txid) {
+                continue;
             }
             let mapped = match kind {
                 Fake::Mapped(a) => a,
+                #[allow(unreachable_patterns)]
                 _ => from,
             };
             let len = encode_binding_success(&txid, mapped, &[], &mut out).unwrap();
-            let s = if matches!(kind, Fake::WrongSource) {
-                &other
-            } else {
-                &sock
-            };
+            let s = if wrong_source(kind) { &other } else { &sock };
             s.send_to(&out[..len], from).await.unwrap();
         }
         seen

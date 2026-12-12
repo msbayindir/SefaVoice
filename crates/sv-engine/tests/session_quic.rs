@@ -495,17 +495,33 @@ fn simultaneous_paired_calls_converge_over_real_quic() {
     b.shutdown();
 }
 
+/// Kimliği önceden üretilmiş depo çifti: `new_smaller` ise A'nın (yeni sürüm) anahtarı
+/// B'ninkinden küçük (A karar veren), değilse büyük.
+fn stores_with_key_order(new_smaller: bool) -> (Arc<MemoryStore>, Arc<MemoryStore>) {
+    use sv_engine::session::load_or_create_identity;
+    loop {
+        let sa = Arc::new(MemoryStore::new());
+        let sb = Arc::new(MemoryStore::new());
+        let ka = load_or_create_identity(sa.as_ref()).unwrap().public_key();
+        let kb = load_or_create_identity(sb.as_ref()).unwrap().public_key();
+        let a_smaller = ka.cmp_lexicographic(&kb) == core::cmp::Ordering::Less;
+        if a_smaller == new_smaller {
+            return (sa, sb);
+        }
+    }
+}
+
 /// T010 inceleme ORTA-1 (karışık sürüm): B, v1.0 eşini benzetir — `Hello`'da `KeepLeg`
 /// yeteneğini bildirmez ve T006 varsayılan bekleme süresini (`dial_grace` 3 s) kullanır. Yeni
 /// sürüm A bunu görünce bacak kimliğini kullanmaz; iki uç da T006 tek bacak kuralını uygular
 /// ("KeepLeg bekle → zaman aşımı → kapat → yeniden ara" döngüsü yok). Davetle eşleşme ve 8 tur
 /// eşzamanlı eşleşmiş arama: her turda iki taraf `Bağlı`'ya yakınsar ve `KeepLeg` penceresinden
-/// (3 s) uzun kararlı kalır; bitiren/hata iletisi yok. Not: B yeni kodun eski kural yolunu
-/// çalıştırır (T006 `pinned_up`/`invited_up` ile aynı); gerçek v1.0 ikilisiyle koşu elle.
-#[test]
-fn mixed_version_peer_falls_back_to_single_leg_rule_over_real_quic() {
-    let sa = Arc::new(MemoryStore::new());
-    let sb = Arc::new(MemoryStore::new());
+/// (3 s) uzun kararlı kalır; bitiren/hata iletisi yok; **hiçbir uç `KeepLeg` göndermez ya da
+/// almaz** (eski kural yolu). Anahtar sırasının iki hali ayrı testlerdir (DÜŞÜK-A): yeni taraf
+/// karar veren (küçük anahtar) ya da takipçi (büyük anahtar). Not: B yeni kodun eski kural
+/// yolunu çalıştırır (T006 `pinned_up`/`invited_up` ile aynı); gerçek v1.0 ikilisiyle koşu elle.
+fn mixed_version_rounds(new_smaller: bool) {
+    let (sa, sb) = stores_with_key_order(new_smaller);
     let a = start(61, &sa);
     let b = {
         let s: Arc<dyn SecretStore> = sb.clone();
@@ -540,14 +556,107 @@ fn mixed_version_peer_falls_back_to_single_leg_rule_over_real_quic() {
         assert!(a.status().media_on && b.status().media_on, "tur {round}");
         assert_no_end(&a, round, "karışık sürüm arama");
         assert_no_end(&b, round, "karışık sürüm arama");
+        assert_eq!(
+            a.keep_leg_counts(),
+            (0, 0),
+            "tur {round}: yeni uç KeepLeg yolunda"
+        );
+        assert_eq!(
+            b.keep_leg_counts(),
+            (0, 0),
+            "tur {round}: eski uç KeepLeg yolunda"
+        );
         assert!(y.command(SessionCommand::HangUp));
         wait_state(&a, SessionState::Idle);
         wait_state(&b, SessionState::Idle);
         while a.try_event().is_some() || b.try_event().is_some() {}
     }
-    println!("ölçüm: karışık sürüm eşzamanlı arama yakınsama süreleri (ms, loopback): {took_ms:?}");
+    println!(
+        "ölçüm: karışık sürüm (yeni taraf {}) eşzamanlı arama yakınsama süreleri (ms, loopback): {took_ms:?}",
+        if new_smaller {
+            "küçük anahtarlı"
+        } else {
+            "büyük anahtarlı"
+        }
+    );
     a.shutdown();
     b.shutdown();
+}
+
+#[test]
+fn mixed_version_peer_falls_back_to_single_leg_rule_new_side_smaller_key() {
+    mixed_version_rounds(true);
+}
+
+#[test]
+fn mixed_version_peer_falls_back_to_single_leg_rule_new_side_larger_key() {
+    mixed_version_rounds(false);
+}
+
+/// T010-B DÜŞÜK-E (gerçek QUIC): kayıtlı ilk adreste **başka anahtarlı** dinleyen bir uç var,
+/// ikinci adreste gerçek eş. Sabitlenmiş arama ilk adresi yanlış anahtar diye eler (sürücü
+/// `AddrMismatch` bildirir), ikinci adresle bağlanır. Elenen adres kayıttan silinmez, sona
+/// düşer (DÜŞÜK-D). Yalnız geri döngü.
+#[test]
+fn pinned_dial_skips_wrong_key_address_and_connects_to_real_peer() {
+    use sv_core::redact::PeerAddr;
+    use sv_engine::session::load_or_create_identity;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(71, &sa);
+    let b = start(72, &sb);
+    pair_and_hang_up(&a, &b);
+    let ka = load_or_create_identity(sa.as_ref()).unwrap().public_key();
+    a.shutdown();
+    // Yanlış anahtarlı ama dürüst uç (A'yı sabitlemiş, dinliyor).
+    let impostor = {
+        let _g = rt.enter();
+        ep_at(73)
+    };
+    impostor.set_pinned_peer(Some(ka));
+    impostor.set_listening(true);
+    let wrong = impostor.local_addr().unwrap();
+    let b_addr = loopback(72, b.status().local_port);
+    {
+        let mut rec = sa.load().unwrap().unwrap();
+        assert!(
+            rec.set_peer_addrs(&[PeerAddr::new(wrong), PeerAddr::new(b_addr)])
+                .unwrap()
+        );
+        sa.save(&rec).unwrap();
+    }
+    let a = start(71, &sa);
+    // B oda açar: dinler, eşleşmiş eşin aramasını kabul eder (kendisi aramaz).
+    assert!(b.command(SessionCommand::CreateRoom));
+    wait_state(&b, SessionState::Listening);
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(
+        a.addr_mismatch_count() >= 1,
+        "sürücü AddrMismatch bildirmedi"
+    );
+    assert_eq!(
+        impostor
+            .accept_stats()
+            .delivered
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    // Elenen adres kayıtta korunur, sona düşer.
+    assert_eq!(stored_addrs(&sa), vec![b_addr, wrong]);
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    a.shutdown();
+    b.shutdown();
+    drop(impostor);
+    drop(rt);
 }
 
 /// REVIEW T006 DÜŞÜK-9: kontrol kanalları sınırlıdır. Kontrol thread'i takılıyken UI
@@ -940,6 +1049,11 @@ fn cross_legs_converge_over_impaired_real_quic() {
             to_b.set_blackhole(true);
         }
         let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let (sent0, recv0) = {
+            let (sa0, ra0) = a.keep_leg_counts();
+            let (sb0, rb0) = b.keep_leg_counts();
+            (sa0 + sb0, ra0 + rb0)
+        };
         let t0 = Instant::now();
         assert!(x.command(SessionCommand::CallPairedPeer));
         if round % 3 == 1 {
@@ -954,6 +1068,16 @@ fn cross_legs_converge_over_impaired_real_quic() {
             b.status().state
         );
         took_ms.push(t0.elapsed().as_millis());
+        // ORTA-A: yakınsama `KeepLeg` yolundan geçti (eski tek bacak kuralı değil): karar veren
+        // gönderdi, takipçi aldı.
+        let (sa1, ra1) = a.keep_leg_counts();
+        let (sb1, rb1) = b.keep_leg_counts();
+        assert!(
+            sa1 + sb1 > sent0 && ra1 + rb1 > recv0,
+            "tur {round}: KeepLeg yolu kullanılmadı (gönderilen {sent0}→{}, alınan {recv0}→{})",
+            sa1 + sb1,
+            ra1 + rb1
+        );
         // `KeepLeg` penceresinden (3 s) uzun kararlılık.
         std::thread::sleep(Duration::from_millis(3500));
         assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
@@ -1050,6 +1174,12 @@ fn two_way_invite_end_to_end_when_host_unreachable() {
         t0.elapsed()
     );
     assert_eq!(wa, wb, "iki uç aynı bacağı tuttu");
+    // ORTA-A: davet bacakları `KeepLeg` ile tekilleştirildi (Ek B).
+    let (ka, kb) = (a.keep_leg_counts(), b.keep_leg_counts());
+    assert!(
+        ka.0 + kb.0 > 0 && ka.1 + kb.1 > 0,
+        "KeepLeg yolu kullanılmadı: {ka:?} {kb:?}"
+    );
     assert!(a.command(SessionCommand::ConfirmSas(true)));
     assert!(b.command(SessionCommand::ConfirmSas(true)));
     wait_state(&a, SessionState::Connected);
