@@ -58,6 +58,17 @@ pub enum NetError {
     /// başlamış (davet yalnızca bellekte). Sabitlenmiş kipte: eş bizi sabitlememiş/unutmuş.
     #[error("net: rejected by peer")]
     RejectedByPeer,
+    /// Yanıt kodu geçersiz: biçim, sağlama, oturum kimliği ya da MAC uymuyor (T010). Hangi
+    /// denetimin kaldığı bilerek ayırt edilmez (sınama kâhini yok).
+    #[error("net: invalid response code")]
+    InvalidResponse,
+    /// STUN kapalı: dış adres sorgusu yapılmadı (varsayılan; T010). Hiçbir paket/DNS yok.
+    #[error("net: stun disabled")]
+    StunDisabled,
+    /// STUN sorgusu sonuç vermedi (yanıt yok, geçersiz yanıt ya da çözümlenemeyen sunucu).
+    /// Ayrıntı (sunucu adı/adresi) taşınmaz.
+    #[error("net: stun query failed")]
+    StunFailed,
 }
 
 impl From<WireError> for NetError {
@@ -99,7 +110,10 @@ impl From<NetError> for TransportError {
             | NetError::VersionMismatch
             | NetError::AuthRejected(_)
             | NetError::InvalidInvite
-            | NetError::InviteExpired => Self::NotConnected,
+            | NetError::InviteExpired
+            | NetError::InvalidResponse
+            | NetError::StunDisabled
+            | NetError::StunFailed => Self::NotConnected,
         }
     }
 }

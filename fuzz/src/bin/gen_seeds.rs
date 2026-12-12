@@ -104,6 +104,50 @@ fn main() {
     body.extend_from_slice(&raw[..raw.len() - 4]);
     write(dir, "invite_binary", "invite_body", &body);
 
+    // T010: yanıt kodu (metin ve ikili) — davet rastgele değer içerir, her koşuda değişir.
+    let decoded = sv_net::invite::InviteCode::decode(text.expose()).expect("davet");
+    let mut rc = CandidateList::new();
+    for a in [
+        "203.0.113.9:51000",
+        "[2001:db8::9]:51000",
+        "192.168.1.20:51000",
+    ] {
+        rc.push(Candidate::new(a.parse().expect("adres")).expect("aday"))
+            .expect("liste");
+    }
+    let resp = sv_net::invite::ResponseCode::create(&decoded, PublicKey::from_bytes([9; 32]), &rc)
+        .expect("yanıt");
+    write(dir, "response_code", "response", resp.expose().as_bytes());
+    write(
+        dir,
+        "response_code",
+        "response_bin",
+        &data_encoding_free_decode(&resp.expose()[4..]),
+    );
+
+    // T010: STUN Binding yanıtları (belirlenimci).
+    use sv_net::discovery::stun::{MAX_STUN_MESSAGE_LEN, encode_binding_success};
+    let txid = [0xA5u8; 12];
+    let mut sb = [0u8; MAX_STUN_MESSAGE_LEN];
+    for (name, addr, extra) in [
+        ("v4", "192.0.2.1:32853", &[][..]),
+        (
+            "v6",
+            "[2001:db8:1234:5678:11:2233:4455:6677]:32853",
+            &[][..],
+        ),
+        // Bilinmeyen isteğe bağlı öznitelik (0x8022 SOFTWARE, 4 B) ile.
+        (
+            "v4_software",
+            "198.51.100.7:47000",
+            &[0x80, 0x22, 0, 4, b't', b'e', b's', b't'][..],
+        ),
+    ] {
+        let n = encode_binding_success(&txid, addr.parse().expect("adres"), extra, &mut sb)
+            .expect("stun");
+        write(dir, "stun_response", name, &sb[..n]);
+    }
+
     // v1 tohumları: ürün kodlayıcısı artık yalnız v2 yazar; v1 (eski kayıt, okunup
     // yükseltilir) sabit baytlarla üretilir ki üretici yeniden çalışınca v2 yazmasın.
     write(dir, "secrets_record", "no_peer", &v1_record(None, [1; 32]));

@@ -63,6 +63,15 @@ pub struct SefaApp {
     pub invite: Option<SecretString>,
     pub invite_copied: bool,
     pub invite_input: String,
+    /// İki yönlü davet (T010): katılımcının host'a göndereceği yanıt kodu (bellekte).
+    pub response: Option<SecretString>,
+    pub response_copied: bool,
+    /// Host: yapıştırılan yanıt kodu.
+    pub response_input: String,
+    /// "Dış adresimi otomatik bul" (STUN). Kalıcı değil: her açılışta kapalı.
+    pub stun_enabled: bool,
+    /// STUN sunucusu (boş = önerilen varsayılan).
+    pub stun_server: String,
     pub peer_addr_input: String,
     /// Elle girilen internet adresi (isteğe bağlı; yalnız bellekte, loglanmaz).
     pub internet_addr_input: String,
@@ -89,6 +98,11 @@ impl SefaApp {
             invite: None,
             invite_copied: false,
             invite_input: String::new(),
+            response: None,
+            response_copied: false,
+            response_input: String::new(),
+            stun_enabled: false,
+            stun_server: String::from(sv_net::discovery::stun::DEFAULT_STUN_SERVER),
             peer_addr_input: String::new(),
             internet_addr_input: String::new(),
             invite_extra: Vec::new(),
@@ -172,6 +186,10 @@ impl SefaApp {
                 {
                     self.message = Some((BUSY_TEXT, true));
                 }
+                // Ön açıklamadan önce açılmış STUN anahtarı.
+                if self.stun_enabled {
+                    self.apply_stun();
+                }
                 // Ön açıklamadan önce girilmiş eş adresi (eşleşmiş arama) komuttan önce verilir.
                 let _ = self.apply_peer_address();
                 if let Some(cmd) = self.pending.take() {
@@ -252,6 +270,11 @@ impl SefaApp {
             SessionEvent::State(s) => {
                 if !matches!(s, SessionState::Listening) {
                     self.drop_invite();
+                    self.response_input.clear();
+                }
+                if !matches!(s, SessionState::Connecting) {
+                    self.response = None;
+                    self.response_copied = false;
                 }
                 if !matches!(s, SessionState::ConnectedProvisional) {
                     self.sas = None;
@@ -260,6 +283,10 @@ impl SefaApp {
             SessionEvent::InviteReady(code) => {
                 self.invite = Some(code);
                 self.invite_copied = false;
+            }
+            SessionEvent::ResponseReady(code) => {
+                self.response = Some(code);
+                self.response_copied = false;
             }
             SessionEvent::SasPrompt {
                 words,
@@ -312,6 +339,55 @@ impl SefaApp {
                 self.message = Some(("Pano kullanılamadı; kodu elle seçip kopyalayın.", true));
             }
         }
+    }
+
+    /// "Dış adresimi otomatik bul" anahtarını oturuma uygular (yalnız bellekte).
+    pub fn apply_stun(&mut self) {
+        let Some(h) = self.handle.as_ref() else {
+            return;
+        };
+        let server = self.stun_enabled.then_some(self.stun_server.as_str());
+        match h.set_stun(server) {
+            Ok(true) => {}
+            Ok(false) => self.message = Some((BUSY_TEXT, true)),
+            Err(_) => {
+                self.message = Some((
+                    "Sunucu adresi anlaşılamadı. Örnek: stun.cloudflare.com:3478",
+                    true,
+                ));
+            }
+        }
+    }
+
+    pub fn copy_response(&mut self) {
+        let Some(code) = self.response.as_ref() else {
+            return;
+        };
+        match Clipboard::copy_secret(code.expose()) {
+            Ok(()) => self.response_copied = true,
+            Err(_) => {
+                self.message = Some(("Pano kullanılamadı; kodu elle seçip kopyalayın.", true));
+            }
+        }
+    }
+
+    pub fn paste_response(&mut self) {
+        match Clipboard::paste_text() {
+            Ok(t) => self.response_input = t.trim().to_owned(),
+            Err(_) => self.message = Some(("Panoda metin bulunamadı.", true)),
+        }
+    }
+
+    /// Host: katılımcının yanıt kodunu oturuma verir.
+    pub fn accept_response(&mut self) {
+        let text = std::mem::take(&mut self.response_input);
+        if text.trim().is_empty() {
+            return;
+        }
+        self.message = None;
+        self.send(SessionCommand::AcceptInviteResponse(SecretString::new(
+            text,
+        )));
     }
 
     pub fn paste_invite(&mut self) {

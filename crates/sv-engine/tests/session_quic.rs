@@ -626,6 +626,10 @@ impl std::io::Write for LogBuf {
 /// T007 hazırlığı: elle eklenen internet adresi davette **ilk** adaydır, LAN adresi sonra
 /// gelir. İlk aday ulaşılamaz (kapalı port) iken katılan taraf ikinci adayla makul sürede
 /// bağlanır. Elle girilen adres hiçbir log düzeyinde (ürün süzgeci, TRACE) yazılmaz.
+///
+/// `set_invite_extra_candidates_unchecked` yalnız `debug_assertions` ya da `test-util` ile
+/// derlenir; test aynı koşulla kapılanır ki `cargo test --release` derlensin (T007H-B-D1).
+#[cfg(any(debug_assertions, feature = "test-util"))]
 #[test]
 fn extra_internet_candidate_is_first_and_unreachable_first_candidate_falls_back() {
     use sv_core::redact::PeerAddr;
@@ -706,11 +710,13 @@ fn extra_internet_candidate_is_first_and_unreachable_first_candidate_falls_back(
     );
 }
 
-/// Davetle katılmada toplam deneme süresi [`INVITE_DIAL_BUDGET`] ile sınırlıdır: davette
-/// 6 yanıtsız aday var (açık ama hiç yanıt vermeyen UDP soketleri; ICMP hatası da yok,
-/// her aday sv-net bağlantı süresinin (5 s) sonuna kadar bekletir). Bütçe olmasa katılma
-/// ~30 s sürerdi; bütçeyle ~20 s'de hata verip `Boşta`'ya döner. Gerçek saat, yalnız
-/// geri döngü (dış ağ yok); ~20 s sürer.
+/// Davetle katılmada bir arama turunun toplam deneme süresi [`INVITE_DIAL_BUDGET`] ile
+/// sınırlıdır: davette 6 yanıtsız aday var (açık ama hiç yanıt vermeyen UDP soketleri; ICMP
+/// hatası da yok, her aday sv-net bağlantı süresinin (5 s) sonuna kadar bekletir). Bütçe
+/// olmasa tur ~30 s sürerdi; bütçeyle ~20 s'de biter. T010'dan beri katılımcı tur bitince
+/// `Boşta`'ya dönmez: yanıt kodunu gösterip host'un aramasını bekler ("karşı tarafa doğrudan
+/// ulaşılamadı" bildirimi) ve geri çekilerek yeniden dener; ölçülen süre ilk turun sonudur.
+/// Gerçek saat, yalnız geri döngü (dış ağ yok); ~20 s sürer.
 ///
 /// [`INVITE_DIAL_BUDGET`]: sv_engine::session::INVITE_DIAL_BUDGET
 #[test]
@@ -749,9 +755,12 @@ fn invite_dial_with_many_silent_candidates_is_bounded_by_budget() {
     wait_state(&b, SessionState::Connecting);
     let end = t0 + Duration::from_secs(45);
     let mut err = None;
+    let mut response = false;
     while err.is_none() && Instant::now() < end {
         match b.try_event() {
             Some(SessionEvent::Error(m)) => err = Some(m),
+            Some(SessionEvent::Notice(m)) if m == text::WAITING_FOR_HOST => err = Some(m),
+            Some(SessionEvent::ResponseReady(_)) => response = true,
             Some(_) => {}
             None => std::thread::sleep(Duration::from_millis(10)),
         }
@@ -759,7 +768,9 @@ fn invite_dial_with_many_silent_candidates_is_bounded_by_budget() {
     let took = t0.elapsed();
     let msg = err.unwrap_or_else(|| panic!("katılma {took:?} içinde bitmedi"));
     println!("ölçüm: 6 yanıtsız adayla katılma {took:?} sonra hata (loopback)");
-    assert_eq!(msg, text::FIREWALL, "beklenen ileti");
+    assert_eq!(msg, text::WAITING_FOR_HOST, "beklenen ileti");
+    assert!(response, "yanıt kodu üretildi");
+    assert_eq!(b.status().state, SessionState::Connecting);
     // Alt sınır: adaylar gerçekten denendi (hemen düşmedi); üst sınır: bütçe + pay.
     assert!(
         took >= INVITE_DIAL_BUDGET - Duration::from_secs(1),
@@ -769,7 +780,225 @@ fn invite_dial_with_many_silent_candidates_is_bounded_by_budget() {
         took < INVITE_DIAL_BUDGET + Duration::from_secs(4),
         "toplam süre bütçeyle sınırlanmadı: {took:?}"
     );
+    // Kullanıcı vazgeçer: katılma iptal edilir.
+    assert!(b.command(SessionCommand::CancelInvite));
     wait_state(&b, SessionState::Idle);
+    b.shutdown();
+    drop(silent);
+}
+
+// ---------------------------------------------------------------------------
+// T010: gecikme/kayıp/kara delik vekilli gerçek QUIC çapraz bacak yakınsaması
+// ---------------------------------------------------------------------------
+
+/// Yol ölümünü hızlı görmek için kısaltılmış keep-alive/boşta süresi (yalnız bu test).
+fn fast_cfg(last: u8) -> RuntimeConfig {
+    let mut cfg = runtime_cfg(last);
+    cfg.session.endpoint.keepalive = Duration::from_millis(500);
+    cfg.session.endpoint.idle_timeout = Duration::from_secs(2);
+    cfg.session.pipeline =
+        sv_engine::pipeline::PipelineConfig::default().for_transport(&cfg.session.endpoint);
+    cfg
+}
+
+fn wait_state_for(h: &SessionHandle, want: SessionState, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if h.status().state == want {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// ADR-002 Ek A (T006-D1 devri): iki gerçek tutamaç, aralarında **iki gecikme/kayıp
+/// vekili** (A→B ve B→A yolları ayrı; 25 ms + 0–20 ms titreşim, %3 kayıp, iki yön) ile
+/// eşleşmiş aramayı **aynı anda** başlatır. Her turda iki bacak da kurulabilir; küçük
+/// anahtarlı taraf `KeepLeg` ile birini seçer, iki taraf **tek bacakta** `Bağlı`'ya yakınsar ve
+/// 3 s'lik `KeepLeg` penceresinden uzun süre kararlı kalır; "karşı taraf kapattı"/bağlantı
+/// kaybı iletisi çıkmaz. Turlar arasında:
+/// - bir yol kara delikteyken arama (yalnız diğer yön bağlanır),
+/// - görüşme sırasında iki yol 3 s kara delik → iki taraf `YenidenBağlanıyor` → yol açılınca
+///   yeniden bağlanır (aynı oturum, sabit kip).
+///
+/// Gerçek saat, yalnız geri döngü. Yaklaşık 60–90 s.
+#[test]
+fn cross_legs_converge_over_impaired_real_quic() {
+    use sv_net::impair::{ImpairConfig, ImpairProxy};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let start_fast = |last: u8, store: &Arc<MemoryStore>| {
+        let s: Arc<dyn SecretStore> = store.clone();
+        SessionHandle::start(fast_cfg(last), s, None, None).unwrap()
+    };
+    let a = start_fast(51, &sa);
+    let b = start_fast(52, &sb);
+    pair_and_hang_up(&a, &b);
+    let a_addr = loopback(51, a.status().local_port);
+    let b_addr = loopback(52, b.status().local_port);
+    let imp = |seed: u64| ImpairConfig {
+        seed,
+        loss: 0.03,
+        delay: Duration::from_millis(25),
+        jitter: Duration::from_millis(20),
+        ..ImpairConfig::default()
+    };
+    let rounds = 8usize;
+    let mut took_ms = Vec::new();
+    for round in 0..rounds {
+        let seed = 100 + round as u64;
+        // Her tur yeni vekiller (vekil ilk göndereni istemci sayar).
+        let (to_b, to_a) = rt.block_on(async {
+            (
+                ImpairProxy::start(lo(53), b_addr, imp(seed), imp(seed + 50))
+                    .await
+                    .unwrap(),
+                ImpairProxy::start(lo(54), a_addr, imp(seed + 100), imp(seed + 150))
+                    .await
+                    .unwrap(),
+            )
+        });
+        assert!(a.set_peer_address(to_b.front_addr()));
+        assert!(b.set_peer_address(to_a.front_addr()));
+        std::thread::sleep(Duration::from_millis(50));
+        // Tur 3: A→B yolu kara delikte; yalnız B'nin bacağı kurulabilir.
+        if round == 3 {
+            to_b.set_blackhole(true);
+        }
+        let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let t0 = Instant::now();
+        assert!(x.command(SessionCommand::CallPairedPeer));
+        if round % 3 == 1 {
+            std::thread::sleep(Duration::from_millis((round as u64 * 13) % 60));
+        }
+        assert!(y.command(SessionCommand::CallPairedPeer));
+        assert!(
+            wait_state_for(&a, SessionState::Connected, Duration::from_secs(20))
+                && wait_state_for(&b, SessionState::Connected, Duration::from_secs(20)),
+            "tur {round}: yakınsamadı ({:?}/{:?})",
+            a.status().state,
+            b.status().state
+        );
+        took_ms.push(t0.elapsed().as_millis());
+        // `KeepLeg` penceresinden (3 s) uzun kararlılık.
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
+        assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
+        assert!(a.status().media_on && b.status().media_on, "tur {round}");
+        assert_no_end(&a, round, "arama");
+        assert_no_end(&b, round, "arama");
+        to_b.set_blackhole(false);
+        if round == 5 {
+            // Görüşme sırasında iki yol kara delik: yol ölür, iki taraf yeniden bağlanmaya
+            // geçer; yol açılınca aynı vekiller üzerinden yeniden bağlanır.
+            to_b.set_blackhole(true);
+            to_a.set_blackhole(true);
+            assert!(wait_state_for(
+                &a,
+                SessionState::Reconnecting,
+                Duration::from_secs(10)
+            ));
+            assert!(wait_state_for(
+                &b,
+                SessionState::Reconnecting,
+                Duration::from_secs(10)
+            ));
+            std::thread::sleep(Duration::from_millis(1000));
+            to_b.set_blackhole(false);
+            to_a.set_blackhole(false);
+            assert!(
+                wait_state_for(&a, SessionState::Connected, Duration::from_secs(30))
+                    && wait_state_for(&b, SessionState::Connected, Duration::from_secs(30)),
+                "tur {round}: kara delikten sonra yeniden bağlanmadı ({:?}/{:?})",
+                a.status().state,
+                b.status().state
+            );
+            std::thread::sleep(Duration::from_millis(3500));
+            assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
+            assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
+            // Yol kaybı iletisi değil, yeniden bağlanma; "kapattı" yok.
+            assert_no_end(&a, round, "yeniden bağlanma");
+            assert_no_end(&b, round, "yeniden bağlanma");
+        }
+        assert!(y.command(SessionCommand::HangUp));
+        assert!(wait_state_for(&a, SessionState::Idle, T10), "tur {round}");
+        assert!(wait_state_for(&b, SessionState::Idle, T10), "tur {round}");
+        while a.try_event().is_some() || b.try_event().is_some() {}
+        drop((to_a, to_b));
+    }
+    println!("ölçüm: vekilli eşzamanlı arama yakınsama süreleri (ms, loopback): {took_ms:?}");
+    a.shutdown();
+    b.shutdown();
+}
+
+/// T010 iki yönlü davet uçtan uca: davetteki host adresi katılımcıdan **ulaşılamaz**
+/// (yanıtsız soket; tek yönlü yol kapalı). Katılımcı yanıt kodunu gösterir; host yapıştırınca
+/// katılımcıyı arar; iki tarafta aynı SAS → çift onay → eşleşme. Ardından eşleşmiş arama
+/// çalışır. STUN kapalı: hiçbir dış istek yok.
+#[test]
+fn two_way_invite_end_to_end_when_host_unreachable() {
+    let silent = std::net::UdpSocket::bind(lo(63)).unwrap();
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let mut ca = runtime_cfg(61);
+    ca.candidates = CandidateSource::Fixed(vec![silent.local_addr().unwrap()]);
+    let a = SessionHandle::start(ca, sa.clone(), None, None).unwrap();
+    let b = start(62, &sb);
+    let mut seen = Vec::new();
+    assert!(a.command(SessionCommand::CreateRoom));
+    let SessionEvent::InviteReady(code) =
+        wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::InviteReady(_)))
+    else {
+        unreachable!()
+    };
+    assert!(b.command(SessionCommand::JoinWithInvite(code)));
+    let SessionEvent::ResponseReady(resp) = wait_event(&b, &mut seen, |e| {
+        matches!(e, SessionEvent::ResponseReady(_))
+    }) else {
+        unreachable!()
+    };
+    assert!(resp.expose().starts_with("SVR1"));
+    assert_eq!(b.status().state, SessionState::Connecting);
+    let t0 = Instant::now();
+    assert!(a.command(SessionCommand::AcceptInviteResponse(resp)));
+    let SessionEvent::SasPrompt { words: wa, .. } = wait_event(&a, &mut seen, |e| {
+        matches!(e, SessionEvent::SasPrompt { .. })
+    }) else {
+        unreachable!()
+    };
+    let SessionEvent::SasPrompt { words: wb, .. } = wait_event(&b, &mut seen, |e| {
+        matches!(e, SessionEvent::SasPrompt { .. })
+    }) else {
+        unreachable!()
+    };
+    println!(
+        "ölçüm: yanıt kodu → iki tarafta SAS istemi {:?} (loopback)",
+        t0.elapsed()
+    );
+    assert_eq!(wa, wb, "iki uç aynı bacağı tuttu");
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(pinned(&sa).is_some() && pinned(&sb).is_some());
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    // Eşleşmiş arama (katılımcı, host'un kaydedilmiş adresini bilir).
+    assert!(b.set_peer_address(loopback(61, a.status().local_port)));
+    assert!(a.set_peer_address(loopback(62, b.status().local_port)));
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    assert!(b.command(SessionCommand::CallPairedPeer));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    a.shutdown();
     b.shutdown();
     drop(silent);
 }

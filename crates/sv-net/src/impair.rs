@@ -39,6 +39,8 @@ use sv_core::signal::WakeSignal;
 
 use crate::error::NetError;
 
+pub mod simnet;
+
 /// Gilbert–Elliott patlamalı kayıp modeli.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GilbertElliott {
@@ -246,6 +248,7 @@ pub struct ImpairProxy {
     up: Arc<std::sync::Mutex<Impairment>>,
     down: Arc<std::sync::Mutex<Impairment>>,
     forwarded: Arc<AtomicU64>,
+    blackhole: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl core::fmt::Debug for ImpairProxy {
@@ -296,14 +299,18 @@ impl ImpairProxy {
         let down = Arc::new(std::sync::Mutex::new(Impairment::new(down, now)));
         let in_flight = Arc::new(AtomicU64::new(0));
         let forwarded = Arc::new(AtomicU64::new(0));
+        let blackhole = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = tokio::spawn(proxy_loop(
             front_sock,
             back_sock,
             target,
-            up.clone(),
-            down.clone(),
-            in_flight,
-            forwarded.clone(),
+            ProxyShared {
+                up: up.clone(),
+                down: down.clone(),
+                in_flight,
+                forwarded: forwarded.clone(),
+                blackhole: blackhole.clone(),
+            },
         ));
         Ok(Self {
             front_addr,
@@ -311,7 +318,14 @@ impl ImpairProxy {
             up,
             down,
             forwarded,
+            blackhole,
         })
+    }
+
+    /// Kara delik (T010): açıkken iki yönde de her paket sessizce atılır (ICMP yok); kapatınca
+    /// iletim sürer. Yol ölümü/NAT eşlemesinin düşmesi benzetimi.
+    pub fn set_blackhole(&self, on: bool) {
+        self.blackhole.store(on, Ordering::Release);
     }
 
     /// İstemcinin bağlanacağı adres.
@@ -358,15 +372,27 @@ fn schedule(
     });
 }
 
-async fn proxy_loop(
-    front: Arc<tokio::net::UdpSocket>,
-    back: Arc<tokio::net::UdpSocket>,
-    target: SocketAddr,
+struct ProxyShared {
     up: Arc<std::sync::Mutex<Impairment>>,
     down: Arc<std::sync::Mutex<Impairment>>,
     in_flight: Arc<AtomicU64>,
     forwarded: Arc<AtomicU64>,
+    blackhole: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn proxy_loop(
+    front: Arc<tokio::net::UdpSocket>,
+    back: Arc<tokio::net::UdpSocket>,
+    target: SocketAddr,
+    sh: ProxyShared,
 ) {
+    let ProxyShared {
+        up,
+        down,
+        in_flight,
+        forwarded,
+        blackhole,
+    } = sh;
     let mut client: Option<SocketAddr> = None;
     let mut buf_f = vec![0u8; 65536];
     let mut buf_b = vec![0u8; 65536];
@@ -375,7 +401,7 @@ async fn proxy_loop(
             r = front.recv_from(&mut buf_f) => {
                 let Ok((n, from)) = r else { break };
                 client.get_or_insert(from);
-                if client != Some(from) {
+                if client != Some(from) || blackhole.load(Ordering::Acquire) {
                     continue;
                 }
                 let v = up.lock().map(|mut g| g.decide(n, Instant::now())).unwrap_or(Verdict::Drop);
@@ -390,7 +416,7 @@ async fn proxy_loop(
             r = back.recv_from(&mut buf_b) => {
                 let Ok((n, from)) = r else { break };
                 let Some(c) = client else { continue };
-                if from != target {
+                if from != target || blackhole.load(Ordering::Acquire) {
                     continue;
                 }
                 let v = down.lock().map(|mut g| g.decide(n, Instant::now())).unwrap_or(Verdict::Drop);

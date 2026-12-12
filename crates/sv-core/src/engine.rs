@@ -9,6 +9,28 @@ use crate::audio::Direction;
 use crate::pipeline::{NsMode, PipelineThread};
 use crate::redact::{SasWords, SecretString};
 
+/// Etkin bağlantının modu (UI raporu; T010). Gerçek bağlantı verisinden (uzak adresin
+/// sınıfı, bağlantının nasıl kurulduğu) türetilir; adres içermez. `Delinmiş` ile `Doğrudan
+/// IPv4` ayrımı sezgiseldir: iki taraf aynı anda ararken kurulan genel IPv4 bağlantısı
+/// "delinmiş" sayılır (DOĞRULANMADI: gerçek NAT'larla iki-PC ölçümü T010 elle testi).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ConnectionMode {
+    /// Bağlantı yok ya da belirlenemedi.
+    #[default]
+    Unknown,
+    /// Yerel ağ (özel/bağlantı-yerel/geri döngü adres).
+    Lan,
+    /// Genel IPv4 adresine doğrudan (port yönlendirme, açık NAT).
+    DirectV4,
+    /// Genel IPv6.
+    Ipv6,
+    /// NAT delinerek (eşzamanlı arama) kurulan genel IPv4.
+    Punched,
+    /// Overlay/paylaşılan adres alanı (100.64.0.0/10: Tailscale vb.).
+    Overlay,
+}
+
 /// Oturum durumu (ARCHITECTURE §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SessionState {

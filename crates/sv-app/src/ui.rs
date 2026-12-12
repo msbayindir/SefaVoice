@@ -66,6 +66,8 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
             st.state,
             SessionState::Connected | SessionState::ConnectedProvisional
         ) {
+            // Bağlantı modu gerçek bağlantıdan (adres gösterilmez).
+            ui.label(sv_engine::session::connection_mode_text(st.mode));
             peer_media(ui, st.peer_muted, st.peer_deafened);
         }
         if let Some((m, is_err)) = app.message {
@@ -82,6 +84,7 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
             SessionState::Listening => listening(app, ui),
             SessionState::Connecting | SessionState::Authenticating => {
                 ui.label("Bağlantı kuruluyor. Karşı tarafın uygulaması açık olmalı.");
+                response_out(app, ui);
                 if ui.button("İptal").clicked() {
                     app.send(SessionCommand::HangUp);
                 }
@@ -149,6 +152,7 @@ fn idle(app: &mut SefaApp, ui: &mut egui::Ui) {
     {
         ui.colored_label(WARN, sv_engine::session::text::INTERNAL_ADDRESS_WARNING);
     }
+    stun_switch(app, ui);
     ui.add_space(8.0);
     ui.label("Davet koduyla katıl:");
     ui.horizontal(|ui| {
@@ -219,8 +223,66 @@ fn listening(app: &mut SefaApp, ui: &mut egui::Ui) {
     } else {
         ui.label("Davet hazırlanıyor…");
     }
+    ui.add_space(8.0);
+    ui.label("Karşı taraf size bir yanıt kodu gönderdiyse buraya yapıştırın:");
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.response_input)
+                .password(true)
+                .hint_text("SVR1…")
+                .desired_width(260.0),
+        );
+        if ui.button("Panodan yapıştır").clicked() {
+            app.paste_response();
+        }
+        if ui.button("Yanıt kodunu gir").clicked() {
+            app.accept_response();
+        }
+    });
     if ui.button("Odayı kapat").clicked() {
         app.send(SessionCommand::CancelInvite);
+    }
+}
+
+/// Katılımcı: host'a geri gönderilecek yanıt kodu (iki yönlü davet).
+fn response_out(app: &mut SefaApp, ui: &mut egui::Ui) {
+    if app.response.is_none() {
+        return;
+    }
+    ui.label(
+        "Karşı tarafa doğrudan ulaşılamazsa: aşağıdaki yanıt kodunu davet sahibine gönderin;          o yapıştırınca bağlantı iki yönden denenir.",
+    );
+    ui.horizontal(|ui| {
+        if ui.button("Yanıt kodunu kopyala").clicked() {
+            app.copy_response();
+        }
+        if app.response_copied {
+            ui.label("Kopyalandı (pano geçmişine ve buluta alınmaz).");
+        }
+    });
+    ui.colored_label(
+        WARN,
+        "Yanıt kodu bu bilgisayarın ağ adresini içerir; yalnız davet sahibine gönderin.",
+    );
+}
+
+/// "Dış adresimi otomatik bul" (STUN) anahtarı: varsayılan kapalı, kalıcı değil.
+fn stun_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let before = app.stun_enabled;
+    ui.checkbox(&mut app.stun_enabled, "Dış adresimi otomatik bul");
+    if app.stun_enabled {
+        ui.label("Bu sunucu yalnız dış IP adresinizi ve zamanı görür, ses oradan geçmez.");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut app.stun_server)
+                .hint_text(sv_net::discovery::stun::DEFAULT_STUN_SERVER)
+                .desired_width(260.0),
+        );
+        if r.lost_focus() {
+            app.apply_stun();
+        }
+    }
+    if before != app.stun_enabled {
+        app.apply_stun();
     }
 }
 

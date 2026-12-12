@@ -10,6 +10,10 @@
 //! - Sunucu rolü: sabitlenmiş anahtar kabul; **bilinmeyen anahtar yalnızca etkin davet varken**
 //!   TLS'i tamamlayabilir (ve sonra yalnızca `Auth` gönderebilir — `transport` modülü).
 //!   Etkin davet yokken yabancı anahtar TLS düzeyinde reddedilir.
+//! - İki yönlü davet (T010): host yanıt kodunu kabul edince davet yalnız yanıt kodundaki
+//!   katılımcı anahtarını kabul eder; katılımcı davetle katılırken (yanıt kodu üretmişken)
+//!   sunucu rolünde **yalnız davetteki host anahtarını** kabul eder ([`PeerClass::InviteHost`]).
+//!   Böylece iki yönlü akışta iki rol de beklenen anahtarı TLS düzeyinde sabitler.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -23,7 +27,7 @@ use subtle::ConstantTimeEq;
 use sv_core::redact::PublicKey;
 
 use crate::identity::parse_ed25519_spki;
-use crate::invite::HostInvite;
+use crate::invite::{HostInvite, InviteCode};
 use crate::tls::ED25519_ONLY;
 
 /// Sunucu tarafı (dinleyen) güven durumu: motor/oturum katmanı günceller, doğrulayıcı okur.
@@ -36,6 +40,8 @@ pub struct ServerTrust {
 struct TrustInner {
     pinned: Option<PublicKey>,
     invite: Option<Arc<HostInvite>>,
+    /// Katılımcı rolü (iki yönlü davet): host'un bizi araması beklenir.
+    joining: Option<Arc<InviteCode>>,
 }
 
 impl core::fmt::Debug for ServerTrust {
@@ -44,6 +50,7 @@ impl core::fmt::Debug for ServerTrust {
         f.debug_struct("ServerTrust")
             .field("has_pinned", &s.pinned.is_some())
             .field("has_invite", &s.invite.is_some())
+            .field("joining", &s.joining.is_some())
             .finish()
     }
 }
@@ -55,6 +62,9 @@ pub enum PeerClass {
     Pinned,
     /// Bilinmeyen anahtar, etkin davet var: yalnızca `Auth` gönderebilir.
     InviteCandidate,
+    /// Katılırken (iki yönlü davet) bizi arayan host: anahtar davettekine eşit. Bu
+    /// bağlantıda Auth'u **biz** (katılımcı, sunucu rolünde) göndeririz.
+    InviteHost,
     /// Kabul edilmez (TLS'te zaten reddedilmiş olmalı; savunma derinliği).
     Rejected,
 }
@@ -99,6 +109,19 @@ impl ServerTrust {
         self.snapshot().pinned
     }
 
+    /// Katılımcı rolünü ayarlar/siler (iki yönlü davet; davet yalnız bellekte).
+    pub fn set_joining(&self, invite: Option<Arc<InviteCode>>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .joining = invite;
+    }
+
+    /// Katılımcı rolündeki davet (varsa).
+    pub fn joining(&self) -> Option<Arc<InviteCode>> {
+        self.snapshot().joining
+    }
+
     /// Anahtarı sınıflandırır (sabit-zamanlı karşılaştırma).
     pub fn classify(&self, key: &PublicKey) -> PeerClass {
         let s = self.snapshot();
@@ -107,10 +130,18 @@ impl ServerTrust {
         {
             return PeerClass::Pinned;
         }
-        if s.invite.as_ref().is_some_and(|i| i.is_open(Instant::now())) {
-            PeerClass::InviteCandidate
-        } else {
-            PeerClass::Rejected
+        if let Some(j) = s.joining.as_ref()
+            && keys_equal(&j.host_public_key(), key)
+        {
+            return PeerClass::InviteHost;
+        }
+        match s.invite.as_ref() {
+            Some(i) if i.is_open(Instant::now()) => match i.expected_joiner() {
+                // İki yönlü davet: yanıt kodundan sonra yalnız o anahtar.
+                Some(exp) if !keys_equal(&exp, key) => PeerClass::Rejected,
+                _ => PeerClass::InviteCandidate,
+            },
+            _ => PeerClass::Rejected,
         }
     }
 }
@@ -181,7 +212,7 @@ impl PeerVerifier {
                 }
             }
             Role::Server { trust } => match trust.classify(&key) {
-                PeerClass::Pinned | PeerClass::InviteCandidate => Ok(()),
+                PeerClass::Pinned | PeerClass::InviteCandidate | PeerClass::InviteHost => Ok(()),
                 PeerClass::Rejected => Err(reject()),
             },
         }

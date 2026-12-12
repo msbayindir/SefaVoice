@@ -17,7 +17,7 @@ use sv_core::net::CloseCode;
 use sv_core::net::control::{AuthResultCode, ByeReason, Candidate, CandidateList, ControlMessage};
 use sv_core::net::datagram::ReceiverReport;
 use sv_core::net::transport::{DatagramChannels, PathStats, Transport, TransportEvent};
-use sv_core::redact::{PeerAddr, PublicKey, SasWords, SecretBytes, SecretString};
+use sv_core::redact::{LegId, PeerAddr, PublicKey, SasWords, SecretBytes, SecretString};
 use sv_core::signal::WakeSignal;
 use sv_engine::session::{
     LinkKind, MediaParts, NetAction, PeerLink, Session, SessionConfig, SessionEvent, text,
@@ -82,6 +82,10 @@ struct FakeLink {
     local_init: bool,
     addr: Option<PeerAddr>,
     st: Probe,
+    /// Bacak kimliği (T010; `None` = eski tekilleştirme kuralı).
+    leg: Option<LegId>,
+    /// Davet kipinde host mu (`None` = varsayılan: yerelde başlatılmadıysa host).
+    invite_host: Option<bool>,
 }
 
 impl FakeLink {
@@ -93,6 +97,18 @@ impl FakeLink {
     }
     fn at(mut self, a: SocketAddr) -> Self {
         self.addr = Some(PeerAddr::new(a));
+        self
+    }
+    fn leg(mut self, id: u8) -> Self {
+        self.leg = Some(leg_id(id));
+        self
+    }
+    fn leg_raw(mut self, id: LegId) -> Self {
+        self.leg = Some(id);
+        self
+    }
+    fn host(mut self, on: bool) -> Self {
+        self.invite_host = Some(on);
         self
     }
     fn new(
@@ -110,6 +126,8 @@ impl FakeLink {
                 local_init,
                 addr: Some(PeerAddr::new(addr())),
                 st: st.clone(),
+                leg: None,
+                invite_host: None,
             },
             st,
         )
@@ -188,6 +206,16 @@ impl PeerLink for FakeLink {
         None
     }
     fn send_report(&mut self, _seq: u16, _report: &ReceiverReport) {}
+    fn leg_id(&self) -> Option<LegId> {
+        self.leg
+    }
+    fn is_invite_host(&self) -> bool {
+        self.invite_host.unwrap_or(!self.local_init)
+    }
+}
+
+fn leg_id(b: u8) -> LegId {
+    LegId::from_bytes([b; 16])
 }
 
 // ---------------------------------------------------------------------------
@@ -229,8 +257,14 @@ fn pinned_in(s: &MemoryStore) -> Option<[u8; 32]> {
         .map(|p| *p.public_key.as_bytes())
 }
 
+/// Bu dosyadaki sahte bağlantıların bacak kimliği yoktur (eski tekilleştirme kuralı);
+/// büyük anahtarlı tarafın bekleme süresi (`dial_grace`) T010 öncesi değerle sınanır. T010
+/// varsayılanı (iki taraf aynı anda arar, `KeepLeg`) `session_legs.rs`'de sınanır.
 fn cfg() -> SessionConfig {
-    SessionConfig::default()
+    SessionConfig {
+        dial_grace: Duration::from_secs(3),
+        ..SessionConfig::default()
+    }
 }
 
 /// Testi süren yardımcı: sahte saat, eylem/olay günlüğü, geçiş denetimi.
@@ -627,7 +661,8 @@ fn joiner_flow_to_provisional_and_stale_results_are_closed() {
     let (old, po) = FakeLink::invited(key(BIG_PEER), true, [1, 2, 3, 4]);
     r.s.dial_result(g.wrapping_sub(1), Ok(old), r.now);
     r.pump();
-    assert_eq!(po.closed(), Some(CloseCode::Normal));
+    // `Normal` değil: eşte "kapattı" görünmez (T006-D1).
+    assert_eq!(po.closed(), Some(CloseCode::Busy));
     assert_eq!(r.s.state(), SessionState::Connecting);
     let (l, p) = FakeLink::invited(key(BIG_PEER), true, [9, 8, 7, 6]);
     r.s.dial_result(g, Ok(l), r.now);
@@ -704,8 +739,6 @@ fn join_error_messages() {
             text::INVITE_EXPIRED,
         ),
         (NetError::PeerKeyMismatch, text::KEY_MISMATCH),
-        (NetError::Timeout, text::FIREWALL),
-        (NetError::ConnectFailed, text::FIREWALL),
         (NetError::RejectedByPeer, text::INVITE_NOT_OPEN),
     ];
     for (err, want) in cases {
@@ -717,6 +750,48 @@ fn join_error_messages() {
         r.pump();
         assert_eq!(r.s.state(), SessionState::Idle, "{err:?}");
         assert!(r.errors().contains(&want), "{err:?}");
+    }
+    // Ulaşılamadı (T010): katılımcı yanıt kodunu gösterip bekler ve geri çekilerek yeniden
+    // dener; davet süresi dolunca "güvenlik duvarı".
+    for err in [NetError::Timeout, NetError::ConnectFailed] {
+        let mut r = Rig::new(store(None));
+        let code = invite_text(key(BIG_PEER), addr(), Duration::from_secs(300), unix_now());
+        r.cmd(SessionCommand::JoinWithInvite(code));
+        assert!(
+            r.actions
+                .iter()
+                .any(|a| matches!(a, NetAction::Joining(Some(_))))
+        );
+        assert_eq!(
+            r.listening(),
+            Some(true),
+            "katılımcı host'un aramasını dinler"
+        );
+        let g = r.last_dial_generation().unwrap();
+        r.s.dial_result(g, Err(err), r.now);
+        r.pump();
+        assert_eq!(r.s.state(), SessionState::Connecting, "{err:?}");
+        assert!(r.errors().contains(&text::WAITING_FOR_HOST), "{err:?}");
+        r.take_actions();
+        r.advance(Duration::from_millis(600));
+        let g2 = r.last_dial_generation().expect("yeniden arama");
+        assert_ne!(g, g2);
+        r.s.dial_result(g2, Err(err), r.now);
+        r.pump();
+        r.take_actions();
+        r.advance(Duration::from_millis(600));
+        assert!(r.last_dial_generation().is_none(), "ikinci bekleme 1 s");
+        r.advance(Duration::from_millis(500));
+        assert!(r.last_dial_generation().is_some());
+        r.advance(Duration::from_secs(300));
+        assert_eq!(r.s.state(), SessionState::Idle, "{err:?}");
+        assert!(r.errors().contains(&text::FIREWALL), "{err:?}");
+        assert!(
+            r.actions
+                .iter()
+                .any(|a| matches!(a, NetAction::Joining(None)))
+        );
+        assert_eq!(r.listening(), Some(false));
     }
 }
 
@@ -1213,6 +1288,8 @@ struct Duo {
     queue: Vec<(Instant, NetEv)>,
     pairs: Vec<(Probe, Probe)>,
     rng: Lcg,
+    /// T010: bağlantılar bacak kimliği taşır (gerçek QUIC gibi; `KeepLeg` turu).
+    legs: bool,
 }
 
 impl Duo {
@@ -1220,11 +1297,32 @@ impl Duo {
         Self::with_stores(seed, store(Some(BIG_PEER)), store(Some(SMALL_PEER)))
     }
 
+    /// T010 varsayılanı: bacak kimlikli bağlantılar, iki taraf aynı anda arar.
+    fn with_legs(seed: u64) -> Self {
+        Self::build(
+            seed,
+            store(Some(BIG_PEER)),
+            store(Some(SMALL_PEER)),
+            SessionConfig::default(),
+            true,
+        )
+    }
+
     fn with_stores(seed: u64, s0: Arc<MemoryStore>, s1: Arc<MemoryStore>) -> Self {
+        Self::build(seed, s0, s1, cfg(), false)
+    }
+
+    fn build(
+        seed: u64,
+        s0: Arc<MemoryStore>,
+        s1: Arc<MemoryStore>,
+        c: SessionConfig,
+        legs: bool,
+    ) -> Self {
         let keys = [SMALL_PEER, BIG_PEER];
         let mut r = [
-            Rig::keyed(s0, cfg(), keys[0]),
-            Rig::keyed(s1, cfg(), keys[1]),
+            Rig::keyed(s0, c.clone(), keys[0]),
+            Rig::keyed(s1, c, keys[1]),
         ];
         let t = r[0].now;
         r[1].now = t;
@@ -1239,6 +1337,7 @@ impl Duo {
             queue: Vec::new(),
             pairs: Vec::new(),
             rng: Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1)),
+            legs,
         }
     }
 
@@ -1309,7 +1408,7 @@ impl Duo {
                     }
                     let to = 1 - from;
                     let result = if self.listening[to] {
-                        let ((dl, dp), (il, ip)) = if invited {
+                        let ((mut dl, dp), (mut il, ip)) = if invited {
                             (
                                 FakeLink::invited(key(self.keys[to]), true, [3, 1, 4, 1]),
                                 FakeLink::invited(key(self.keys[from]), false, [3, 1, 4, 1]),
@@ -1320,6 +1419,15 @@ impl Duo {
                                 FakeLink::pinned(key(self.keys[from]), false),
                             )
                         };
+                        if self.legs {
+                            // İki uç aynı exporter türevli kimliği görür; değer rastgele.
+                            let mut b = [0u8; 16];
+                            for c in b.chunks_mut(4) {
+                                c.copy_from_slice(&(self.rng.next() as u32).to_le_bytes());
+                            }
+                            dl = dl.leg_raw(LegId::from_bytes(b));
+                            il = il.leg_raw(LegId::from_bytes(b));
+                        }
                         dp.0.lock().unwrap().remote = Some(ip.clone());
                         ip.0.lock().unwrap().remote = Some(dp.clone());
                         self.pairs.push((dp, ip));
@@ -1348,9 +1456,11 @@ impl Duo {
                     result,
                 } => {
                     if epoch != self.epoch[side] {
-                        // Görev iptal edildi: bağlantı düşer (sv-net `Normal` ile kapatır).
+                        // Görev iptal edildi: bağlantı düşer (T010: sv-net el sıkışma
+                        // sırasında `CloseGuard`, sonrasında `ConnCore` düşürmesiyle `Busy`
+                        // ile kapatır; `Normal` değil).
                         if let Ok(mut l) = result {
-                            l.close(CloseCode::Normal);
+                            l.close(CloseCode::Busy);
                         }
                         continue;
                     }
@@ -1478,46 +1588,65 @@ impl Duo {
 #[test]
 fn cross_legs_converge_on_simultaneous_call_and_reconnect() {
     for seed in 0..40u64 {
-        let mut d = Duo::new(seed);
-        // Eşzamanlı arama; ikinci taraf bazen `dial_grace`'ten (3 s) geç basar.
-        let first = (seed % 2) as usize;
-        let offset = match seed % 4 {
-            0 => Duration::ZERO,
-            1 => d.rng.ms(300),
-            2 => d.rng.ms(4000),
-            _ => Duration::from_millis(3000) + d.rng.ms(1500),
-        };
-        d.cmd(first, SessionCommand::CallPairedPeer);
-        d.run(offset);
-        d.cmd(1 - first, SessionCommand::CallPairedPeer);
-        d.assert_converges(Duration::from_secs(20), "eşzamanlı arama", seed);
-        d.assert_clean("eşzamanlı arama", seed);
-
-        // Yol ölür → YenidenBağlanıyor → iki taraf da arar (küçük hemen, büyük bekler).
-        d.kill_path();
-        d.assert_converges(Duration::from_secs(20), "yeniden bağlanma", seed);
-        d.assert_clean("yeniden bağlanma", seed);
-
-        // Yol yine ölür; bu kez iki taraf da (rastgele anda) "Yeniden bağlan"a basar.
-        d.kill_path();
-        d.step(Duration::from_millis(10));
-        let (x, y) = (d.rng.ms(200), d.rng.ms(200));
-        d.run(x);
-        if d.r[0].s.state() == SessionState::Reconnecting {
-            d.cmd(0, SessionCommand::ReconnectNow);
-        }
-        d.run(y);
-        if d.r[1].s.state() == SessionState::Reconnecting {
-            d.cmd(1, SessionCommand::ReconnectNow);
-        }
-        d.assert_converges(Duration::from_secs(20), "ReconnectNow", seed);
-        d.assert_clean("ReconnectNow", seed);
-        assert!(
-            d.r.iter()
-                .all(|r| r.states.contains(&SessionState::Reconnecting)),
-            "tohum {seed}: yeniden bağlanma yolu çalışmadı"
-        );
+        cross_legs_scenario(Duo::new(seed), seed, true);
     }
+}
+
+/// T010: aynı senaryo, bacak kimlikli bağlantılarla ve varsayılan yapılandırmayla (iki
+/// taraf aynı anda arar; tekilleştirme `KeepLeg` ile). Hiçbir turda iki taraf farklı bacak
+/// tutmaz, "kapattı" görülmez.
+#[test]
+fn cross_legs_converge_with_keep_leg() {
+    for seed in 0..60u64 {
+        cross_legs_scenario(Duo::with_legs(seed), seed, false);
+    }
+}
+
+/// `both_reconnect`: iki taraf da `YenidenBağlanıyor`'dan geçmeli. Bacak kimlikli kipte
+/// kapanışı geç fark eden taraf, karşının yeni bacağını `KeepLeg` ile etkin bağlantının
+/// yerine koyabilir (hiç `YenidenBağlanıyor` görmeden); o kipte en az bir taraf yeter.
+fn cross_legs_scenario(mut d: Duo, seed: u64, both_reconnect: bool) {
+    // Eşzamanlı arama; ikinci taraf bazen `dial_grace`'ten (3 s) geç basar.
+    let first = (seed % 2) as usize;
+    let offset = match seed % 4 {
+        0 => Duration::ZERO,
+        1 => d.rng.ms(300),
+        2 => d.rng.ms(4000),
+        _ => Duration::from_millis(3000) + d.rng.ms(1500),
+    };
+    d.cmd(first, SessionCommand::CallPairedPeer);
+    d.run(offset);
+    d.cmd(1 - first, SessionCommand::CallPairedPeer);
+    d.assert_converges(Duration::from_secs(20), "eşzamanlı arama", seed);
+    d.assert_clean("eşzamanlı arama", seed);
+
+    // Yol ölür → YenidenBağlanıyor → iki taraf da arar (küçük hemen, büyük bekler).
+    d.kill_path();
+    d.assert_converges(Duration::from_secs(20), "yeniden bağlanma", seed);
+    d.assert_clean("yeniden bağlanma", seed);
+
+    // Yol yine ölür; bu kez iki taraf da (rastgele anda) "Yeniden bağlan"a basar.
+    d.kill_path();
+    d.step(Duration::from_millis(10));
+    let (x, y) = (d.rng.ms(200), d.rng.ms(200));
+    d.run(x);
+    if d.r[0].s.state() == SessionState::Reconnecting {
+        d.cmd(0, SessionCommand::ReconnectNow);
+    }
+    d.run(y);
+    if d.r[1].s.state() == SessionState::Reconnecting {
+        d.cmd(1, SessionCommand::ReconnectNow);
+    }
+    d.assert_converges(Duration::from_secs(20), "ReconnectNow", seed);
+    d.assert_clean("ReconnectNow", seed);
+    let went =
+        d.r.iter()
+            .filter(|r| r.states.contains(&SessionState::Reconnecting))
+            .count();
+    assert!(
+        went == 2 || (!both_reconnect && went >= 1),
+        "tohum {seed}: yeniden bağlanma yolu çalışmadı"
+    );
 }
 
 /// REVIEW T006 DÜŞÜK-5: tek taraflı sabitleme. Eşleşme sırasında yol, A'nın onayı B'ye
@@ -1959,7 +2088,7 @@ fn second_join_stores_only_its_own_invite_candidates() {
         assert_eq!(r.s.state(), SessionState::Connecting, "{how}");
         let g = r.last_dial_generation().unwrap();
         if how == "dial_error" {
-            r.s.dial_result(g, Err(NetError::Timeout), r.now);
+            r.s.dial_result(g, Err(NetError::RejectedByPeer), r.now);
             r.pump();
         } else {
             let (l, p) = FakeLink::invited(key(BIG_PEER), true, [1, 2, 3, 4]);
@@ -2002,4 +2131,558 @@ fn second_join_stores_only_its_own_invite_candidates() {
             "{how}: ilk davetin adayı depoya sızdı"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// T010: bacak kimlikli tekilleştirme (ADR-002 Ek A) ve iki yönlü davet
+// ---------------------------------------------------------------------------
+
+fn keep_legs_sent(p: &Probe) -> Vec<LegId> {
+    p.sent()
+        .iter()
+        .filter_map(|m| match m {
+            ControlMessage::KeepLeg { leg } => Some(*leg),
+            _ => None,
+        })
+        .collect()
+}
+
+fn t010_cfg() -> SessionConfig {
+    SessionConfig::default()
+}
+
+#[test]
+fn decider_keeps_own_leg_sends_keep_leg_and_replaces_after_window() {
+    // Yerel 0x50 < eş 0x90: karar veren.
+    let mut r = Rig::with(store(Some(BIG_PEER)), t010_cfg());
+    r.s.set_peer_address(PeerAddr::new(addr()));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let g = r.last_dial_generation().expect("küçük taraf hemen arar");
+    let (own, po) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(own.leg(5)), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(keep_legs_sent(&po), vec![leg_id(5)]);
+    assert!(po.media());
+    // Pencere içinde gelen eş bacağı çifttir.
+    r.advance(Duration::from_millis(500));
+    let (dup, pd) = FakeLink::pinned(key(BIG_PEER), false);
+    r.incoming(dup.leg(3));
+    assert_eq!(pd.closed(), Some(CloseCode::DuplicateLeg));
+    assert!(po.closed().is_none());
+    // Pencereden sonra gelen bacak: eş yolu yeniledi → yeni bacak eskinin yerini alır.
+    r.advance(Duration::from_secs(3));
+    let (fresh, pf) = FakeLink::pinned(key(BIG_PEER), false);
+    r.incoming(fresh.leg(7));
+    assert_eq!(po.closed(), Some(CloseCode::Replaced));
+    assert_eq!(keep_legs_sent(&pf), vec![leg_id(7)]);
+    assert!(pf.media());
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert!(!r.has_event(|e| matches!(e, SessionEvent::Ended(_) | SessionEvent::Error(_))));
+}
+
+#[test]
+fn decider_waits_settle_for_own_leg_then_takes_peer_leg() {
+    let mut r = Rig::with(store(Some(BIG_PEER)), t010_cfg());
+    r.s.set_peer_address(PeerAddr::new(addr()));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let g = r.last_dial_generation().unwrap();
+    // Kendi aramamız sürerken yalnız eşin bacağı geldi: kısa süre beklenir.
+    let (inc, pi) = FakeLink::pinned(key(BIG_PEER), false);
+    r.incoming(inc.leg(2));
+    assert_eq!(r.s.state(), SessionState::Connecting);
+    assert!(!pi.media() && keep_legs_sent(&pi).is_empty());
+    // Kendi bacağımız gelirse o tutulur (Ek A kural 1), eşinki çift.
+    let (own, po) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(own.leg(9)), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(keep_legs_sent(&po), vec![leg_id(9)]);
+    assert_eq!(pi.closed(), Some(CloseCode::DuplicateLeg));
+
+    // Kendi bacağımız gelmezse `leg_settle` sonunda eşinki alınır.
+    let mut r = Rig::with(store(Some(BIG_PEER)), t010_cfg());
+    r.s.set_peer_address(PeerAddr::new(addr()));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (inc, pi) = FakeLink::pinned(key(BIG_PEER), false);
+    r.incoming(inc.leg(2));
+    r.advance(Duration::from_millis(300));
+    assert_eq!(r.s.state(), SessionState::Connecting);
+    r.advance(Duration::from_millis(300));
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(keep_legs_sent(&pi), vec![leg_id(2)]);
+    assert!(pi.media());
+}
+
+#[test]
+fn follower_waits_for_keep_leg_and_times_out() {
+    // Yerel 0x50 > eş 0x10: KeepLeg bekleyen.
+    let mut r = Rig::with(store(Some(SMALL_PEER)), t010_cfg());
+    r.s.set_peer_address(PeerAddr::new(addr()));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let g = r
+        .last_dial_generation()
+        .expect("T010: büyük taraf da hemen arar");
+    let (own, po) = FakeLink::pinned(key(SMALL_PEER), true);
+    r.s.dial_result(g, Ok(own.leg(9)), r.now);
+    r.pump();
+    let (inc, pi) = FakeLink::pinned(key(SMALL_PEER), false);
+    r.incoming(inc.leg(4));
+    r.tick();
+    // Karar gelmeden ses yok, durum değişmez.
+    assert_eq!(r.s.state(), SessionState::Connecting);
+    assert!(!po.media() && !pi.media());
+    assert!(keep_legs_sent(&po).is_empty() && keep_legs_sent(&pi).is_empty());
+    // Yanlış kimlikli KeepLeg yok sayılır; doğru olan bacağı seçer.
+    pi.push(TransportEvent::Control(ControlMessage::KeepLeg {
+        leg: leg_id(1),
+    }));
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Connecting);
+    po.push(TransportEvent::Control(ControlMessage::KeepLeg {
+        leg: leg_id(9),
+    }));
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert!(po.media());
+    assert_eq!(pi.closed(), Some(CloseCode::DuplicateLeg));
+    assert!(po.closed().is_none());
+
+    // KeepLeg hiç gelmezse: pencere sonunda `KeepLegTimeout` ve yeniden arama.
+    let mut r = Rig::with(store(Some(SMALL_PEER)), t010_cfg());
+    r.s.set_peer_address(PeerAddr::new(addr()));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let g = r.last_dial_generation().unwrap();
+    let (own, po) = FakeLink::pinned(key(SMALL_PEER), true);
+    r.s.dial_result(g, Ok(own.leg(9)), r.now);
+    r.pump();
+    r.take_actions();
+    r.advance(Duration::from_millis(2900));
+    assert!(po.closed().is_none());
+    r.advance(Duration::from_millis(200));
+    assert_eq!(po.closed(), Some(CloseCode::KeepLegTimeout));
+    assert_eq!(r.s.state(), SessionState::Connecting);
+    assert!(r.last_dial_generation().is_some(), "yeniden arama");
+}
+
+#[test]
+fn stale_pinned_leg_is_not_accepted_in_listening() {
+    let mut r = Rig::with(store(Some(BIG_PEER)), t010_cfg());
+    r.s.set_peer_address(PeerAddr::new(addr()));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let g = r.last_dial_generation().unwrap();
+    r.cmd(SessionCommand::HangUp);
+    r.cmd(SessionCommand::CreateRoom);
+    r.s.invite_created(Ok(SecretString::new("x".into())));
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Listening);
+    let (late, pl) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(late.leg(1)), r.now);
+    r.pump();
+    assert_eq!(
+        pl.closed(),
+        Some(CloseCode::Busy),
+        "bayat bacak, Normal değil"
+    );
+    assert_eq!(r.s.state(), SessionState::Listening);
+}
+
+#[test]
+fn call_cancels_hanging_dial() {
+    let mut r = Rig::with(store(Some(BIG_PEER)), t010_cfg());
+    r.s.set_peer_address(PeerAddr::new(addr()));
+    r.cmd(SessionCommand::CallPairedPeer);
+    let g1 = r.last_dial_generation().unwrap();
+    r.cmd(SessionCommand::HangUp);
+    r.take_actions();
+    // Önceki arama asılı (sonuç gelmedi): yeni arama onu beklemez.
+    r.cmd(SessionCommand::CallPairedPeer);
+    let g2 = r.last_dial_generation().expect("yeni arama hemen");
+    assert_ne!(g1, g2);
+}
+
+/// İki yönlü davet: yanıt kodu üretimi için gerçek davet + yanıt metni.
+fn response_text(host: PublicKey, joiner: PublicKey, cand: SocketAddr) -> SecretString {
+    let invite = invite_text(host, addr(), Duration::from_secs(300), unix_now());
+    let code = sv_net::invite::InviteCode::decode(invite.expose()).unwrap();
+    let mut c = CandidateList::new();
+    c.push(Candidate::new(cand).unwrap()).unwrap();
+    sv_net::invite::ResponseCode::create(&code, joiner, &c).unwrap()
+}
+
+#[test]
+fn host_accepts_response_and_dials_joiner() {
+    let joiner_addr: SocketAddr = "203.0.113.9:51000".parse().unwrap();
+    // Oda yokken yanıt kodu reddedilir.
+    let mut r = Rig::with(store(None), t010_cfg());
+    r.cmd(SessionCommand::AcceptInviteResponse(response_text(
+        key(LOCAL),
+        key(BIG_PEER),
+        joiner_addr,
+    )));
+    assert!(r.errors().contains(&text::RESPONSE_NO_ROOM));
+
+    r.cmd(SessionCommand::CreateRoom);
+    r.s.invite_created(Ok(SecretString::new("x".into())));
+    r.pump();
+    r.cmd(SessionCommand::AcceptInviteResponse(SecretString::new(
+        "SVR1NOTACODE".into(),
+    )));
+    assert!(r.errors().contains(&text::RESPONSE_INVALID));
+    r.take_actions();
+    r.cmd(SessionCommand::AcceptInviteResponse(response_text(
+        key(LOCAL),
+        key(BIG_PEER),
+        joiner_addr,
+    )));
+    let g = r
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            NetAction::DialJoiner {
+                generation, addrs, ..
+            } if addrs.len() == 1 && addrs[0].expose() == joiner_addr => Some(*generation),
+            _ => None,
+        })
+        .expect("DialJoiner");
+    assert!(r.errors().contains(&text::RESPONSE_ACCEPTED));
+    assert_eq!(r.s.state(), SessionState::Listening);
+    // Host'un katılımcıya açtığı bacak (host = biz, karar veren = küçük anahtar = biz).
+    let (l, p) = FakeLink::invited(key(BIG_PEER), true, [1, 2, 3, 4]);
+    r.s.dial_result(g, Ok(l.host(true).leg(6)), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
+    assert_eq!(keep_legs_sent(&p), vec![leg_id(6)]);
+    assert!(r.has_event(|e| matches!(e, SessionEvent::SasPrompt { .. })));
+    assert!(
+        r.actions
+            .iter()
+            .any(|a| matches!(a, NetAction::RevokeInvite))
+    );
+    // Katılımcının aynı anda açtığı diğer bacak çifttir.
+    let (other, po) = FakeLink::invited(key(BIG_PEER), false, [1, 2, 3, 4]);
+    r.incoming(other.leg(2));
+    assert_eq!(po.closed(), Some(CloseCode::DuplicateLeg));
+    assert!(p.closed().is_none());
+
+    // Delme başarısız: oda açık kalır, açık ileti.
+    let mut r = Rig::with(store(None), t010_cfg());
+    r.cmd(SessionCommand::CreateRoom);
+    r.s.invite_created(Ok(SecretString::new("x".into())));
+    r.pump();
+    r.cmd(SessionCommand::AcceptInviteResponse(response_text(
+        key(LOCAL),
+        key(BIG_PEER),
+        joiner_addr,
+    )));
+    let g = r
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            NetAction::DialJoiner { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    assert!(r.errors().contains(&text::RESPONSE_UNREACHABLE));
+    assert_eq!(r.s.state(), SessionState::Listening);
+}
+
+#[test]
+fn joiner_shows_response_and_accepts_host_leg_after_keep_leg() {
+    // Yerel 0x50 > host 0x10: katılımcı KeepLeg bekler.
+    let mut r = Rig::with(store(None), t010_cfg());
+    let code = invite_text(
+        key(SMALL_PEER),
+        addr(),
+        Duration::from_secs(300),
+        unix_now(),
+    );
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    assert!(
+        r.actions
+            .iter()
+            .any(|a| matches!(a, NetAction::Joining(Some(_))))
+    );
+    assert_eq!(r.listening(), Some(true));
+    r.s.response_created(Ok(SecretString::new("SVR1X".into())));
+    r.pump();
+    assert!(r.has_event(|e| matches!(e, SessionEvent::ResponseReady(_))));
+    // Host'un açtığı bacak (gelen; host değiliz).
+    let (l, p) = FakeLink::invited(key(SMALL_PEER), false, [5, 6, 7, 8]);
+    r.incoming(l.host(false).leg(3));
+    assert_eq!(r.s.state(), SessionState::Connecting);
+    assert!(!r.has_event(|e| matches!(e, SessionEvent::SasPrompt { .. })));
+    p.push(TransportEvent::Control(ControlMessage::KeepLeg {
+        leg: leg_id(3),
+    }));
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
+    assert!(r.has_event(|e| matches!(e, SessionEvent::SasPrompt { .. })));
+    assert!(p.media());
+    assert!(
+        r.actions
+            .iter()
+            .any(|a| matches!(a, NetAction::Joining(None)))
+    );
+    // Kendi davet aramamızın geç sonucu çifttir.
+    let g = r.last_dial_generation().unwrap();
+    let (late, pl) = FakeLink::invited(key(SMALL_PEER), true, [5, 6, 7, 8]);
+    r.s.dial_result(g, Ok(late.host(false).leg(4)), r.now);
+    r.pump();
+    assert!(matches!(
+        pl.closed(),
+        Some(CloseCode::DuplicateLeg | CloseCode::Busy)
+    ));
+    assert!(p.closed().is_none());
+}
+
+#[test]
+fn joiner_cancel_stops_waiting() {
+    let mut r = Rig::with(store(None), t010_cfg());
+    let code = invite_text(key(BIG_PEER), addr(), Duration::from_secs(300), unix_now());
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    let g = r.last_dial_generation().unwrap();
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connecting);
+    r.cmd(SessionCommand::CancelInvite);
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert_eq!(r.listening(), Some(false));
+    assert!(
+        r.actions
+            .iter()
+            .any(|a| matches!(a, NetAction::Joining(None)))
+    );
+    assert!(
+        r.actions
+            .iter()
+            .any(|a| matches!(a, NetAction::CancelDials))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T010: aday güncellemesi ve yeniden bağlanma
+// ---------------------------------------------------------------------------
+
+/// `sv-core`'un kabul ettiği adaylar (ör. çok noktaya yayın tel biçiminde zaten reddedilir).
+fn cand_list(addrs: &[&str]) -> CandidateList {
+    let mut l = CandidateList::new();
+    for a in addrs {
+        if let Ok(c) = Candidate::new(sock(a)) {
+            l.push(c).unwrap();
+        }
+    }
+    l
+}
+
+/// Bekleyen (henüz alınmamış) ya da sonraki `DialPinned`.
+fn pending_or_next_dial(r: &mut Rig) -> (u64, SocketAddr) {
+    if let Some(d) = last_pinned_dial(r) {
+        r.take_actions();
+        return d;
+    }
+    next_pinned_dial(r)
+}
+
+fn sent_updates(p: &Probe) -> usize {
+    p.sent()
+        .iter()
+        .filter(|m| matches!(m, ControlMessage::CandidateUpdate { .. }))
+        .count()
+}
+
+/// Sabit kipte `Bağlı` (yerel 0x50 karar veren) + bağlantı sondası.
+fn connected_decider(addrs: &[&str]) -> (Rig, Probe) {
+    let mut r = Rig::with(store_with_addrs(BIG_PEER, addrs), t010_cfg());
+    r.s.set_local_candidates(vec![sock("192.168.1.5:47000"), sock("203.0.113.5:47000")]);
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = last_pinned_dial(&r).unwrap();
+    let (l, p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.leg(1).at(sock(addrs[0]))), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    (r, p)
+}
+
+#[test]
+fn candidate_update_is_sent_on_connect_and_rate_limited() {
+    let (mut r, p) = connected_decider(&["198.51.100.7:47000"]);
+    r.tick();
+    assert_eq!(sent_updates(&p), 1, "bağlanınca bir kez");
+    let got = p.sent().into_iter().find_map(|m| match m {
+        ControlMessage::CandidateUpdate { candidates } => Some(candidates),
+        _ => None,
+    });
+    assert_eq!(got.unwrap().len(), 2);
+    // Ağ değişti (yeni yerel adres): hemen değil, 5 s aralıkla.
+    r.s.set_local_candidates(vec![sock("10.0.0.9:47000")]);
+    r.advance(Duration::from_secs(1));
+    assert_eq!(sent_updates(&p), 1);
+    r.advance(Duration::from_secs(4));
+    assert_eq!(sent_updates(&p), 2);
+    // Değişmeyen liste yeniden gönderilmez.
+    r.s.set_local_candidates(vec![sock("10.0.0.9:47000")]);
+    r.advance(Duration::from_secs(6));
+    assert_eq!(sent_updates(&p), 2);
+}
+
+#[test]
+fn candidate_update_is_not_sent_to_provisional_peer() {
+    let mut r = Rig::with(store(None), t010_cfg());
+    r.s.set_local_candidates(vec![sock("192.168.1.5:47000")]);
+    let p = host_to_provisional(&mut r, BIG_PEER);
+    r.advance(Duration::from_secs(6));
+    assert_eq!(sent_updates(&p), 0);
+}
+
+#[test]
+fn single_address_change_reconnects_via_learned_candidate_with_backoff() {
+    let old = "198.51.100.7:47000";
+    let (mut r, p) = connected_decider(&[old]);
+    let t_start = r.now;
+    // Eş yeni adresini bildirir; geri döngü, çok noktaya yayın, port 0 ve kendi adresimiz
+    // süzülür.
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&[
+            "127.0.0.1:47000",
+            "224.0.0.1:47000",
+            "192.168.1.5:47000",
+            "203.0.113.50:47001",
+        ]),
+    }));
+    r.tick();
+    // Yol ölür (eşin eski adresi geçersiz).
+    p.push(TransportEvent::Closed {
+        code: None,
+        by_peer: false,
+    });
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Reconnecting);
+    let mut dials = Vec::new();
+    let mut at = Vec::new();
+    let (mut g, mut a) = pending_or_next_dial(&mut r);
+    for _ in 0..4 {
+        dials.push(a);
+        at.push(r.now);
+        r.s.dial_result(g, Err(NetError::Timeout), r.now);
+        r.pump();
+        (g, a) = next_pinned_dial(&mut r);
+    }
+    dials.push(a);
+    assert!(dials.contains(&sock("203.0.113.50:47001")), "{dials:?}");
+    assert!(dials.contains(&sock(old)));
+    for bad in ["127.0.0.1:47000", "224.0.0.1:47000", "192.168.1.5:47000"] {
+        assert!(!dials.contains(&sock(bad)), "{bad}");
+    }
+    // Geri çekilme artar (0,5 s → 1 → 2 → 4; 100 ms adımla ölçülür).
+    let gaps: Vec<u128> = at.windows(2).map(|w| (w[1] - w[0]).as_millis()).collect();
+    assert!(gaps.windows(2).all(|w| w[1] > w[0]), "{gaps:?}");
+    // Yeni adresle bağlanılır.
+    let (l, p2) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.leg(2).at(sock("203.0.113.50:47001"))), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert!(p2.media());
+    assert!(r.now - t_start < Duration::from_secs(60));
+    assert!(!r.has_event(|e| matches!(e, SessionEvent::Ended(_))));
+}
+
+#[test]
+fn double_address_change_ends_with_new_invite_required() {
+    let (mut r, p) = connected_decider(&["198.51.100.7:47000"]);
+    p.push(TransportEvent::Closed {
+        code: None,
+        by_peer: false,
+    });
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Reconnecting);
+    let t0 = r.now;
+    let mut n = 0;
+    while r.s.state() == SessionState::Reconnecting && r.now - t0 < Duration::from_secs(70) {
+        if let Some((g, _)) = last_pinned_dial(&r) {
+            n += 1;
+            r.take_actions();
+            r.s.dial_result(g, Err(NetError::Timeout), r.now);
+            r.pump();
+        }
+        r.take_actions();
+        r.advance(Duration::from_millis(100));
+    }
+    assert_eq!(r.s.state(), SessionState::NewInviteRequired);
+    let took = r.now - t0;
+    assert!(
+        took >= Duration::from_secs(60) && took < Duration::from_secs(61),
+        "{took:?}"
+    );
+    assert!(r.errors().contains(&text::NEW_INVITE_REQUIRED));
+    // 0,5+1+2+4+8+8+… ≈ 60 s içinde en çok ~12 deneme (sürekli yoklama yok).
+    assert!((5..=14).contains(&n), "deneme {n}");
+}
+
+#[test]
+fn incoming_candidate_updates_are_rate_limited() {
+    let (mut r, p) = connected_decider(&["198.51.100.7:47000"]);
+    for a in [
+        "203.0.113.61:1000",
+        "203.0.113.62:1000",
+        "203.0.113.63:1000",
+        "203.0.113.64:1000",
+    ] {
+        p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+            candidates: cand_list(&[a]),
+        }));
+    }
+    r.tick();
+    p.push(TransportEvent::Closed {
+        code: None,
+        by_peer: false,
+    });
+    r.tick();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let (g, a) = pending_or_next_dial(&mut r);
+        seen.push(a);
+        r.s.dial_result(g, Err(NetError::Timeout), r.now);
+        r.pump();
+    }
+    // Kova 3: üçüncü güncelleme uygulandı, dördüncü atıldı.
+    assert!(seen.contains(&sock("203.0.113.63:1000")), "{seen:?}");
+    assert!(!seen.contains(&sock("203.0.113.64:1000")), "{seen:?}");
+}
+
+#[test]
+fn connection_mode_reflects_real_link() {
+    use sv_core::engine::ConnectionMode;
+    use sv_engine::session::connection_mode_text;
+    // LAN adresiyle doğrudan.
+    let (r, _p) = connected_decider(&["192.168.1.20:47000"]);
+    assert_eq!(r.s.connection_mode(), ConnectionMode::Lan);
+    // Genel IPv4, iki taraf aynı anda arıyor (eşin bacağı + kendi aramamız sürüyor) → delinmiş.
+    let mut r = Rig::with(
+        store_with_addrs(BIG_PEER, &["198.51.100.7:47000"]),
+        t010_cfg(),
+    );
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (l, _p) = FakeLink::pinned(key(BIG_PEER), false);
+    r.incoming(l.leg(2).at(sock("198.51.100.7:47000")));
+    r.advance(Duration::from_millis(600));
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(r.s.connection_mode(), ConnectionMode::Punched);
+    // Genel IPv4, yalnız kendi aramamız → doğrudan.
+    let (r, _p) = connected_decider(&["198.51.100.7:47000"]);
+    assert_eq!(r.s.connection_mode(), ConnectionMode::DirectV4);
+    let (r, _p) = connected_decider(&["[2001:db8::7]:47000"]);
+    assert_eq!(r.s.connection_mode(), ConnectionMode::Ipv6);
+    let (mut r, p) = connected_decider(&["100.100.1.2:47000"]);
+    assert_eq!(r.s.connection_mode(), ConnectionMode::Overlay);
+    assert!(connection_mode_text(ConnectionMode::Overlay).contains("Tailscale"));
+    // Bağlantı yokken bilinmiyor.
+    p.push(TransportEvent::Closed {
+        code: None,
+        by_peer: false,
+    });
+    r.tick();
+    assert_eq!(r.s.connection_mode(), ConnectionMode::Unknown);
 }

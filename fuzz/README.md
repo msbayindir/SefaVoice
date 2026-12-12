@@ -11,6 +11,8 @@ workspace'in üyesi değildir** (kendi `[workspace]`'i ve `Cargo.lock`'u var); �
 | `invite_text` | `sv_net::invite::InviteCode::decode` (metin, base32) | 600 |
 | `invite_binary` | `sv_net::invite::InviteCode::decode_binary` (ilk bayt `0xFF` ise geçerli sağlama toplamı eklenip gövde de sınanır) | 300 |
 | `secrets_record` | `sv_secrets::store::SecretRecord::decode` (DPAPI sonrası düz metin blob; v1 78 B, v2 171 B) | 256 |
+| `response_code` | `sv_net::invite::ResponseCode::decode` / `decode_binary` (T010 iki yönlü davet yanıt kodu) | 600 |
+| `stun_response` | `sv_net::discovery::stun::parse_binding_response` (T010; güvenilmeyen STUN yanıtı, işlem kimliği girdiden) | 600 |
 
 `seeds/<hedef>/` elle/`src/bin/gen_seeds.rs` ile üretilmiş tohumlar, `corpus/<hedef>/` fuzz
 koşusunun bulduğu küçültülmemiş derlem (sürüm denetiminde; regresyon koşusu bunu okur).
@@ -36,7 +38,8 @@ RUSTFLAGS="-Cpasses=sancov-module \
   -Cllvm-args=-sanitizer-coverage-trace-compares \
   --cfg fuzzing" \
 cargo build --release --locked --target x86_64-unknown-linux-gnu \
-  --bin datagram --bin control_frame --bin invite_text --bin invite_binary --bin secrets_record
+  --bin datagram --bin control_frame --bin invite_text --bin invite_binary --bin secrets_record \
+  --bin response_code --bin stun_response
 ```
 
 `gen_seeds` (tohum üretici, libFuzzer'sız) sancov bayraklarıyla **bağlanamaz**; ayrıca ve
