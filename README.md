@@ -49,6 +49,7 @@ Each item below is implemented, independently reviewed, and green on Windows CI.
 | Calling again | Call your paired peer without a new code; last known addresses are stored encrypted |
 | Getting through NAT | Two-way invite/response codes with simultaneous dialing (UDP hole punching); automatic reconnect for up to 60 s |
 | External address lookup | Optional single STUN query (off by default, opt-in each launch; default server `stun.cloudflare.com:3478`, editable) |
+| Noise reduction | Classical DSP chain (high-pass → noise suppression → gain control → limiter), on by default, switchable during a call; measured on synthetic signals only so far |
 | Controls | Mute and deafen, with the rule that nothing captured while muted is ever sent |
 | Minimal UI | A small native window (egui) |
 
@@ -57,7 +58,7 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 ## 🚧 Not done yet
 
 - **A real two-home internet call** (milestone M1) — pending manual testing.
-- **Noise suppression** — classical DSP chain in progress; AI-assisted suppression and echo cancellation come after M1.
+- **AI-assisted noise suppression and echo cancellation** — after M1. The classical chain has not been listened to on a real microphone yet.
 - Adaptive jitter / bitrate / FEC for bad networks.
 - Push-to-talk, system tray, start with Windows.
 - The full UI, hardening, packaging, and code signing.

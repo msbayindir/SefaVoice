@@ -49,6 +49,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 | Yeniden arama | Eşleşmiş kişiyi yeni kod olmadan arama; son bilinen adresler şifreli saklanır |
 | NAT'tan geçme | İki yönlü davet/yanıt kodu ve eşzamanlı arama (UDP delik açma); 60 saniyeye kadar kendiliğinden yeniden bağlanma |
 | Dış adres bulma | İsteğe bağlı tek STUN sorgusu (varsayılan kapalı, her açılışta onay gerekir; varsayılan sunucu `stun.cloudflare.com:3478`, değiştirilebilir) |
+| Gürültü azaltma | Klasik DSP zinciri (yüksek geçiren filtre → gürültü bastırma → kazanç denetimi → sınırlayıcı), varsayılan açık, görüşme sırasında değiştirilebilir; şimdilik yalnız yapay sinyallerle ölçüldü |
 | Denetimler | Sustur ve sesi kapat; susturulmuşken yakalanan hiçbir ses gönderilmez |
 | Asgari arayüz | Küçük, yerel bir pencere (egui) |
 
@@ -57,7 +58,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 ## 🚧 Henüz yapılmayanlar
 
 - **İki ev arasında gerçek internet görüşmesi** (M1 kilometre taşı) — elle test bekliyor.
-- **Gürültü bastırma** — klasik DSP zinciri yazılıyor; yapay zekâ destekli bastırma ve yankı önleme M1'den sonra.
+- **Yapay zekâ destekli gürültü bastırma ve yankı önleme** — M1'den sonra. Klasik zincir henüz gerçek mikrofonla dinlenmedi.
 - Kötü ağlar için uyarlamalı jitter / bit hızı / FEC.
 - Bas-konuş, sistem tepsisi, Windows ile başlama.
 - Tam arayüz, sağlamlaştırma, paketleme ve kod imzalama.
