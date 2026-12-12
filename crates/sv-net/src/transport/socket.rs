@@ -7,6 +7,12 @@
 //! - **Alım:** yalnız bekleyen bir STUN işlemi varken (atomik bayrak; yoksa paket başına ek iş
 //!   yok, kilit yok), STUN gibi görünen (ilk iki bit 0 + sihirli çerez) **ve** işlem kimliği
 //!   ile kaynak adresi bekleyen sorguyla eşleşen datagram quinn'e verilmez, sorguya iletilir.
+//!   İşlem kimliğinin ilk 8 baytı atomik olarak da tutulur: eşleşmeyen datagram kilide hiç
+//!   dokunmadan elenir. Eşleşen tek datagram için kilit **beklemeden** (`try_lock`) alınır;
+//!   kilit o an kayıt/silme ile tutuluyorsa datagram quinn'e bırakılır (QUIC olmadığı için
+//!   atılır) ve STUN sorgusu yeniden gönderimle telafi eder (T010 inceleme DÜŞÜK-1).
+//! - **Kayıt:** aynı anda tek bekleyen işlem vardır; yeni kayıt öncekinin yerini alır (önceki
+//!   sorgu `StunFailed` ile biter) ve her sorgu yalnız **kendi** kaydını siler (DÜŞÜK-2).
 //!   QUIC paketleri ilk baytta sabit biti taşır; "grease" ile sabit bit 0 olsa bile çerez ve
 //!   96 bit işlem kimliği eşleşmesi gerekir.
 //!
@@ -18,7 +24,7 @@ use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::task::{Context, Poll};
 
 use quinn::udp::{RecvMeta, Transmit};
@@ -45,6 +51,8 @@ struct Waiter {
 pub struct DemuxSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     pending: AtomicBool,
+    /// Bekleyen işlem kimliğinin ilk 8 baytı (kilitsiz ön eleme).
+    pending_tag: AtomicU64,
     waiter: Mutex<Option<Waiter>>,
     diverted: AtomicU64,
     sent_raw: AtomicU64,
@@ -64,6 +72,7 @@ impl DemuxSocket {
         Self {
             inner,
             pending: AtomicBool::new(false),
+            pending_tag: AtomicU64::new(0),
             waiter: Mutex::new(None),
             diverted: AtomicU64::new(0),
             sent_raw: AtomicU64::new(0),
@@ -80,26 +89,44 @@ impl DemuxSocket {
         self.diverted.load(Ordering::Relaxed)
     }
 
-    /// Bekleyen STUN işlemini kaydeder (öncekinin yerini alır).
+    /// Bekleyen STUN işlemini kaydeder (öncekinin yerini alır; önceki sorgunun alıcısı
+    /// kapanır ve o sorgu `StunFailed` ile biter).
     pub(crate) fn register(
         &self,
         txid: TransactionId,
         server: SocketAddr,
     ) -> oneshot::Receiver<StunReply> {
         let (tx, rx) = oneshot::channel();
-        *self.waiter.lock().unwrap_or_else(PoisonError::into_inner) = Some(Waiter {
+        let mut g = self.waiter.lock().unwrap_or_else(PoisonError::into_inner);
+        *g = Some(Waiter {
             txid,
             server,
             tx: Some(tx),
         });
+        self.pending_tag.store(txid_tag(&txid), Ordering::Release);
         self.pending.store(true, Ordering::Release);
+        drop(g);
         rx
     }
 
-    /// Bekleyen işlemi bırakır.
-    pub(crate) fn unregister(&self) {
-        self.pending.store(false, Ordering::Release);
-        *self.waiter.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    /// Bekleyen işlemi bırakır — yalnız kayıt hâlâ `txid`'ye aitse (eşzamanlı ikinci sorgu
+    /// kendi kaydını korur).
+    pub(crate) fn unregister(&self, txid: &TransactionId) {
+        let mut g = self.waiter.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.as_ref().is_some_and(|w| w.txid == *txid) {
+            *g = None;
+            self.pending.store(false, Ordering::Release);
+        }
+    }
+
+    /// Şu an kayıtlı işlem kimliği (yalnız testler).
+    #[cfg(test)]
+    fn registered(&self) -> Option<TransactionId> {
+        self.waiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|w| w.txid)
     }
 
     /// Ham datagram gönderir (STUN isteği). Soket meşgulse `WouldBlock` döner.
@@ -124,7 +151,16 @@ impl DemuxSocket {
         let Some(id) = transaction_id(data) else {
             return false;
         };
-        let mut g = self.waiter.lock().unwrap_or_else(PoisonError::into_inner);
+        // Kilitsiz ön eleme: başka bir işlemin (ya da rastgele) datagramı kilide dokunmaz.
+        if txid_tag(&id) != self.pending_tag.load(Ordering::Acquire) {
+            return false;
+        }
+        // Bekletmeyen kilit: tutuluyorsa (kayıt/silme anı) datagram bırakılır.
+        let mut g = match self.waiter.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
         let Some(w) = g.as_mut() else {
             return false;
         };
@@ -144,6 +180,15 @@ impl DemuxSocket {
         self.diverted.fetch_add(1, Ordering::Relaxed);
         true
     }
+}
+
+/// İşlem kimliğinin ilk 8 baytı (ön eleme etiketi).
+fn txid_tag(id: &TransactionId) -> u64 {
+    let mut b = [0u8; 8];
+    for (d, s) in b.iter_mut().zip(id.iter()) {
+        *d = *s;
+    }
+    u64::from_be_bytes(b)
 }
 
 impl AsyncUdpSocket for DemuxSocket {
@@ -216,5 +261,68 @@ impl AsyncUdpSocket for DemuxSocket {
 
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::*;
+    use crate::discovery::stun::encode_binding_success;
+    use crate::impair::simnet::SimNet;
+
+    fn demux() -> DemuxSocket {
+        let net = SimNet::new();
+        DemuxSocket::new(net.bind("10.0.0.1:5000".parse().unwrap()))
+    }
+
+    /// DÜŞÜK-2: ikinci sorgu kaydı birincinin yerini alır; birincinin silmesi ikincinin
+    /// kaydını **silmez**, ikincinin silmesi siler.
+    #[test]
+    fn unregister_only_removes_own_transaction() {
+        let d = demux();
+        let server: SocketAddr = "192.0.2.1:3478".parse().unwrap();
+        let (a, b) = ([1u8; 12], [2u8; 12]);
+        let mut rx_a = d.register(a, server);
+        let _rx_b = d.register(b, server);
+        // Birincinin alıcısı kapandı (sorgusu `StunFailed` ile biter).
+        assert!(rx_a.try_recv().is_err());
+        d.unregister(&a);
+        assert_eq!(d.registered(), Some(b));
+        assert!(d.pending.load(Ordering::Acquire));
+        d.unregister(&b);
+        assert_eq!(d.registered(), None);
+        assert!(!d.pending.load(Ordering::Acquire));
+    }
+
+    /// DÜŞÜK-1: eşleşen yanıt ayrılır; kilit tutuluyken alım yolu beklemez (datagram
+    /// bırakılır); başka işlem kimliği kilide dokunmadan elenir.
+    #[test]
+    fn divert_never_blocks_on_the_waiter_lock() {
+        let d = demux();
+        let server: SocketAddr = "192.0.2.1:3478".parse().unwrap();
+        let txid = [7u8; 12];
+        let mut rx = d.register(txid, server);
+        let mut buf = [0u8; MAX_STUN_MESSAGE_LEN];
+        let n = encode_binding_success(&txid, "203.0.113.9:4000".parse().unwrap(), &[], &mut buf)
+            .unwrap();
+        let mut other = [0u8; MAX_STUN_MESSAGE_LEN];
+        let m = encode_binding_success(&[8u8; 12], server, &[], &mut other).unwrap();
+        {
+            // Kilit başka thread'deymiş gibi tutulurken: eşleşen datagram bile beklemeden
+            // bırakılır.
+            let _g = d.waiter.lock().unwrap();
+            assert!(!d.try_divert(&buf[..n], server));
+            assert!(!d.try_divert(&other[..m], server));
+        }
+        assert!(!d.try_divert(&other[..m], server), "başka işlem");
+        assert!(
+            !d.try_divert(&buf[..n], "192.0.2.2:3478".parse().unwrap()),
+            "başka kaynak"
+        );
+        assert!(d.try_divert(&buf[..n], server));
+        assert_eq!(rx.try_recv().unwrap().len, n);
+        assert_eq!(d.diverted(), 1);
     }
 }

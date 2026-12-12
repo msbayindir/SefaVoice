@@ -495,6 +495,61 @@ fn simultaneous_paired_calls_converge_over_real_quic() {
     b.shutdown();
 }
 
+/// T010 inceleme ORTA-1 (karışık sürüm): B, v1.0 eşini benzetir — `Hello`'da `KeepLeg`
+/// yeteneğini bildirmez ve T006 varsayılan bekleme süresini (`dial_grace` 3 s) kullanır. Yeni
+/// sürüm A bunu görünce bacak kimliğini kullanmaz; iki uç da T006 tek bacak kuralını uygular
+/// ("KeepLeg bekle → zaman aşımı → kapat → yeniden ara" döngüsü yok). Davetle eşleşme ve 8 tur
+/// eşzamanlı eşleşmiş arama: her turda iki taraf `Bağlı`'ya yakınsar ve `KeepLeg` penceresinden
+/// (3 s) uzun kararlı kalır; bitiren/hata iletisi yok. Not: B yeni kodun eski kural yolunu
+/// çalıştırır (T006 `pinned_up`/`invited_up` ile aynı); gerçek v1.0 ikilisiyle koşu elle.
+#[test]
+fn mixed_version_peer_falls_back_to_single_leg_rule_over_real_quic() {
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(61, &sa);
+    let b = {
+        let s: Arc<dyn SecretStore> = sb.clone();
+        let mut cfg = runtime_cfg(62);
+        cfg.session.endpoint.capabilities = sv_core::net::control::Capabilities::RECEIVER_REPORT;
+        cfg.session.dial_grace = Duration::from_secs(3);
+        SessionHandle::start(cfg, s, None, None).unwrap()
+    };
+    pair_and_hang_up(&a, &b);
+    assert!(a.set_peer_address(loopback(62, b.status().local_port)));
+    assert!(b.set_peer_address(loopback(61, a.status().local_port)));
+    let mut took_ms = Vec::new();
+    for round in 0..8usize {
+        let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let t0 = Instant::now();
+        assert!(x.command(SessionCommand::CallPairedPeer));
+        if round % 3 == 1 {
+            std::thread::sleep(Duration::from_millis((round as u64 * 11) % 50));
+        }
+        assert!(y.command(SessionCommand::CallPairedPeer));
+        assert!(
+            wait_state_for(&a, SessionState::Connected, Duration::from_secs(15))
+                && wait_state_for(&b, SessionState::Connected, Duration::from_secs(15)),
+            "tur {round}: yakınsamadı ({:?}/{:?})",
+            a.status().state,
+            b.status().state
+        );
+        took_ms.push(t0.elapsed().as_millis());
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
+        assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
+        assert!(a.status().media_on && b.status().media_on, "tur {round}");
+        assert_no_end(&a, round, "karışık sürüm arama");
+        assert_no_end(&b, round, "karışık sürüm arama");
+        assert!(y.command(SessionCommand::HangUp));
+        wait_state(&a, SessionState::Idle);
+        wait_state(&b, SessionState::Idle);
+        while a.try_event().is_some() || b.try_event().is_some() {}
+    }
+    println!("ölçüm: karışık sürüm eşzamanlı arama yakınsama süreleri (ms, loopback): {took_ms:?}");
+    a.shutdown();
+    b.shutdown();
+}
+
 /// REVIEW T006 DÜŞÜK-9: kontrol kanalları sınırlıdır. Kontrol thread'i takılıyken UI
 /// komutları bloke olmadan **reddedilir**; UI olayları boşaltmazsa en yeni olaylar atılır
 /// ve sayılır; dolu kuyrukta kapanış yine çalışır.
@@ -710,19 +765,21 @@ fn extra_internet_candidate_is_first_and_unreachable_first_candidate_falls_back(
     );
 }
 
-/// Davetle katılmada bir arama turunun toplam deneme süresi [`INVITE_DIAL_BUDGET`] ile
-/// sınırlıdır: davette 6 yanıtsız aday var (açık ama hiç yanıt vermeyen UDP soketleri; ICMP
-/// hatası da yok, her aday sv-net bağlantı süresinin (5 s) sonuna kadar bekletir). Bütçe
-/// olmasa tur ~30 s sürerdi; bütçeyle ~20 s'de biter. T010'dan beri katılımcı tur bitince
-/// `Boşta`'ya dönmez: yanıt kodunu gösterip host'un aramasını bekler ("karşı tarafa doğrudan
-/// ulaşılamadı" bildirimi) ve geri çekilerek yeniden dener; ölçülen süre ilk turun sonudur.
-/// Gerçek saat, yalnız geri döngü (dış ağ yok); ~20 s sürer.
+/// Davetle katılmada bir arama turu [`INVITE_DIAL_BUDGET`] ile sınırlıdır ve adaylar
+/// **kademeli paralel** denenir (ORTA-2/D4, [`DIAL_STAGGER`] arayla): davette 6 yanıtsız aday
+/// var (açık ama hiç yanıt vermeyen UDP soketleri; ICMP hatası da yok, her aday sv-net bağlantı
+/// süresinin (5 s) sonuna kadar bekletir). Sırayla deneme ~30 s (bütçeyle 20 s) sürerdi;
+/// kademeli paralel tur ≈ 5 × 0,3 s + 5 s ≈ 6,5 s'de biter ve **altı adayın hepsi** gerçekten
+/// denenir (her sokete paket gelir). Katılımcı tur bitince `Boşta`'ya dönmez: yanıt kodunu
+/// gösterip host'un aramasını bekler ("karşı tarafa doğrudan ulaşılamadı" bildirimi) ve geri
+/// çekilerek yeniden dener; ölçülen süre ilk turun sonudur. Gerçek saat, yalnız geri döngü.
 ///
 /// [`INVITE_DIAL_BUDGET`]: sv_engine::session::INVITE_DIAL_BUDGET
+/// [`DIAL_STAGGER`]: sv_engine::session::DIAL_STAGGER
 #[test]
 fn invite_dial_with_many_silent_candidates_is_bounded_by_budget() {
     use sv_core::redact::PublicKey;
-    use sv_engine::session::INVITE_DIAL_BUDGET;
+    use sv_engine::session::{DIAL_STAGGER, INVITE_DIAL_BUDGET};
     use sv_net::invite::HostInvite;
 
     // Yanıtsız adaylar: bağlı kalan ama okunmayan soketler (paketler sessizce düşer).
@@ -767,19 +824,29 @@ fn invite_dial_with_many_silent_candidates_is_bounded_by_budget() {
     }
     let took = t0.elapsed();
     let msg = err.unwrap_or_else(|| panic!("katılma {took:?} içinde bitmedi"));
-    println!("ölçüm: 6 yanıtsız adayla katılma {took:?} sonra hata (loopback)");
+    println!(
+        "ölçüm: 6 yanıtsız adayla kademeli paralel katılma turu {took:?} sonra bekleme bildirimi (loopback)"
+    );
     assert_eq!(msg, text::WAITING_FOR_HOST, "beklenen ileti");
     assert!(response, "yanıt kodu üretildi");
     assert_eq!(b.status().state, SessionState::Connecting);
-    // Alt sınır: adaylar gerçekten denendi (hemen düşmedi); üst sınır: bütçe + pay.
+    // Alt sınır: adaylar gerçekten denendi (bağlantı süresi dolana kadar, hemen düşmedi);
+    // üst sınır: kademeli paralel tur (5 × kademe + bağlantı süresi) + pay, bütçenin altında.
     assert!(
-        took >= INVITE_DIAL_BUDGET - Duration::from_secs(1),
-        "bütçeden önce bitti: {took:?}"
+        took >= Duration::from_secs(4),
+        "adaylar denenmeden bitti: {took:?}"
     );
+    let parallel_bound = DIAL_STAGGER * 5 + Duration::from_secs(5) + Duration::from_secs(3);
     assert!(
-        took < INVITE_DIAL_BUDGET + Duration::from_secs(4),
-        "toplam süre bütçeyle sınırlanmadı: {took:?}"
+        took < parallel_bound && took < INVITE_DIAL_BUDGET,
+        "kademeli paralel tur sınırı aşıldı: {took:?}"
     );
+    // Her aday gerçekten arandı (sokete en az bir QUIC Initial geldi).
+    for s in &silent {
+        s.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(s.recv_from(&mut buf).is_ok(), "aday aranmadı");
+    }
     // Kullanıcı vazgeçer: katılma iptal edilir.
     assert!(b.command(SessionCommand::CancelInvite));
     wait_state(&b, SessionState::Idle);

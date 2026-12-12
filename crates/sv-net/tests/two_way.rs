@@ -240,6 +240,8 @@ enum Fake {
     Silent,
     /// İlk isteği yutar, ikincisine yanıt verir (yeniden gönderim).
     DropFirst,
+    /// Gördüğü kaynak yerine bu adresi "dış adres" diye döndürür.
+    Mapped(SocketAddr),
 }
 
 /// Yerel sahte STUN sunucusu; aldığı istek sayısını döndüren görev.
@@ -266,7 +268,11 @@ async fn fake_stun(kind: Fake) -> (SocketAddr, tokio::task::JoinHandle<usize>) {
                 Fake::WrongTxid => txid[0] ^= 0xFF,
                 _ => {}
             }
-            let len = encode_binding_success(&txid, from, &[], &mut out).unwrap();
+            let mapped = match kind {
+                Fake::Mapped(a) => a,
+                _ => from,
+            };
+            let len = encode_binding_success(&txid, mapped, &[], &mut out).unwrap();
             let s = if matches!(kind, Fake::WrongSource) {
                 &other
             } else {
@@ -288,9 +294,19 @@ async fn stun_disabled_makes_no_request() {
     assert!(!StunConfig::default().is_enabled());
 }
 
+/// Yerel sahte sunucu geri döngü eşlemesi döndürür: yalnız bu test ikilisinde, yalnız
+/// `debug_assertions` ile derlenen dar izinle kabul edilir (ürün yolu geri döngüyü reddeder).
+#[cfg(debug_assertions)]
+fn stun_test_endpoint(last: u8) -> SvEndpoint {
+    let ep = endpoint_at(lo_ip(last), ident());
+    ep.allow_loopback_stun_for_tests();
+    ep
+}
+
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn stun_query_returns_mapping_of_the_quic_socket() {
-    let ep = endpoint_at(lo_ip(7), ident());
+    let ep = stun_test_endpoint(7);
     let (server, h) = fake_stun(Fake::Honest).await;
     let mapped = ep.stun_query(server).await.unwrap();
     assert_eq!(mapped, ep.local_addr().unwrap(), "same socket as QUIC");
@@ -301,9 +317,10 @@ async fn stun_query_returns_mapping_of_the_quic_socket() {
     h.abort();
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn stun_retransmits_after_loss() {
-    let ep = endpoint_at(lo_ip(7), ident());
+    let ep = stun_test_endpoint(7);
     let (server, h) = fake_stun(Fake::DropFirst).await;
     let mapped = ep.stun_query(server).await.unwrap();
     assert_eq!(mapped, ep.local_addr().unwrap());
@@ -311,10 +328,11 @@ async fn stun_retransmits_after_loss() {
     h.abort();
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn stun_rejects_spoofed_or_mismatched_replies() {
     for kind in [Fake::WrongSource, Fake::WrongTxid, Fake::Silent] {
-        let ep = endpoint_at(lo_ip(8), ident());
+        let ep = stun_test_endpoint(8);
         let (server, h) = fake_stun(kind).await;
         let t0 = std::time::Instant::now();
         let r = ep.stun_query(server).await;
@@ -328,9 +346,11 @@ async fn stun_rejects_spoofed_or_mismatched_replies() {
 
 /// QUIC görüşmesi sürerken aynı soketten STUN sorgusu: QUIC bozulmaz, STUN yanıtı QUIC'e
 /// verilmez.
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn stun_during_live_quic_connection() {
     let mut p = pinned_pair().await;
+    p.a.allow_loopback_stun_for_tests();
     let (server, h) = fake_stun(Fake::Honest).await;
     let mapped = p.a.stun_query(server).await.unwrap();
     assert_eq!(mapped, p.a.local_addr().unwrap());
@@ -352,6 +372,83 @@ async fn stun_during_live_quic_connection() {
     .await;
     assert!(ok);
     h.abort();
+}
+
+/// T010 inceleme DÜŞÜK-3: STUN sunucusu geri döngü, özel (10/8, 172.16/12, 192.168/16),
+/// bağlantı-yerel ya da ULA adresi döndürürse sonuç reddedilir — ürün yolunda (test izni
+/// yok) ve test izniyle de (izin yalnız geri döngüyü kapsar). Genel ve 100.64/10 kabul.
+#[tokio::test]
+async fn stun_rejects_non_public_mappings() {
+    let rejected = [
+        "127.0.0.9:4000",
+        "10.1.2.3:4000",
+        "172.16.5.4:4000",
+        "192.168.1.20:4000",
+        "169.254.3.3:4000",
+        "[fd00::5]:4000",
+        "[::1]:4000",
+        "203.0.113.7:0",
+    ];
+    for m in rejected {
+        let m: SocketAddr = m.parse().unwrap();
+        for allow_loopback in [false, true] {
+            let ep = endpoint_at(lo_ip(10), ident());
+            #[cfg(debug_assertions)]
+            if allow_loopback {
+                ep.allow_loopback_stun_for_tests();
+            }
+            if allow_loopback && m.ip().is_loopback() {
+                continue; // Test izni bunu kapsar (yukarıdaki testler).
+            }
+            let (server, h) = fake_stun(Fake::Mapped(m)).await;
+            let r = ep.stun_query(server).await;
+            assert_eq!(r.err(), Some(NetError::StunFailed), "{m} kabul edildi");
+            // Yanıt geldi (yeniden gönderim yok), yalnız sınıfı reddedildi.
+            assert_eq!(ep.raw_datagrams_sent(), 1, "{m}");
+            h.abort();
+        }
+    }
+    for m in ["203.0.113.7:4000", "100.64.1.2:4000", "[2001:db8::7]:4000"] {
+        let m: SocketAddr = m.parse().unwrap();
+        let ep = endpoint_at(lo_ip(10), ident());
+        let (server, h) = fake_stun(Fake::Mapped(m)).await;
+        assert_eq!(ep.stun_query(server).await.unwrap(), m);
+        h.abort();
+    }
+}
+
+/// DÜŞÜK-2: aynı uçta eşzamanlı iki sorgu: ikinci kayıt birincinin yerini alır, birinci
+/// `StunFailed` ile biter, ikinci başarır ve birincinin bitişi ikincinin kaydını silmez.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn concurrent_stun_queries_do_not_steal_each_others_registration() {
+    let ep = stun_test_endpoint(11);
+    let (server, h) = fake_stun(Fake::Honest).await;
+    let (slow, h2) = fake_stun(Fake::Silent).await;
+    let first = ep.stun_query(slow);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ep.stun_query(server).await
+    };
+    let (a, b) = tokio::join!(first, second);
+    assert_eq!(a.err(), Some(NetError::StunFailed));
+    assert_eq!(b.unwrap(), ep.local_addr().unwrap());
+    h.abort();
+    h2.abort();
+}
+
+#[test]
+fn stun_mapping_class_rule() {
+    use sv_net::transport::stun_mapping_acceptable;
+    let ok = |s: &str, l: bool| stun_mapping_acceptable(s.parse().unwrap(), l);
+    assert!(ok("198.51.100.1:1", false));
+    assert!(ok("100.100.1.1:1", false));
+    assert!(!ok("127.0.0.1:1", false));
+    assert!(ok("127.0.0.1:1", true));
+    assert!(!ok("10.0.0.1:1", true));
+    assert!(!ok("192.168.0.1:1", true));
+    assert!(!ok("0.0.0.0:1", true));
+    assert!(!ok("[fe80::1]:1", true));
 }
 
 #[test]

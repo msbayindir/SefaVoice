@@ -151,9 +151,9 @@ pub trait PeerLink: Transport {
     fn enable_media(&mut self) -> Option<MediaParts>;
     /// Alıcı raporu gönderir (en iyi çaba).
     fn send_report(&mut self, seq: u16, report: &ReceiverReport);
-    /// Bacak kimliği (ADR-002 Ek A; TLS exporter). `None`: bacak kimliği olmayan bağlantı
-    /// (yalnız testlerdeki sahte bağlantılar) — tekilleştirme turu atlanır, eski kural
-    /// uygulanır.
+    /// Bacak kimliği (ADR-002 Ek A; TLS exporter). `None`: `KeepLeg` yeteneğini iki ucun
+    /// birlikte bildirmediği bağlantı (v1.0 eşi; testlerde sahte bağlantılar) —
+    /// tekilleştirme turu atlanır, T006 tek bacak kuralı uygulanır.
     fn leg_id(&self) -> Option<LegId> {
         None
     }
@@ -198,6 +198,12 @@ impl PeerLink for QuicTransport {
     }
 
     fn leg_id(&self) -> Option<LegId> {
+        // Karışık sürüm (T010 inceleme ORTA-1): eş `KeepLeg` yeteneğini bildirmediyse (v1.0)
+        // ya da biz bildirmiyorsak bacak kimliği kullanılmaz; iki uç da T006 tek bacak
+        // kuralını uygular (aynı iki `Hello`'yu gördükleri için aynı kararı verirler).
+        if !self.keeps_legs() {
+            return None;
+        }
         QuicTransport::leg_id(self).ok()
     }
 
@@ -223,7 +229,8 @@ pub enum NetAction {
     SetListening(bool),
     /// Uç noktanın sabitlenmiş eşini ayarla.
     SetPinnedPeer(Option<PublicKey>),
-    /// Davetle ara (adaylar sırayla; `AuthRejected(Busy)` için sınırlı bekleme). Sonuç
+    /// Davetle ara (adaylar [`DIAL_STAGGER`] arayla kademeli paralel; `AuthRejected(Busy)`
+    /// için aday başına sınırlı bekleme; toplam [`INVITE_DIAL_BUDGET`]). Sonuç
     /// [`Session::dial_result`] ile `generation` taşıyarak bildirilir.
     DialInvite {
         /// Arama kuşağı (eski sonuçlar atılır).
@@ -233,12 +240,14 @@ pub enum NetAction {
         /// Denenecek adresler (süzülmüş).
         addrs: Vec<PeerAddr>,
     },
-    /// Sabitlenmiş eşi ara.
+    /// Sabitlenmiş eşi ara: adresler [`DIAL_STAGGER`] arayla kademeli paralel denenir, ilk
+    /// başarı kazanır (ORTA-2/D4). Yanlış anahtarlı adres [`Session::dial_addr_mismatch`] ile
+    /// bildirilir; hiç başarı yoksa tek hata gelir.
     DialPinned {
         /// Arama kuşağı.
         generation: u64,
-        /// Adres.
-        addr: PeerAddr,
+        /// Adresler (ilk: birincil hedef; en çok [`MAX_CANDIDATES`]).
+        addrs: Vec<PeerAddr>,
         /// Beklenen anahtar.
         key: PublicKey,
     },
@@ -276,9 +285,12 @@ impl core::fmt::Debug for NetAction {
                 .field("generation", generation)
                 .field("addrs", &addrs.len())
                 .finish_non_exhaustive(),
-            Self::DialPinned { generation, .. } => f
+            Self::DialPinned {
+                generation, addrs, ..
+            } => f
                 .debug_struct("DialPinned")
                 .field("generation", generation)
+                .field("addrs", &addrs.len())
                 .finish_non_exhaustive(),
             Self::CancelDials => f.write_str("CancelDials"),
             Self::Joining(i) => f.debug_tuple("Joining").field(&i.is_some()).finish(),
@@ -759,6 +771,8 @@ pub struct Session<L: PeerLink> {
     cand_sent_at: Option<Instant>,
     /// Eşin aday güncellemesiyle bildirdiği adresler (yalnız bellekte; depoya yazılmaz).
     learned: Vec<PeerAddr>,
+    /// Süren sabitlenmiş aramanın adresleri (yanlış anahtar sonucunda elenir; D1).
+    dialing: Vec<PeerAddr>,
     /// Gelen aday güncellemesi kova sayacı ve son dolum.
     cand_tokens: u32,
     cand_refill_at: Option<Instant>,
@@ -843,6 +857,7 @@ impl<L: PeerLink> Session<L> {
             cand_pending: false,
             cand_sent_at: None,
             learned: Vec::new(),
+            dialing: Vec::new(),
             cand_tokens: CANDIDATE_UPDATE_BURST,
             cand_refill_at: None,
             reconnect_backoff: Duration::ZERO,
@@ -1043,6 +1058,8 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         self.go(SessionState::Idle);
+        // Önceki odanın yanıt kodu adresleri bu odaya taşınmaz.
+        self.invite_addrs.clear();
         self.room_expires = Some(now + self.cfg.invite_ttl);
         self.actions.push_back(NetAction::HostInvite {
             ttl: self.cfg.invite_ttl,
@@ -1164,6 +1181,9 @@ impl<L: PeerLink> Session<L> {
         }
         let generation = self.next_generation();
         self.host_punch = Some(generation);
+        // Yanıt kodundaki adresler kararlı adreslerdir (eşleşmede kayda; ORTA-2/O3). Yanıt
+        // yalnız bu katılımcının anahtarıyla bağlantıya izin verir, adresler ona aittir.
+        self.invite_addrs.clone_from(&addrs);
         self.actions.push_back(NetAction::DialJoiner {
             generation,
             response: Box::new(response),
@@ -1270,9 +1290,11 @@ impl<L: PeerLink> Session<L> {
         }
         let generation = self.next_generation();
         self.dial_pending = Some(generation);
+        let addrs = self.pinned_dial_addrs(addr);
+        self.dialing.clone_from(&addrs);
         self.actions.push_back(NetAction::DialPinned {
             generation,
-            addr,
+            addrs,
             key,
         });
     }
@@ -1324,17 +1346,21 @@ impl<L: PeerLink> Session<L> {
         } else {
             PinPolicy::OnlyIfEmpty
         };
-        // Eşleşme anındaki adresler: bağlanılan uzak adres, katılımcıysak davetin adayları;
-        // aynı eş yeniden eşleşiyorsa eski adresleri sonra gelir. Sabitlemeyle tek yazımda.
+        // Eşleşme anındaki adresler (ORTA-2/O3: kararlı adresler önce): **bizim aradığımız**
+        // bağlantının uzak adresi (başarıyla aranmış), davetin/yanıt kodunun adresleri, aynı
+        // eş yeniden eşleşiyorsa eski kayıt; **gelen** bağlantının uzak adresi (NAT'ın geçici
+        // kaynak eşlemesi olabilir) yalnız en sona, yer kalırsa. Sabitlemeyle tek yazımda.
         let remote = active.link.remote_addr();
+        let dialed = active.link.locally_initiated();
         let same_peer = self.pinned.is_some_and(|k| keys_equal(&k, &key));
-        let invite: &[PeerAddr] = if !active.link.is_invite_host() {
-            &self.invite_addrs
-        } else {
-            &[]
-        };
+        let invite: &[PeerAddr] = &self.invite_addrs;
         let base: &[PeerAddr] = if same_peer { &self.stored_addrs } else { &[] };
-        let addrs = self.merged_addrs(remote.iter().chain(invite).chain(base));
+        let (front, back) = if dialed {
+            (remote, None)
+        } else {
+            (None, remote)
+        };
+        let addrs = self.merged_addrs(front.iter().chain(invite).chain(base).chain(back.iter()));
         let saved = self.store.load().and_then(|rec| {
             let mut rec = rec.ok_or(SecretsError::Corrupt)?;
             rec.pin_peer(key, unix_now(), policy)?;
@@ -1353,7 +1379,9 @@ impl<L: PeerLink> Session<L> {
         self.invite_addrs.clear();
         if let Some(a) = self.active.as_mut() {
             a.pairing = None;
-            if let Some(r) = a.link.remote_addr() {
+            // Sonraki arama hedefi: aradığımız adres; gelen bağlantıda listenin başı.
+            let first = if dialed { remote } else { None };
+            if let Some(r) = first.or_else(|| self.stored_addrs.first().copied()) {
                 self.peer_addr = Some(r);
                 self.addr_manual = false;
             } else if !same_peer {
@@ -1545,8 +1573,24 @@ impl<L: PeerLink> Session<L> {
             self.join_redial_at = Some(now + self.join_backoff);
             return;
         }
-        let fatal = matches!(e, NetError::PeerKeyMismatch | NetError::RejectedByPeer);
-        if !fatal {
+        // ORTA-2/D1: yanlış anahtar adrese özgüdür. Hata `PeerKeyMismatch` ise bu turda aranan
+        // **tüm** adresler başka anahtarla yanıt vermiştir (sürücü yalnız o zaman bu hatayı
+        // verir): hepsi elenir; adres kalmadıysa (ya da adres elle girildiyse) ölümcül.
+        // `RejectedByPeer` (eş bizi reddetti) her zaman ölümcüldür.
+        let dialed = core::mem::take(&mut self.dialing);
+        let fatal = match e {
+            NetError::RejectedByPeer => true,
+            NetError::PeerKeyMismatch => {
+                if !self.addr_manual {
+                    for a in dialed {
+                        self.dial_addr_mismatch(a);
+                    }
+                }
+                self.addr_manual || self.peer_addr.is_none()
+            }
+            _ => false,
+        };
+        if !fatal && !matches!(e, NetError::PeerKeyMismatch) {
             // Sıradaki deneme depodaki bir sonraki adrese (elle girilen adres korunur).
             self.rotate_stored_addr();
         }
@@ -1592,7 +1636,8 @@ impl<L: PeerLink> Session<L> {
             self.leg_up(link, peer, leg, now);
             return;
         }
-        // Bacak kimliği olmayan bağlantı (yalnız testlerin sahte bağlantıları): eski kural.
+        // Bacak kimliği olmayan bağlantı (v1.0 eşi ya da testlerin sahte bağlantıları):
+        // T006 tek bacak kuralı.
         match link.link_kind() {
             LinkKind::Invited => self.invited_up(link, peer, now),
             LinkKind::Pinned => self.pinned_up(link, peer, now),
@@ -1893,10 +1938,8 @@ impl<L: PeerLink> Session<L> {
         self.join_deadline = None;
         self.join_redial_at = None;
         self.host_punch = None;
-        if link.is_invite_host() {
-            // Host: eşin adresi yalnız bağlantının uzak adresidir (iki onaydan sonra).
-            self.invite_addrs.clear();
-        }
+        // Host'ta `invite_addrs` yalnız kabul edilen yanıt kodunun adresleridir (yoksa boş);
+        // katılımcıda davetin adayları. İkisi de eşleşmede kararlı adres olarak kaydedilir.
         if self.room_expires.is_some() {
             // Davet tek kullanımlık: geçici bağlantı kurulunca oda kapanır.
             self.close_room();
@@ -1967,9 +2010,17 @@ impl<L: PeerLink> Session<L> {
         // kapanış gibi görünebilir); kuşak ilerler, geç gelen bacak tekilleştirilir.
         let _ = self.next_generation();
         let remote = link.remote_addr();
-        if let Some(r) = remote {
+        // ORTA-2/O3: yalnız **bizim aradığımız** adres sonraki aramanın hedefi olur ve kaydın
+        // başına geçer. Gelen bağlantının kaynak adresi (NAT'ın geçici eşlemesi olabilir)
+        // kararlı adreslerin önüne geçmez: hedef yoksa hedef olur, kayda en sona eklenir.
+        let dialed = link.locally_initiated();
+        if let Some(r) = remote
+            && (dialed || self.peer_addr.is_none())
+        {
             self.peer_addr = Some(r);
-            self.addr_manual = false;
+            if dialed {
+                self.addr_manual = false;
+            }
         }
         self.active = Some(Active {
             link,
@@ -1984,7 +2035,7 @@ impl<L: PeerLink> Session<L> {
         self.go(SessionState::Connected);
         // Yalnız sabitlenmiş eşle `Bağlı`: gerçekten bağlanılan adres depoya (değiştiyse).
         if let Some(r) = remote {
-            self.remember_peer_addr(r, peer);
+            self.remember_peer_addr(r, peer, dialed);
         }
         self.start_media();
         let _ = now;
@@ -2006,13 +2057,19 @@ impl<L: PeerLink> Session<L> {
         out
     }
 
-    /// Sabitlenmiş eşle bağlanılan adresi listenin başına koyar. Liste değişmediyse depoya
-    /// dokunulmaz (her bağlantıda DPAPI okuma/yazma yok). Yazım hatası görüşmeyi bozmaz.
-    fn remember_peer_addr(&mut self, addr: PeerAddr, peer: PublicKey) {
+    /// Sabitlenmiş eşle bağlanılan adresi kaydeder: **aradığımız** adres (`dialed`) listenin
+    /// başına, gelen bağlantının kaynak adresi listenin sonuna (yer varsa; kararlı adresler
+    /// yerinden çıkmaz). Liste değişmediyse depoya dokunulmaz (her bağlantıda DPAPI
+    /// okuma/yazma yok). Yazım hatası görüşmeyi bozmaz.
+    fn remember_peer_addr(&mut self, addr: PeerAddr, peer: PublicKey, dialed: bool) {
         if !self.pinned.is_some_and(|k| keys_equal(&k, &peer)) {
             return;
         }
-        let list = self.merged_addrs(core::iter::once(&addr).chain(self.stored_addrs.iter()));
+        let list = if dialed {
+            self.merged_addrs(core::iter::once(&addr).chain(self.stored_addrs.iter()))
+        } else {
+            self.merged_addrs(self.stored_addrs.iter().chain(core::iter::once(&addr)))
+        };
         if list == self.stored_addrs {
             return;
         }
@@ -2033,10 +2090,8 @@ impl<L: PeerLink> Session<L> {
         }
     }
 
-    /// Başarısız aramadan sonra depodaki bir sonraki adres (döngüsel). Elle girilen adres
-    /// ya da tek adres varsa değişmez.
-    fn rotate_stored_addr(&mut self) {
-        // Halka: depodaki adresler, sonra eşin bu görüşmede bildirdiği adresler (T010).
+    /// Adres halkası: depodaki adresler, sonra eşin bu görüşmede bildirdiği adresler (T010).
+    fn addr_ring(&self) -> Vec<PeerAddr> {
         let mut ring: Vec<PeerAddr> = self.stored_addrs.clone();
         for a in &self.learned {
             let a = normalized(a);
@@ -2044,6 +2099,52 @@ impl<L: PeerLink> Session<L> {
                 ring.push(a);
             }
         }
+        ring
+    }
+
+    /// Sabitlenmiş aramanın adres listesi: birincil hedef (`peer_addr`) önce, sonra halkanın
+    /// geri kalanı sırayla (kademeli paralel denenir; ORTA-2/D4). Elle girilen adres tek başına.
+    fn pinned_dial_addrs(&self, first: PeerAddr) -> Vec<PeerAddr> {
+        let mut out = vec![first];
+        if self.addr_manual {
+            return out;
+        }
+        let first = normalized(&first);
+        let ring = self.addr_ring();
+        let n = ring.len();
+        let start = ring.iter().position(|s| *s == first).map_or(0, |i| i + 1);
+        for i in 0..n {
+            if let Some(a) = ring.get((start + i) % n)
+                && *a != first
+                && !out.contains(a)
+                && out.len() < MAX_CANDIDATES
+            {
+                out.push(*a);
+            }
+        }
+        out
+    }
+
+    /// Sürücü: kademeli aramada bu adres **başka anahtarla** yanıt verdi (ORTA-2/D1). Adres
+    /// bellekteki listelerden çıkarılır (o adreste artık eşimiz yok; kayıttan da sonraki
+    /// başarılı bağlantının yazımıyla düşer). Elle girilen adres çıkarılmaz: kullanıcının
+    /// verdiği adres yanlış anahtar verirse arama ölümcül hatayla biter.
+    pub fn dial_addr_mismatch(&mut self, addr: PeerAddr) {
+        let a = normalized(&addr);
+        if self.addr_manual && self.peer_addr.is_some_and(|p| normalized(&p) == a) {
+            return;
+        }
+        self.stored_addrs.retain(|s| normalized(s) != a);
+        self.learned.retain(|s| normalized(s) != a);
+        if self.peer_addr.is_some_and(|p| normalized(&p) == a) {
+            self.peer_addr = self.addr_ring().first().copied();
+        }
+    }
+
+    /// Başarısız aramadan sonra depodaki bir sonraki adres (döngüsel). Elle girilen adres
+    /// ya da tek adres varsa değişmez.
+    fn rotate_stored_addr(&mut self) {
+        let ring = self.addr_ring();
         let n = ring.len();
         if self.addr_manual || n < 2 {
             return;
@@ -2766,6 +2867,8 @@ enum Net {
     Response(Result<SecretString, NetError>),
     Accepted(QuicTransport),
     Dialed(u64, Result<QuicTransport, NetError>),
+    /// Kademeli aramada bu adres başka anahtarla yanıt verdi (ORTA-2/D1).
+    AddrMismatch(PeerAddr),
 }
 
 /// Ağ girdisini kuyruğa koyar (kapasite yoksa async bekler) ve kontrol thread'ini uyandırır.
@@ -2866,39 +2969,127 @@ pub fn invite_candidates(
     Ok(list)
 }
 
-/// Davetle katılmada tüm adayların toplam deneme süresi (sırayla; ulaşılamayan aday başına
-/// sv-net bağlantı süresi ~5 s).
+/// Davetle katılmada ve sabitlenmiş aramada bir arama turunun toplam süre sınırı. Adaylar
+/// kademeli paralel denendiği için ([`DIAL_STAGGER`]) tur normalde çok daha kısa sürer
+/// (ulaşılamayan aday ~5 s sv-net bağlantı süresi + başlatma kademesi).
 pub const INVITE_DIAL_BUDGET: Duration = Duration::from_secs(20);
 
-async fn dial_invite_all(
+/// Kademeli paralel aramada iki adayın başlatılması arasındaki süre (ORTA-2/D4). Bir aday
+/// hatayla biterse sıradaki beklemeden başlar.
+pub const DIAL_STAGGER: Duration = Duration::from_millis(300);
+
+/// Davet adayını arar; host meşgulse (`AuthRejected(Busy)`) sınırlı bekleyip yineler (T004-D11).
+async fn dial_invite_one(
     ep: Arc<SvEndpoint>,
     invite: Arc<InviteCode>,
-    addrs: Vec<PeerAddr>,
+    addr: PeerAddr,
 ) -> Result<QuicTransport, NetError> {
-    let mut last = NetError::ConnectFailed;
-    for addr in addrs {
-        let mut attempt = 0u32;
-        loop {
-            match ep.dial_invite(addr.expose(), &invite).await {
-                Ok(t) => return Ok(t),
-                Err(e @ NetError::AuthRejected(AuthResultCode::Busy)) => {
-                    // T004-D11: sınırlı bekleme (300 ms … 3 s).
-                    let Some(d) = busy_retry_delay(attempt) else {
-                        return Err(e);
-                    };
-                    tokio::time::sleep(d).await;
-                    attempt = attempt.saturating_add(1);
+    let mut attempt = 0u32;
+    loop {
+        match ep.dial_invite(addr.expose(), &invite).await {
+            Err(e @ NetError::AuthRejected(AuthResultCode::Busy)) => {
+                // 300 ms … 3 s.
+                let Some(d) = busy_retry_delay(attempt) else {
+                    return Err(e);
+                };
+                tokio::time::sleep(d).await;
+                attempt = attempt.saturating_add(1);
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Kademeli paralel arama (ORTA-2/D4): `addrs[i]`, bir öncekinden [`DIAL_STAGGER`] sonra (ya
+/// da öncekilerden biri hatayla bitince hemen) başlar; toplam süre `budget`.
+///
+/// - **Başarı:** her başarılı bacak `Net::Dialed(generation, Ok)` ile bildirilir; yeni aday
+///   başlatılmaz. İki uç `KeepLeg` destekliyorsa (bacak tekilleştirmesi) uçuştaki aramalar
+///   tamamlanır ve bacakları tekilleştirmeye verilir — yarıda kesilen bir bacak karşı tarafın
+///   seçtiği bacak olabilir. Desteklemiyorsa (v1.0 eşi) uçuştaki aramalar iptal edilir.
+/// - **Yanlış anahtar:** adres `Net::AddrMismatch` ile bildirilir, diğerleri sürer.
+/// - **`fatal` hata** (karşı tarafın kararı): yeni aday başlatılmaz, uçuştakiler beklenir.
+/// - Hiç başarı yoksa tek hata gelir: ölümcül > diğer > (yalnız hepsi yanlış anahtarsa)
+///   `PeerKeyMismatch`.
+#[allow(clippy::too_many_arguments)]
+async fn dial_staggered<F, Fut>(
+    addrs: Vec<PeerAddr>,
+    budget: Duration,
+    dial: F,
+    fatal: fn(&NetError) -> bool,
+    generation: u64,
+    tx: tokio::sync::mpsc::Sender<Net>,
+    wake: mpsc::SyncSender<Ctl>,
+) where
+    F: Fn(PeerAddr) -> Fut,
+    Fut: core::future::Future<Output = Result<QuicTransport, NetError>> + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut set: tokio::task::JoinSet<(PeerAddr, Result<QuicTransport, NetError>)> =
+        tokio::task::JoinSet::new();
+    let mut pending = addrs.into_iter();
+    let mut next = pending.next();
+    let mut next_at = tokio::time::Instant::now();
+    let mut any = false;
+    let mut stop = false;
+    let (mut fatal_err, mut other_err, mut mismatch) = (None, None, false);
+    loop {
+        let launch = !stop && !any && next.is_some();
+        if !launch && set.is_empty() {
+            break;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(next_at), if launch => {
+                if let Some(a) = next.take() {
+                    let fut = dial(a);
+                    set.spawn(async move { (a, fut.await) });
                 }
-                // Host'un kararı: başka adayı denemenin anlamı yok.
-                Err(e @ (NetError::AuthRejected(_) | NetError::InviteExpired)) => return Err(e),
-                Err(e) => {
-                    last = e;
-                    break;
+                next = pending.next();
+                next_at = tokio::time::Instant::now() + DIAL_STAGGER;
+            }
+            Some(r) = set.join_next(), if !set.is_empty() => match r {
+                Ok((_, Ok(t))) => {
+                    let keeps_legs = t.keeps_legs();
+                    any = true;
+                    if !send_net(&tx, &wake, Net::Dialed(generation, Ok(t))).await {
+                        return;
+                    }
+                    if !keeps_legs {
+                        set.abort_all();
+                    }
                 }
+                Ok((a, Err(NetError::PeerKeyMismatch))) => {
+                    mismatch = true;
+                    next_at = tokio::time::Instant::now();
+                    if !send_net(&tx, &wake, Net::AddrMismatch(a)).await {
+                        return;
+                    }
+                }
+                Ok((_, Err(e))) if fatal(&e) => {
+                    stop = true;
+                    fatal_err = Some(e);
+                }
+                Ok((_, Err(e))) => {
+                    other_err = Some(e);
+                    next_at = tokio::time::Instant::now();
+                }
+                Err(_) => {}
+            },
+            () = tokio::time::sleep_until(deadline) => {
+                other_err.get_or_insert(NetError::Timeout);
+                break;
             }
         }
     }
-    Err(last)
+    // Bütçe dolduysa uçuştaki aramalar düşer (yarıda kalan bağlantı `Busy` ile kapanır).
+    drop(set);
+    if !any {
+        let e = fatal_err
+            .or(other_err)
+            .or(mismatch.then_some(NetError::PeerKeyMismatch))
+            .unwrap_or(NetError::ConnectFailed);
+        send_net(&tx, &wake, Net::Dialed(generation, Err(e))).await;
+    }
 }
 
 struct Driver {
@@ -2914,7 +3105,11 @@ struct Driver {
     extra: Vec<PeerAddr>,
     /// STUN ayarı: **yalnız bellekte**, her açılışta kapalı (T010 STUN kararı).
     stun: StunConfig,
+    /// Arama görevleri (`CancelDials` yalnız bunları iptal eder).
     dials: Vec<tokio::task::JoinHandle<()>>,
+    /// Davet/yanıt kodu üretimi (STUN sorgusu dahil): aramalar iptal edilince sürer
+    /// (DÜŞÜK-7); sonucu oturum durumuna göre yok sayılabilir.
+    aux: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Davet/yanıt adayları: elle girilenler, (STUN açıksa) dış adres, yerel arayüzler.
@@ -3013,7 +3208,7 @@ impl Driver {
                         self.stun.clone(),
                     );
                     let (tx, wake) = (self.tx.clone(), self.wake.clone());
-                    self.dials.push(self.rt.spawn(async move {
+                    self.aux.push(self.rt.spawn(async move {
                         let (c, _stun_err) = gather_candidates(&ep, &src, &extra, &stun).await;
                         let r = c
                             .and_then(|c| ep.host_invite(c, ttl))
@@ -3038,7 +3233,7 @@ impl Driver {
                     self.stun.clone(),
                 );
                 let (tx, wake) = (self.tx.clone(), self.wake.clone());
-                self.dials.push(self.rt.spawn(async move {
+                self.aux.push(self.rt.spawn(async move {
                     let (c, _stun_err) = gather_candidates(&ep, &src, &extra, &stun).await;
                     let r = c.and_then(|c| ResponseCode::create(&invite, ep.public_key(), &c));
                     send_net(&tx, &wake, Net::Response(r)).await;
@@ -3069,29 +3264,42 @@ impl Driver {
             } => {
                 let ep = self.ep.clone();
                 let (tx, wake) = (self.tx.clone(), self.wake.clone());
-                self.dials.push(self.rt.spawn(async move {
-                    // Adaylar sırayla denenir; toplam süre sınırlı (ulaşılamayan aday başına
-                    // en çok ~5 s bağlantı süresi).
-                    let r = tokio::time::timeout(
-                        INVITE_DIAL_BUDGET,
-                        dial_invite_all(ep, invite, addrs),
-                    )
-                    .await
-                    .unwrap_or(Err(NetError::Timeout));
-                    send_net(&tx, &wake, Net::Dialed(generation, r)).await;
-                }));
+                // Host'un kararı (ret, süre doldu, meşgul yinelemeleri tükendi): yeni aday yok.
+                fn fatal(e: &NetError) -> bool {
+                    matches!(e, NetError::AuthRejected(_) | NetError::InviteExpired)
+                }
+                self.dials.push(self.rt.spawn(dial_staggered(
+                    addrs,
+                    INVITE_DIAL_BUDGET,
+                    move |a| dial_invite_one(ep.clone(), invite.clone(), a),
+                    fatal,
+                    generation,
+                    tx,
+                    wake,
+                )));
             }
             NetAction::DialPinned {
                 generation,
-                addr,
+                addrs,
                 key,
             } => {
                 let ep = self.ep.clone();
                 let (tx, wake) = (self.tx.clone(), self.wake.clone());
-                self.dials.push(self.rt.spawn(async move {
-                    let r = ep.dial_pinned(addr.expose(), key).await;
-                    send_net(&tx, &wake, Net::Dialed(generation, r)).await;
-                }));
+                fn fatal(e: &NetError) -> bool {
+                    matches!(e, NetError::RejectedByPeer)
+                }
+                self.dials.push(self.rt.spawn(dial_staggered(
+                    addrs,
+                    INVITE_DIAL_BUDGET,
+                    move |a| {
+                        let ep = ep.clone();
+                        async move { ep.dial_pinned(a.expose(), key).await }
+                    },
+                    fatal,
+                    generation,
+                    tx,
+                    wake,
+                )));
             }
             NetAction::CancelDials => {
                 for d in self.dials.drain(..) {
@@ -3100,6 +3308,7 @@ impl Driver {
             }
         }
         self.dials.retain(|d| !d.is_finished());
+        self.aux.retain(|d| !d.is_finished());
     }
 }
 
@@ -3183,6 +3392,7 @@ impl SessionHandle {
                     extra: Vec::new(),
                     stun: StunConfig::disabled(),
                     dials: Vec::new(),
+                    aux: Vec::new(),
                 };
                 session.set_local_candidates(driver.local_candidates());
                 let mut io = LoopIo {
@@ -3350,6 +3560,7 @@ fn apply_net(session: &mut Session<QuicTransport>, n: Net, now: Instant) {
         Net::Response(r) => session.response_created(r),
         Net::Accepted(t) => session.incoming(t, now),
         Net::Dialed(g, r) => session.dial_result(g, r, now),
+        Net::AddrMismatch(a) => session.dial_addr_mismatch(a),
     }
 }
 

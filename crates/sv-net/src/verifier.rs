@@ -125,15 +125,18 @@ impl ServerTrust {
     /// Anahtarı sınıflandırır (sabit-zamanlı karşılaştırma).
     pub fn classify(&self, key: &PublicKey) -> PeerClass {
         let s = self.snapshot();
-        if let Some(pinned) = s.pinned
-            && keys_equal(&pinned, key)
-        {
-            return PeerClass::Pinned;
-        }
+        // Katılımcı rolü sabitlenmiş eşten önce (T010 inceleme DÜŞÜK-9): aynı host'la yeniden
+        // eşleşirken (host hâlâ sabitli) host'un yanıt koduyla araması davet bağlantısıdır
+        // (Auth + SAS), sabit kip değil. Katılırken oturum sabit kip aramayı zaten kabul etmez.
         if let Some(j) = s.joining.as_ref()
             && keys_equal(&j.host_public_key(), key)
         {
             return PeerClass::InviteHost;
+        }
+        if let Some(pinned) = s.pinned
+            && keys_equal(&pinned, key)
+        {
+            return PeerClass::Pinned;
         }
         match s.invite.as_ref() {
             Some(i) if i.is_open(Instant::now()) => match i.expected_joiner() {
@@ -400,6 +403,80 @@ mod tests {
         trust.set_invite(None);
         trust.set_pinned(None);
         assert!(v.check_identity(&cert(&pinned.spki())).is_err());
+    }
+
+    /// DÜŞÜK-4: iki yönlü davette yanıt kodu kabul edildikten sonra doğrulayıcı yalnız o
+    /// katılımcı anahtarını geçirir; başka anahtar `Rejected` (TLS'te reddedilir, `authorize`'a
+    /// hiç ulaşmaz). Sabitlenmiş eş etkilenmez.
+    #[test]
+    fn expected_joiner_restricts_classify_and_tls() {
+        let joiner = Identity::generate().unwrap();
+        let other = Identity::generate().unwrap();
+        let pinned = Identity::generate().unwrap();
+        let trust = Arc::new(ServerTrust::new());
+        let v = PeerVerifier::server(trust.clone());
+        trust.set_pinned(Some(pinned.public_key()));
+        let (invite, code) = test_invite_with_code();
+        trust.set_invite(Some(invite.clone()));
+        assert_eq!(
+            trust.classify(&other.public_key()),
+            PeerClass::InviteCandidate
+        );
+        let mut c = sv_core::net::control::CandidateList::new();
+        c.push(sv_core::net::control::Candidate::new("127.0.0.2:4000".parse().unwrap()).unwrap())
+            .unwrap();
+        let text = crate::invite::ResponseCode::create(&code, joiner.public_key(), &c).unwrap();
+        let resp = crate::invite::ResponseCode::decode(text.expose()).unwrap();
+        invite.accept_response(&resp, Instant::now()).unwrap();
+        assert_eq!(
+            trust.classify(&joiner.public_key()),
+            PeerClass::InviteCandidate
+        );
+        assert_eq!(trust.classify(&other.public_key()), PeerClass::Rejected);
+        assert!(v.check_identity(&cert(&other.spki())).is_err());
+        assert!(v.check_identity(&cert(&joiner.spki())).is_ok());
+        assert_eq!(trust.classify(&pinned.public_key()), PeerClass::Pinned);
+    }
+
+    /// DÜŞÜK-9: katılırken davetin host'u aynı zamanda sabitlenmiş eşse host'un araması
+    /// `InviteHost` (davet bağlantısı) sayılır; katılma bitince yine `Pinned`.
+    #[test]
+    fn joining_host_is_not_shadowed_by_pinned() {
+        let host = Identity::generate().unwrap();
+        let trust = Arc::new(ServerTrust::new());
+        trust.set_pinned(Some(host.public_key()));
+        assert_eq!(trust.classify(&host.public_key()), PeerClass::Pinned);
+        let mut c = sv_core::net::control::CandidateList::new();
+        c.push(sv_core::net::control::Candidate::new("127.0.0.1:4000".parse().unwrap()).unwrap())
+            .unwrap();
+        let (_h, code) = HostInvite::create(
+            host.public_key(),
+            c,
+            std::time::Duration::from_secs(60),
+            0,
+            Instant::now(),
+        )
+        .unwrap();
+        let code = InviteCode::decode(code.encode().expose()).unwrap();
+        trust.set_joining(Some(Arc::new(code)));
+        assert_eq!(trust.classify(&host.public_key()), PeerClass::InviteHost);
+        trust.set_joining(None);
+        assert_eq!(trust.classify(&host.public_key()), PeerClass::Pinned);
+    }
+
+    fn test_invite_with_code() -> (Arc<HostInvite>, InviteCode) {
+        let mut c = sv_core::net::control::CandidateList::new();
+        c.push(sv_core::net::control::Candidate::new("127.0.0.1:4000".parse().unwrap()).unwrap())
+            .unwrap();
+        let (h, code) = HostInvite::create(
+            PublicKey::from_bytes([9; 32]),
+            c,
+            std::time::Duration::from_secs(60),
+            0,
+            Instant::now(),
+        )
+        .unwrap();
+        (Arc::new(h), code)
     }
 
     fn test_invite() -> Arc<HostInvite> {

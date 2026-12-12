@@ -250,7 +250,8 @@ fn response_out(app: &mut SefaApp, ui: &mut egui::Ui) {
         return;
     }
     ui.label(
-        "Karşı tarafa doğrudan ulaşılamazsa: aşağıdaki yanıt kodunu davet sahibine gönderin;          o yapıştırınca bağlantı iki yönden denenir.",
+        "Karşı tarafa doğrudan ulaşılamazsa: aşağıdaki yanıt kodunu davet sahibine gönderin; \
+         o yapıştırınca bağlantı iki yönden denenir.",
     );
     ui.horizontal(|ui| {
         if ui.button("Yanıt kodunu kopyala").clicked() {

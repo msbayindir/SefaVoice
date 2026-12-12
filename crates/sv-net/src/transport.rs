@@ -305,7 +305,7 @@ impl Default for EndpointOptions {
     fn default() -> Self {
         Self {
             max_audio_bitrate_bps: tls::DEFAULT_MAX_AUDIO_BITRATE_BPS,
-            capabilities: Capabilities::RECEIVER_REPORT,
+            capabilities: Capabilities::RECEIVER_REPORT.union(Capabilities::KEEP_LEG),
             tx_queue: TxQueuePolicy::default(),
             rx_queue_capacity: 16,
             keepalive: Duration::from_millis(u64::from(limits::KEEPALIVE_INTERVAL_MS)),
@@ -365,6 +365,10 @@ pub struct SvEndpoint {
     accepted: tokio::sync::Mutex<mpsc::Receiver<QuicTransport>>,
     accept_task: tokio::task::JoinHandle<()>,
     demux: Arc<socket::DemuxSocket>,
+    /// Yalnız testler: STUN eşlemesi olarak geri döngü adresini kabul et (yerel sahte
+    /// sunucu). Ürün yolunda her zaman `false`; ayarlayıcı yalnız `debug_assertions` ile
+    /// derlenir.
+    stun_allow_loopback: AtomicBool,
 }
 
 impl core::fmt::Debug for SvEndpoint {
@@ -465,7 +469,16 @@ impl SvEndpoint {
             accepted: tokio::sync::Mutex::new(rx),
             accept_task,
             demux,
+            stun_allow_loopback: AtomicBool::new(false),
         })
+    }
+
+    /// Yalnız testler: yerel sahte STUN sunucusunun döndürdüğü geri döngü eşlemesini kabul et.
+    /// Özel/bağlantı-yerel adresler yine reddedilir. Sürüm derlemesinde yoktur.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn allow_loopback_stun_for_tests(&self) {
+        self.stun_allow_loopback.store(true, Ordering::Relaxed);
     }
 
     /// Yerel adres (yalnızca yerel kullanım; loglanmaz).
@@ -628,6 +641,7 @@ impl SvEndpoint {
                 let invite_host = matches!(how, DialKind::HostToJoiner);
                 let mut t = QuicTransport::finish(core, peer, mode, send, recv, caps, true);
                 t.invite_host = invite_host;
+                t.local_caps = self.shared.opts.capabilities;
                 Ok(t)
             }
             Err(e) => {
@@ -751,8 +765,13 @@ impl SvEndpoint {
             .map_err(|_| NetError::Crypto)?;
         let req = encode_binding_request(&txid);
         let mut rx = self.demux.register(txid, server);
+        // Sorgu iptal edilse (görev düşürülse) bile yalnız kendi kaydımız silinir.
+        let _reg = StunRegistration {
+            demux: &self.demux,
+            txid,
+        };
+        let allow_loopback = self.stun_allow_loopback.load(Ordering::Relaxed);
         let mut wait = STUN_FIRST_RTO;
-        let mut result = Err(NetError::StunFailed);
         for _ in 0..STUN_ATTEMPTS {
             // Soket meşgulse kısa bekleyip bir kez daha dene (yalnız kontrol yolu).
             if self.demux.send_raw(server, &req).is_err() {
@@ -762,25 +781,52 @@ impl SvEndpoint {
             match tokio::time::timeout(wait, &mut rx).await {
                 Ok(Ok(reply)) => {
                     let bytes = reply.buf.get(..reply.len).unwrap_or(&[]);
-                    result = parse_binding_response(bytes, &txid)
+                    return parse_binding_response(bytes, &txid)
                         .ok()
                         .and_then(crate::discovery::candidates::canonical)
-                        .filter(|a| crate::discovery::candidates::acceptable_remote(*a, true))
+                        .filter(|a| stun_mapping_acceptable(*a, allow_loopback))
                         .ok_or(NetError::StunFailed);
-                    break;
                 }
+                // Kaydımızın yerini başka sorgu aldı.
                 Ok(Err(_)) => break,
                 Err(_) => wait = wait.saturating_mul(2),
             }
         }
-        self.demux.unregister();
-        result
+        Err(NetError::StunFailed)
     }
 
     /// Ham quinn uç noktası (yalnızca testler/tanılama).
     #[doc(hidden)]
     pub fn raw_endpoint(&self) -> &quinn::Endpoint {
         &self.endpoint
+    }
+}
+
+/// STUN kaydını düşüşte (tamamlanma ya da iptal) siler; yalnız kendi işlem kimliğini.
+struct StunRegistration<'a> {
+    demux: &'a socket::DemuxSocket,
+    txid: crate::discovery::stun::TransactionId,
+}
+
+impl Drop for StunRegistration<'_> {
+    fn drop(&mut self) {
+        self.demux.unregister(&self.txid);
+    }
+}
+
+/// STUN sunucusunun bildirdiği dış adres kabul edilir mi (T010 inceleme DÜŞÜK-3): yalnız genel
+/// IPv4/IPv6 ve paylaşılan/overlay (100.64/10) sınıfı ve port ≠ 0. Özel, bağlantı-yerel,
+/// kullanılamaz adres ve (test izni yoksa) geri döngü reddedilir: davete ya da yanıt koduna
+/// yerel ağ adresi "dış adres" diye girmez.
+pub fn stun_mapping_acceptable(addr: SocketAddr, allow_loopback: bool) -> bool {
+    use crate::discovery::candidates::{AddrClass, classify_ip};
+    if addr.port() == 0 {
+        return false;
+    }
+    match classify_ip(addr.ip()) {
+        AddrClass::PublicV4 | AddrClass::PublicV6 | AddrClass::SharedOrOverlay => true,
+        AddrClass::Loopback => allow_loopback,
+        AddrClass::Private | AddrClass::LinkLocal | AddrClass::Unusable => false,
     }
 }
 
@@ -923,6 +969,7 @@ async fn server_session(
             let mut t = QuicTransport::finish(core, peer, mode, send, recv, caps, false);
             // Gelen davet bacağında host biziz; katılımcı rolünde (`InviteHost`) değiliz.
             t.invite_host = class == PeerClass::InviteCandidate;
+            t.local_caps = shared.opts.capabilities;
             Ok(t)
         }
         Err(e) => {
@@ -1631,6 +1678,8 @@ pub struct QuicTransport {
     peer: PublicKey,
     mode: ConnMode,
     peer_caps: Capabilities,
+    /// Bu ucun `Hello`'da bildirdiği yetenekler.
+    local_caps: Capabilities,
     initiated_locally: bool,
     events: mpsc::Receiver<ControlMessage>,
     ctrl_tx: mpsc::Sender<Frame>,
@@ -1682,6 +1731,7 @@ impl QuicTransport {
             peer,
             mode,
             peer_caps,
+            local_caps: Capabilities::default(),
             initiated_locally,
             events: ev_rx,
             ctrl_tx,
@@ -1711,6 +1761,14 @@ impl QuicTransport {
     /// Eşin `Hello`'da bildirdiği yetenekler.
     pub fn peer_capabilities(&self) -> Capabilities {
         self.peer_caps
+    }
+
+    /// Çapraz bacak tekilleştirmesi `KeepLeg` ile mi yapılır: **iki uç da**
+    /// [`Capabilities::KEEP_LEG`] bildirdiyse. Aksi halde (v1.0 eşi) oturum tek bacak kuralını
+    /// (T006) uygular; iki uç aynı kararı verir çünkü ikisi de aynı iki `Hello`'yu görür.
+    pub fn keeps_legs(&self) -> bool {
+        self.local_caps.contains(Capabilities::KEEP_LEG)
+            && self.peer_caps.contains(Capabilities::KEEP_LEG)
     }
 
     /// Bu bağlantıyı yerel taraf mı başlattı (istemci rolü)?
