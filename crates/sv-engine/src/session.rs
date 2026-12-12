@@ -31,19 +31,24 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use sv_core::engine::{EngineEvent, SessionCommand, SessionState, UserNotice};
+use sv_core::engine::{ConnectionMode, EngineEvent, SessionCommand, SessionState, UserNotice};
 use sv_core::net::CloseCode;
 use sv_core::net::control::{
     AuthResultCode, ByeReason, Candidate, CandidateList, ControlMessage, MAX_CANDIDATES,
 };
 use sv_core::net::datagram::ReceiverReport;
-use sv_core::net::limits::{INVITE_DEFAULT_TTL_SECS, RECONNECT_WINDOW_SECS};
+use sv_core::net::limits::{
+    INVITE_DEFAULT_TTL_SECS, KEEP_LEG_WINDOW_MS, RECONNECT_BACKOFF_MAX_MS,
+    RECONNECT_BACKOFF_MIN_MS, RECONNECT_WINDOW_SECS,
+};
 use sv_core::net::transport::{DatagramChannels, Transport, TransportEvent};
-use sv_core::redact::{PeerAddr, PublicKey, SasWords, SecretBytes, SecretString};
+use sv_core::redact::{LegId, PeerAddr, PublicKey, SasWords, SecretBytes, SecretString};
 use sv_core::signal::WakeSignal;
+use sv_net::discovery::stun::StunConfig;
 use sv_net::error::NetError;
 use sv_net::identity::Identity;
-use sv_net::invite::InviteCode;
+use sv_net::invite::{InviteCode, ResponseCode};
+use sv_net::punch::{LegInfo, select_leg, select_leg_invite};
 use sv_net::transport::{ConnMode, EndpointOptions, QuicTransport, SvEndpoint, unix_now};
 use sv_net::verifier::keys_equal;
 use sv_secrets::store::{MAX_PEER_ADDRS, PinPolicy, SecretRecord, SecretStore, SecretsError};
@@ -146,6 +151,17 @@ pub trait PeerLink: Transport {
     fn enable_media(&mut self) -> Option<MediaParts>;
     /// Alıcı raporu gönderir (en iyi çaba).
     fn send_report(&mut self, seq: u16, report: &ReceiverReport);
+    /// Bacak kimliği (ADR-002 Ek A; TLS exporter). `None`: bacak kimliği olmayan bağlantı
+    /// (yalnız testlerdeki sahte bağlantılar) — tekilleştirme turu atlanır, eski kural
+    /// uygulanır.
+    fn leg_id(&self) -> Option<LegId> {
+        None
+    }
+    /// Davet kipinde bu uç davetin sahibi (host) mu. Tek yönlü davette host her zaman dinleyen
+    /// taraftır; iki yönlü davette host katılımcıyı da arar (T010).
+    fn is_invite_host(&self) -> bool {
+        !self.locally_initiated()
+    }
 }
 
 impl PeerLink for QuicTransport {
@@ -180,6 +196,14 @@ impl PeerLink for QuicTransport {
     fn send_report(&mut self, seq: u16, report: &ReceiverReport) {
         let _ = self.send_receiver_report(seq, report);
     }
+
+    fn leg_id(&self) -> Option<LegId> {
+        QuicTransport::leg_id(self).ok()
+    }
+
+    fn is_invite_host(&self) -> bool {
+        QuicTransport::is_invite_host(self)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -205,7 +229,7 @@ pub enum NetAction {
         /// Arama kuşağı (eski sonuçlar atılır).
         generation: u64,
         /// Davet.
-        invite: Box<InviteCode>,
+        invite: Arc<InviteCode>,
         /// Denenecek adresler (süzülmüş).
         addrs: Vec<PeerAddr>,
     },
@@ -220,6 +244,22 @@ pub enum NetAction {
     },
     /// Süren aramaları bırak (sonuçları gelirse kuşak uyuşmaz, kapatılır).
     CancelDials,
+    /// İki yönlü davet, katılımcı: `Some` → uç nokta host'un aramasını kabul eder ve yanıt
+    /// kodu üretilir (sonuç [`Session::response_created`]); `None` → katılımcı rolü biter.
+    Joining(Option<Arc<InviteCode>>),
+    /// İki yönlü davet, host: yanıt kodunu etkin davete karşı doğrula ve katılımcının
+    /// adaylarını delme penceresi boyunca **paralel** ara. Her başarılı bacak
+    /// [`Session::dial_result`] ile aynı kuşakla gelir; hiç başarı yoksa tek hata gelir.
+    DialJoiner {
+        /// Arama kuşağı.
+        generation: u64,
+        /// Yanıt kodu (MAC sürücüde, etkin davetle doğrulanır).
+        response: Box<ResponseCode>,
+        /// Aranacak adresler (politika süzgecinden geçmiş).
+        addrs: Vec<PeerAddr>,
+        /// Delme penceresi.
+        window: Duration,
+    },
 }
 
 impl core::fmt::Debug for NetAction {
@@ -241,6 +281,14 @@ impl core::fmt::Debug for NetAction {
                 .field("generation", generation)
                 .finish_non_exhaustive(),
             Self::CancelDials => f.write_str("CancelDials"),
+            Self::Joining(i) => f.debug_tuple("Joining").field(&i.is_some()).finish(),
+            Self::DialJoiner {
+                generation, addrs, ..
+            } => f
+                .debug_struct("DialJoiner")
+                .field("generation", generation)
+                .field("addrs", &addrs.len())
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -251,6 +299,9 @@ pub enum SessionEvent {
     State(SessionState),
     /// Oda açıldı: paylaşılacak davet metni (kopyala düğmesi; loglanmaz).
     InviteReady(SecretString),
+    /// İki yönlü davet, katılımcı: host'a geri gönderilecek yanıt kodu (kopyala düğmesi;
+    /// IP içerir, loglanmaz).
+    ResponseReady(SecretString),
     /// SAS kelimelerini karşılaştır ve onayla.
     SasPrompt {
         /// Kelimeler.
@@ -277,6 +328,7 @@ impl core::fmt::Debug for SessionEvent {
         match self {
             Self::State(s) => f.debug_tuple("State").field(s).finish(),
             Self::InviteReady(_) => f.write_str("InviteReady([REDACTED])"),
+            Self::ResponseReady(_) => f.write_str("ResponseReady([REDACTED])"),
             Self::SasPrompt {
                 replaces_pinned, ..
             } => f
@@ -355,8 +407,19 @@ pub mod text {
     pub const RESTART_REQUIRED: &str = "Kimlik yenilendi; önce uygulamayı yeniden başlatın.";
     /// Kayıt okunamadı/yazılamadı.
     pub const STORE_FAILED: &str = "Kayıt dosyası okunamadı ya da yazılamadı.";
-    /// İki yönlü davet T010'da.
+    /// İşlem bu durumda yapılamaz.
     pub const UNSUPPORTED: &str = "Bu işlem bu sürümde desteklenmiyor.";
+    /// Yanıt kodu çözülemedi ya da bu davete ait değil.
+    pub const RESPONSE_INVALID: &str = "Yanıt kodu bu davete ait değil ya da hatalı kopyalanmış. Karşı taraftan yanıt kodunu yeniden isteyin.";
+    /// Yanıt kodu yalnız oda açıkken girilir.
+    pub const RESPONSE_NO_ROOM: &str =
+        "Yanıt kodu yalnız açık bir oda varken girilebilir. Önce oda açın ve davet gönderin.";
+    /// Yanıt kodu kabul edildi; katılımcı aranıyor.
+    pub const RESPONSE_ACCEPTED: &str = "Yanıt kodu alındı; karşı taraf aranıyor.";
+    /// Yanıt kodundaki adreslere ulaşılamadı; host beklemeye devam eder.
+    pub const RESPONSE_UNREACHABLE: &str = "Yanıt kodundaki adreslere ulaşılamadı. Oda açık; karşı tarafın bağlanmasını bekliyorsunuz.";
+    /// Katılımcı: doğrudan ulaşılamadı, yanıt kodu bekleniyor.
+    pub const WAITING_FOR_HOST: &str = "Karşı tarafa doğrudan ulaşılamadı. Yanıt kodunu karşı tarafa gönderin; o yapıştırınca bağlantı iki yönden denenir.";
     /// Ses aygıtı açılamadı.
     pub const AUDIO_FAILED: &str = "Ses aygıtı açılamadı. Mikrofon/hoparlör bağlantısını ve Windows gizlilik ayarlarını kontrol edin.";
     /// Eş adresi bilinmiyor.
@@ -524,6 +587,14 @@ pub struct SessionConfig {
     pub dial_grace: Duration,
     /// Aynı tarafın başarısız aramayı yineleme aralığı.
     pub redial_interval: Duration,
+    /// Küçük anahtarlı taraf (karar veren) yalnız eşin başlattığı bacağı gördüyse ve kendi
+    /// araması sürüyorsa kendi bacağını en çok bu kadar bekler (ADR-002 Ek A kural 1).
+    pub leg_settle: Duration,
+    /// Büyük anahtarlı taraf `KeepLeg` bildirimini bekacak bacağı en çok bu kadar tutar
+    /// (ADR-002 Ek A: 3 s); karar veren taraf bu süreden önce gelen yeni bacağı çift sayar.
+    pub keep_leg_window: Duration,
+    /// İki yönlü davette host'un yanıt kodundaki adresleri arama (delme) penceresi.
+    pub punch_window: Duration,
     /// `YenidenBağlanıyor` penceresi (ADR-002: 60 s).
     pub reconnect_window: Duration,
     /// Uyku/ağ değişiminden sonra bağlantı hâlâ açıksa `Bağlı`ya dönmeden önceki yoklama.
@@ -548,8 +619,12 @@ impl Default for SessionConfig {
         Self {
             invite_ttl: Duration::from_secs(u64::from(INVITE_DEFAULT_TTL_SECS)),
             call_window: Duration::from_secs(60),
-            dial_grace: Duration::from_secs(3),
+            // T010: iki taraf aynı anda arar (delik açma); tekilleştirme `KeepLeg` ile.
+            dial_grace: Duration::ZERO,
             redial_interval: Duration::from_secs(2),
+            leg_settle: Duration::from_millis(500),
+            keep_leg_window: Duration::from_millis(u64::from(KEEP_LEG_WINDOW_MS)),
+            punch_window: Duration::from_secs(15),
             reconnect_window: Duration::from_secs(u64::from(RECONNECT_WINDOW_SECS)),
             reconnect_probe: Duration::from_secs(2),
             bye_linger: Duration::from_millis(300),
@@ -605,6 +680,26 @@ struct CallAttempt {
     dial_at: Option<Instant>,
 }
 
+/// Karar bekleyen bacak (ADR-002 Ek A): ses ve SAS yalnız tutulacak bacak seçildikten sonra.
+struct PendingLeg<L> {
+    link: L,
+    peer: PublicKey,
+    leg: LegId,
+    since: Instant,
+}
+
+/// Aynı anda karar bekleyen en çok bacak sayısı (fazlası `Busy` ile kapanır).
+pub const MAX_PENDING_LEGS: usize = 4;
+
+/// Giden aday güncellemeleri arasındaki en kısa süre.
+pub const CANDIDATE_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// Gelen aday güncellemesi kovası: en çok bu kadar art arda kabul edilir…
+pub const CANDIDATE_UPDATE_BURST: u32 = 3;
+/// …ve kova bu aralıkla bir dolar (fazlası atılır).
+pub const CANDIDATE_UPDATE_REFILL: Duration = Duration::from_secs(5);
+/// Bellekte tutulan, eşin bildirdiği en çok adres.
+pub const MAX_LEARNED_ADDRS: usize = MAX_CANDIDATES;
+
 /// Dönüşte kullanılan yerel/sabit bilgiler.
 struct LocalInfo {
     local: PublicKey,
@@ -646,6 +741,33 @@ pub struct Session<L: PeerLink> {
     /// Sonucu henüz gelmemiş sabit-kip aramanın kuşağı. Aynı anda en çok bir sabit-kip
     /// arama: küçük anahtarlı taraf iki bacak açarsa iki uç farklı bacağı tutabilirdi.
     dial_pending: Option<u64>,
+    /// Tekilleştirme turundaki bacaklar (en çok [`MAX_PENDING_LEGS`]).
+    legs: Vec<PendingLeg<L>>,
+    /// Son bacak kararı (karar veren tarafta geç gelen bacağı çift saymak için).
+    decided_at: Option<Instant>,
+    /// Katılımcı: süren davet (yeniden arama için) ve bekleme sonu.
+    join_invite: Option<Arc<InviteCode>>,
+    join_deadline: Option<Instant>,
+    join_redial_at: Option<Instant>,
+    join_backoff: Duration,
+    /// Host: yanıt kodu aramasının kuşağı.
+    host_punch: Option<u64>,
+    /// Yerel adaylar (sürücü verir; aday güncellemesi ve kendi adresimizi süzmek için).
+    local_cands: Vec<SocketAddr>,
+    /// Aday güncellemesi gönderilecek (hız sınırı: [`CANDIDATE_UPDATE_MIN_INTERVAL`]).
+    cand_pending: bool,
+    cand_sent_at: Option<Instant>,
+    /// Eşin aday güncellemesiyle bildirdiği adresler (yalnız bellekte; depoya yazılmaz).
+    learned: Vec<PeerAddr>,
+    /// Gelen aday güncellemesi kova sayacı ve son dolum.
+    cand_tokens: u32,
+    cand_refill_at: Option<Instant>,
+    /// `YenidenBağlanıyor`da üstel geri çekilme (0,5 s → 8 s).
+    reconnect_backoff: Duration,
+    /// Etkin bağlantının modu (UI).
+    mode: ConnectionMode,
+    /// Karar anında hesaplanan mod (etkinleşince `mode` olur).
+    pending_mode: ConnectionMode,
     identity_stale: bool,
     media_on: bool,
     actions: VecDeque<NetAction>,
@@ -710,6 +832,22 @@ impl<L: PeerLink> Session<L> {
             invite_addrs: Vec::new(),
             generation: 0,
             dial_pending: None,
+            legs: Vec::new(),
+            decided_at: None,
+            join_invite: None,
+            join_deadline: None,
+            join_redial_at: None,
+            join_backoff: Duration::ZERO,
+            host_punch: None,
+            local_cands: Vec::new(),
+            cand_pending: false,
+            cand_sent_at: None,
+            learned: Vec::new(),
+            cand_tokens: CANDIDATE_UPDATE_BURST,
+            cand_refill_at: None,
+            reconnect_backoff: Duration::ZERO,
+            mode: ConnectionMode::Unknown,
+            pending_mode: ConnectionMode::Unknown,
             identity_stale: false,
             media_on: false,
             actions: VecDeque::new(),
@@ -740,6 +878,15 @@ impl<L: PeerLink> Session<L> {
     /// Etkin bağlantının sesi açıldı mı.
     pub const fn media_enabled(&self) -> bool {
         self.media_on
+    }
+
+    /// Etkin bağlantının modu (bağlantı yoksa `Unknown`).
+    pub fn connection_mode(&self) -> ConnectionMode {
+        if self.active.is_some() {
+            self.mode
+        } else {
+            ConnectionMode::Unknown
+        }
     }
 
     /// Eşin bilinen adresi var mı.
@@ -794,7 +941,8 @@ impl<L: PeerLink> Session<L> {
                 | SessionState::Reconnecting
                 | SessionState::Authenticating
                 | SessionState::ConnectedProvisional
-        ) || (self.state == SessionState::Connecting && self.call.is_some());
+        ) || (self.state == SessionState::Connecting
+            && (self.call.is_some() || self.joining));
         self.actions.push_back(NetAction::SetListening(on));
     }
 
@@ -813,13 +961,20 @@ impl<L: PeerLink> Session<L> {
                 if self.state == SessionState::Listening {
                     self.close_room();
                     self.go(SessionState::Idle);
+                } else if self.state == SessionState::Connecting && self.joining {
+                    self.cancel_all();
+                    self.go(SessionState::Idle);
                 }
             }
-            SessionCommand::JoinWithInvite(text) => self.join(&text),
+            SessionCommand::JoinWithInvite(text) => self.join(&text, now),
             SessionCommand::CallPairedPeer => self.call_paired(now),
             SessionCommand::ConfirmSas(ok) => self.confirm_sas(ok, now),
             SessionCommand::ReconnectNow => {
                 if self.state == SessionState::Reconnecting && self.active.is_none() {
+                    // Asılı arama yeni aramayı bekletmez (T006-D1).
+                    if self.dial_pending.is_some() {
+                        self.cancel_dials();
+                    }
                     // Çapraz bacak kuralı burada da: büyük anahtarlı taraf bekler.
                     self.schedule_redial(now, Duration::ZERO);
                     self.run_timers(now);
@@ -828,9 +983,7 @@ impl<L: PeerLink> Session<L> {
             SessionCommand::HangUp => self.hang_up(now, ByeReason::Hangup),
             SessionCommand::ForgetPeer => self.forget_peer(now),
             SessionCommand::RenewIdentity => self.renew_identity(now),
-            SessionCommand::AcceptInviteResponse(_) => {
-                self.emit(SessionEvent::Error(text::UNSUPPORTED))
-            }
+            SessionCommand::AcceptInviteResponse(text_in) => self.accept_response(&text_in),
             media @ (SessionCommand::SetMuted(_)
             | SessionCommand::SetDeafened(_)
             | SessionCommand::SetNsMode(_)) => {
@@ -919,7 +1072,7 @@ impl<L: PeerLink> Session<L> {
         self.actions.push_back(NetAction::RevokeInvite);
     }
 
-    fn join(&mut self, text_in: &SecretString) {
+    fn join(&mut self, text_in: &SecretString, now: Instant) {
         if self.identity_stale {
             self.emit(SessionEvent::Error(text::RESTART_REQUIRED));
             return;
@@ -953,24 +1106,93 @@ impl<L: PeerLink> Session<L> {
         self.invite_addrs.clear();
         self.invite_addrs
             .extend(addrs.iter().copied().take(MAX_PEER_ADDRS));
+        // Katılımcı davetin geçerlilik süresince (en çok oda ömrü kadar) bekler: host yanıt
+        // kodunu yapıştırınca iki yönden aranır.
+        let left = invite.expires_at_unix().saturating_sub(unix_now());
+        let wait = Duration::from_secs(left).min(self.cfg.invite_ttl);
+        self.join_deadline = Some(now + wait);
+        self.join_redial_at = None;
+        self.join_backoff = Duration::ZERO;
+        let invite = Arc::new(invite);
+        self.join_invite = Some(invite.clone());
+        self.actions.push_back(NetAction::Joining(Some(invite)));
+        self.dial_invite_now();
+        self.go(SessionState::Connecting);
+    }
+
+    /// Katılımcı: davetteki adayları (yeniden) arar.
+    fn dial_invite_now(&mut self) {
+        let Some(invite) = self.join_invite.clone() else {
+            return;
+        };
+        let addrs = self.filter_candidates(invite.candidates());
         let generation = self.next_generation();
+        self.dial_pending = Some(generation);
         self.actions.push_back(NetAction::DialInvite {
             generation,
-            invite: Box::new(invite),
+            invite,
             addrs,
         });
-        self.go(SessionState::Connecting);
+    }
+
+    /// Sürücü: yanıt kodu üretimi (katılımcı).
+    pub fn response_created(&mut self, result: Result<SecretString, NetError>) {
+        if !(self.joining && self.state == SessionState::Connecting) {
+            return;
+        }
+        match result {
+            Ok(code) => self.emit(SessionEvent::ResponseReady(code)),
+            // Yanıt kodu üretilemedi (aday yok): tek yönlü arama sürer.
+            Err(e) => tracing::debug!(error = %e, "session: response code unavailable"),
+        }
+    }
+
+    /// Host: katılımcının yanıt kodu (iki yönlü davet).
+    fn accept_response(&mut self, text_in: &SecretString) {
+        if self.state != SessionState::Listening || self.room_expires.is_none() {
+            self.emit(SessionEvent::Error(text::RESPONSE_NO_ROOM));
+            return;
+        }
+        let Ok(response) = ResponseCode::decode(text_in.expose()) else {
+            self.emit(SessionEvent::Error(text::RESPONSE_INVALID));
+            return;
+        };
+        let addrs = self.filter_candidates(response.candidates());
+        if addrs.is_empty() {
+            self.emit(SessionEvent::Error(text::NO_CANDIDATES));
+            return;
+        }
+        let generation = self.next_generation();
+        self.host_punch = Some(generation);
+        self.actions.push_back(NetAction::DialJoiner {
+            generation,
+            response: Box::new(response),
+            addrs,
+            window: self.cfg.punch_window,
+        });
+        self.emit(SessionEvent::Notice(text::RESPONSE_ACCEPTED));
     }
 
     /// Politika süzgeci (ARCHITECTURE §3: geri döngüyü politika katmanı süzer).
     fn filter_candidates(&self, list: &CandidateList) -> Vec<PeerAddr> {
-        list.as_slice()
-            .iter()
-            .map(Candidate::socket_addr)
-            .filter(|a| self.cfg.allow_loopback_candidates || !a.ip().is_loopback())
-            .take(MAX_CANDIDATES)
-            .map(PeerAddr::new)
-            .collect()
+        let mut out: Vec<PeerAddr> = Vec::with_capacity(MAX_CANDIDATES);
+        for a in list.as_slice().iter().map(Candidate::socket_addr) {
+            // Kanonik biçim (v4-eşlemeli IPv6 → IPv4) ve adres sınıfı süzgeci (T010).
+            let Some(a) = sv_net::discovery::candidates::canonical(a) else {
+                continue;
+            };
+            if !sv_net::discovery::candidates::acceptable_remote(
+                a,
+                self.cfg.allow_loopback_candidates,
+            ) {
+                continue;
+            }
+            let a = PeerAddr::new(a);
+            if out.len() < MAX_CANDIDATES && !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        out
     }
 
     fn call_paired(&mut self, now: Instant) {
@@ -987,6 +1209,10 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         self.go(SessionState::Idle);
+        if self.dial_pending.is_some() {
+            // Asılı arama yeni aramayı bekletmez (T006-D1); iptal `Busy` ile kapanır.
+            self.cancel_dials();
+        }
         let dial_at = self.peer_addr.map(|_| {
             if self.local_is_smaller(&peer) {
                 now
@@ -1102,7 +1328,7 @@ impl<L: PeerLink> Session<L> {
         // aynı eş yeniden eşleşiyorsa eski adresleri sonra gelir. Sabitlemeyle tek yazımda.
         let remote = active.link.remote_addr();
         let same_peer = self.pinned.is_some_and(|k| keys_equal(&k, &key));
-        let invite: &[PeerAddr] = if active.link.locally_initiated() {
+        let invite: &[PeerAddr] = if !active.link.is_invite_host() {
             &self.invite_addrs
         } else {
             &[]
@@ -1161,12 +1387,27 @@ impl<L: PeerLink> Session<L> {
         if self.room_expires.is_some() {
             self.close_room();
         }
+        if self.joining || self.join_invite.is_some() {
+            self.actions.push_back(NetAction::Joining(None));
+        }
         self.joining = false;
+        self.join_invite = None;
+        self.join_deadline = None;
+        self.join_redial_at = None;
+        self.host_punch = None;
         self.call = None;
         self.reconnect_deadline = None;
         self.redial_at = None;
         self.reconnect_probe_at = None;
         self.cancel_dials();
+        self.drop_legs(CloseCode::Busy);
+    }
+
+    /// Karar bekleyen tüm bacakları kapatır.
+    fn drop_legs(&mut self, code: CloseCode) {
+        for mut l in self.legs.drain(..) {
+            l.link.close(code);
+        }
     }
 
     fn forget_peer(&mut self, now: Instant) {
@@ -1233,30 +1474,75 @@ impl<L: PeerLink> Session<L> {
         if self.dial_pending == Some(generation) {
             self.dial_pending = None;
         }
-        if generation != self.generation {
+        let host_punch = self.host_punch == Some(generation);
+        if generation != self.generation && !host_punch {
             if let Ok(mut l) = result {
-                if l.link_kind() == LinkKind::Pinned {
-                    // Çapraz bağlantıda geç gelen bacak: karşı taraf onu tutmuş olabilir.
-                    // Tekilleştirme kuralından geçer (tutulmayan bacak `DuplicateLeg` ile
-                    // kapanır, asla `Normal` ile değil).
+                // Geç gelen bacak yalnız süren bir görüşme/tekilleştirme turu ya da arama varken
+                // tekilleştirme kuralından geçer (karşı taraf onu tutmuş olabilir; tutulmayan
+                // bacak `DuplicateLeg` ile kapanır). Aksi halde (ör. bu arada oda açıldı) bayat
+                // bacak kabul edilmez (T006-D1) ve `Busy` ile kapanır, asla `Normal` ile değil.
+                let live = self.active.is_some()
+                    || !self.legs.is_empty()
+                    || self.call.is_some()
+                    || self.joining
+                    || self.state == SessionState::Reconnecting;
+                // Bacak kimliği olmayan (eski kural) davet bacağı tekilleştirilemez.
+                let legacy_invite = l.leg_id().is_none() && l.link_kind() == LinkKind::Invited;
+                if live && !legacy_invite {
                     self.link_up(l, now);
                 } else {
-                    l.close(CloseCode::Normal);
+                    l.close(CloseCode::Busy);
                 }
             }
             return;
         }
         match result {
             Ok(link) => self.link_up(link, now),
+            Err(e) if host_punch => {
+                self.host_punch = None;
+                if self.state == SessionState::Listening && self.active.is_none() {
+                    self.emit(SessionEvent::Error(match e {
+                        NetError::InvalidResponse => text::RESPONSE_INVALID,
+                        NetError::InviteExpired => text::ROOM_EXPIRED,
+                        NetError::AuthRejected(AuthResultCode::InviteAlreadyUsed) => {
+                            text::INVITE_USED
+                        }
+                        _ => text::RESPONSE_UNREACHABLE,
+                    }));
+                }
+            }
             Err(e) => self.dial_failed(&e, now),
         }
     }
 
     fn dial_failed(&mut self, e: &NetError, now: Instant) {
         if self.joining && self.state == SessionState::Connecting {
-            self.joining = false;
-            self.go(SessionState::Idle);
-            self.emit(SessionEvent::Error(join_error_text(e)));
+            if self.active.is_some() || !self.legs.is_empty() {
+                // Diğer yönden bağlantı kuruldu ya da tekilleştirme sürüyor.
+                return;
+            }
+            // Host'un kararı ya da kimlik hatası: beklemenin anlamı yok.
+            let fatal = matches!(
+                e,
+                NetError::AuthRejected(_)
+                    | NetError::InviteExpired
+                    | NetError::PeerKeyMismatch
+                    | NetError::RejectedByPeer
+                    | NetError::InvalidInvite
+            );
+            if fatal || self.join_deadline.is_none_or(|t| now >= t) {
+                self.cancel_all();
+                self.go(SessionState::Idle);
+                self.emit(SessionEvent::Error(join_error_text(e)));
+                return;
+            }
+            // Ulaşılamadı: yanıt kodu host'a gidince host da arar; biz de geri çekilerek
+            // yeniden deneriz (0,5 s → 8 s).
+            if self.join_backoff.is_zero() {
+                self.emit(SessionEvent::Notice(text::WAITING_FOR_HOST));
+            }
+            self.join_backoff = next_backoff(self.join_backoff);
+            self.join_redial_at = Some(now + self.join_backoff);
             return;
         }
         let fatal = matches!(e, NetError::PeerKeyMismatch | NetError::RejectedByPeer);
@@ -1285,7 +1571,9 @@ impl<L: PeerLink> Session<L> {
                 self.emit(SessionEvent::Error(net_error_text(e)));
             } else if self.active.is_none() {
                 // Pencere içinde yeniden dene (tam üstel geri çekilme T010).
-                self.schedule_redial(now, self.cfg.redial_interval);
+                // Üstel geri çekilme (ADR-002: 0,5 s → 8 s, toplam pencere 60 s).
+                self.reconnect_backoff = next_backoff(self.reconnect_backoff);
+                self.schedule_redial(now, self.reconnect_backoff);
             }
         }
     }
@@ -1300,17 +1588,290 @@ impl<L: PeerLink> Session<L> {
             link.close(CloseCode::ProtocolViolation);
             return;
         };
+        if let Some(leg) = link.leg_id() {
+            self.leg_up(link, peer, leg, now);
+            return;
+        }
+        // Bacak kimliği olmayan bağlantı (yalnız testlerin sahte bağlantıları): eski kural.
         match link.link_kind() {
             LinkKind::Invited => self.invited_up(link, peer, now),
             LinkKind::Pinned => self.pinned_up(link, peer, now),
         }
     }
 
+    // --- çapraz bacak tekilleştirmesi (ADR-002 Ek A, T010) -------------------
+    //
+    // Her yeni bacak önce kabul denetiminden geçer, sonra tekilleştirme turuna girer. Karar
+    // veren **küçük anahtarlı taraftır**: sabit kipte kendi başlattığı bacaklardan en küçük
+    // `leg_id`'liyi (Ek A kural 1; kendi araması sürüyorsa `leg_settle` kadar bekler, sonra
+    // tüm bacaklardan), davet kipinde tüm bacaklardan en küçüğünü (Ek B) seçer, seçtiği
+    // bacakta `KeepLeg` gönderir ve diğerlerini `DuplicateLeg` ile kapatır. Büyük anahtarlı
+    // taraf bacakları `keep_leg_window` (3 s) tutar ve yalnız `KeepLeg` gelen bacağı alır;
+    // süre dolarsa bacağı `KeepLegTimeout` ile kapatır ve yeniden arar. Ses ve SAS yalnız
+    // karar sonrası başlar. Karar sonrası gelen bacak: karar verende `keep_leg_window`
+    // geçtiyse (eş yolu yeniledi) yeni bacak `KeepLeg` ile eskinin yerini alır (eski
+    // `Replaced` ile kapanır), aksi halde `DuplicateLeg`; büyük tarafta yine `KeepLeg`
+    // beklenir.
+
+    fn is_leg_decider(&self, peer: &PublicKey) -> bool {
+        sv_net::punch::sends_keep_leg(&self.me.local, peer)
+    }
+
+    /// Yeni bacağın kabul denetimi (tekilleştirmeden önce; etkin görüşme yokken).
+    fn admit(&mut self, link: &L, peer: &PublicKey) -> Result<(), CloseCode> {
+        match link.link_kind() {
+            LinkKind::Invited => {
+                let expected = if link.is_invite_host() {
+                    self.state == SessionState::Listening
+                } else {
+                    self.joining && self.state == SessionState::Connecting
+                };
+                if expected {
+                    Ok(())
+                } else {
+                    Err(CloseCode::Busy)
+                }
+            }
+            LinkKind::Pinned => {
+                if !self.pinned.is_some_and(|k| keys_equal(&k, peer)) {
+                    // Savunma derinliği: TLS doğrulayıcı bunu zaten reddetmiş olmalı.
+                    self.emit(SessionEvent::Error(text::KEY_MISMATCH));
+                    return Err(CloseCode::AuthFailed);
+                }
+                let accept = match self.state {
+                    SessionState::Connecting => self.call.is_some(),
+                    SessionState::Reconnecting | SessionState::Connected => true,
+                    SessionState::Listening => true,
+                    _ => false,
+                };
+                if accept { Ok(()) } else { Err(CloseCode::Busy) }
+            }
+        }
+    }
+
+    fn leg_up(&mut self, mut link: L, peer: PublicKey, leg: LegId, now: Instant) {
+        if let Some(active) = self.active.as_ref() {
+            let same = keys_equal(&active.peer, &peer);
+            let pinned_active = active.pairing.is_none();
+            if !same {
+                link.close(CloseCode::Busy);
+                return;
+            }
+            if link.link_kind() != LinkKind::Pinned || !pinned_active {
+                link.close(CloseCode::DuplicateLeg);
+                return;
+            }
+            if !self.pinned.is_some_and(|k| keys_equal(&k, &peer)) {
+                link.close(CloseCode::AuthFailed);
+                return;
+            }
+            if self.is_leg_decider(&peer) {
+                let settled = self
+                    .decided_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= self.cfg.keep_leg_window);
+                if settled {
+                    // Eş yolu yeniledi (ör. adresi değişti): yeni bacak eskinin yerini alır.
+                    if link.send_control(&ControlMessage::KeepLeg { leg }).is_err() {
+                        link.close(CloseCode::DuplicateLeg);
+                        return;
+                    }
+                    self.decided_at = Some(now);
+                    self.replace_active(link, peer, now);
+                } else {
+                    link.close(CloseCode::DuplicateLeg);
+                }
+            } else {
+                self.push_leg(link, peer, leg, now);
+            }
+            return;
+        }
+        if let Err(code) = self.admit(&link, &peer) {
+            link.close(code);
+            return;
+        }
+        let mixed = self
+            .legs
+            .first()
+            .is_some_and(|l| !keys_equal(&l.peer, &peer) || l.link.link_kind() != link.link_kind());
+        if mixed {
+            link.close(CloseCode::Busy);
+            return;
+        }
+        self.push_leg(link, peer, leg, now);
+        self.try_decide(now);
+    }
+
+    fn push_leg(&mut self, mut link: L, peer: PublicKey, leg: LegId, now: Instant) {
+        if self.legs.len() >= MAX_PENDING_LEGS || self.legs.iter().any(|l| l.leg == leg) {
+            link.close(CloseCode::Busy);
+            return;
+        }
+        self.legs.push(PendingLeg {
+            link,
+            peer,
+            leg,
+            since: now,
+        });
+    }
+
+    /// Karar veren taraf: tutulacak bacağı seçer (koşul oluştuysa).
+    fn try_decide(&mut self, now: Instant) {
+        if self.active.is_some() {
+            return;
+        }
+        let Some(first) = self.legs.first() else {
+            return;
+        };
+        let peer = first.peer;
+        if !self.is_leg_decider(&peer) {
+            return;
+        }
+        let kind = first.link.link_kind();
+        let oldest = self.legs.iter().map(|l| l.since).min().unwrap_or(now);
+        let infos: Vec<LegInfo> = self
+            .legs
+            .iter()
+            .map(|l| LegInfo {
+                id: l.leg,
+                initiated_locally: l.link.locally_initiated(),
+            })
+            .collect();
+        let idx = match kind {
+            LinkKind::Invited => select_leg_invite(&infos),
+            LinkKind::Pinned => select_leg(&self.me.local, &peer, &infos).or_else(|| {
+                // Kendi bacağımız yok: aramamız sürüyorsa kısa süre bekle, sonra eşinkini al.
+                let waited = now.saturating_duration_since(oldest) >= self.cfg.leg_settle;
+                if waited || self.dial_pending.is_none() {
+                    select_leg_invite(&infos)
+                } else {
+                    None
+                }
+            }),
+        };
+        let Some(idx) = idx else {
+            return;
+        };
+        if idx >= self.legs.len() {
+            return;
+        }
+        let multi = self.legs.len() > 1;
+        let mut chosen = self.legs.remove(idx);
+        self.drop_legs(CloseCode::DuplicateLeg);
+        if chosen
+            .link
+            .send_control(&ControlMessage::KeepLeg { leg: chosen.leg })
+            .is_err()
+        {
+            chosen.link.close(CloseCode::DuplicateLeg);
+            self.legs_failed(now);
+            return;
+        }
+        self.decided_at = Some(now);
+        self.activate(chosen.link, chosen.peer, now, multi);
+    }
+
+    /// Bekleyen bacakların olayları: büyük tarafta `KeepLeg`, her iki tarafta kapanış ve
+    /// süre aşımı. Olay sayısı bacak başına sınırlı.
+    fn drain_legs(&mut self, now: Instant) {
+        if self.legs.is_empty() {
+            return;
+        }
+        let mut keep: Option<usize> = None;
+        let mut i = 0;
+        while i < self.legs.len() {
+            let mut closed = false;
+            if let Some(l) = self.legs.get_mut(i) {
+                for _ in 0..16 {
+                    match l.link.poll_event() {
+                        None => break,
+                        Some(TransportEvent::Control(ControlMessage::KeepLeg { leg })) => {
+                            // Yalnız bu bacağın kendi kimliği geçerlidir; ardından gelen
+                            // iletiler (medya durumu) etkin bağlantıda okunur.
+                            if leg == l.leg {
+                                keep = Some(i);
+                            }
+                            break;
+                        }
+                        Some(TransportEvent::Closed { .. }) => {
+                            closed = true;
+                            break;
+                        }
+                        // Karar öncesi diğer iletiler atılır (karşı taraf da sesi ve SAS'ı
+                        // karardan sonra başlatır).
+                        Some(_) => {}
+                    }
+                }
+            }
+            if keep.is_some() {
+                break;
+            }
+            let expired = self.legs.get(i).is_some_and(|l| {
+                now.saturating_duration_since(l.since) >= self.cfg.keep_leg_window
+            });
+            if closed || expired {
+                let mut l = self.legs.remove(i);
+                if expired && !closed {
+                    l.link.close(CloseCode::KeepLegTimeout);
+                }
+                if self.legs.is_empty() && self.active.is_none() {
+                    self.legs_failed(now);
+                }
+                continue;
+            }
+            i += 1;
+        }
+        if let Some(k) = keep
+            && k < self.legs.len()
+        {
+            let multi = self.legs.len() > 1;
+            let chosen = self.legs.remove(k);
+            self.drop_legs(CloseCode::DuplicateLeg);
+            self.decided_at = Some(now);
+            if self.active.is_some() {
+                self.replace_active(chosen.link, chosen.peer, now);
+            } else {
+                self.activate(chosen.link, chosen.peer, now, multi);
+            }
+        }
+    }
+
+    /// Tekilleştirme turu bağlantısız bitti: aramayı sürdür.
+    fn legs_failed(&mut self, now: Instant) {
+        if let Some(call) = self.call.as_mut() {
+            call.dial_at = Some(now);
+        } else if self.state == SessionState::Reconnecting {
+            self.schedule_redial(now, Duration::ZERO);
+        } else if self.joining && self.state == SessionState::Connecting {
+            self.join_redial_at = Some(now);
+        }
+    }
+
+    /// Karar sonrası: bacağı etkin görüşme yapar.
+    fn activate(&mut self, link: L, peer: PublicKey, now: Instant, multi: bool) {
+        // İki yönden de arama sürüyordu (birden çok bacak, süren kendi aramamız, host'un
+        // yanıt kodu araması ya da katılımcıya host'tan gelen bacak).
+        let simultaneous = multi
+            || self.dial_pending.is_some()
+            || self.host_punch.is_some()
+            || (self.joining && self.join_invite.is_some() && !link.locally_initiated());
+        self.pending_mode = connection_mode(link.remote_addr(), simultaneous);
+        match link.link_kind() {
+            LinkKind::Invited => self.invited_up(link, peer, now),
+            LinkKind::Pinned => self.pinned_up(link, peer, now),
+        }
+    }
+
+    /// Sabit kipte etkin bacağı yenisiyle değiştirir (eski `Replaced` ile kapanır).
+    fn replace_active(&mut self, link: L, peer: PublicKey, now: Instant) {
+        self.drop_active(CloseCode::Replaced);
+        self.pinned_up(link, peer, now);
+    }
+
     fn invited_up(&mut self, mut link: L, peer: PublicKey, now: Instant) {
-        let expected = if link.locally_initiated() {
-            self.joining && self.state == SessionState::Connecting
-        } else {
+        let expected = if link.is_invite_host() {
             self.state == SessionState::Listening
+        } else {
+            self.joining && self.state == SessionState::Connecting
         };
         if !expected || self.active.is_some() {
             link.close(CloseCode::Busy);
@@ -1324,8 +1885,15 @@ impl<L: PeerLink> Session<L> {
             self.emit(SessionEvent::Error(text::PROTOCOL));
             return;
         };
+        if self.joining {
+            self.actions.push_back(NetAction::Joining(None));
+        }
         self.joining = false;
-        if !link.locally_initiated() {
+        self.join_invite = None;
+        self.join_deadline = None;
+        self.join_redial_at = None;
+        self.host_punch = None;
+        if link.is_invite_host() {
             // Host: eşin adresi yalnız bağlantının uzak adresidir (iki onaydan sonra).
             self.invite_addrs.clear();
         }
@@ -1408,6 +1976,8 @@ impl<L: PeerLink> Session<L> {
             peer,
             pairing: None,
         });
+        self.cand_pending = true;
+        self.reconnect_backoff = Duration::ZERO;
         if self.state != SessionState::Reconnecting && self.state != SessionState::Connected {
             self.go(SessionState::Authenticating);
         }
@@ -1466,7 +2036,15 @@ impl<L: PeerLink> Session<L> {
     /// Başarısız aramadan sonra depodaki bir sonraki adres (döngüsel). Elle girilen adres
     /// ya da tek adres varsa değişmez.
     fn rotate_stored_addr(&mut self) {
-        let n = self.stored_addrs.len();
+        // Halka: depodaki adresler, sonra eşin bu görüşmede bildirdiği adresler (T010).
+        let mut ring: Vec<PeerAddr> = self.stored_addrs.clone();
+        for a in &self.learned {
+            let a = normalized(a);
+            if !ring.contains(&a) {
+                ring.push(a);
+            }
+        }
+        let n = ring.len();
         if self.addr_manual || n < 2 {
             return;
         }
@@ -1474,10 +2052,10 @@ impl<L: PeerLink> Session<L> {
             .peer_addr
             .and_then(|a| {
                 let a = normalized(&a);
-                self.stored_addrs.iter().position(|s| *s == a)
+                ring.iter().position(|s| *s == a)
             })
             .map_or(0, |i| (i + 1) % n);
-        self.peer_addr = self.stored_addrs.get(next).copied();
+        self.peer_addr = ring.get(next).copied();
     }
 
     /// Eş unutulunca/kimlik yenilenince bellekteki tüm eş adresleri silinir.
@@ -1486,6 +2064,7 @@ impl<L: PeerLink> Session<L> {
         self.addr_manual = false;
         self.stored_addrs.clear();
         self.invite_addrs.clear();
+        self.learned.clear();
     }
 
     fn is_preferred_leg(&self, link: &L, peer: &PublicKey) -> bool {
@@ -1496,6 +2075,11 @@ impl<L: PeerLink> Session<L> {
         let Some(active) = self.active.as_mut() else {
             return;
         };
+        self.mode = match self.pending_mode {
+            ConnectionMode::Unknown => connection_mode(active.link.remote_addr(), false),
+            m => m,
+        };
+        self.pending_mode = ConnectionMode::Unknown;
         let parts = active.link.enable_media();
         self.media_on = parts.is_some();
         let (Some(parts), Some(backend)) = (parts, self.backend.as_mut()) else {
@@ -1546,6 +2130,8 @@ impl<L: PeerLink> Session<L> {
     pub fn engine_event(&mut self, ev: EngineEvent, now: Instant) {
         match ev {
             EngineEvent::ResumedFromSleep | EngineEvent::NetworkChanged => {
+                // Yerel adaylar sürücüde yenilenir; değişmediyse de bir kez bildirilir.
+                self.cand_pending = true;
                 if self.state == SessionState::Connected {
                     self.enter_reconnecting(now);
                     self.reconnect_probe_at = Some(now + self.cfg.reconnect_probe);
@@ -1566,7 +2152,99 @@ impl<L: PeerLink> Session<L> {
 
     fn enter_reconnecting(&mut self, now: Instant) {
         self.reconnect_deadline = Some(now + self.cfg.reconnect_window);
+        self.reconnect_backoff = Duration::ZERO;
         self.go(SessionState::Reconnecting);
+    }
+
+    // --- aday güncellemeleri (T010) -------------------------------------------
+
+    /// Sürücü: yerel adaylar (başlangıçta ve ağ değişiminde). Sabit kipte görüşme varsa
+    /// karşıya bildirilir (hız sınırlı). Adresler loglanmaz.
+    pub fn set_local_candidates(&mut self, list: Vec<SocketAddr>) {
+        let list: Vec<SocketAddr> = list.into_iter().take(MAX_CANDIDATES).collect();
+        if list != self.local_cands {
+            self.local_cands = list;
+            self.cand_pending = true;
+        }
+    }
+
+    /// Bekleyen aday güncellemesini (hız sınırına uyarak) gönderir.
+    fn maybe_send_candidates(&mut self, now: Instant) {
+        if !self.cand_pending || self.local_cands.is_empty() {
+            return;
+        }
+        if self
+            .cand_sent_at
+            .is_some_and(|t| now.saturating_duration_since(t) < CANDIDATE_UPDATE_MIN_INTERVAL)
+        {
+            return;
+        }
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if active.pairing.is_some() || self.state != SessionState::Connected {
+            // Geçici (eşleşmemiş) eşe adres bildirilmez.
+            return;
+        }
+        let mut list = CandidateList::new();
+        for a in &self.local_cands {
+            if let Ok(c) = Candidate::new(*a) {
+                let _ = list.push(c);
+            }
+        }
+        if list.is_empty() {
+            self.cand_pending = false;
+            return;
+        }
+        if active
+            .link
+            .send_control(&ControlMessage::CandidateUpdate { candidates: list })
+            .is_ok()
+        {
+            self.cand_sent_at = Some(now);
+            self.cand_pending = false;
+        }
+    }
+
+    /// Eşten gelen aday güncellemesi: yalnız sabitlenmiş eşle `Bağlı`yken; kova ile hız
+    /// sınırlı; kanonik biçim + adres sınıfı süzgeci + kendi adreslerimiz atılır (yansıtma
+    /// koruması). Sonuç yalnız bellekte tutulur ve yeniden bağlanmada aranır.
+    fn peer_candidates(&mut self, list: &CandidateList, now: Instant) {
+        let pinned_active = self.active.as_ref().is_some_and(|a| a.pairing.is_none());
+        if !pinned_active {
+            return;
+        }
+        match self.cand_refill_at {
+            None => self.cand_refill_at = Some(now),
+            Some(t) => {
+                let gained = now.saturating_duration_since(t).as_millis()
+                    / CANDIDATE_UPDATE_REFILL.as_millis().max(1);
+                if gained > 0 {
+                    let g = u32::try_from(gained).unwrap_or(u32::MAX);
+                    self.cand_tokens = self
+                        .cand_tokens
+                        .saturating_add(g)
+                        .min(CANDIDATE_UPDATE_BURST);
+                    self.cand_refill_at = Some(now);
+                }
+            }
+        }
+        if self.cand_tokens == 0 {
+            tracing::debug!("session: candidate update rate-limited");
+            return;
+        }
+        self.cand_tokens -= 1;
+        let raw: Vec<SocketAddr> = list.as_slice().iter().map(Candidate::socket_addr).collect();
+        let ok = sv_net::discovery::candidates::filter_remote(
+            &raw,
+            &self.local_cands,
+            self.cfg.allow_loopback_candidates,
+        );
+        self.learned = ok
+            .into_iter()
+            .take(MAX_LEARNED_ADDRS)
+            .map(PeerAddr::new)
+            .collect();
     }
 
     // --- periyodik ----------------------------------------------------------
@@ -1574,6 +2252,8 @@ impl<L: PeerLink> Session<L> {
     /// Periyodik bakım (kontrol thread'i, ~20–100 ms): bağlantı olayları, denetleyici,
     /// alıcı raporu, zamanlayıcılar.
     pub fn tick(&mut self, now: Instant) {
+        self.drain_legs(now);
+        self.try_decide(now);
         self.drain_link(now);
         self.controller.poll();
         if let Some(a) = self.active.as_mut()
@@ -1585,6 +2265,7 @@ impl<L: PeerLink> Session<L> {
             self.emit(SessionEvent::Engine(ev));
         }
         self.run_timers(now);
+        self.maybe_send_candidates(now);
         let mut i = 0;
         while i < self.closing.len() {
             let due = self.closing.get(i).is_some_and(|(_, t)| now >= *t);
@@ -1614,8 +2295,11 @@ impl<L: PeerLink> Session<L> {
                 TransportEvent::Control(ControlMessage::Bye { reason }) => {
                     self.peer_bye(reason, now);
                 }
+                TransportEvent::Control(ControlMessage::CandidateUpdate { candidates }) => {
+                    self.peer_candidates(&candidates, now);
+                }
                 TransportEvent::Control(_) => {
-                    // CandidateUpdate / BitrateHint / KeepLeg: T009/T010.
+                    // BitrateHint (T009); karar sonrası KeepLeg yinelemesi zararsız.
                 }
                 TransportEvent::Closed { code, by_peer } => self.link_closed(code, by_peer, now),
             }
@@ -1671,7 +2355,11 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         let orderly = by_peer && matches!(code, Some(CloseCode::Normal));
-        let duplicate = matches!(code, Some(CloseCode::DuplicateLeg));
+        // Çapraz bacak kararıyla kapanan bacak: tutulan bacak gelmek üzeredir.
+        let duplicate = matches!(
+            code,
+            Some(CloseCode::DuplicateLeg | CloseCode::Replaced | CloseCode::KeepLegTimeout)
+        );
         if matches!(
             self.state,
             SessionState::Connected | SessionState::Reconnecting
@@ -1686,7 +2374,7 @@ impl<L: PeerLink> Session<L> {
             // gelmezse bekleme sonunda aranır. Aksi halde (adres biliniyorsa) küçük
             // anahtarlı taraf hemen, büyük olan `dial_grace` sonra arar.
             let base = if duplicate {
-                self.cfg.dial_grace
+                self.cfg.keep_leg_window.max(self.cfg.dial_grace)
             } else {
                 Duration::ZERO
             };
@@ -1736,6 +2424,7 @@ impl<L: PeerLink> Session<L> {
             } else if let Some(at) = call.dial_at
                 && now >= at
                 && self.active.is_none()
+                && self.legs.is_empty()
                 && self.dial_pending.is_none()
             {
                 if let Some(c) = self.call.as_mut() {
@@ -1765,10 +2454,29 @@ impl<L: PeerLink> Session<L> {
             } else if let Some(at) = self.redial_at
                 && now >= at
                 && self.active.is_none()
+                && self.legs.is_empty()
                 && self.dial_pending.is_none()
             {
                 self.redial_at = None;
                 self.dial_pinned_now();
+            }
+        }
+        if self.joining && self.state == SessionState::Connecting && self.active.is_none() {
+            if self.join_deadline.is_some_and(|t| now >= t) {
+                // Davet süresi içinde iki yönden de bağlanılamadı.
+                self.cancel_all();
+                self.go(SessionState::Idle);
+                self.emit(SessionEvent::Error(text::FIREWALL));
+                self.emit(SessionEvent::Engine(EngineEvent::Notice(
+                    UserNotice::FirewallMayBlock,
+                )));
+            } else if let Some(at) = self.join_redial_at
+                && now >= at
+                && self.legs.is_empty()
+                && self.dial_pending.is_none()
+            {
+                self.join_redial_at = None;
+                self.dial_invite_now();
             }
         }
     }
@@ -1785,6 +2493,46 @@ impl<L: PeerLink> Session<L> {
 // ---------------------------------------------------------------------------
 // Gerçek sürücü
 // ---------------------------------------------------------------------------
+
+/// Bağlantı modu: uzak adresin sınıfından; genel IPv4'te `simultaneous` (iki taraf aynı anda
+/// arıyordu) → delinmiş, değilse doğrudan.
+fn connection_mode(remote: Option<PeerAddr>, simultaneous: bool) -> ConnectionMode {
+    use sv_net::discovery::candidates::{AddrClass, classify_ip};
+    let Some(r) = remote else {
+        return ConnectionMode::Unknown;
+    };
+    match classify_ip(r.expose().ip()) {
+        AddrClass::Loopback | AddrClass::LinkLocal | AddrClass::Private => ConnectionMode::Lan,
+        AddrClass::SharedOrOverlay => ConnectionMode::Overlay,
+        AddrClass::PublicV6 => ConnectionMode::Ipv6,
+        AddrClass::PublicV4 if simultaneous => ConnectionMode::Punched,
+        AddrClass::PublicV4 => ConnectionMode::DirectV4,
+        AddrClass::Unusable => ConnectionMode::Unknown,
+    }
+}
+
+/// UI metni: bağlantı modu satırı (sade Türkçe; adres içermez).
+pub const fn connection_mode_text(mode: ConnectionMode) -> &'static str {
+    match mode {
+        ConnectionMode::Lan => "Bağlantı: yerel ağ",
+        ConnectionMode::DirectV4 => "Bağlantı: doğrudan (IPv4)",
+        ConnectionMode::Ipv6 => "Bağlantı: doğrudan (IPv6)",
+        ConnectionMode::Punched => "Bağlantı: doğrudan (NAT delindi)",
+        ConnectionMode::Overlay => "Bağlantı: sanal ağ (ör. Tailscale)",
+        _ => "Bağlantı: —",
+    }
+}
+
+/// Üstel geri çekilme: 0 → 0,5 s → 1 → 2 → 4 → 8 s (üst sınır; ADR-002).
+fn next_backoff(prev: Duration) -> Duration {
+    let min = Duration::from_millis(u64::from(RECONNECT_BACKOFF_MIN_MS));
+    let max = Duration::from_millis(u64::from(RECONNECT_BACKOFF_MAX_MS));
+    if prev.is_zero() {
+        min
+    } else {
+        prev.saturating_mul(2).min(max)
+    }
+}
 
 /// Eş adresi depoya yazılabilir/depodan aranabilir mi: aranabilir (kapı ≠ 0, belirtilmemiş
 /// ya da çok noktaya yayın değil) ve geri döngü politikasına uygun.
@@ -1822,6 +2570,7 @@ pub struct SharedStatus {
     knows_peer_address: AtomicBool,
     has_stored_peer_address: AtomicBool,
     local_port: AtomicU16,
+    mode: AtomicU8,
 }
 
 /// [`SharedStatus`]'un anlık görüntüsü.
@@ -1851,7 +2600,18 @@ pub struct StatusView {
     pub has_stored_peer_address: bool,
     /// Yerel UDP portu.
     pub local_port: u16,
+    /// Etkin bağlantının modu (T010).
+    pub mode: ConnectionMode,
 }
+
+const ALL_MODES: [ConnectionMode; 6] = [
+    ConnectionMode::Unknown,
+    ConnectionMode::Lan,
+    ConnectionMode::DirectV4,
+    ConnectionMode::Ipv6,
+    ConnectionMode::Punched,
+    ConnectionMode::Overlay,
+];
 
 const ALL_STATES: [SessionState; 8] = [
     SessionState::Idle,
@@ -1892,6 +2652,10 @@ impl SharedStatus {
             knows_peer_address: r(&self.knows_peer_address),
             has_stored_peer_address: r(&self.has_stored_peer_address),
             local_port: self.local_port.load(Ordering::Acquire),
+            mode: ALL_MODES
+                .get(usize::from(self.mode.load(Ordering::Acquire)))
+                .copied()
+                .unwrap_or_default(),
         }
     }
 
@@ -1910,6 +2674,13 @@ impl SharedStatus {
         w(&self.peer_deafened, pd);
         w(&self.knows_peer_address, s.knows_peer_address());
         w(&self.has_stored_peer_address, s.has_stored_peer_address());
+        let mode = s.connection_mode();
+        let code = ALL_MODES
+            .iter()
+            .position(|m| *m == mode)
+            .and_then(|i| u8::try_from(i).ok())
+            .unwrap_or(0);
+        self.mode.store(code, Ordering::Release);
     }
 }
 
@@ -1983,6 +2754,8 @@ enum Ctl {
     Engine(EngineEvent),
     /// Davetin elle internet adayları (sonraki davetten itibaren geçerli).
     InviteExtra(Vec<PeerAddr>),
+    /// "Dış adresimi otomatik bul" (STUN) ayarı; yalnız bellekte.
+    Stun(StunConfig),
     /// Ağ kuyruğunda yeni girdi var (yalnız uyandırma; dolu kuyrukta atlanabilir).
     Wake,
 }
@@ -1990,6 +2763,7 @@ enum Ctl {
 /// Ağ sürücüsünden gelen girdi.
 enum Net {
     Invite(Result<SecretString, NetError>),
+    Response(Result<SecretString, NetError>),
     Accepted(QuicTransport),
     Dialed(u64, Result<QuicTransport, NetError>),
 }
@@ -2059,9 +2833,11 @@ pub fn invite_candidates(
 ) -> Result<CandidateList, NetError> {
     let lan: Vec<SocketAddr> = match src {
         CandidateSource::Fixed(v) => v.clone(),
-        CandidateSource::Auto => primary_lan_ip()
-            .map(|ip| vec![SocketAddr::new(ip, port)])
-            .unwrap_or_default(),
+        // Tüm yerel arayüzler (varsayılan rota önce; çok kartlı/VPN/overlay; T006-D6).
+        CandidateSource::Auto => sv_net::discovery::candidates::local_interface_ips(false)
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect(),
     };
     let mut list = CandidateList::new();
     let ordered = extra
@@ -2096,7 +2872,7 @@ pub const INVITE_DIAL_BUDGET: Duration = Duration::from_secs(20);
 
 async fn dial_invite_all(
     ep: Arc<SvEndpoint>,
-    invite: Box<InviteCode>,
+    invite: Arc<InviteCode>,
     addrs: Vec<PeerAddr>,
 ) -> Result<QuicTransport, NetError> {
     let mut last = NetError::ConnectFailed;
@@ -2136,19 +2912,153 @@ struct Driver {
     candidates: CandidateSource,
     /// Elle girilen internet adresleri (yalnız bellekte; davette LAN adaylarından önce).
     extra: Vec<PeerAddr>,
+    /// STUN ayarı: **yalnız bellekte**, her açılışta kapalı (T010 STUN kararı).
+    stun: StunConfig,
     dials: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// Davet/yanıt adayları: elle girilenler, (STUN açıksa) dış adres, yerel arayüzler.
+/// STUN kapalıyken hiçbir DNS/ağ isteği yapılmaz.
+async fn gather_candidates(
+    ep: &SvEndpoint,
+    src: &CandidateSource,
+    extra: &[PeerAddr],
+    stun: &StunConfig,
+) -> (Result<CandidateList, NetError>, Option<NetError>) {
+    let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
+    let mut all: Vec<PeerAddr> = extra.iter().take(MAX_EXTRA_CANDIDATES).copied().collect();
+    let mut stun_err = None;
+    if stun.is_enabled() {
+        match ep.discover_external(stun).await {
+            Ok(a) => {
+                let a = PeerAddr::new(a);
+                if !all.contains(&a) && all.len() < MAX_EXTRA_CANDIDATES {
+                    all.push(a);
+                }
+            }
+            Err(e) => stun_err = Some(e),
+        }
+    }
+    (invite_candidates(src, &all, port), stun_err)
+}
+
+/// Host: yanıt kodundaki adresleri delme penceresi boyunca paralel arar (0,5 s → 8 s geri
+/// çekilmeli turlar). Her başarılı bacak ayrı bildirilir (tekilleştirme oturumda); hiç başarı
+/// yoksa son hata bildirilir.
+async fn punch_joiner(
+    ep: Arc<SvEndpoint>,
+    joiner: PublicKey,
+    addrs: Vec<PeerAddr>,
+    window: Duration,
+    generation: u64,
+    tx: tokio::sync::mpsc::Sender<Net>,
+    wake: mpsc::SyncSender<Ctl>,
+) {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut backoff = Duration::ZERO;
+    let mut last = NetError::Timeout;
+    let mut any = false;
+    loop {
+        let mut set = tokio::task::JoinSet::new();
+        for a in &addrs {
+            let (ep, a) = (ep.clone(), a.expose());
+            set.spawn(async move { ep.dial_joiner(a, joiner).await });
+        }
+        while let Some(r) = set.join_next().await {
+            match r {
+                Ok(Ok(t)) => {
+                    any = true;
+                    if !send_net(&tx, &wake, Net::Dialed(generation, Ok(t))).await {
+                        return;
+                    }
+                }
+                Ok(Err(e)) => last = e,
+                Err(_) => {}
+            }
+        }
+        // Host'un kendi kararı (yanıt geçersiz, davet kapandı): yinelemenin anlamı yok.
+        let fatal = matches!(
+            last,
+            NetError::InvalidResponse | NetError::InviteExpired | NetError::AuthRejected(_)
+        );
+        backoff = next_backoff(backoff);
+        if any || fatal || tokio::time::Instant::now() + backoff >= deadline {
+            break;
+        }
+        tokio::time::sleep(backoff).await;
+    }
+    if !any {
+        send_net(&tx, &wake, Net::Dialed(generation, Err(last))).await;
+    }
+}
+
 impl Driver {
+    /// Yerel adaylar (elle girilenler + yerel arayüzler; STUN sorgusu yok). Adresler loglanmaz.
+    fn local_candidates(&self) -> Vec<SocketAddr> {
+        let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
+        invite_candidates(&self.candidates, &self.extra, port)
+            .map(|l| l.as_slice().iter().map(Candidate::socket_addr).collect())
+            .unwrap_or_default()
+    }
+
     fn exec(&mut self, a: NetAction) {
         match a {
             NetAction::HostInvite { ttl } => {
-                let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
-                let r = invite_candidates(&self.candidates, &self.extra, port)
-                    .and_then(|c| self.ep.host_invite(c, ttl))
-                    .map(|(_host, code)| code.encode());
-                self.local.push_back(Net::Invite(r));
+                if self.stun.is_enabled() {
+                    // Dış adres sorgusu (oda açarken tek sorgu) ağ görevinde.
+                    let ep = self.ep.clone();
+                    let (src, extra, stun) = (
+                        self.candidates.clone(),
+                        self.extra.clone(),
+                        self.stun.clone(),
+                    );
+                    let (tx, wake) = (self.tx.clone(), self.wake.clone());
+                    self.dials.push(self.rt.spawn(async move {
+                        let (c, _stun_err) = gather_candidates(&ep, &src, &extra, &stun).await;
+                        let r = c
+                            .and_then(|c| ep.host_invite(c, ttl))
+                            .map(|(_host, code)| code.encode());
+                        send_net(&tx, &wake, Net::Invite(r)).await;
+                    }));
+                } else {
+                    let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
+                    let r = invite_candidates(&self.candidates, &self.extra, port)
+                        .and_then(|c| self.ep.host_invite(c, ttl))
+                        .map(|(_host, code)| code.encode());
+                    self.local.push_back(Net::Invite(r));
+                }
             }
+            NetAction::Joining(None) => self.ep.set_joining(None),
+            NetAction::Joining(Some(invite)) => {
+                self.ep.set_joining(Some(invite.clone()));
+                let ep = self.ep.clone();
+                let (src, extra, stun) = (
+                    self.candidates.clone(),
+                    self.extra.clone(),
+                    self.stun.clone(),
+                );
+                let (tx, wake) = (self.tx.clone(), self.wake.clone());
+                self.dials.push(self.rt.spawn(async move {
+                    let (c, _stun_err) = gather_candidates(&ep, &src, &extra, &stun).await;
+                    let r = c.and_then(|c| ResponseCode::create(&invite, ep.public_key(), &c));
+                    send_net(&tx, &wake, Net::Response(r)).await;
+                }));
+            }
+            NetAction::DialJoiner {
+                generation,
+                response,
+                addrs,
+                window,
+            } => match self.ep.accept_response(&response) {
+                Ok((joiner, _)) => {
+                    let ep = self.ep.clone();
+                    let (tx, wake) = (self.tx.clone(), self.wake.clone());
+                    self.dials.push(self.rt.spawn(punch_joiner(
+                        ep, joiner, addrs, window, generation, tx, wake,
+                    )));
+                }
+                Err(e) => self.local.push_back(Net::Dialed(generation, Err(e))),
+            },
             NetAction::RevokeInvite => self.ep.revoke_invite(),
             NetAction::SetListening(on) => self.ep.set_listening(on),
             NetAction::SetPinnedPeer(k) => self.ep.set_pinned_peer(k),
@@ -2271,8 +3181,10 @@ impl SessionHandle {
                     local: VecDeque::new(),
                     candidates: cfg.candidates,
                     extra: Vec::new(),
+                    stun: StunConfig::disabled(),
                     dials: Vec::new(),
                 };
+                session.set_local_candidates(driver.local_candidates());
                 let mut io = LoopIo {
                     ctl: rx,
                     net: nrx,
@@ -2370,6 +3282,18 @@ impl SessionHandle {
         self.tx.try_send(Ctl::InviteExtra(addrs)).is_ok()
     }
 
+    /// "Dış adresimi otomatik bul" anahtarı (STUN). `None` kapatır; `Some(sunucu)` açar (boş
+    /// metin önerilen varsayılan sunucu). Ayar **yalnız bellekte** tutulur; her açılışta kapalı
+    /// başlar. Açıkken yalnız oda açarken/katılırken tek sorgu yapılır; kapalıyken hiçbir DNS
+    /// ya da ağ isteği yoktur. `Err`: sunucu metni geçersiz; `Ok(false)`: kuyruk dolu.
+    pub fn set_stun(&self, server: Option<&str>) -> Result<bool, NetError> {
+        let cfg = match server {
+            None => StunConfig::disabled(),
+            Some(s) => StunConfig::enabled(s)?,
+        };
+        Ok(self.tx.try_send(Ctl::Stun(cfg)).is_ok())
+    }
+
     /// Platform olayı (T011 yayıcıları). `false`: reddedildi (bkz. [`Self::command`]).
     pub fn engine_event(&self, ev: EngineEvent) -> bool {
         self.tx.try_send(Ctl::Engine(ev)).is_ok()
@@ -2423,6 +3347,7 @@ struct LoopIo {
 fn apply_net(session: &mut Session<QuicTransport>, n: Net, now: Instant) {
     match n {
         Net::Invite(r) => session.invite_created(r),
+        Net::Response(r) => session.response_created(r),
         Net::Accepted(t) => session.incoming(t, now),
         Net::Dialed(g, r) => session.dial_result(g, r, now),
     }
@@ -2454,8 +3379,17 @@ fn run_loop(
             match input {
                 Ctl::Command(c) => session.command(c, now),
                 Ctl::PeerAddress(a) => session.set_peer_address(PeerAddr::new(a)),
-                Ctl::Engine(e) => session.engine_event(e, now),
+                Ctl::Engine(e) => {
+                    if matches!(
+                        e,
+                        EngineEvent::NetworkChanged | EngineEvent::ResumedFromSleep
+                    ) {
+                        session.set_local_candidates(driver.local_candidates());
+                    }
+                    session.engine_event(e, now);
+                }
                 Ctl::InviteExtra(v) => driver.extra = v,
+                Ctl::Stun(c) => driver.stun = c,
                 Ctl::Wake => {}
             }
             next = io.ctl.try_recv().ok();

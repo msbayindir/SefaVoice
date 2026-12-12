@@ -158,18 +158,32 @@ pub fn datagram_send_buffer_bytes(frames: u32, max_audio_bitrate_bps: u32) -> us
 
 /// Ürün `TransportConfig`'i.
 pub fn transport_config(max_audio_bitrate_bps: u32) -> Result<quinn::TransportConfig, NetError> {
+    transport_config_with(
+        max_audio_bitrate_bps,
+        Duration::from_millis(u64::from(limits::KEEPALIVE_INTERVAL_MS)),
+        Duration::from_millis(u64::from(limits::IDLE_TIMEOUT_MS)),
+    )
+}
+
+/// `TransportConfig`, keep-alive ve boşta zaman aşımı verilerek (testler kısaltır).
+/// `keepalive >= idle` ise [`NetError::Config`].
+pub fn transport_config_with(
+    max_audio_bitrate_bps: u32,
+    keepalive: Duration,
+    idle: Duration,
+) -> Result<quinn::TransportConfig, NetError> {
+    if keepalive >= idle {
+        return Err(NetError::Config);
+    }
     let mut t = quinn::TransportConfig::default();
     t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1))
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(0))
         .stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW))
         .receive_window(quinn::VarInt::from_u32(CONNECTION_RECEIVE_WINDOW))
         .send_window(CONNECTION_SEND_WINDOW)
-        .keep_alive_interval(Some(Duration::from_millis(u64::from(
-            limits::KEEPALIVE_INTERVAL_MS,
-        ))))
+        .keep_alive_interval(Some(keepalive))
         .max_idle_timeout(Some(
-            quinn::IdleTimeout::try_from(Duration::from_millis(u64::from(limits::IDLE_TIMEOUT_MS)))
-                .map_err(|_| NetError::Config)?,
+            quinn::IdleTimeout::try_from(idle).map_err(|_| NetError::Config)?,
         ))
         .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER))
         .datagram_send_buffer_size(datagram_send_buffer_bytes(

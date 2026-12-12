@@ -71,10 +71,13 @@ use crate::auth::{compute_tag, pair_key};
 use crate::error::NetError;
 use crate::identity::{Identity, parse_ed25519_spki};
 use crate::invite::{AuthDecision, HostInvite, InviteCode};
+
+mod socket;
 use crate::limits::{
     Admission, AuthSlot, GateStats, HANDSHAKE_DEADLINE, HandshakeGate, INVITE_AUTH_DEADLINE,
     control_rate_limiter,
 };
+pub use socket::DemuxSocket;
 
 /// Arayan tarafın ret nedenlerini ayırır (D3). TLS düzeyindeki ret nedeni ayırt **edilemez**:
 /// host bilinmeyen anahtarı daveti değerlendirmeden reddeder (bkz. [`NetError::RejectedByPeer`]).
@@ -134,6 +137,36 @@ fn refine_error(conn: &quinn::Connection, e: NetError) -> NetError {
             None => e,
         },
         other => other,
+    }
+}
+
+/// Arama türü.
+#[derive(Clone, Copy)]
+enum DialKind<'a> {
+    /// Sabitlenmiş eş (Auth yok).
+    Pinned,
+    /// Davetle katılım: Auth'u biz göndeririz.
+    Join(&'a InviteCode),
+    /// İki yönlü davet, host → katılımcı: Auth'u katılımcı (sunucu rolünde) gönderir.
+    HostToJoiner,
+}
+
+/// Arama yarıda bırakılırsa bağlantıyı `Busy` koduyla kapatır (quinn düşürmede 0 = `Normal`
+/// kullanır; eş bunu "karşı taraf kapattı" sanardı — T006-D1).
+struct CloseGuard(Option<quinn::Connection>);
+
+impl CloseGuard {
+    /// Arama sonuçlandı: kapanışı çağıran üstlenir.
+    fn defuse(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.close(varint(CloseCode::Busy), b"");
+        }
     }
 }
 
@@ -260,6 +293,12 @@ pub struct EndpointOptions {
     pub tx_queue: TxQueuePolicy,
     /// RX kuyruğu kapasitesi (yuva).
     pub rx_queue_capacity: usize,
+    /// QUIC keep-alive aralığı (varsayılan [`limits::KEEPALIVE_INTERVAL_MS`]). Yalnız testler
+    /// kısaltır (yol ölümünü hızlı görmek için).
+    pub keepalive: Duration,
+    /// QUIC boşta zaman aşımı (varsayılan [`limits::IDLE_TIMEOUT_MS`]); `keepalive`'dan büyük
+    /// olmalı.
+    pub idle_timeout: Duration,
 }
 
 impl Default for EndpointOptions {
@@ -269,6 +308,8 @@ impl Default for EndpointOptions {
             capabilities: Capabilities::RECEIVER_REPORT,
             tx_queue: TxQueuePolicy::default(),
             rx_queue_capacity: 16,
+            keepalive: Duration::from_millis(u64::from(limits::KEEPALIVE_INTERVAL_MS)),
+            idle_timeout: Duration::from_millis(u64::from(limits::IDLE_TIMEOUT_MS)),
         }
     }
 }
@@ -323,6 +364,7 @@ pub struct SvEndpoint {
     server_config: quinn::ServerConfig,
     accepted: tokio::sync::Mutex<mpsc::Receiver<QuicTransport>>,
     accept_task: tokio::task::JoinHandle<()>,
+    demux: Arc<socket::DemuxSocket>,
 }
 
 impl core::fmt::Debug for SvEndpoint {
@@ -373,15 +415,36 @@ impl SvEndpoint {
         opts: EndpointOptions,
         gate: HandshakeGate,
     ) -> Result<Self, NetError> {
+        let _ = tokio::runtime::Handle::try_current().map_err(|_| NetError::Config)?;
+        let wrapped = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket)
+            .map_err(|e| io_err(&e))?;
+        Self::with_abstract_socket(wrapped, identity, opts, gate)
+    }
+
+    /// Soyut soketle (testler: süreç içi sanal ağ [`crate::impair::simnet`]; ürün:
+    /// [`Self::with_socket`]). Soket her durumda [`socket::DemuxSocket`] ile sarılır: STUN
+    /// yanıtları (yalnız bekleyen bir sorgu varken) QUIC'ten ayrılır; böylece STUN sorgusu
+    /// QUIC ile **aynı UDP soketinden** çıkar (NAT eşlemesi aynıdır).
+    pub fn with_abstract_socket(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        identity: Identity,
+        opts: EndpointOptions,
+        gate: HandshakeGate,
+    ) -> Result<Self, NetError> {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| NetError::Config)?;
         let trust = Arc::new(ServerTrust::new());
-        let transport_cfg = Arc::new(tls::transport_config(opts.max_audio_bitrate_bps)?);
+        let transport_cfg = Arc::new(tls::transport_config_with(
+            opts.max_audio_bitrate_bps,
+            opts.keepalive,
+            opts.idle_timeout,
+        )?);
         let server_crypto = tls::server_crypto(&identity, trust.clone())?;
         let server_config = tls::quinn_server(server_crypto, transport_cfg.clone())?;
-        let endpoint = quinn::Endpoint::new(
+        let demux = Arc::new(socket::DemuxSocket::new(inner));
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             None,
-            socket,
+            demux.clone(),
             Arc::new(quinn::TokioRuntime),
         )
         .map_err(|e| io_err(&e))?;
@@ -401,6 +464,7 @@ impl SvEndpoint {
             server_config,
             accepted: tokio::sync::Mutex::new(rx),
             accept_task,
+            demux,
         })
     }
 
@@ -511,24 +575,48 @@ impl SvEndpoint {
     }
 
     /// Ortak arama: TLS → Hello [+ Auth] → (yalnızca başarıda) bağlantı çekirdeği.
+    ///
+    /// Arama görevi yarıda bırakılırsa (iptal) bağlantı [`CloseGuard`] ile `Busy` koduyla
+    /// kapanır: quinn'in düşürmede kullandığı 0 kodu (`Normal`) eşte "karşı taraf kapattı"
+    /// görünürdü (T006-D1).
     async fn dial(
         &self,
         addr: SocketAddr,
         peer: PublicKey,
-        invite: Option<&InviteCode>,
+        how: DialKind<'_>,
     ) -> Result<QuicTransport, NetError> {
         let conn = self.connect(addr, peer).await?;
+        let mut guard = CloseGuard(Some(conn.clone()));
         let drain = PreAuthDrain::start(&conn);
-        let fut = client_handshake(&conn, &self.shared, invite);
-        let hs = tokio::time::timeout(
-            Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
-            fut,
-        )
-        .await
-        .map_err(|_| NetError::Timeout)
-        .and_then(|r| r);
+        let hs =
+            tokio::time::timeout(
+                Duration::from_millis(u64::from(limits::AUTH_TIMEOUT_MS)),
+                async {
+                    match how {
+                        DialKind::Pinned => client_handshake(&conn, &self.shared, None)
+                            .await
+                            .map(|(s, r, c)| (s, r, c, ConnMode::Pinned)),
+                        DialKind::Join(i) => client_handshake(&conn, &self.shared, Some(i))
+                            .await
+                            .map(|(s, r, c)| {
+                                let mode = ConnMode::Invited {
+                                    session_id: *i.session_id(),
+                                    first_use: true,
+                                };
+                                (s, r, c, mode)
+                            }),
+                        DialKind::HostToJoiner => {
+                            client_handshake_host(&conn, &self.shared, &peer).await
+                        }
+                    }
+                },
+            )
+            .await
+            .map_err(|_| NetError::Timeout)
+            .and_then(|r| r);
+        guard.defuse();
         match hs {
-            Ok((send, recv, caps)) => {
+            Ok((send, recv, caps, mode)) => {
                 let pre = drain.finish();
                 let core = match ConnCore::start(conn.clone(), &self.shared.opts, pre) {
                     Ok(c) => c,
@@ -537,16 +625,10 @@ impl SvEndpoint {
                         return Err(e);
                     }
                 };
-                let mode = match invite {
-                    Some(i) => ConnMode::Invited {
-                        session_id: *i.session_id(),
-                        first_use: true,
-                    },
-                    None => ConnMode::Pinned,
-                };
-                Ok(QuicTransport::finish(
-                    core, peer, mode, send, recv, caps, true,
-                ))
+                let invite_host = matches!(how, DialKind::HostToJoiner);
+                let mut t = QuicTransport::finish(core, peer, mode, send, recv, caps, true);
+                t.invite_host = invite_host;
+                Ok(t)
             }
             Err(e) => {
                 drop(drain);
@@ -571,7 +653,7 @@ impl SvEndpoint {
         addr: SocketAddr,
         peer: PublicKey,
     ) -> Result<QuicTransport, NetError> {
-        self.dial(addr, peer, None).await
+        self.dial(addr, peer, DialKind::Pinned).await
     }
 
     /// Davetle katılır: host anahtarı davetten sabitlenir, `Auth` gönderilir, `AuthResult`
@@ -592,8 +674,107 @@ impl SvEndpoint {
         invite: &InviteCode,
     ) -> Result<QuicTransport, NetError> {
         invite.check_expiry(unix_now())?;
-        self.dial(addr, invite.host_public_key(), Some(invite))
+        self.dial(addr, invite.host_public_key(), DialKind::Join(invite))
             .await
+    }
+
+    /// İki yönlü davet, host tarafı: yanıt kodundaki katılımcıyı arar (T010). Katılımcının
+    /// anahtarı istemci rolünde sabitlenir; katılımcı (sunucu rolünde) Auth'u gönderir, host
+    /// etkin davetle doğrular ([`HostInvite::authorize`]: N7 bağlama burada da geçerli) ve
+    /// `AuthResult` yazar. Etkin davet yoksa ya da yanıt kabul edilmemişse ağa çıkılmaz.
+    pub async fn dial_joiner(
+        &self,
+        addr: SocketAddr,
+        joiner: PublicKey,
+    ) -> Result<QuicTransport, NetError> {
+        match self.shared.trust.invite() {
+            Some(i) if i.expected_joiner().is_some_and(|k| keys_equal(&k, &joiner)) => {}
+            _ => return Err(NetError::InvalidResponse),
+        }
+        self.dial(addr, joiner, DialKind::HostToJoiner).await
+    }
+
+    /// İki yönlü davet: yanıt kodunu etkin davete karşı doğrular ve kabul eder. Başarıda
+    /// katılımcının anahtarı ve adayları döner; bundan sonra sunucu rolünde yalnız o anahtar
+    /// kabul edilir. Etkin davet yoksa [`NetError::InviteExpired`].
+    pub fn accept_response(
+        &self,
+        resp: &crate::invite::ResponseCode,
+    ) -> Result<(PublicKey, sv_core::net::control::CandidateList), NetError> {
+        let Some(invite) = self.shared.trust.invite() else {
+            return Err(NetError::InviteExpired);
+        };
+        invite.accept_response(resp, Instant::now())?;
+        Ok((resp.joiner_public_key(), *resp.candidates()))
+    }
+
+    /// Katılımcı rolü (iki yönlü davet): host'un bu davetle bizi araması kabul edilir
+    /// (sunucu rolünde yalnız davetteki host anahtarı). `None` rolü kapatır.
+    pub fn set_joining(&self, invite: Option<Arc<InviteCode>>) {
+        self.shared.trust.set_joining(invite);
+    }
+
+    /// QUIC dışı (STUN) gönderilen datagram sayısı. STUN kapalıyken 0 kalır (test kanıtı).
+    pub fn raw_datagrams_sent(&self) -> u64 {
+        self.demux.raw_sent()
+    }
+
+    /// İsteğe bağlı dış adres keşfi (STUN; T010 "Devir ekleri" STUN kararı).
+    ///
+    /// `cfg` kapalıysa **hiçbir şey yapmaz**: DNS yok, paket yok, [`NetError::StunDisabled`].
+    /// Açıksa sunucu adı (ses dışı, çalışma zamanının engelleyici havuzunda) çözülür, QUIC ile
+    /// **aynı UDP soketinden** tek Binding isteği gönderilir (yanıt gelmezse aynı işlem
+    /// kimliğiyle en çok [`STUN_ATTEMPTS`] kez, 0,5 s'den katlanarak) ve yanıttaki
+    /// `XOR-MAPPED-ADDRESS` döner. Yanıt güvenilmeyen girdidir: kaynağı sunucu olmalı,
+    /// ayrıştırıcı sınır denetimlidir, adres aday kurallarından geçmelidir. Hata ayrıntısı
+    /// (sunucu adı/adresi) taşınmaz ve loglanmaz.
+    pub async fn discover_external(
+        &self,
+        cfg: &crate::discovery::stun::StunConfig,
+    ) -> Result<SocketAddr, NetError> {
+        let Some(name) = cfg.server() else {
+            return Err(NetError::StunDisabled);
+        };
+        let local = self.local_addr()?;
+        let server = crate::discovery::stun::resolve_server(name, local.is_ipv6()).await?;
+        self.stun_query(server).await
+    }
+
+    /// Verilen sunucu adresine STUN Binding sorgusu (çözümlenmiş; testler yerel sahte sunucu
+    /// kullanır). Yalnız [`Self::discover_external`] (açık anahtar) ve testler çağırır.
+    pub async fn stun_query(&self, server: SocketAddr) -> Result<SocketAddr, NetError> {
+        use crate::discovery::stun::{encode_binding_request, parse_binding_response};
+        use ring::rand::SecureRandom;
+        let mut txid = [0u8; 12];
+        ring::rand::SystemRandom::new()
+            .fill(&mut txid)
+            .map_err(|_| NetError::Crypto)?;
+        let req = encode_binding_request(&txid);
+        let mut rx = self.demux.register(txid, server);
+        let mut wait = STUN_FIRST_RTO;
+        let mut result = Err(NetError::StunFailed);
+        for _ in 0..STUN_ATTEMPTS {
+            // Soket meşgulse kısa bekleyip bir kez daha dene (yalnız kontrol yolu).
+            if self.demux.send_raw(server, &req).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = self.demux.send_raw(server, &req);
+            }
+            match tokio::time::timeout(wait, &mut rx).await {
+                Ok(Ok(reply)) => {
+                    let bytes = reply.buf.get(..reply.len).unwrap_or(&[]);
+                    result = parse_binding_response(bytes, &txid)
+                        .ok()
+                        .and_then(crate::discovery::candidates::canonical)
+                        .filter(|a| crate::discovery::candidates::acceptable_remote(*a, true))
+                        .ok_or(NetError::StunFailed);
+                    break;
+                }
+                Ok(Err(_)) => break,
+                Err(_) => wait = wait.saturating_mul(2),
+            }
+        }
+        self.demux.unregister();
+        result
     }
 
     /// Ham quinn uç noktası (yalnızca testler/tanılama).
@@ -602,6 +783,11 @@ impl SvEndpoint {
         &self.endpoint
     }
 }
+
+/// STUN isteği en çok bu kadar gönderilir (aynı işlem kimliği).
+pub const STUN_ATTEMPTS: u32 = 3;
+/// İlk yeniden gönderim süresi; her denemede iki katına çıkar (toplam ≈ 3,5 s).
+pub const STUN_FIRST_RTO: Duration = Duration::from_millis(500);
 
 /// Unix saniye (sistem saati geri gitmişse 0).
 pub fn unix_now() -> u64 {
@@ -696,7 +882,8 @@ async fn server_session(
             conn.close(varint(CloseCode::AuthFailed), b"");
             return Err(NetError::ProtocolViolation);
         }
-        PeerClass::Pinned => None,
+        // Bizi arayan host (katılımcı rolü): anahtar davettekine eşit; Auth'u biz göndeririz.
+        PeerClass::Pinned | PeerClass::InviteHost => None,
         // Kaynak öneki yalnızca kapı sayacı için kullanılır; hiçbir yerde yazılmaz.
         PeerClass::InviteCandidate => match shared
             .gate
@@ -733,9 +920,10 @@ async fn server_session(
                     return Err(e);
                 }
             };
-            Ok(QuicTransport::finish(
-                core, peer, mode, send, recv, caps, false,
-            ))
+            let mut t = QuicTransport::finish(core, peer, mode, send, recv, caps, false);
+            // Gelen davet bacağında host biziz; katılımcı rolünde (`InviteHost`) değiliz.
+            t.invite_host = class == PeerClass::InviteCandidate;
+            Ok(t)
         }
         Err(e) => {
             drop(drain);
@@ -808,8 +996,41 @@ async fn server_handshake(
         _ => return Err(NetError::ProtocolViolation),
     };
     write_msg(&mut send, &hello(&shared.opts)).await?;
-    if class == PeerClass::Pinned {
-        return Ok((send, recv, caps, ConnMode::Pinned));
+    match class {
+        PeerClass::Pinned => return Ok((send, recv, caps, ConnMode::Pinned)),
+        PeerClass::InviteHost => {
+            // İki yönlü davet, katılımcı rolü: Auth'u biz göndeririz, host'un kararını
+            // bekleriz (ADR-002: Auth'u hangi bacak kalırsa kalsın katılımcı gönderir).
+            let Some(invite) = shared.trust.joining() else {
+                return Err(NetError::ProtocolViolation);
+            };
+            invite.check_expiry(unix_now())?;
+            let k = pair_key(conn, invite.session_id())?;
+            let tag = compute_tag(
+                invite.secret(),
+                peer,
+                &shared.identity.public_key(),
+                invite.session_id(),
+                &k,
+            );
+            write_msg(&mut send, &ControlMessage::Auth { tag }).await?;
+            return match read_msg(&mut recv, &mut buf).await? {
+                ControlMessage::AuthResult {
+                    code: AuthResultCode::Accepted,
+                } => Ok((
+                    send,
+                    recv,
+                    caps,
+                    ConnMode::Invited {
+                        session_id: *invite.session_id(),
+                        first_use: true,
+                    },
+                )),
+                ControlMessage::AuthResult { code } => Err(NetError::AuthRejected(code)),
+                _ => Err(NetError::ProtocolViolation),
+            };
+        }
+        PeerClass::InviteCandidate | PeerClass::Rejected => {}
     }
     // Davet kipi: tek Auth denemesi.
     let second = pre_auth_step(read_msg(&mut recv, &mut buf), slot, auth_deadline).await?;
@@ -897,6 +1118,76 @@ async fn client_handshake(
         }
     }
     Ok((send, recv, caps))
+}
+
+/// İki yönlü davet, host istemci rolünde: Hello → Hello ← Auth ← (doğrula) AuthResult →.
+/// Ret yolunda `AuthResult` yazılır ve eşin kapatması kısa süre beklenir (yanıt kaybolmasın).
+async fn client_handshake_host(
+    conn: &quinn::Connection,
+    shared: &EndpointShared,
+    joiner: &PublicKey,
+) -> Result<(quinn::SendStream, quinn::RecvStream, Capabilities, ConnMode), NetError> {
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|_| NetError::ConnectFailed)?;
+    write_msg(&mut send, &hello(&shared.opts)).await?;
+    let mut buf = [0u8; MAX_BODY_LEN];
+    let caps = match read_msg(&mut recv, &mut buf).await? {
+        ControlMessage::Hello {
+            major,
+            capabilities,
+            ..
+        } => {
+            if major != PROTOCOL_MAJOR {
+                return Err(NetError::VersionMismatch);
+            }
+            capabilities
+        }
+        _ => return Err(NetError::ProtocolViolation),
+    };
+    let tag = match read_msg(&mut recv, &mut buf).await? {
+        ControlMessage::Auth { tag } => tag,
+        _ => return Err(NetError::ProtocolViolation),
+    };
+    // İki anahtar da TLS oturumundan: katılımcı = sunucunun sunduğu (sabitlenmiş).
+    let tls_joiner = peer_key_from_tls(conn).ok_or(NetError::ProtocolViolation)?;
+    if !keys_equal(&tls_joiner, joiner) {
+        return Err(NetError::PeerKeyMismatch);
+    }
+    let decision = match shared.trust.invite() {
+        None => AuthDecision::Rejected(AuthResultCode::InviteRevoked),
+        Some(invite) => {
+            let k = pair_key(conn, invite.session_id())?;
+            match invite.authorize(&tls_joiner, &k, &tag, Instant::now()) {
+                AuthDecision::Accepted { first } => {
+                    write_msg(
+                        &mut send,
+                        &ControlMessage::AuthResult {
+                            code: AuthResultCode::Accepted,
+                        },
+                    )
+                    .await?;
+                    return Ok((
+                        send,
+                        recv,
+                        caps,
+                        ConnMode::Invited {
+                            session_id: *invite.session_id(),
+                            first_use: first,
+                        },
+                    ));
+                }
+                d => d,
+            }
+        }
+    };
+    let code = match decision {
+        AuthDecision::Rejected(c) => c,
+        AuthDecision::Accepted { .. } => AuthResultCode::AuthFailed,
+    };
+    write_msg(&mut send, &ControlMessage::AuthResult { code }).await?;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    // Ret kararı host'undur; arayan (biz) bunu yerel hata olarak görür.
+    Err(NetError::AuthRejected(code))
 }
 
 fn hello(opts: &EndpointOptions) -> ControlMessage {
@@ -1096,8 +1387,11 @@ impl ConnCore {
 
 impl Drop for ConnCore {
     fn drop(&mut self) {
+        // Açıkça kapatılmadan düşürülen bağlantı (ör. iptal edilen arama görevinde kalan)
+        // `Busy` ile kapanır: `Normal` eşte "karşı taraf kapattı" görünürdü (T006-D1).
+        // Olağan bitiş her zaman açık `close`/`Bye` ile yapılır.
         if self.shared.closed().is_none() {
-            self.close(CloseCode::Normal);
+            self.close(CloseCode::Busy);
         }
         self.shared.stop.store(true, Ordering::Release);
         self.rx_task.abort();
@@ -1341,6 +1635,8 @@ pub struct QuicTransport {
     events: mpsc::Receiver<ControlMessage>,
     ctrl_tx: mpsc::Sender<Frame>,
     closed_reported: bool,
+    /// Davet kipinde bu uç host rolünde mi (bağlantıyı kim başlatmış olursa olsun).
+    invite_host: bool,
     reader: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
 }
@@ -1390,9 +1686,21 @@ impl QuicTransport {
             events: ev_rx,
             ctrl_tx,
             closed_reported: false,
+            invite_host: false,
             reader,
             writer,
         }
+    }
+
+    /// Davet kipinde bu uç host mu (iki yönlü davette host da arayabilir; bu yüzden
+    /// [`Self::initiated_locally`]'den ayrıdır). Sabitlenmiş kipte `false`.
+    pub fn is_invite_host(&self) -> bool {
+        self.invite_host
+    }
+
+    /// Bağlantının yerel IP'si (platform destekliyorsa; loglanmaz).
+    pub fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.core.conn.local_ip()
     }
 
     /// Bağlantı türü.

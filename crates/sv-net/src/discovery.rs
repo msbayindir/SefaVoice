@@ -1,4 +1,6 @@
-//! mDNS keşfi (yalnız hosting sırasında). Sahibi: T004.
+//! Keşif: mDNS örnek adı (T004), yerel aday toplama ve isteğe bağlı STUN (T010; alt modüller
+//! [`candidates`], [`stun`]). STUN **varsayılan kapalıdır**; yalnız açık kullanıcı eylemiyle
+//! ve QUIC ile aynı UDP soketinden sorgulanır ([`crate::transport::SvEndpoint::stun_query`]).
 //!
 //! **T004 kapsamında yalnızca örnek adı türetmesi uygulanmıştır** (ADR-002 "mDNS gizliliği"):
 //!
@@ -11,6 +13,9 @@
 //! loopback kullanabildiği için çok noktaya yayın sınanamaz → rapor "Sapmalar".
 
 use ring::hmac;
+
+pub mod candidates;
+pub mod stun;
 
 use crate::auth::InviteSecret;
 

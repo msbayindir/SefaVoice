@@ -61,3 +61,17 @@ path = "fuzz_targets/secrets_record.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "response_code"
+path = "fuzz_targets/response_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stun_response"
+path = "fuzz_targets/stun_response.rs"
+test = false
+doc = false
+bench = false

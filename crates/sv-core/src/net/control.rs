@@ -29,8 +29,11 @@
 //! | 0x0A | `SasConfirmed` | gövde yok |
 //!
 //! İki yönlü davet akışındaki **yanıt kodu** (kullanıcının host'a ilettiği kısa metin)
-//! bu tabloda yoktur: biçimi ve tel karşılığı T010'da protokole eklenir. `AuthResult`
-//! yalnızca host'un Auth kararını taşır.
+//! bu tabloda yoktur ve kontrol stream'inde taşınmaz: kullanıcıdan kullanıcıya metindir
+//! (`SVR1` + base32; biçim `sv_net::invite::ResponseCode`, T010). Host yanıt kodunu kabul
+//! edince katılımcıyı arar; o bağlantıda katılımcı (sunucu rolünde) `Auth` gönderir, host
+//! `AuthResult` yazar — tel iletileri değişmez. `AuthResult` yalnızca host'un Auth kararını
+//! taşır.
 //!
 //! Alıcı raporu kontrol mesajı değil, datagramdır (bkz. [`super::datagram`]).
 //!
