@@ -9,6 +9,8 @@ Port yönlendirme yapılamayan ağlarda doğrudan bağlantı şansını artırma
 Relay/TURN uygulaması (yalnızca tasarım belgesi). iroh fallback'inin uygulanması (S1 başarısızlık sırası gerektirmedikçe). Çift CGNAT'ı "çözmek".
 
 ## Önkoşullar
+**Sıra değişikliği (kullanıcı kararı 2026-12-12):** bu görev T007'den (M1) **önce** yapılır; aşağıdaki "T007 kabul edilmiş" önkoşulu kaldırıldı. Bilinen ağ: PC-A evi kamu IPv4 (CGNAT değil); kardeşin evi bilinmiyor.
+
 T007 kabul edilmiş. S1 sonucu (soket paylaşımı yöntemi). İki evin ağ türü bilgisi.
 
 ## Bağımlı görevler

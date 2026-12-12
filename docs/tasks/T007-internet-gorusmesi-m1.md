@@ -9,6 +9,8 @@
 Hole punching, STUN, UPnP (T010). Yeni özellik. Bu görevde yalnızca bulunan hatalar düzeltilir.
 
 ## Önkoşullar
+**Sıra değişikliği (kullanıcı kararı 2026-12-12):** kullanıcı modemde kapı yönlendirmesi yapmayacak; M1'in internet ayağı T010 (delik açma) kabul edildikten sonra koşulur. Aşağıdaki "kamu IPv4 → kullanıcı port yönlendirir" yolu bu kararla kullanılmaz.
+
 - T006 kabul edilmiş.
 - **Engelleyici:** [PLAN §7.2](../PLAN.md) ağ kontrolünün iki ev için sonucu (kamu IP mi CGNAT mı; IPv6 var mı).
 

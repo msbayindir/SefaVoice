@@ -110,6 +110,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **DEVAM (kullanıcı 2026-12-12: "kaldığın yerden devam et"):** duraklatma kalktı. T007 hazırlık incelemesi yeni bir `sv-reviewer` ile baştan başlatıldı (aralık `73a5089..d82d17c`); iptal edilen CI koşusu 47918302722 yeniden başlatıldı. Açık kullanıcı seçimi sürüyor: ilk iki-ev denemesi kapı yönlendirmesiyle mi, delik açma (T010) sonrası mı; kardeşin evinin ağ kontrolü yapılmadı.
 
+**Kullanıcı kararı 2026-12-12 (sıra değişikliği):** "modeme dokunmayalım, delik açmayı bekleyelim." → **T010, T007'den (M1) önce yapılır**; M1'in internet ayağı kapı yönlendirmesi olmadan, T010'un delik açma + (onaylı) STUN yoluyla koşulur. Plan sapması (PLAN: T008–T011, T007'yi bekler): T010 için "T007 kabul edilmiş" önkoşulu kaldırıldı; T008/T009/T011 hâlâ M1'i bekler (taban ölçümleri gerekir). Risk: ilk gerçek görüşmede sorun çıkarsa ses mi bağlantı yöntemi mi ayrımı zorlaşır → T010 testlerinde gecikme/kayıp vekilli gerçek QUIC senaryoları zorunlu; M1'de önce aynı-LAN denemesi (T006-GC), sonra internet. Kardeşin evinin ağ türü bilinmiyor (kullanıcı soracak); CGNAT çıkarsa delik açma tutmayabilir — o durumda seçenekler (operatörden CGNAT dışına alma, overlay, relay) kullanıcıya getirilir. Sıra: T007 hazırlık incelemesi biter → T010 başlar (aynı dosyalar, seri).
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
