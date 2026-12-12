@@ -359,7 +359,7 @@ fn media(app: &mut SefaApp, ui: &mut egui::Ui) {
             "Sustur"
         };
         if ui.button(mute).clicked() {
-            app.send(SessionCommand::SetMuted(!st.user_muted));
+            app.toggle_mute(1);
         }
         let deaf = if st.user_deafened {
             "Sesi aç"
@@ -367,7 +367,7 @@ fn media(app: &mut SefaApp, ui: &mut egui::Ui) {
             "Sesi kapat (sağırlaştır)"
         };
         if ui.button(deaf).clicked() {
-            app.send(SessionCommand::SetDeafened(!st.user_deafened));
+            app.toggle_deafen(1);
         }
     });
     if !st.pipeline_running && st.media_on {

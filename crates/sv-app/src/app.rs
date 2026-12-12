@@ -5,7 +5,13 @@
 //!   takılsa da görüşme sürer (kontrol ve ses thread'leri ayrıdır).
 //! - Pencere gizli/küçültülmüşken eframe `ui` çağırmaz (çizim yok); `logic` yalnız motor
 //!   yeni olay bildirince (`request_repaint`) çalışır ve olay kuyruğunu boşaltır.
-//! - Varsayılan kip açık mikrofondur (denetleyici susturulmamış başlar; PTT T011).
+//! - Varsayılan kip açık mikrofondur (denetleyici susturulmamış başlar). T011: platform
+//!   köprüsü ([`PlatformBridge`]) tray, susturma/sağırlaştırma kısayolları, cihaz/güç/ağ olayları
+//!   ve ikinci örnekten "göster" isteğini getirir. PTT (isteğe bağlı, ayar dosyasında tuş ve
+//!   kip açıksa) `SessionHandle::set_ptt_gate` ile denetleyiciye gider; susturma her zaman
+//!   önceliklidir. Reddedilen bırakma yeniden gönderilir, basma gönderilmez (kapalı-güvenli).
+//! - Gizli pencere (tray'e kapatma, ADR-007 Ek A): gizliyken `ui` çizim yapmaz ve yeniden
+//!   çizim istemez; uyandırma yalnız platform posta kutusundan tek `request_repaint`'tir.
 //! - Davet metni, SAS kelimeleri ve IP loglanmaz.
 //! - Gürültü azaltma (T008): giden zincir `sv-dsp` ile kurulur (varsayılan `Hafif`); "Gürültü
 //!   azaltma" kutusu kipi [`DspControl`] üzerinden atomik olarak değiştirir (zincir yeniden
@@ -17,10 +23,11 @@ use eframe::egui;
 use std::time::{Duration, Instant};
 
 use sv_core::engine::{EngineEvent, SessionCommand, SessionState};
-use sv_core::pipeline::NsMode;
+use sv_core::pipeline::{NsMode, PttConfig};
 use sv_core::redact::SecretString;
 use sv_dsp::chain::{DspConfig, DspControl, build_rx_chain, build_tx_chain};
 use sv_engine::controller::MediaConfirmWatch;
+use sv_engine::events::MediaToggle;
 use sv_engine::session::{
     BackendFactory, ChainFactories, ChainFactoryMaker, InternetAddress, RuntimeConfig,
     SessionError, SessionEvent, SessionHandle, StatusView, address_input_error_text,
@@ -29,6 +36,7 @@ use sv_engine::session::{
 use sv_secrets::store::SecretStore;
 
 use crate::clipboard::Clipboard;
+use crate::platform::{PlatformBridge, UiActions};
 use crate::ui;
 
 /// Komut kuyruğu doluyken gösterilir.
@@ -48,6 +56,12 @@ pub struct Startup {
     pub firewall_note_seen: bool,
     /// Ön açıklama onaylanınca çağrılır (işaret dosyası).
     pub mark_firewall_note_seen: fn(),
+    /// Tray'e küçültülmüş başla (ayar dosyası `ui.start_hidden`; yalnız tray varsa).
+    pub start_hidden: bool,
+    /// Kapatınca tray'de sür (ayar dosyası `ui.close_to_tray`; yalnız tray varsa).
+    pub close_to_tray: bool,
+    /// PTT yapılandırması (yalnız PTT tuşu atanmışsa etkin; yoksa açık mikrofon).
+    pub ptt: PttConfig,
 }
 
 /// DSP zinciri kurucuları (oturum thread'inde, RT dışında çağrılır). Kip `control`'dan
@@ -116,10 +130,37 @@ pub struct SefaApp {
     /// "Gürültü azaltma" kutusu (açık = `Hafif`, kapalı = `Ham`).
     pub noise_reduction: bool,
     pub ctx: egui::Context,
+    /// Platform köprüsü (T011; yoksa tray/kısayol yok).
+    pub platform: Option<PlatformBridge>,
+    /// Pencere uygulama tarafından gizlendi (tray). Gizliyken çizim/yeniden çizim yok.
+    pub hidden: bool,
+    /// Kapatma isteği tray'e gizlemek yerine uygulamayı kapatsın (tray "Çıkış").
+    pub quitting: bool,
+    /// Kısayol/tray/düğme ile susturma geçişi (iki hızlı basış iki geçiştir).
+    pub mute_toggle: MediaToggle,
+    /// Sağırlaştırma geçişi.
+    pub deafen_toggle: MediaToggle,
+    /// Oturuma verilecek PTT yapılandırması (platform thread'i yoksa açık mikrofon).
+    pub ptt: PttConfig,
+    /// PTT yapılandırması dolu kuyruk yüzünden henüz verilemedi.
+    pub ptt_config_pending: bool,
+    /// PTT bırakması dolu kuyruk yüzünden verilemedi; yeniden denenir (mikrofon açık kalmasın).
+    pub ptt_release_pending: bool,
 }
 
 impl SefaApp {
-    pub fn new(ctx: &egui::Context, startup: Startup) -> Self {
+    pub fn new(ctx: &egui::Context, startup: Startup, platform: Option<PlatformBridge>) -> Self {
+        // Gizli başlangıç yalnız tray varsa (yoksa pencere geri getirilemez).
+        let hidden = startup.start_hidden && platform.as_ref().is_some_and(|p| p.tray_active());
+        // Kısayol yoksa (platform thread'i başlamadı) PTT kipi mikrofonu kalıcı kapatırdı.
+        let ptt = if platform.is_some() {
+            startup.ptt
+        } else {
+            PttConfig::default()
+        };
+        if hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         Self {
             show_firewall_note: false,
             startup: Some(startup),
@@ -145,6 +186,140 @@ impl SefaApp {
             dsp: DspControl::new(NsMode::Light),
             noise_reduction: true,
             ctx: ctx.clone(),
+            platform,
+            hidden,
+            quitting: false,
+            mute_toggle: MediaToggle::default(),
+            deafen_toggle: MediaToggle::default(),
+            ptt,
+            ptt_config_pending: false,
+            ptt_release_pending: false,
+        }
+    }
+
+    /// PTT yapılandırmasını oturuma verir (yalnız PTT kipi açıksa; varsayılan açık mikrofon
+    /// denetleyicinin kendi varsayılanıdır). Reddedilirse sonraki `logic`'te yeniden denenir.
+    fn apply_ptt_config(&mut self) {
+        self.ptt_config_pending = false;
+        if !self.ptt.enabled {
+            return;
+        }
+        if let Some(h) = self.handle.as_ref()
+            && !h.set_ptt_config(self.ptt)
+        {
+            self.ptt_config_pending = true;
+        }
+    }
+
+    /// PTT kenarı (platform posta kutusu). Basma reddedilirse gönderilmez (geç açılan mikrofon
+    /// kapalı-güvenli değil); bırakma reddedilirse yeniden denenir.
+    fn ptt_edge(&mut self, pressed: Option<bool>) {
+        let Some(h) = self.handle.as_ref() else {
+            self.ptt_release_pending = false;
+            return;
+        };
+        match pressed {
+            Some(true) => {
+                // Bekleyen bırakma önce gider (sıra korunur).
+                if self.ptt_release_pending && h.set_ptt_gate(false) {
+                    self.ptt_release_pending = false;
+                }
+                if !self.ptt_release_pending {
+                    let _ = h.set_ptt_gate(true);
+                }
+            }
+            Some(false) => self.ptt_release_pending = !h.set_ptt_gate(false),
+            None => {
+                if self.ptt_release_pending {
+                    self.ptt_release_pending = !h.set_ptt_gate(false);
+                }
+            }
+        }
+    }
+
+    /// Susturmayı `n` kez değiştirir (düğme `n = 1`; kısayol/tray birikmiş sayı). Çift sayı
+    /// değişiklik değildir. Komut reddedilirse son istek unutulur (yayınlanan duruma dönülür).
+    pub fn toggle_mute(&mut self, n: u32) {
+        let Some(v) = self
+            .mute_toggle
+            .toggle_n(self.status.user_muted, n, Instant::now())
+        else {
+            return;
+        };
+        if !self.send(SessionCommand::SetMuted(v)) {
+            self.mute_toggle.reset();
+        }
+    }
+
+    /// Sağırlaştırmayı `n` kez değiştirir.
+    pub fn toggle_deafen(&mut self, n: u32) {
+        let Some(v) = self
+            .deafen_toggle
+            .toggle_n(self.status.user_deafened, n, Instant::now())
+        else {
+            return;
+        };
+        if !self.send(SessionCommand::SetDeafened(v)) {
+            self.deafen_toggle.reset();
+        }
+    }
+
+    /// Pencereyi gösterir ve öne getirir (tray "Göster", ikinci örnek).
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Platform posta kutusunu boşaltır ve istenenleri uygular (UI thread'i, `logic`).
+    fn platform_logic(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.platform.as_mut() else {
+            return;
+        };
+        let a: UiActions = p.poll(self.handle.as_ref());
+        let retry = p.retry_pending();
+        p.sync_tray(&self.status);
+        self.ptt_edge(a.ptt);
+        if self.ptt_config_pending {
+            self.apply_ptt_config();
+        }
+        if a.mute_toggles > 0 {
+            self.toggle_mute(a.mute_toggles);
+        }
+        if a.deafen_toggles > 0 {
+            self.toggle_deafen(a.deafen_toggles);
+        }
+        if a.show {
+            self.show_window(ctx);
+        }
+        if a.quit {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Oturum kuyruğu doluydu: cihaz/ağ olayı atılmaz, kısa süre sonra yeniden denenir
+        // (gizliyken de; yalnız bekleyen olay varken, sınırlı).
+        if retry {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        // Reddedilen PTT bırakması mikrofonu açık bırakmasın: kısa aralıkla yeniden dene.
+        if self.ptt_release_pending || self.ptt_config_pending {
+            ctx.request_repaint_after(Duration::from_millis(10));
+        }
+    }
+
+    /// Kapatma isteği: ayar açıksa ve tray varsa pencere gizlenir, uygulama sürer.
+    fn close_to_tray(&mut self, ctx: &egui::Context) {
+        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let tray = self.platform.as_ref().is_some_and(|p| p.tray_active());
+        let wanted = self.startup.as_ref().is_some_and(|s| s.close_to_tray);
+        if tray && wanted {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
         }
     }
 
@@ -215,6 +390,8 @@ impl SefaApp {
                 self.handle = Some(h);
                 self.refresh_lan_ip();
                 self.start_error = None;
+                // PTT kipi ilk komuttan (ve pipeline'dan) önce.
+                self.apply_ptt_config();
                 // Ön açıklamadan önce girilmiş internet adresi (davet adayı).
                 if !self.invite_extra.is_empty()
                     && let Some(h) = self.handle.as_ref()
@@ -466,7 +643,7 @@ impl SefaApp {
 }
 
 impl eframe::App for SefaApp {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Gizliyken de çağrılır (motor bildirince): olay kuyruğu boşaltılır, çizim yapılmaz.
         let mut events = Vec::new();
         if let Some(h) = self.handle.as_ref() {
@@ -483,9 +660,16 @@ impl eframe::App for SefaApp {
         if self.status.state != SessionState::ConnectedProvisional {
             self.sas = None;
         }
+        self.platform_logic(ctx);
+        self.close_to_tray(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // eframe gizli (SW_HIDE) pencerede de `ui` çağırabilir (ADR-007 Ek A): çizim ve
+        // yeniden çizim isteği yok.
+        if self.hidden {
+            return;
+        }
         ui::draw(self, ui);
         // Onay bekleyen medya durumu ya da süren bağlantı kurulumu: görünürken yavaş yenile.
         let busy = matches!(
@@ -502,5 +686,7 @@ impl eframe::App for SefaApp {
         if let Some(h) = self.handle.take() {
             h.shutdown();
         }
+        // Tray simgesi ve kayıtlar uygulama kapanırken kaldırılır.
+        self.platform = None;
     }
 }

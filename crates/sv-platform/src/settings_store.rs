@@ -1,1 +1,492 @@
-//! `sv_core::settings::Settings` dosyası (`%APPDATA%\SefaVoice`, sır içermez). Sahibi: T011.
+//! Settings file: `%APPDATA%\SefaVoice\settings.toml` (contains **no secrets**). Owner: T011.
+//!
+//! - Schema: [`sv_core::settings::Settings`] (versioned) plus a `[platform]` table with
+//!   platform-only switches ([`PlatformPrefs`]; LL hook fallback, default **off**).
+//! - **Portable mode:** if a file named [`PORTABLE_MARKER`] exists next to the executable, all
+//!   data (settings, the DPAPI secret store, markers) lives in `<exe dir>\SefaVoice-data`
+//!   instead of `%APPDATA%\SefaVoice`. DPAPI still binds the secret store to the Windows user
+//!   (moving the folder to another PC does not move the identity).
+//! - Version rule (sv-core): a file written by a **newer** schema is never modified; the app
+//!   runs on defaults and [`Loaded::read_only`] is set. Older/partial files get defaults for
+//!   missing fields; unknown fields are ignored; out-of-range values are clamped.
+//! - Input limits: at most [`MAX_FILE_BYTES`] are read; a larger file is treated as invalid.
+//!   An unparsable file is kept as `settings.toml.invalid` on the next save (not silently lost).
+//! - Saving is atomic (write `settings.toml.tmp`, then rename over the old file).
+//! - Nothing in this module logs paths, device ids or hotkey codes.
+//!
+//! Pure std (no Win32): unit-tested on every OS.
+
+use std::ffi::OsStr;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sv_core::settings::{Hotkey, SETTINGS_VERSION, Settings};
+
+/// Settings file name.
+pub const FILE_NAME: &str = "settings.toml";
+/// Portable-mode marker file next to the executable.
+pub const PORTABLE_MARKER: &str = "SefaVoice.portable";
+/// Data folder name next to the executable in portable mode.
+pub const PORTABLE_DIR: &str = "SefaVoice-data";
+/// Data folder name under `%APPDATA%`.
+pub const APPDATA_DIR: &str = "SefaVoice";
+/// Largest settings file read (bytes).
+pub const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+/// Platform-only switches (`[platform]` table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlatformPrefs {
+    /// Low-level keyboard/mouse hook as a fallback for Raw Input. **Default off**; only for
+    /// games where Raw Input does not deliver (`DOĞRULANMADI`, T011-GC).
+    pub ll_hook_fallback: bool,
+}
+
+/// Whole file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsFile {
+    /// Core schema (top-level keys).
+    #[serde(flatten)]
+    pub settings: Settings,
+    /// `[platform]`.
+    pub platform: PlatformPrefs,
+}
+
+/// Where data lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataLocation {
+    /// Data folder (never logged: may contain the user name).
+    pub dir: PathBuf,
+    /// Portable mode.
+    pub portable: bool,
+}
+
+impl DataLocation {
+    /// Settings file path.
+    pub fn settings_path(&self) -> PathBuf {
+        self.dir.join(FILE_NAME)
+    }
+}
+
+/// Resolves the data folder. `exe_dir`: folder of the running executable; `marker_exists`:
+/// whether [`PORTABLE_MARKER`] exists there; `appdata`: the `APPDATA` environment value.
+pub fn resolve_location(
+    exe_dir: Option<&Path>,
+    marker_exists: bool,
+    appdata: Option<&OsStr>,
+) -> Option<DataLocation> {
+    if marker_exists && let Some(d) = exe_dir {
+        return Some(DataLocation {
+            dir: d.join(PORTABLE_DIR),
+            portable: true,
+        });
+    }
+    let base = appdata.filter(|a| !a.is_empty())?;
+    Some(DataLocation {
+        dir: PathBuf::from(base).join(APPDATA_DIR),
+        portable: false,
+    })
+}
+
+/// Resolves the data folder of this process (`current_exe`, marker, `%APPDATA%`).
+pub fn data_location() -> Option<DataLocation> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let marker = exe_dir
+        .as_deref()
+        .is_some_and(|d| d.join(PORTABLE_MARKER).is_file());
+    let appdata = std::env::var_os("APPDATA");
+    resolve_location(exe_dir.as_deref(), marker, appdata.as_deref())
+}
+
+/// Why defaults were used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadNote {
+    /// File read and valid.
+    Ok,
+    /// No file yet (first start).
+    Missing,
+    /// Out-of-range values were clamped / bad hotkeys dropped.
+    Sanitized,
+    /// Written by a newer version: defaults, file left untouched (read only).
+    TooNew,
+    /// Not valid TOML / wrong types: defaults; the file is moved aside on the next save.
+    Invalid,
+    /// Larger than [`MAX_FILE_BYTES`]: defaults; moved aside on the next save.
+    TooLarge,
+    /// Could not be read (I/O error): defaults, read only for this run.
+    Unreadable,
+}
+
+/// Load result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    /// Effective settings.
+    pub file: SettingsFile,
+    /// What happened.
+    pub note: LoadNote,
+    /// Do not save over the existing file in this run.
+    pub read_only: bool,
+}
+
+/// Valid hotkey value: mouse buttons 1–5, keyboard virtual keys 0x07–0xFE (0x01–0x06 are
+/// mouse-button virtual keys; 0x00/0xFF are invalid).
+pub const fn hotkey_is_valid(k: Hotkey) -> bool {
+    match k {
+        Hotkey::Mouse(n) => n >= 1 && n <= 5,
+        Hotkey::Keyboard(vk) => vk >= 0x07 && vk <= 0xFE,
+    }
+}
+
+/// Drops invalid hotkeys and duplicates (a key can serve one slot only; priority PTT, mute,
+/// deafen). Returns whether anything changed.
+pub fn sanitize_hotkeys(s: &mut Settings) -> bool {
+    let v = &mut s.voice;
+    let before = (v.ptt_key, v.mute_key, v.deafen_key);
+    let keep = |k: Option<Hotkey>| k.filter(|k| hotkey_is_valid(*k));
+    v.ptt_key = keep(v.ptt_key);
+    v.mute_key = keep(v.mute_key).filter(|k| Some(*k) != v.ptt_key);
+    v.deafen_key = keep(v.deafen_key).filter(|k| Some(*k) != v.ptt_key && Some(*k) != v.mute_key);
+    before != (v.ptt_key, v.mute_key, v.deafen_key)
+}
+
+/// Parses file contents (already size-limited).
+pub fn parse(text: &str) -> Loaded {
+    let defaults = |note, read_only| Loaded {
+        file: SettingsFile::default(),
+        note,
+        read_only,
+    };
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return defaults(LoadNote::Invalid, false);
+    };
+    // Version first: a newer file is never interpreted or rewritten.
+    let version = match table.get("version") {
+        None => SETTINGS_VERSION,
+        Some(toml::Value::Integer(v)) => match u32::try_from(*v) {
+            Ok(v) => v,
+            Err(_) => return defaults(LoadNote::Invalid, false),
+        },
+        Some(_) => return defaults(LoadNote::Invalid, false),
+    };
+    if version > SETTINGS_VERSION {
+        return defaults(LoadNote::TooNew, true);
+    }
+    if Settings::check_version(version).is_err() {
+        return defaults(LoadNote::Invalid, false);
+    }
+    let Ok(mut file) = table.try_into::<SettingsFile>() else {
+        return defaults(LoadNote::Invalid, false);
+    };
+    let mut note = LoadNote::Ok;
+    if file.settings.validate().is_err() {
+        file.settings = file.settings.sanitized();
+        note = LoadNote::Sanitized;
+    }
+    file.settings.version = SETTINGS_VERSION;
+    if sanitize_hotkeys(&mut file.settings) {
+        note = LoadNote::Sanitized;
+    }
+    Loaded {
+        file,
+        note,
+        read_only: false,
+    }
+}
+
+/// Serialises for saving.
+pub fn to_text(file: &SettingsFile) -> Result<String, StoreError> {
+    toml::to_string(file).map_err(|_| StoreError::Serialize)
+}
+
+/// Store error (no path or content inside).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    /// Serialisation failed.
+    #[error("settings: serialise failed")]
+    Serialize,
+    /// Writing the file failed.
+    #[error("settings: write failed")]
+    Write,
+    /// The file is read only for this run (written by a newer version).
+    #[error("settings: file is read-only for this version")]
+    ReadOnly,
+}
+
+/// Reads and parses the settings file at `path`.
+pub fn load(path: &Path) -> Loaded {
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Loaded {
+                file: SettingsFile::default(),
+                note: LoadNote::Missing,
+                read_only: false,
+            };
+        }
+        Err(_) => {
+            return Loaded {
+                file: SettingsFile::default(),
+                note: LoadNote::Unreadable,
+                read_only: true,
+            };
+        }
+    };
+    let mut buf = Vec::new();
+    // Read one byte past the limit to detect an oversize file without reading it all.
+    if f.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return Loaded {
+            file: SettingsFile::default(),
+            note: LoadNote::Unreadable,
+            read_only: true,
+        };
+    }
+    if buf.len() as u64 > MAX_FILE_BYTES {
+        return Loaded {
+            file: SettingsFile::default(),
+            note: LoadNote::TooLarge,
+            read_only: false,
+        };
+    }
+    match std::str::from_utf8(&buf) {
+        Ok(text) => parse(text),
+        Err(_) => Loaded {
+            file: SettingsFile::default(),
+            note: LoadNote::Invalid,
+            read_only: false,
+        },
+    }
+}
+
+/// Saves atomically. `previous`: the load result of this run (a too-new file is refused; an
+/// invalid/oversize file is moved to `settings.toml.invalid` first).
+pub fn save(path: &Path, file: &SettingsFile, previous: &Loaded) -> Result<(), StoreError> {
+    if previous.read_only {
+        return Err(StoreError::ReadOnly);
+    }
+    let text = to_text(file)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|_| StoreError::Write)?;
+    }
+    if matches!(previous.note, LoadNote::Invalid | LoadNote::TooLarge) {
+        let _ = std::fs::rename(path, path.with_extension("toml.invalid"));
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text.as_bytes()).map_err(|_| StoreError::Write)?;
+    std::fs::rename(&tmp, path).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        StoreError::Write
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use sv_core::audio::DeviceId;
+    use sv_core::pipeline::PttConfig;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "sv-platform-settings-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn defaults_keep_open_mic_and_no_hook() {
+        let f = SettingsFile::default();
+        assert!(!f.settings.voice.ptt.enabled, "PTT off by default");
+        assert_eq!(f.settings.voice.ptt_key, None);
+        assert!(!f.platform.ll_hook_fallback, "LL hook off by default");
+        assert_eq!(f.settings.voice.ptt.preroll_ms, 20);
+        assert!((150..=200).contains(&f.settings.voice.ptt.tail_ms));
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut f = SettingsFile::default();
+        f.settings.voice.ptt = PttConfig {
+            enabled: true,
+            preroll_ms: 30,
+            tail_ms: 160,
+        };
+        f.settings.voice.ptt_key = Some(Hotkey::Mouse(4));
+        f.settings.voice.mute_key = Some(Hotkey::Keyboard(0x7B));
+        f.settings.audio.input_device = Some(DeviceId::new("{0.0.1.00000000}.{abc}".into()));
+        f.settings.network.listen_port = Some(47_820);
+        f.settings.ui.close_to_tray = true;
+        f.platform.ll_hook_fallback = true;
+        let text = to_text(&f).unwrap();
+        let back = parse(&text);
+        assert_eq!(back.note, LoadNote::Ok);
+        assert!(!back.read_only);
+        assert_eq!(back.file, f);
+    }
+
+    #[test]
+    fn empty_and_partial_files_get_defaults() {
+        let l = parse("");
+        assert_eq!(l.note, LoadNote::Ok);
+        assert_eq!(l.file, SettingsFile::default());
+        let l = parse("version = 1\n[voice.ptt]\nenabled = true\n");
+        assert_eq!(l.note, LoadNote::Ok);
+        assert!(l.file.settings.voice.ptt.enabled);
+        assert_eq!(
+            l.file.settings.voice.ptt.tail_ms,
+            PttConfig::DEFAULT_TAIL_MS
+        );
+        // Unknown keys are ignored.
+        let l = parse("future_key = 3\n[platform]\nsomething = true\n");
+        assert_eq!(l.note, LoadNote::Ok);
+    }
+
+    #[test]
+    fn newer_version_is_read_only_defaults() {
+        let l = parse("version = 99\n[voice.ptt]\nenabled = true\n");
+        assert_eq!(l.note, LoadNote::TooNew);
+        assert!(l.read_only);
+        assert_eq!(l.file, SettingsFile::default());
+    }
+
+    #[test]
+    fn invalid_inputs_fall_back_to_defaults() {
+        for bad in [
+            "version = \"x\"",
+            "version = -1",
+            "version = 0",
+            "[voice\n",
+            "[voice.ptt]\npreroll_ms = \"long\"",
+            "[voice.ptt]\npreroll_ms = 70000",
+            "[voice]\nptt_key = { Keyboard = 70000 }",
+        ] {
+            let l = parse(bad);
+            assert_eq!(l.note, LoadNote::Invalid, "{bad}");
+            assert_eq!(l.file, SettingsFile::default(), "{bad}");
+            assert!(!l.read_only);
+        }
+    }
+
+    #[test]
+    fn out_of_range_and_bad_hotkeys_are_sanitized() {
+        let l = parse(
+            "[voice.ptt]\npreroll_ms = 5000\ntail_ms = 60000\n\
+             [voice]\nptt_key = { Mouse = 9 }\nmute_key = { Keyboard = 32 }\n\
+             deafen_key = { Keyboard = 32 }\n\
+             [network]\nlisten_port = 0\n",
+        );
+        assert_eq!(l.note, LoadNote::Sanitized);
+        let v = &l.file.settings.voice;
+        assert_eq!(v.ptt.preroll_ms, PttConfig::MAX_PREROLL_MS);
+        assert_eq!(v.ptt.tail_ms, PttConfig::MAX_TAIL_MS);
+        assert_eq!(v.ptt_key, None, "mouse 9 does not exist");
+        assert_eq!(v.mute_key, Some(Hotkey::Keyboard(32)));
+        assert_eq!(v.deafen_key, None, "duplicate of mute");
+        assert_eq!(l.file.settings.network.listen_port, None);
+        assert!(l.file.settings.validate().is_ok());
+    }
+
+    #[test]
+    fn hotkey_validity() {
+        assert!(hotkey_is_valid(Hotkey::Mouse(4)));
+        assert!(hotkey_is_valid(Hotkey::Mouse(5)));
+        assert!(!hotkey_is_valid(Hotkey::Mouse(0)));
+        assert!(!hotkey_is_valid(Hotkey::Mouse(6)));
+        assert!(!hotkey_is_valid(Hotkey::Keyboard(0)));
+        assert!(!hotkey_is_valid(Hotkey::Keyboard(0x01)), "VK_LBUTTON");
+        assert!(!hotkey_is_valid(Hotkey::Keyboard(0xFF)));
+        assert!(hotkey_is_valid(Hotkey::Keyboard(0x14)), "Caps Lock");
+    }
+
+    #[test]
+    fn file_round_trip_atomic_and_limits() {
+        let d = tmp_dir("rt");
+        let p = d.join(FILE_NAME);
+        let first = load(&p);
+        assert_eq!(first.note, LoadNote::Missing);
+        let mut f = SettingsFile::default();
+        f.settings.ui.start_hidden = true;
+        save(&p, &f, &first).unwrap();
+        assert!(!d.join("settings.toml.tmp").exists());
+        let l = load(&p);
+        assert_eq!(l.note, LoadNote::Ok);
+        assert_eq!(l.file, f);
+
+        // Oversize: defaults, moved aside on save.
+        std::fs::write(&p, vec![b'#'; (MAX_FILE_BYTES + 1) as usize]).unwrap();
+        let l = load(&p);
+        assert_eq!(l.note, LoadNote::TooLarge);
+        save(&p, &SettingsFile::default(), &l).unwrap();
+        assert!(d.join("settings.toml.invalid").exists());
+        assert_eq!(load(&p).note, LoadNote::Ok);
+
+        // Too new: never overwritten.
+        std::fs::write(&p, "version = 99\n").unwrap();
+        let l = load(&p);
+        assert_eq!(save(&p, &f, &l), Err(StoreError::ReadOnly));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "version = 99\n");
+
+        // Not UTF-8.
+        std::fs::write(&p, [0xFF, 0xFE, 0x00]).unwrap();
+        assert_eq!(load(&p).note, LoadNote::Invalid);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn file_contains_no_address_or_secret_fields() {
+        let mut f = SettingsFile::default();
+        f.settings.network.listen_port = Some(47_820);
+        let text = to_text(&f).unwrap();
+        for forbidden in [
+            "invite",
+            "key =",
+            "secret",
+            "addr",
+            "ip",
+            "stun_server",
+            "peer",
+        ] {
+            assert!(
+                !text.to_ascii_lowercase().contains(forbidden),
+                "{forbidden} in:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn location_portable_and_appdata() {
+        let exe = Path::new("C:/Apps/SefaVoice");
+        let l = resolve_location(
+            Some(exe),
+            true,
+            Some(OsStr::new("C:/Users/u/AppData/Roaming")),
+        )
+        .unwrap();
+        assert!(l.portable);
+        assert_eq!(l.dir, exe.join(PORTABLE_DIR));
+        let l = resolve_location(
+            Some(exe),
+            false,
+            Some(OsStr::new("C:/Users/u/AppData/Roaming")),
+        )
+        .unwrap();
+        assert!(!l.portable);
+        assert_eq!(
+            l.dir,
+            Path::new("C:/Users/u/AppData/Roaming").join(APPDATA_DIR)
+        );
+        assert_eq!(l.settings_path(), l.dir.join(FILE_NAME));
+        assert_eq!(resolve_location(Some(exe), false, None), None);
+        assert_eq!(
+            resolve_location(Some(exe), false, Some(OsStr::new(""))),
+            None
+        );
+        assert_eq!(resolve_location(None, true, None), None);
+    }
+}

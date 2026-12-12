@@ -42,6 +42,7 @@ use sv_core::net::limits::{
     RECONNECT_BACKOFF_MIN_MS, RECONNECT_WINDOW_SECS,
 };
 use sv_core::net::transport::{DatagramChannels, Transport, TransportEvent};
+use sv_core::pipeline::PttConfig;
 use sv_core::redact::{LegId, PeerAddr, PublicKey, SasWords, SecretBytes, SecretString};
 use sv_core::signal::WakeSignal;
 use sv_net::discovery::stun::StunConfig;
@@ -905,6 +906,23 @@ impl<L: PeerLink> Session<L> {
     /// Denetleyici (medya durumu, metrikler).
     pub const fn controller(&self) -> &Controller {
         &self.controller
+    }
+
+    /// PTT kapısı (T011): [`Controller::set_ptt_gate`]'e iletilir. Pipeline yoksa yok sayılır.
+    /// Bırakma kuyruğa giremezse denetleyici kendisi yeniden dener; basma denenmez
+    /// (kapalı-güvenli). Susturma/sağırlık PTT'den önce gelir (TX çekirdeği).
+    pub fn set_ptt_gate(&mut self, pressed: bool) {
+        if let Err(e) = self.controller.set_ptt_gate(pressed) {
+            tracing::warn!(error = %e, pressed, "session: ptt gate not applied");
+        }
+    }
+
+    /// PTT yapılandırması (T011): [`Controller::set_ptt_config`]'e iletilir; sonraki pipeline
+    /// başlangıcı da bunu kullanır.
+    pub fn set_ptt_config(&mut self, cfg: PttConfig) {
+        if let Err(e) = self.controller.set_ptt_config(cfg) {
+            tracing::warn!(error = %e, "session: ptt config not applied");
+        }
     }
 
     /// Etkin bağlantının sesi açıldı mı.
@@ -2771,6 +2789,8 @@ pub struct SharedStatus {
     keep_legs_sent: AtomicU64,
     keep_legs_received: AtomicU64,
     addr_mismatches: AtomicU64,
+    /// TX'in uyguladığı PTT kapısı (T011, tanılama).
+    ptt_applied: AtomicBool,
 }
 
 /// [`SharedStatus`]'un anlık görüntüsü.
@@ -2886,6 +2906,12 @@ impl SharedStatus {
         self.keep_legs_received.store(kr, Ordering::Release);
         self.addr_mismatches
             .store(s.addr_mismatch_count(), Ordering::Release);
+        w(&self.ptt_applied, m.applied.ptt_pressed);
+    }
+
+    /// TX'in uyguladığı PTT kapısı (basılı) ([`Session::set_ptt_gate`]).
+    pub fn ptt_applied(&self) -> bool {
+        self.ptt_applied.load(Ordering::Acquire)
     }
 
     /// Bildirilen adres uyuşmazlığı sayısı ([`Session::addr_mismatch_count`]).
@@ -2996,6 +3022,10 @@ enum Ctl {
     InviteExtra(Vec<PeerAddr>),
     /// "Dış adresimi otomatik bul" (STUN) ayarı; yalnız bellekte.
     Stun(StunConfig),
+    /// PTT kapısı (T011).
+    PttGate(bool),
+    /// PTT yapılandırması (T011).
+    PttConfig(PttConfig),
     /// Ağ kuyruğunda yeni girdi var (yalnız uyandırma; dolu kuyrukta atlanabilir).
     Wake,
 }
@@ -3666,6 +3696,27 @@ impl SessionHandle {
         self.tx.try_send(Ctl::Engine(ev)).is_ok()
     }
 
+    /// PTT kapısı (T011; `Controller::set_ptt_gate`). Bloke etmez. `false`: kuyruk dolu ya da
+    /// oturum kapanmış (reddedildi). Çağıran reddedilen **bırakmayı** yeniden göndermelidir;
+    /// reddedilen basma yeniden gönderilmez (kapalı-güvenli). Susturma/sağırlık her zaman
+    /// önceliklidir: susturulmuşken basılı PTT hiçbir şey göndermez.
+    #[must_use = "dolu kuyrukta PTT reddedilir"]
+    pub fn set_ptt_gate(&self, pressed: bool) -> bool {
+        self.tx.try_send(Ctl::PttGate(pressed)).is_ok()
+    }
+
+    /// PTT yapılandırması (T011; `Controller::set_ptt_config`). `enabled = false` açık
+    /// mikrofondur (varsayılan). `false`: reddedildi (bkz. [`Self::command`]).
+    #[must_use = "dolu kuyrukta yapılandırma reddedilir"]
+    pub fn set_ptt_config(&self, cfg: PttConfig) -> bool {
+        self.tx.try_send(Ctl::PttConfig(cfg)).is_ok()
+    }
+
+    /// TX'in uyguladığı PTT kapısı (tanılama; oturum thread'i bir tur sonra yayımlar).
+    pub fn ptt_applied(&self) -> bool {
+        self.status.ptt_applied()
+    }
+
     /// Dolu olay kuyruğu yüzünden atılan UI olayı sayısı.
     pub fn dropped_events(&self) -> u64 {
         self.dropped_events.load(Ordering::Acquire)
@@ -3768,6 +3819,8 @@ fn run_loop(
                 }
                 Ctl::InviteExtra(v) => driver.extra = v,
                 Ctl::Stun(c) => driver.stun = c,
+                Ctl::PttGate(p) => session.set_ptt_gate(p),
+                Ctl::PttConfig(c) => session.set_ptt_config(c),
                 Ctl::Wake => {}
             }
             next = io.ctl.try_recv().ok();
