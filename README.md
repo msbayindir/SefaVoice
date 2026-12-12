@@ -1,60 +1,123 @@
 # SefaVoice
 
-İki kişi için Windows'ta çalışan, şifreli, düşük gecikmeli, **sunucusuz** (P2P) sesli görüşme uygulaması. Oyun oynarken konuşmak için tasarlanıyor: doğal ses, oyunun ping ve FPS'ine dokunmamak ve üçüncü taraf bir servise bağımlı olmamak öncelikli.
+**English** · [Türkçe](README.tr.md)
 
-*A Rust-native, encrypted, low-latency peer-to-peer voice chat for two people on Windows. No accounts, no servers, no telemetry. Early development — not usable yet.*
+Encrypted, low-latency, **serverless** (peer-to-peer) voice chat for two people on Windows, written in Rust. Built for talking while gaming: natural sound first, no impact on the game's ping or FPS, and no dependence on a third-party service.
 
-> **Durum: erken geliştirme.** Henüz çalıştırılabilir bir uygulama yok. Planlama ve risk denemeleri bitti, proje iskeleti kuruluyor. Güncel durum: [docs/STATUS.md](docs/STATUS.md).
+No accounts. No telemetry. No audio recording. By default the app makes no request to any outside server.
 
-## Neden?
+> **Status: early development (pre-release).** The core works in automated tests and on one real PC in local loopback. A call between two real homes over the internet **has not been tested yet**. Not ready for everyday use. Live status: [docs/STATUS.md](docs/STATUS.md) (Turkish).
 
-Hazır sesli sohbet uygulamaları bir şirketin sunucusundan geçer, hesap ister ve arka planda bir tarayıcı motoru çalıştırır. SefaVoice'un hedefi tersini yapmak:
+## Why
 
-- **Doğrudan bağlantı.** Ses iki bilgisayar arasında gider; arada sunucu yoktur.
-- **Uçtan uca şifreli.** QUIC / TLS 1.3 üzerinde, karşı tarafın anahtarı sabitlenerek. Kendi kriptografimizi yazmıyoruz.
-- **Hesap, telemetri, ses kaydı yok.** Uygulama varsayılan olarak hiçbir dış sunucuya istek atmaz.
-- **Hafif.** Saf Rust; Electron, tarayıcı motoru ya da ek çalışma zamanı yok. Arayüz gizliyken çizim yapmaz.
-- **Taşınabilir.** Kurulum gerektirmeyen tek klasör.
+Mainstream voice apps route audio through a company's servers, require an account, and run a browser engine in the background. SefaVoice aims for the opposite:
 
-## Planlanan özellikler
+- **Direct connection.** Audio travels between the two computers; there is no server in the middle.
+- **End-to-end encrypted.** QUIC / TLS 1.3 with the peer's key pinned. No home-made cryptography (quinn + rustls + ring).
+- **Verified pairing.** A copy-paste invite code, then both sides compare four words before the peer is trusted.
+- **Lightweight.** Pure Rust; no Electron, no browser engine, no extra runtime. The UI does not draw while hidden.
+- **Portable.** A single folder, no installer.
 
-| Alan | Hedef |
+## What works today
+
+Each item below is implemented, independently reviewed, and green on Windows CI. "Works" here means *in automated tests* unless stated otherwise.
+
+| Area | State |
 |---|---|
-| Ses | Opus 48 kHz, 20 ms; uyarlamalı jitter buffer; kayıp gizleme ve FEC |
-| Gürültü bastırma | Kapalı / hafif (klasik DSP) / yapay zekâ destekli (CPU üzerinde, çevrimdışı) |
-| Bağlantı | Aynı ağ, port yönlendirme, IPv6, NAT delme; isteğe bağlı STUN (varsayılan kapalı) |
-| Eşleşme | Kopyala-yapıştır davet kodu + iki tarafta doğrulama kelimeleri |
-| Kullanım | Bas-konuş, sistem tepsisi, cihaz değişiminde kesintisiz devam |
+| Audio I/O | WASAPI capture and playback, 48 kHz, MMCSS-registered audio threads |
+| Codec & buffering | Opus 48 kHz / 20 ms, jitter buffer, packet-loss concealment |
+| Transport | QUIC datagrams over TLS 1.3, pinned peer keys, bounded lock-free queues |
+| Pairing | One-time invite code, four-word verification on both sides, encrypted local key store (DPAPI) |
+| Calling again | Call your paired peer without a new code; last known addresses are stored encrypted |
+| Getting through NAT | Two-way invite/response codes with simultaneous dialing (UDP hole punching); automatic reconnect for up to 60 s |
+| External address lookup | Optional single STUN query (off by default, opt-in each launch; default server `stun.cloudflare.com:3478`, editable) |
+| Controls | Mute and deafen, with the rule that nothing captured while muted is ever sent |
+| Minimal UI | A small native window (egui) |
 
-Bunlar hedeftir, ölçülmüş sonuç değildir. Ölçümler yapıldıkça [docs/PERFORMANCE.md](docs/PERFORMANCE.md) dosyasına donanım ve yöntemle birlikte yazılır.
+Real-device evidence so far is a single machine: a 30-minute local loopback run with zero underruns, overruns, or missed deadlines. Details and method: [docs/HANDOFF.md](docs/HANDOFF.md).
 
-## Nasıl geliştiriliyor?
+## Not done yet
 
-Proje, yapay zekâ ajanlarıyla ama sıkı bir süreçle geliştiriliyor:
+- **A real two-home internet call** (milestone M1) — pending manual testing.
+- **Noise suppression** — classical DSP chain in progress; AI-assisted suppression and echo cancellation come after M1.
+- Adaptive jitter / bitrate / FEC for bad networks.
+- Push-to-talk, system tray, start with Windows.
+- The full UI, hardening, packaging, and code signing.
 
-1. Her iş bir **görev dosyasıyla** tanımlanır: kapsam, yetkili dosyalar, kabul kriterleri — [docs/tasks/](docs/tasks/).
-2. Kodu bir geliştirici ajan yazar ve test eder.
-3. Kodu **yazmamış olan** ayrı bir ajan bağımsız inceler; kod değiştirmez, yalnızca bulgu raporlar.
-4. Kritik ya da yüksek önemde bulgu açıkken görev kabul edilmez. Bulgular ve kararlar [docs/REVIEW.md](docs/REVIEW.md) dosyasında tutulur.
+## Known limits
 
-Mimari kararların gerekçeleri [docs/adr/](docs/adr/) altında, tehdit modeli [docs/SECURITY.md](docs/SECURITY.md) dosyasındadır.
+- Windows 10/11 x64 only.
+- Exactly two people. No group calls.
+- Hole punching does not work between some NAT types (for example when both sides are behind carrier-grade NAT). There is **no relay server**; that is a deliberate choice, not an oversight. See [ADR-002](docs/adr/ADR-002-baglanti-ve-davet.md), Appendix B.
+- Binaries are not code-signed. Windows Smart App Control may block them.
+- No independent security audit has been performed. Do not rely on this for sensitive communication.
 
-## Depo düzeni
+## Try it
 
-| Yol | İçerik |
+Pre-release builds are produced by CI: open the latest green **ci** run under [Actions](../../actions) and download the `sefavoice-windows-x64` artifact (`sefavoice.exe` and the `call.exe` test tool). Artifacts expire after 30 days and need a GitHub login.
+
+Both people must use the same build.
+
+## Build from source
+
+Requirements: Windows 10/11 x64, Rust (the version pinned in [rust-toolchain.toml](rust-toolchain.toml), MSVC toolchain), Visual Studio Build Tools (C/C++), and CMake (for Opus).
+
+```
+cargo build --release --locked
+```
+
+The checks CI runs on every push:
+
+```
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
+cargo deny check
+cargo audit
+```
+
+A quick local audio check without a second person (you hear your own microphone through the full encrypted pipeline):
+
+```
+target\release\call.exe --local --secs 60
+```
+
+## How it is developed
+
+The project is built with AI agents under a strict process:
+
+1. Every piece of work is defined by a **task file**: scope, allowed files, acceptance criteria — [docs/tasks/](docs/tasks/).
+2. An implementer agent writes and tests the code.
+3. A **separate** agent that did not write the code reviews it independently. It reports findings and never changes code.
+4. A task is not accepted while a critical or high-severity finding is open. Findings and decisions are logged in [docs/REVIEW.md](docs/REVIEW.md).
+5. CI results and real-device results are reported separately. A test that was not run is never recorded as passed.
+
+Architecture decisions are in [docs/adr/](docs/adr/); the threat model is in [docs/SECURITY.md](docs/SECURITY.md).
+
+**Language note:** the project documentation and older commit messages are in Turkish. New commit messages are in English.
+
+## Repository layout
+
+| Path | Contents |
 |---|---|
-| [docs/](docs/) | Plan, mimari, kararlar (ADR), güvenlik, test planı, durum |
-| [spikes/](spikes/) | Tasarımı doğrulamak için yazılmış atılabilir denemeler ve sonuçları |
-| `crates/` | Uygulamanın kendisi (kurulum aşamasında) |
+| `crates/sv-app` | The application (window, clipboard) |
+| `crates/sv-engine` | Audio pipeline and session state machine |
+| `crates/sv-net` | QUIC transport, invites, NAT traversal, STUN |
+| `crates/sv-audio-io` | WASAPI capture and playback |
+| `crates/sv-codec`, `crates/sv-jitter` | Opus and the jitter buffer |
+| `crates/sv-dsp`, `crates/sv-dsp-core`, `crates/sv-ai` | Audio processing and noise suppression |
+| `crates/sv-secrets` | Encrypted identity and peer record |
+| `crates/sv-core` | Shared contracts and types |
+| `crates/sv-tools` | Test and measurement tools (`call`, `loopback`, …) |
+| [fuzz/](fuzz/) | Fuzz targets for every parser of untrusted input |
+| [docs/](docs/) | Plan, architecture, decisions (ADR), security, test plan, status |
+| [spikes/](spikes/) | Throwaway experiments used to validate the design, with results |
 
-## Derleme
+## Security
 
-Henüz derlenecek bir uygulama yok. İskelet tamamlandığında gereksinimler: Windows 10/11 x64, Rust (stable, MSVC), CMake.
+If you find a security issue, please use GitHub's **Report a vulnerability** feature instead of opening a public issue.
 
-## Güvenlik
+## License
 
-Bir güvenlik sorunu bulursanız lütfen herkese açık bir issue açmak yerine GitHub'ın "Report a vulnerability" özelliğini kullanın. Bu proje bağımsız bir güvenlik denetiminden geçmemiştir; kritik iletişim için kullanmayın.
-
-## Lisans
-
-[MIT](LICENSE). Bağımlılıkların lisansları kendi sahiplerine aittir.
+[MIT](LICENSE). Dependencies remain under their own licenses.

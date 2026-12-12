@@ -37,6 +37,7 @@ Ayrıntı: [PLAN](docs/PLAN.md) · [ARCHITECTURE](docs/ARCHITECTURE.md) · [SECU
 - Kütüphane crate'lerinde `unwrap`/`expect`/`panic!` yok (testler hariç); yapılandırılmış hata tipleri.
 - Yeni bağımlılık = entegratör onayı + lisans beyaz listesi. Git bağımlılığı `rev` ile sabitlenir. Derleme zamanı indirme yapan feature'lar kapalı.
 - Ağdan gelen her girdi boyut ve aralık denetiminden geçer; ayrıştırıcılar fuzz hedefi alır.
+- **Commit iletileri İngilizce** yazılır (kullanıcı kararı 2026-12-12; eski geçmiş yeniden yazılmaz). Belgeler Türkçe kalır; `README.md` İngilizce, `README.tr.md` Türkçe — ikisi birlikte güncellenir.
 
 ## Gerçek zamanlı ses kuralları (ihlal = inceleme reddi)
 Ses callback'inde ve TX/RX sıcak yolunda:

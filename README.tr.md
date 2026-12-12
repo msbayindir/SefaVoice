@@ -1,0 +1,123 @@
+# SefaVoice
+
+[English](README.md) · **Türkçe**
+
+İki kişi için Windows'ta çalışan, şifreli, düşük gecikmeli, **sunucusuz** (P2P) sesli görüşme uygulaması; Rust ile yazılıyor. Oyun oynarken konuşmak için tasarlandı: önce doğal ses, oyunun ping ve FPS'ine dokunmamak ve üçüncü taraf bir servise bağımlı olmamak.
+
+Hesap yok. Telemetri yok. Ses kaydı yok. Uygulama varsayılan olarak hiçbir dış sunucuya istek atmaz.
+
+> **Durum: erken geliştirme (ön sürüm).** Çekirdek, otomatik testlerde ve tek bir gerçek bilgisayarda yerel döngüde çalışıyor. İki gerçek ev arasında internet üzerinden görüşme **henüz denenmedi**. Günlük kullanıma hazır değil. Güncel durum: [docs/STATUS.md](docs/STATUS.md).
+
+## Neden?
+
+Yaygın sesli sohbet uygulamaları sesi bir şirketin sunucusundan geçirir, hesap ister ve arka planda bir tarayıcı motoru çalıştırır. SefaVoice'un hedefi tersi:
+
+- **Doğrudan bağlantı.** Ses iki bilgisayar arasında gider; arada sunucu yoktur.
+- **Uçtan uca şifreli.** QUIC / TLS 1.3 üzerinde, karşı tarafın anahtarı sabitlenerek. Kendi kriptografimizi yazmıyoruz (quinn + rustls + ring).
+- **Doğrulanmış eşleşme.** Kopyala-yapıştır davet kodu; ardından iki taraf dört kelimeyi karşılaştırır, sonra karşı tarafa güvenilir.
+- **Hafif.** Saf Rust; Electron, tarayıcı motoru ya da ek çalışma zamanı yok. Arayüz gizliyken çizim yapmaz.
+- **Taşınabilir.** Kurulum gerektirmeyen tek klasör.
+
+## Bugün çalışanlar
+
+Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'da yeşil. Aksi belirtilmedikçe "çalışıyor" *otomatik testlerde* demektir.
+
+| Alan | Durum |
+|---|---|
+| Ses giriş/çıkış | WASAPI yakalama ve çalma, 48 kHz, MMCSS'e kayıtlı ses thread'leri |
+| Codec ve tampon | Opus 48 kHz / 20 ms, jitter buffer, paket kaybı gizleme |
+| İletim | TLS 1.3 üzerinde QUIC datagramları, sabitlenmiş eş anahtarı, sınırlı kilitsiz kuyruklar |
+| Eşleşme | Tek kullanımlık davet kodu, iki tarafta dört kelimeyle doğrulama, şifreli yerel anahtar deposu (DPAPI) |
+| Yeniden arama | Eşleşmiş kişiyi yeni kod olmadan arama; son bilinen adresler şifreli saklanır |
+| NAT'tan geçme | İki yönlü davet/yanıt kodu ve eşzamanlı arama (UDP delik açma); 60 saniyeye kadar kendiliğinden yeniden bağlanma |
+| Dış adres bulma | İsteğe bağlı tek STUN sorgusu (varsayılan kapalı, her açılışta onay gerekir; varsayılan sunucu `stun.cloudflare.com:3478`, değiştirilebilir) |
+| Denetimler | Sustur ve sesi kapat; susturulmuşken yakalanan hiçbir ses gönderilmez |
+| Asgari arayüz | Küçük, yerel bir pencere (egui) |
+
+Şimdiye kadarki gerçek cihaz kanıtı tek bir makine: 30 dakikalık yerel döngü koşusu; kesinti, taşma ve kaçan süre sayısı sıfır. Ayrıntı ve yöntem: [docs/HANDOFF.md](docs/HANDOFF.md).
+
+## Henüz yapılmayanlar
+
+- **İki ev arasında gerçek internet görüşmesi** (M1 kilometre taşı) — elle test bekliyor.
+- **Gürültü bastırma** — klasik DSP zinciri yazılıyor; yapay zekâ destekli bastırma ve yankı önleme M1'den sonra.
+- Kötü ağlar için uyarlamalı jitter / bit hızı / FEC.
+- Bas-konuş, sistem tepsisi, Windows ile başlama.
+- Tam arayüz, sağlamlaştırma, paketleme ve kod imzalama.
+
+## Bilinen sınırlar
+
+- Yalnız Windows 10/11 x64.
+- Tam iki kişi. Grup görüşmesi yok.
+- Delik açma bazı NAT türleri arasında çalışmaz (örneğin iki taraf da operatör düzeyinde NAT arkasındaysa). **Aktarma (relay) sunucusu yok**; bu bilinçli bir tercih. Bkz. [ADR-002](docs/adr/ADR-002-baglanti-ve-davet.md), Ek B.
+- İkililer kod imzalı değil. Windows Akıllı Uygulama Denetimi engelleyebilir.
+- Bağımsız bir güvenlik denetimi yapılmadı. Hassas iletişim için buna güvenmeyin.
+
+## Denemek için
+
+Ön sürüm derlemelerini CI üretir: [Actions](../../actions) altındaki en son yeşil **ci** koşusunu açın ve `sefavoice-windows-x64` çıktısını indirin (`sefavoice.exe` ve `call.exe` test aracı). Çıktılar 30 gün sonra silinir ve indirmek için GitHub girişi gerekir.
+
+İki kişi de aynı derlemeyi kullanmalı.
+
+## Kaynaktan derleme
+
+Gerekenler: Windows 10/11 x64, Rust ([rust-toolchain.toml](rust-toolchain.toml) içinde sabitlenen sürüm, MSVC araç zinciri), Visual Studio Build Tools (C/C++) ve CMake (Opus için).
+
+```
+cargo build --release --locked
+```
+
+CI'ın her push'ta çalıştırdığı denetimler:
+
+```
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
+cargo deny check
+cargo audit
+```
+
+İkinci kişi olmadan hızlı ses denemesi (kendi mikrofonunuzu, şifreli hattın tamamından geçmiş hâliyle duyarsınız):
+
+```
+target\release\call.exe --local --secs 60
+```
+
+## Nasıl geliştiriliyor?
+
+Proje, yapay zekâ ajanlarıyla ama sıkı bir süreçle geliştiriliyor:
+
+1. Her iş bir **görev dosyasıyla** tanımlanır: kapsam, yetkili dosyalar, kabul kriterleri — [docs/tasks/](docs/tasks/).
+2. Kodu bir geliştirici ajan yazar ve test eder.
+3. Kodu **yazmamış olan** ayrı bir ajan bağımsız inceler; bulgu raporlar, kod değiştirmez.
+4. Kritik ya da yüksek önemde bulgu açıkken görev kabul edilmez. Bulgular ve kararlar [docs/REVIEW.md](docs/REVIEW.md) dosyasında tutulur.
+5. CI sonucu ile gerçek cihaz sonucu ayrı raporlanır. Çalıştırılmamış test "geçti" yazılmaz.
+
+Mimari kararların gerekçeleri [docs/adr/](docs/adr/) altında, tehdit modeli [docs/SECURITY.md](docs/SECURITY.md) dosyasındadır.
+
+**Dil notu:** proje belgeleri ve eski commit iletileri Türkçedir. Yeni commit iletileri İngilizce yazılır.
+
+## Depo düzeni
+
+| Yol | İçerik |
+|---|---|
+| `crates/sv-app` | Uygulama (pencere, pano) |
+| `crates/sv-engine` | Ses hattı ve oturum durum makinesi |
+| `crates/sv-net` | QUIC iletimi, davetler, NAT geçişi, STUN |
+| `crates/sv-audio-io` | WASAPI yakalama ve çalma |
+| `crates/sv-codec`, `crates/sv-jitter` | Opus ve jitter buffer |
+| `crates/sv-dsp`, `crates/sv-dsp-core`, `crates/sv-ai` | Ses işleme ve gürültü bastırma |
+| `crates/sv-secrets` | Şifreli kimlik ve eş kaydı |
+| `crates/sv-core` | Ortak sözleşmeler ve tipler |
+| `crates/sv-tools` | Test ve ölçüm araçları (`call`, `loopback`, …) |
+| [fuzz/](fuzz/) | Güvenilmeyen girdi ayrıştırıcılarının fuzz hedefleri |
+| [docs/](docs/) | Plan, mimari, kararlar (ADR), güvenlik, test planı, durum |
+| [spikes/](spikes/) | Tasarımı doğrulamak için yazılmış atılabilir denemeler ve sonuçları |
+
+## Güvenlik
+
+Bir güvenlik sorunu bulursanız lütfen herkese açık bir issue açmak yerine GitHub'ın **Report a vulnerability** özelliğini kullanın.
+
+## Lisans
+
+[MIT](LICENSE). Bağımlılıkların lisansları kendi sahiplerine aittir.
