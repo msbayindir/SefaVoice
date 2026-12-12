@@ -1244,6 +1244,13 @@ impl<L: PeerLink> Session<L> {
             self.emit(SessionEvent::Error(text::BUSY_LOCAL));
             return;
         }
+        if self.peer_addr.is_none() && !self.bad_addrs.is_empty() {
+            // Kullanıcının yeniden denemesi niyet sinyalidir: bu süreçte yanlış anahtar yüzünden
+            // elenen kayıtlı adresler yeniden denenir (T010-B DÜŞÜK-1). Otomatik yeniden
+            // bağlanma turlarında temizleme yoktur.
+            self.bad_addrs.clear();
+            self.peer_addr = self.addr_ring().first().copied();
+        }
         self.go(SessionState::Idle);
         if self.dial_pending.is_some() {
             // Asılı arama yeni aramayı bekletmez (T006-D1); iptal `Busy` ile kapanır.
@@ -1370,6 +1377,11 @@ impl<L: PeerLink> Session<L> {
         let remote = active.link.remote_addr();
         let dialed = active.link.locally_initiated();
         let same_peer = self.pinned.is_some_and(|k| keys_equal(&k, &key));
+        if !same_peer {
+            // Başka anahtarla yanıt verdiği için elenen adresler eski eşe göreydi; yeni eş
+            // (ör. kimliğini yenilemiş aynı kişi) tam o adreste olabilir (T010-B ORTA-1).
+            self.bad_addrs.clear();
+        }
         let invite: &[PeerAddr] = &self.invite_addrs;
         let base: &[PeerAddr] = if same_peer { &self.stored_addrs } else { &[] };
         let (front, back) = if dialed {
@@ -2178,7 +2190,8 @@ impl<L: PeerLink> Session<L> {
         self.mark_bad(addr);
     }
 
-    /// Adresi bu süreçte aramadan çıkarır (kayıt değişmez).
+    /// Adresi bu süreçte aramadan çıkarır (kayıt değişmez). Liste en çok [`MAX_BAD_ADDRS`]
+    /// adres tutar; doluyken yeni eleme **en eskisini** düşürür (o adres yeniden aranabilir).
     fn mark_bad(&mut self, addr: PeerAddr) {
         let a = normalized(&addr);
         if self.addr_manual && self.peer_addr.is_some_and(|p| normalized(&p) == a) {
@@ -2198,6 +2211,12 @@ impl<L: PeerLink> Session<L> {
     /// Bildirilen adres uyuşmazlığı sayısı (tanılama; testler).
     pub fn addr_mismatch_count(&self) -> u64 {
         self.addr_mismatches
+    }
+
+    /// Bu süreçte aramada atlanan (yanlış anahtar yüzünden elenen) adres sayısı (tanılama;
+    /// adres içermez).
+    pub fn skipped_addr_count(&self) -> usize {
+        self.bad_addrs.len()
     }
 
     /// Başarısız aramadan sonra depodaki bir sonraki adres (döngüsel). Elle girilen adres

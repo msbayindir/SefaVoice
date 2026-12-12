@@ -459,9 +459,15 @@ fn simultaneous_paired_calls_converge_over_real_quic() {
     };
     assert!(a.set_peer_address(addr_of(&b, 32)));
     assert!(b.set_peer_address(addr_of(&a, 31)));
+    let keep_leg_totals = || {
+        let (sa_, ra_) = a.keep_leg_counts();
+        let (sb_, rb_) = b.keep_leg_counts();
+        (sa_ + sb_, ra_ + rb_)
+    };
     for round in 0..20usize {
         // Aynı an (iki komut arka arkaya) ya da birkaç ms arayla, sıra değişerek.
         let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let (sent0, recv0) = keep_leg_totals();
         assert!(x.command(SessionCommand::CallPairedPeer));
         if round % 3 == 1 {
             std::thread::sleep(Duration::from_millis((round as u64 * 7) % 40));
@@ -471,6 +477,13 @@ fn simultaneous_paired_calls_converge_over_real_quic() {
         wait_state(&b, SessionState::Connected);
         // Çapraz bacak tekilleştirmesi bitene kadar kararlı kalmalı.
         std::thread::sleep(Duration::from_millis(1200));
+        // T010-B DÜŞÜK-3: yakınsama `KeepLeg` yolundan geçti (karar veren gönderdi, takipçi
+        // aldı).
+        let (sent1, recv1) = keep_leg_totals();
+        assert!(
+            sent1 > sent0 && recv1 > recv0,
+            "tur {round}: KeepLeg yolu kullanılmadı ({sent0}→{sent1}, {recv0}→{recv1})"
+        );
         assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
         assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
         assert_no_end(&a, round, "arama");
@@ -651,6 +664,33 @@ fn pinned_dial_skips_wrong_key_address_and_connects_to_real_peer() {
     );
     // Elenen adres kayıtta korunur, sona düşer.
     assert_eq!(stored_addrs(&sa), vec![b_addr, wrong]);
+    // Sahte uca gelen el sıkışmaları (kabul/ret/yok sayma toplamı): ilk arama ona ulaştı.
+    let impostor_handshakes = || {
+        let st = impostor.raw_endpoint().stats();
+        st.accepted_handshakes + st.refused_handshakes + st.ignored_handshakes
+    };
+    let first = impostor_handshakes();
+    assert!(first >= 1, "ilk arama sahte uca ulaşmadı");
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    // T010-B DÜŞÜK-3: aynı süreçte ikinci arama elenen adresi atlar (sahte uca yeni el
+    // sıkışma gelmez, yeni uyuşmazlık bildirimi yok). B önce dinlemiyor: eşin adresi ilk
+    // turda yanıt vermez, kademeli arama sıradaki adrese geçerdi — elenen adres listede
+    // olsaydı bu sürede aranırdı. Sonra B oda açar ve arama eşe bağlanır.
+    let mismatches = a.addr_mismatch_count();
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(impostor_handshakes(), first, "elenen adres yeniden arandı");
+    assert!(b.command(SessionCommand::CreateRoom));
+    assert!(wait_state_for(
+        &a,
+        SessionState::Connected,
+        Duration::from_secs(20)
+    ));
+    wait_state(&b, SessionState::Connected);
+    assert_eq!(impostor_handshakes(), first, "elenen adres yeniden arandı");
+    assert_eq!(a.addr_mismatch_count(), mismatches);
     assert!(a.command(SessionCommand::HangUp));
     wait_state(&a, SessionState::Idle);
     a.shutdown();
