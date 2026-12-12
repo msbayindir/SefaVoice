@@ -352,3 +352,22 @@ Ertelenenler (bu tur dışı, gerekçeli): çift yığın (IPv6) soket — `sock
 Gözlem (kusur değil): eski sürüm eşle, yeni taraf küçük anahtarlı olup önce ararsa ilk bağlantı ≈1 s sürer (eş henüz dinlemiyor; QUIC Initial yeniden gönderimi). Yalnız karışık sürümde.
 
 **T010-B düzeltmesi (2026-12-12):** `d866a9d` (birleştirme `dbb09d6`). Dar inceleme (ayrı `sv-reviewer`, aralık `30a5e35..dbb09d6`): **KABUL — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 2 (T010-B-D1).** İncelemeci (Linux): 12 mutasyonun 12'si öldü (`KEEP_LEG` kapatılınca üç gerçek QUIC testi de kalıyor); "Ara"ya 5 kez art arda basma sondası: basış başına tek arama turu, otomatik yeniden deneme yok; 534 test × 2 tur (1 yük altında); `session_quic` 8/8 (4 yük altında); fmt/clippy/deny/audit 0; release test derlemesi uyarısız. Windows CI 48989920013 (`dbb09d6`) build + supply-chain **yeşil**. B-ORTA-1, B-DÜŞÜK-1…3 kapandı.
+
+## T008 kademe A — klasik gürültü azaltma zinciri (2026-12-12)
+Uygulama: `sv-implementer` (`f32abd7`, birleştirme `162e881`). **1. inceleme (ayrı `sv-reviewer`, aralık `e8555e5..162e881`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, ORTA 1, DÜŞÜK 9.**
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı, Xeon 2,3 GHz 4 vCPU; sinyaller **sentetik**): fmt/clippy 0; 564 test × 3 tur (1 yük altında); deny (çevrim içi)/audit 0; `call --ns hafif --expect-clean` 3/3 CLEAN, `--ns ham` 3/3; `dsp_eval` sayıları geliştiricinin tablosuyla uyumlu (gürültü azalması sonora 9,8/12,1 dB beyaz/pembe, nnnoiseless 14,5/13,7; gecikme 336/334 ve 479/480 örnek; blok süresi p99 ≈57–60 µs); 20 mutasyon (17 öldü, 1 eşdeğer, 2 yaşadı). Windows: CI 49013370960 (`162e881`) build + supply-chain **yeşil** — `sv-app` ilk kez orada derlendi/lint'lendi. Gerçek cihazda dinleme/süre: ÇALIŞTIRILMADI (T008-GC).
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| F1 | YÜKSEK | `nnnoiseless`, zincir bir thread'de kurulup başka thread'de işlenince RT thread'inde allocation yapıyor (easyfft thread-local; `new()` içindeki ısınma yalnız kuran thread'i ısıtır). Sonda ile üretildi. Ürün varsayılanı (sonora) etkilenmiyor; ama motor "RT-güvenli" diye belgelenmişti | 1. düzeltme turu: ürün derlemesinden çıkar (yalnız değerlendirme özelliğiyle), thread'ler arası `assert_no_alloc` testi. ADR-005 Ek A'daki "init'te bir frame ısıt" notu da aynı biçimde yanlış → Ek C |
+| F2 | ORTA | Çok büyük sonlu girdi (≥~1e12) nnnoiseless/easyfft'te tanımsız davranışa ulaşıyor (`unwrap_unchecked`); sonora dayanıyor | 1. düzeltme turu: girişte kırpma (±8) + test |
+| F3 | DÜŞÜK | Kopyalanan WebRTC HPF katsayılarında atıf var ama BSD-3 bildirim metni yok | 1. düzeltme turu: `licenses/third-party/` |
+| F4 | DÜŞÜK | Kısa susturmadan sonra, susturma **öncesi** sesin zayıflamış kuyruğu (HPF/NS çınlaması, ≈100 ms, +24 ms'de −35 dB) gönderilir. Susturulmuşken yakalanan ses sızmıyor (kural sağlanıyor); `tx.rs:40` yorumu davranıştan güçlü | Kabul (kural ihlali değil) + yorum düzeltmesi |
+| F5 | DÜŞÜK | Yeni gizlilik testleri pipeline'ın susturmada sıfır doldurmasının kaldırılmasını yakalamıyor (yalnız T005 testi yakalıyor) | 1. düzeltme turu: bit-düzeyinde test |
+| F6 | DÜŞÜK | AGC2 sessiz odada arka planı ≈+18–20 dB yükseltir (ör. −63 → −44…−49 dBFS); pompalama testi tek gürültü düzeyinde | 1. düzeltme turu: testler; dinleme maddesi T008-GC; azami kazanç kararı dinlemeden sonra |
+| F7 | DÜŞÜK | `dsp_eval` SI-SDR'si HPF faz yanıtına baskın (Hafif, Ham'dan düşük çıkıyor) | 1. düzeltme turu |
+| F8 | DÜŞÜK | `Ham` kip de zincirden geçer, ≈7 ms sabit gecikme | **Kabul**: kip değişiminde tık ve zaman kayması olmaması tercih edildi; `Ham` varsayılan değil. ADR-005 Ek C |
+| F9 | DÜŞÜK | `call --ns ham` "zincir yok" demek, uygulamadaki `Ham` kip değil | 1. düzeltme turu: `none|raw|light` + CI adımı |
+| F10 | DÜŞÜK | Kip için iki doğruluk kaynağı (`DspControl` atomiği ↔ denetleyicinin `ns_mode`'u) | T012'ye ertelendi |
+| F11 | DÜŞÜK | `Moded::clear()` motor durumunu boşaltmıyor | 1. düzeltme turu: belgeleme |

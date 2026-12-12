@@ -60,3 +60,8 @@ Sonuçları:
 - T008 bake-off'una **sert ölçüt 6** eklenir: adayın bağımlılık zinciri `cargo deny check` ve `cargo audit`'ten **istisnasız** geçer. DFN3 ancak açığı kapatan bir tract sürümüyle derlenebiliyorsa aday kalır; aksi halde elenir. AI bağımlılıkları T008'de entegratör sırasından yeniden eklenir.
 - Ek A'daki "Sabitleme" maddesi (tract `=0.21.4`, ndarray `=0.15.6`) T001 için **geçersizdir**; yalnız T000 spike kaydı olarak kalır (`spikes/` workspace dışıdır ve denetime girmez).
 
+## Ek C — T008 kademe A bulguları (2026-12-12)
+- **`nnnoiseless` RT thread'inde kullanılamaz (bugünkü hâliyle):** FFT'leri `easyfft` üzerinden thread-local planlayıcı/tampon kullanır; ilk çerçevedeki ≈48 allocation **her yeni thread'de** yinelenir. Ek A'daki "init'te bir frame ısıt" notu yalnız kuran thread için geçerlidir ve bu yüzden yanlıştır. Karar: `Hafif` kipin motoru **sonora NS**; `nnnoiseless` yalnız değerlendirme aracı/test derlemelerinde. Fallback olarak geri dönecekse yalıtılmış, önceden ısıtılmış işçi thread'inde çalışmalıdır (kademe B kararı).
+- **`Ham` kip sabit zincir gecikmesi taşır (≈7 ms, 334 örnek):** kuru yol motor gecikmesi kadar geciktirilir; kip değişimi tık ve zaman kayması üretmez. Kabul edildi (`Ham` varsayılan değil).
+- **HPF:** sonora'nın kendi HighPassFilter'ı sayısal sessizlikte yavaşladığı için (ölçüm: 3 µs → 186 µs, bulut makinesi) WebRTC 48 kHz katsayılarıyla proje içi 3 biquad kullanılır; BSD-3 bildirimi `licenses/third-party/` altında.
+- **Ölçümler sentetiktir** (bulut makinesi, yapay sinyal); gerçek mikrofonla dinleme ve PC'de süre ölçümü T008-GC.

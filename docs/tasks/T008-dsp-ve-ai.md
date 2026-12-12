@@ -1,6 +1,6 @@
 # T008 — DSP zinciri ve AI gürültü bastırma bake-off'u
 
-**Durum:** REVIEW — kademe A (2026-12-12; uygulama `f32abd7`, birleştirme `162e881`)
+**Durum:** FIX_REQUIRED — kademe A (1. inceleme 2026-12-12; düzeltme turu 1 sürüyor; uygulama `f32abd7`, birleştirme `162e881`)
 
 ## Amaç
 Giden ve gelen ses işleme zincirlerini kurmak; `Ham` / `Hafif` / `Yüksek (AI)` kiplerini sağlamak; AI adayını kontrollü A/B ve ölçümle seçmek.
