@@ -1,5 +1,6 @@
 //! Tohum corpus üretici: `cargo run --bin gen_seeds -- <çıkış-dizini>`.
-//! Ürün kodlayıcılarıyla geçerli örnekler yazar (sabit, sır içermeyen test değerleri).
+//! Ürün kodlayıcılarıyla geçerli örnekler yazar (sabit, sır içermeyen test değerleri);
+//! eski biçim (v1 sır kaydı) tohumları sabit baytlarla üretilir.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -12,7 +13,7 @@ use sv_core::net::control::{
 use sv_core::net::datagram::{
     AudioFlags, MAX_DATAGRAM_LEN, ReceiverReport, encode_audio, encode_receiver_report,
 };
-use sv_core::redact::{AuthTag, LegId, PublicKey, SecretBytes};
+use sv_core::redact::{AuthTag, LegId, PeerAddr, PublicKey, SecretBytes};
 use sv_net::invite::HostInvite;
 use sv_secrets::store::{PinPolicy, SecretRecord};
 
@@ -103,15 +104,62 @@ fn main() {
     body.extend_from_slice(&raw[..raw.len() - 4]);
     write(dir, "invite_binary", "invite_body", &body);
 
-    let mut rec = SecretRecord::new(SecretBytes::new([1; 32]));
-    write(dir, "secrets_record", "no_peer", &rec.encode()[..]);
+    // v1 tohumları: ürün kodlayıcısı artık yalnız v2 yazar; v1 (eski kayıt, okunup
+    // yükseltilir) sabit baytlarla üretilir ki üretici yeniden çalışınca v2 yazmasın.
+    write(dir, "secrets_record", "no_peer", &v1_record(None, [1; 32]));
+    write(
+        dir,
+        "secrets_record",
+        "peer",
+        &v1_record(Some(([2; 32], 1_700_000_000)), [1; 32]),
+    );
+
+    // v2 tohumları: ürün kodlayıcısıyla (belge aralığı / bağlantı-yerel test adresleri).
+    let mut rec = SecretRecord::new(SecretBytes::new([0x11; 32]));
+    write(dir, "secrets_record", "v2_no_peer", &rec.encode()[..]);
     rec.pin_peer(
-        PublicKey::from_bytes([2; 32]),
+        PublicKey::from_bytes([0x22; 32]),
         1_700_000_000,
         PinPolicy::OnlyIfEmpty,
     )
     .expect("sabitle");
-    write(dir, "secrets_record", "peer", &rec.encode()[..]);
+    write(dir, "secrets_record", "v2_peer_no_addrs", &rec.encode()[..]);
+    set_addrs(&mut rec, &["192.0.2.10:47820", "[2001:db8::10]:47821"]);
+    write(dir, "secrets_record", "v2_peer_addrs", &rec.encode()[..]);
+    set_addrs(
+        &mut rec,
+        &[
+            "198.51.100.7:47820",
+            "192.168.1.20:47000",
+            "[fe80::1%3]:47000",
+            "203.0.113.9:1",
+        ],
+    );
+    write(dir, "secrets_record", "v2_peer_4_addrs", &rec.encode()[..]);
+}
+
+/// v1 sır kaydı (78 B): `"SVSR"`, sürüm `1`, eş bayrağı, 32 B kimlik tohumu,
+/// 32 B eş anahtarı, 8 B eşleşme zamanı (big-endian). Eş yoksa son 40 B sıfır.
+fn v1_record(peer: Option<([u8; 32], u64)>, seed: [u8; 32]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(78);
+    v.extend_from_slice(b"SVSR");
+    v.push(1);
+    v.push(u8::from(peer.is_some()));
+    v.extend_from_slice(&seed);
+    let (pk, at) = peer.unwrap_or(([0; 32], 0));
+    v.extend_from_slice(&pk);
+    v.extend_from_slice(&at.to_be_bytes());
+    assert_eq!(v.len(), sv_secrets::store::RECORD_LEN_V1);
+    v
+}
+
+fn set_addrs(rec: &mut SecretRecord, addrs: &[&str]) {
+    let list: Vec<PeerAddr> = addrs
+        .iter()
+        .map(|a| PeerAddr::new(a.parse::<SocketAddr>().expect("adres")))
+        .collect();
+    assert!(rec.set_peer_addrs(&list).expect("adresler"));
+    assert_eq!(rec.peer_addr_count(), addrs.len());
 }
 
 /// RFC 4648 base32 (dolgusuz) çözücü; ek bağımlılık olmadan tohum üretmek için.
