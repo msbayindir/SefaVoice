@@ -130,6 +130,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **Sıra değişikliği (2026-12-12, entegratör kararı):** kullanıcı Windows PC'sinden uzakta (Mac'te) — iki-ev denemesi şimdilik yapılamıyor; "gürültü engelleme oldu mu" diye sordu (yanıt: henüz yok). M1 beklenmeden **T008 kademe A** (klasik gürültü azaltma zinciri, `Ham`/`Hafif`) başlatıldı; AI/AEC/dinleme kademe B'de, M1'den sonra. Risk: ilk gerçek görüşmede ses sorunu çıkarsa zincir de şüpheli olur → `Ham` kipi UI'dan seçilebilir kalır.
 
+**Açık kaynak hazırlığı (kullanıcı isteği 2026-12-12):** `README.md` İngilizce (logo, rozetler, şema: `docs/assets/`), `README.tr.md` Türkçe; ajan tanımları ve `CLAUDE.md` İngilizceye çevrildi (sözlük `CLAUDE.md` "Language"); commit iletileri bundan sonra İngilizce. `docs/` altı Türkçe kaldı — çeviri kademeli, M1'den sonra (çalışan görevleri bozmamak için). **`main`'e birleştirildi:** PR #1, birleştirme `604b47f` (kullanıcı açıkça istedi); çalışma dalı `main-rqaht3` aynı uca ilerletildi. T008 kademe A bu birleştirmede yok.
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
