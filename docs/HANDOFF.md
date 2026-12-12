@@ -136,6 +136,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T008-A 1. inceleme (2026-12-12): FIX_REQUIRED** ([REVIEW](REVIEW.md) "T008 kademe A"; ADR-005 Ek C). YÜKSEK bulgu yalnız karşılaştırma motorunda (`nnnoiseless`; ürün varsayılanı sonora etkilenmiyor) → ürün derlemesinden çıkarılıyor. Windows CI 49013370960 yeşil (`sv-app` derlendi). 1. düzeltme turu aynı geliştiricide; gelince kaydet/birleştir → CI → 2. inceleme (ayrı incelemeci). `main`'e ancak kabulden sonra birleştirilir (yeni PR).
 
+**T008 kademe A ACCEPTED (kısmi) (2026-12-12):** 2. inceleme ACCEPT; Windows CI 49018963148 (`5fb5fe3`) tam yeşil (yeni `call --ns light` adımı 2/2 CLEAN). Açıklar: T008-GC (dinleme; adımlar görev dosyasında), T008A-D1…6 (kademe B'nin ilk işi; D2 bake-off'tan önce şart), T008A-F10 (T012). **`main`'e henüz birleştirilmedi** (PR #1'den sonra gelen iş; kullanıcıya soruldu). Açık kod işi yok; bekleyen: kullanıcının Windows'a dönmesi (M1 iki-ev denemesi + dinleme). M1 beklenmeden başlatılabilecek adaylar: T011 (bas-konuş/tepsi), T009 (uyarlamalı ağ; taban ölçümü ister → M1 sonrası daha doğru).
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
