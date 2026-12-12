@@ -1,6 +1,6 @@
 # T010 — NAT geçişi, iki yönlü davet ve yeniden bağlanma
 
-**Durum:** PLANNED
+**Durum:** IN_PROGRESS (2026-12-12)
 
 ## Amaç
 Port yönlendirme yapılamayan ağlarda doğrudan bağlantı şansını artırmak (eşzamanlı arama ile hole punching), isteğe bağlı STUN ve onaylı UPnP eklemek, yol kaybında yeniden bağlanmayı tamamlamak.
@@ -19,6 +19,13 @@ T007. T012 bunu bekler. T008, T009, T011 ile paralel.
 ## Yetkili dosyalar/modüller
 `crates/sv-net/**` (T004 kapalı; bu görev tek yazar), `crates/sv-engine/src/session.rs` (T006 kapalı; tek yazar), `docs/` için relay tasarım metni (raporla teslim).
 
+### Kapsam ve yetki kararı (entegratör, 2026-12-12 — bağlayıcı, yukarıdaki satırı genişletir)
+- **UPnP bu turda YAPILMAZ** (T010-U olarak ertelendi): kullanıcı kararı "modeme dokunmayalım"; UPnP modem ayarı değiştirir. Kabul kriterlerindeki UPnP maddeleri bu tur için geçerli değil.
+- **Ek yetkili dosyalar (tek yazar, bu görevin geliştiricisi; entegratör sırası bu görevle serileştirildi):** `crates/sv-core/src/net/**` ve `crates/sv-core/src/engine.rs` (yanıt kodu biçimi, aday güncelleme/`KeepLeg` kontrol iletileri, bağlantı modu — yalnız ekleme; mevcut tel biçimleri bozulmaz, sürüm notu yazılır), `crates/sv-engine/src/controller.rs` (yalnız oturum bağlama için gerekiyorsa), `crates/sv-engine/tests/**`, `crates/sv-net/tests/**`, `crates/sv-app/src/**` (yanıt kodu yapıştırma/kopyalama, "dış adresimi otomatik bul" anahtarı, bağlantı modu satırı — asgari), `crates/sv-secrets/**` (yalnız aday saklama politikası gerekiyorsa), `fuzz/**` (yeni ayrıştırıcılar için hedef + tohum), `.github/workflows/ci.yml` (yalnız yeni test adımı; `probe-stun.yml` silinir). `sv-engine/pipeline*` ve ses yolu **yasak**.
+- **Yeni bağımlılık yok.** STUN istemcisi (RFC 5389 Binding isteği/yanıtı, yalnız XOR-MAPPED-ADDRESS) elle, sınır denetimli ve fuzz hedefli yazılır; DNS çözümlemesi `std` ile, ses dışı thread'de, yalnız anahtar açıkken. STUN sorgusu QUIC ile **aynı UDP soketinden** çıkmalıdır (eşleme aynı olsun; S1 sonucu). Mümkün değilse dur ve bildir.
+- **STUN onayı kalıcı saklanmaz** (her açılışta kapalı başlar); kalıcı ayar T012'de kullanıcıya sorulur.
+- Kırpma sırası (süre/karmaşıklık taşarsa bildirerek): 1) iki yönlü davet + eşzamanlı arama + tam çapraz bacak, 2) STUN, 3) yeniden bağlanma + aday güncelleme, 4) bağlantı modu raporu, 5) IPv6/çift yığın, 6) relay tasarım notu.
+
 ## İlgili ADR
 [002](../adr/ADR-002-baglanti-ve-davet.md), [001](../adr/ADR-001-transport.md), [008](../adr/ADR-008-guvenlik-ve-kimlik.md); [SECURITY §6](../SECURITY.md)
 
@@ -27,7 +34,7 @@ T007. T012 bunu bekler. T008, T009, T011 ile paralel.
 - **İki yönlü davet:** katılımcı yanıt kodu üretir (sürüm, oturum kimliği, katılımcı anahtarı, adaylar, HMAC); host yapıştırır. Bundan sonra iki rolde TLS sabitleme.
 - **Eşzamanlı arama:** iki taraf karşı tarafın tüm adaylarını arar; QUIC Initial paketleri delme probudur; ~15 s pencere. **Çapraz bağlantı:** küçük açık anahtarın başlattığı kalır. Davet ilk Auth'ta katılımcı anahtarına bağlanır; aynı anahtardan ikinci Auth kabul; ses tekilleştirmeden sonra başlar.
 - Davet beklerken host'un NAT eşlemesini canlı tutma (aynı soketten periyodik gönderim).
-- **STUN (varsayılan kapalı):** kullanıcı sunucu adresini kendisi girer; açarken "bu sunucu kamu IP'nizi görür" uyarısı.
+- **STUN (varsayılan kapalı):** "Devir ekleri"ndeki STUN kararı geçerlidir (tek açık kullanıcı eylemi; önerilen varsayılan `stun.cloudflare.com:3478`, değiştirilebilir; uyarı metni).
 - **UPnP (varsayılan kapalı):** her kullanımda onay diyaloğu; tek UDP portu; sınırlı kira; çıkışta ve hata yolunda silinir.
 - **Yeniden bağlanma:** bağlıyken aday güncellemeleri karşıya gönderilir; yol ölünce iki taraf son bilinen adayları eşzamanlı arar (0.5 s → 8 s geri çekilme, toplam 60 s); `rebind` yerel adres değişiminde; süre dolunca `YeniDavetGerekli`.
 - `EngineEvent` (ağ değişti, uykudan dönüldü) işleyicisinin tamamı.
