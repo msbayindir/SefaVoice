@@ -114,6 +114,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T007 hazırlık incelemesi bitti (2026-12-12):** ayrı `sv-reviewer`, aralık `73a5089..d82d17c` → elle dış adres KABUL, adres saklama KABUL ([REVIEW](REVIEW.md) "T007 hazırlık"). Windows CI 47918302722: build yeşil, **supply-chain kırmızı** (serde 1.0.229 ve iki yan paketi sonradan yanked). Bakım turu açıldı (T007H-B; ayrı worktree'de `sv-implementer`): `Cargo.lock`'ta yalnız serde üçlüsü, fuzz README/tohum üreticisi, iki test boşluğu, `…_unchecked` işlevinin ürün derlemesinden çıkarılması. Sonraki adımlar: birleştir → push → Windows CI tam yeşil → dar inceleme → **T010 başlar**. Yeşil koşu çıkana dek kullanıcıya yeni paket önerilmez. Not: yeni sürümün yükselttiği kaydı eski paket açamaz (veri kaybolmaz; [SECURITY §5](SECURITY.md)).
 
+**Bakım turu kapandı (2026-12-12):** `d1e124c` birleştirildi; dar inceleme KABUL; Windows CI 48968632611 build + supply-chain yeşil, `sefavoice-windows-x64` paketi üretildi. **T010 başladı** (ayrı worktree'de `sv-implementer`; kapsam kararı görev dosyasında: UPnP ertelendi, STUN onayı kalıcı değil, yeni bağımlılık yok). T010 geliştiricisine iletilecek küçük iş: T007H-B-D1.
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
