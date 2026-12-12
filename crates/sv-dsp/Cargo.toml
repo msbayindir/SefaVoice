@@ -9,8 +9,21 @@ license.workspace = true
 repository.workspace = true
 [dependencies]
 sv-core.workspace = true
+# Son aşama yumuşak limiter (T008-A; entegratör onayı 2026-12-12).
+sv-dsp-core.workspace = true
 sonora.workspace = true
-nnnoiseless.workspace = true
+# Evaluation-only engine (T008-A F1): not RT-safe across threads, kept out of product
+# builds; enabled only via the `eval-engines` feature below.
+nnnoiseless = { workspace = true, optional = true }
 thiserror.workspace = true
+[features]
+default = []
+# nnnoiseless comparison engine for `dsp_eval` and tests only (never in the app/call).
+# Enable: `--features sv-dsp/eval-engines` (sv-engine's dev-dependency enables it for
+# `cargo test --workspace`).
+eval-engines = ["dep:nnnoiseless"]
+[dev-dependencies]
+# Sıcak yolda allocation yokluğu testi (tests/no_alloc.rs).
+assert_no_alloc.workspace = true
 [lints]
 workspace = true

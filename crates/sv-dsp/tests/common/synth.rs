@@ -1,0 +1,352 @@
+//! Sentetik değerlendirme sinyalleri ve metrikler (T008 kademe A).
+//!
+//! **Konuşma DEĞİLDİR**: kaynak-filtre taklidi harmonik sinyal. Sonuçlar gerçek konuşma ve
+//! dinleme yerine geçmez. Tek kaynak: `sv-dsp` testleri ve `sv-tools` `dsp_eval` bu dosyayı
+//! paylaşır (`dsp_eval` `#[path]` ile içerir).
+//!
+//! Tüm üreticiler sabit tohumla deterministiktir.
+// Pembe gürültü katsayıları yayımlanmış basamaklarıyla; metrik döngüleri birden çok diziyi
+// aynı indeksle okur.
+#![allow(dead_code, clippy::excessive_precision, clippy::needless_range_loop)]
+
+/// Örnekleme hızı.
+pub const SR: f32 = 48_000.0;
+
+/// Deterministik üreteç (xorshift64*).
+#[derive(Debug, Clone)]
+pub struct Rng(u64);
+
+impl Rng {
+    /// Tohum 0 olamaz; 0 verilirse sabit bir değere çevrilir.
+    pub fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+
+    /// [0, 1).
+    pub fn next_f32(&mut self) -> f32 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        let v = self.0.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (v >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// [-1, 1).
+    pub fn bipolar(&mut self) -> f32 {
+        self.next_f32() * 2.0 - 1.0
+    }
+}
+
+/// Konuşma benzeri sinyal ve etkinlik maskesi.
+#[derive(Debug, Clone)]
+pub struct Speech {
+    /// Örnekler.
+    pub x: Vec<f32>,
+    /// Örnek etkin (hece içinde) mi.
+    pub active: Vec<bool>,
+}
+
+/// Konuşma benzeri sinyal: f0 100–220 Hz arasında kayan harmonik kaynak (4 kHz'e kadar,
+/// −6 dB/oktav eğim + iki biçimlendirici tepe), 3–6 Hz hece zarfı, 1,2 s konuşma / 0,6 s
+/// duraklama. Etkin bölge düzeyi `active_dbfs` (RMS).
+pub fn speech_like(n: usize, seed: u64, active_dbfs: f32) -> Speech {
+    let mut rng = Rng::new(seed);
+    let mut x = vec![0.0f32; n];
+    let mut active = vec![false; n];
+    let mut phase = 0.0f32;
+    let mut f0 = 140.0f32;
+    let mut f0_target = 140.0f32;
+    let mut syl_phase = 0.0f32;
+    let mut syl_rate = 4.0f32;
+    let period = (1.8 * SR) as usize;
+    let talk = (1.2 * SR) as usize;
+    // Hafif bir başlangıç sessizliği (motorlar ısınsın): 0,3 s.
+    let lead = (0.3 * SR) as usize;
+    for i in 0..n {
+        if i % 2400 == 0 {
+            f0_target = 100.0 + 120.0 * rng.next_f32();
+            syl_rate = 3.0 + 3.0 * rng.next_f32();
+        }
+        f0 += (f0_target - f0) * 0.0005;
+        phase += f0 / SR;
+        if phase >= 1.0 {
+            phase -= 1.0;
+        }
+        let in_talk = i >= lead && (i - lead) % period < talk;
+        let env = if in_talk {
+            syl_phase += syl_rate / SR;
+            if syl_phase >= 1.0 {
+                syl_phase -= 1.0;
+            }
+            let s = (core::f32::consts::PI * syl_phase).sin();
+            s * s
+        } else {
+            syl_phase = 0.0;
+            0.0
+        };
+        let mut v = 0.0f32;
+        let nh = (4000.0 / f0) as usize;
+        for h in 1..=nh {
+            let fh = f0 * h as f32;
+            // Eğim + biçimlendiriciler (≈500 Hz, ≈1500 Hz).
+            let tilt = 1.0 / h as f32;
+            let f1 = 1.0 + 2.0 * (-((fh - 500.0) / 200.0).powi(2)).exp();
+            let f2 = 1.0 + 1.5 * (-((fh - 1500.0) / 300.0).powi(2)).exp();
+            v += tilt * f1 * f2 * (2.0 * core::f32::consts::PI * phase * h as f32).sin();
+        }
+        x[i] = v * env;
+        active[i] = env > 0.05;
+    }
+    // Etkin RMS'i hedefe ölçekle.
+    let (mut e, mut c) = (0.0f64, 0usize);
+    for (s, a) in x.iter().zip(&active) {
+        if *a {
+            e += f64::from(*s) * f64::from(*s);
+            c += 1;
+        }
+    }
+    let rms = (e / c.max(1) as f64).sqrt().max(1e-12);
+    let g = (10f64.powf(f64::from(active_dbfs) / 20.0) / rms) as f32;
+    for s in &mut x {
+        *s *= g;
+    }
+    Speech { x, active }
+}
+
+/// Beyaz gürültü (RMS `dbfs`).
+pub fn white(n: usize, seed: u64, dbfs: f32) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    let v: Vec<f32> = (0..n).map(|_| rng.bipolar()).collect();
+    scale_to(v, dbfs)
+}
+
+/// Pembe gürültü (Paul Kellett süzgeci; RMS `dbfs`).
+pub fn pink(n: usize, seed: u64, dbfs: f32) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    let mut b = [0.0f32; 7];
+    let v: Vec<f32> = (0..n)
+        .map(|_| {
+            let w = rng.bipolar();
+            b[0] = 0.99886 * b[0] + w * 0.0555179;
+            b[1] = 0.99332 * b[1] + w * 0.0750759;
+            b[2] = 0.96900 * b[2] + w * 0.1538520;
+            b[3] = 0.86650 * b[3] + w * 0.3104856;
+            b[4] = 0.55000 * b[4] + w * 0.5329522;
+            b[5] = -0.7616 * b[5] - w * 0.0168980;
+            let out = b.iter().sum::<f32>() + w * 0.5362;
+            b[6] = w * 0.115926;
+            out
+        })
+        .collect();
+    scale_to(v, dbfs)
+}
+
+/// 50 Hz şebeke uğultusu + 100/150/250 Hz harmonikleri (RMS `dbfs`).
+pub fn hum(n: usize, dbfs: f32) -> Vec<f32> {
+    let v: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f32 / SR;
+            let w = 2.0 * core::f32::consts::PI * 50.0 * t;
+            w.sin() + 0.5 * (2.0 * w).sin() + 0.3 * (3.0 * w).sin() + 0.2 * (5.0 * w).sin()
+        })
+        .collect();
+    scale_to(v, dbfs)
+}
+
+/// RMS'i `dbfs`'e ölçekler.
+pub fn scale_to(mut v: Vec<f32>, dbfs: f32) -> Vec<f32> {
+    let r = rms(&v).max(1e-12);
+    let g = 10f32.powf(dbfs / 20.0) / r;
+    for s in &mut v {
+        *s *= g;
+    }
+    v
+}
+
+/// Toplam.
+pub fn add(a: &[f32], b: &[f32]) -> Vec<f32> {
+    a.iter().zip(b).map(|(x, y)| x + y).collect()
+}
+
+/// RMS (doğrusal).
+pub fn rms(x: &[f32]) -> f32 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    let e: f64 = x.iter().map(|s| f64::from(*s) * f64::from(*s)).sum();
+    (e / x.len() as f64).sqrt() as f32
+}
+
+/// dBFS (RMS).
+pub fn dbfs(x: &[f32]) -> f32 {
+    20.0 * rms(x).max(1e-10).log10()
+}
+
+/// Maskeye göre seçili örneklerin RMS dBFS'i (`delay` kadar kaydırılmış çıktı için).
+pub fn masked_dbfs(x: &[f32], mask: &[bool], want: bool, delay: usize, from: usize) -> f32 {
+    let (mut e, mut c) = (0.0f64, 0usize);
+    for i in from..mask.len() {
+        if mask[i] == want
+            && let Some(s) = x.get(i + delay)
+        {
+            e += f64::from(*s) * f64::from(*s);
+            c += 1;
+        }
+    }
+    10.0 * ((e / c.max(1) as f64).max(1e-20)).log10() as f32
+}
+
+/// Ölçek bağımsız SDR (dB): `est[i + delay]` ↔ `reference[i]`, `from`'dan itibaren.
+pub fn si_sdr(reference: &[f32], est: &[f32], delay: usize, from: usize) -> f32 {
+    let n = reference.len().min(est.len().saturating_sub(delay));
+    let (mut rr, mut re) = (0.0f64, 0.0f64);
+    for i in from..n {
+        let r = f64::from(reference[i]);
+        rr += r * r;
+        re += r * f64::from(est[i + delay]);
+    }
+    let alpha = re / rr.max(1e-20);
+    let (mut s, mut e) = (0.0f64, 0.0f64);
+    for i in from..n {
+        let t = alpha * f64::from(reference[i]);
+        let d = f64::from(est[i + delay]) - t;
+        s += t * t;
+        e += d * d;
+    }
+    (10.0 * (s.max(1e-20) / e.max(1e-20)).log10()) as f32
+}
+
+/// `|x| ≥ esik` örnek sayısı (kırpma göstergesi).
+pub fn count_above(x: &[f32], thr: f32) -> usize {
+    x.iter().filter(|s| s.abs() >= thr).count()
+}
+
+/// Normalize çapraz korelasyonun en büyük olduğu gecikme (0..max_lag), `from`'dan itibaren.
+pub fn best_lag(x: &[f32], y: &[f32], max_lag: usize, from: usize) -> (usize, f64) {
+    let n = x.len().min(y.len()).saturating_sub(max_lag);
+    let mut best = (0usize, f64::MIN);
+    for lag in 0..=max_lag {
+        let (mut c, mut ex, mut ey) = (0.0f64, 0.0f64, 0.0f64);
+        for i in from..n {
+            let a = f64::from(x[i]);
+            let b = f64::from(y[i + lag]);
+            c += a * b;
+            ex += a * a;
+            ey += b * b;
+        }
+        let r = c / (ex * ey).sqrt().max(1e-30);
+        if r > best.1 {
+            best = (lag, r);
+        }
+    }
+    best
+}
+
+/// Yüzdelik (sıralı kopya üzerinde).
+pub fn percentile(v: &[f64], p: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((p / 100.0) * (s.len() - 1) as f64).round() as usize;
+    s[idx.min(s.len() - 1)]
+}
+
+/// AGC yerleşme: 0,5 s pencerelerde etkin konuşma çıkış düzeyi; son 4 s ortalamasının
+/// ±3 dB'ine kalıcı olarak girdiği ilk zaman (s) ve son düzey (dBFS).
+pub fn agc_settle(out: &[f32], active: &[bool], delay: usize) -> (Option<f32>, f32) {
+    let win = 24_000usize;
+    let mut levels: Vec<(usize, f32)> = Vec::new();
+    for w in 0..active.len() / win {
+        let a = w * win;
+        let (mut e, mut c) = (0.0f64, 0usize);
+        for i in a..a + win {
+            if active[i]
+                && let Some(s) = out.get(i + delay)
+            {
+                e += f64::from(*s) * f64::from(*s);
+                c += 1;
+            }
+        }
+        if c >= win / 4 {
+            levels.push((a, 10.0 * ((e / c as f64).max(1e-20)).log10() as f32));
+        }
+    }
+    let tail_from = active.len().saturating_sub(4 * 48_000);
+    let tail: Vec<f32> = levels
+        .iter()
+        .filter(|l| l.0 >= tail_from)
+        .map(|l| l.1)
+        .collect();
+    if tail.is_empty() {
+        return (None, f32::NAN);
+    }
+    let fin = tail.iter().sum::<f32>() / tail.len() as f32;
+    let settle = (0..levels.len())
+        .find(|&i| levels[i..].iter().all(|l| (l.1 - fin).abs() <= 3.0))
+        .map(|i| levels[i].0 as f32 / 48_000.0);
+    (settle, fin)
+}
+
+/// Gerçek konuşma araları (≥ 0,5 s, `from`dan sonra), ölçüme uygun iç bölgeleriyle: ilk
+/// 100 ms (önceki konuşmanın kuyruğu/geçiş) ve son 50 ms atlanır. Son 50 ms'in atlanma
+/// nedeni: `active` zarf > 0,05 ile işaretlenir; hece zarfı sin² olduğundan konuşma, işaret
+/// başlamadan 12–24 ms önce yükselmeye başlar (girdinin kendisi; pompalama değil).
+pub fn gaps(active: &[bool], from: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, a) in active.iter().enumerate().skip(from) {
+        match (start, *a) {
+            (None, false) => start = Some(i),
+            (Some(s), true) => {
+                if i - s >= 24_000 {
+                    out.push((s + 4_800, i - 2_400));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn seg_dbfs(x: &[f32], a: usize, b: usize, delay: usize) -> f32 {
+    let seg: Vec<f32> = (a..b).filter_map(|i| x.get(i + delay).copied()).collect();
+    dbfs(&seg)
+}
+
+/// Konuşma aralarındaki ([`gaps`]) ortalama düzey (dBFS): yalnız gürültü (ve işlemenin
+/// artığı); hece vadileri dahil edilmez (bkz. [`masked_dbfs`]).
+pub fn gap_dbfs(x: &[f32], active: &[bool], delay: usize, from: usize) -> f32 {
+    let (mut e, mut c) = (0.0f64, 0usize);
+    for (a, b) in gaps(active, from) {
+        for i in a..b {
+            if let Some(s) = x.get(i + delay) {
+                e += f64::from(*s) * f64::from(*s);
+                c += 1;
+            }
+        }
+    }
+    10.0 * ((e / c.max(1) as f64).max(1e-20)).log10() as f32
+}
+
+/// Duraklama içi gürültü yükselmesi (pompalama): her aranın ([`gaps`]) ilk ve son 100 ms'i
+/// arasındaki çıkış düzeyi farkının (dB) en büyüğü, ve ara düzeylerinin yayılımı.
+pub fn pumping(out: &[f32], active: &[bool], delay: usize, from: usize) -> (f32, f32) {
+    let mut rise = f32::MIN;
+    let mut levels = Vec::new();
+    for (a, e) in gaps(active, from) {
+        let first = seg_dbfs(out, a, a + 4_800, delay);
+        let last = seg_dbfs(out, e - 4_800, e, delay);
+        rise = rise.max(last - first);
+        levels.push(seg_dbfs(out, a, e, delay));
+    }
+    let spread = levels.iter().copied().fold(f32::MIN, f32::max)
+        - levels.iter().copied().fold(f32::MAX, f32::min);
+    (rise, if levels.is_empty() { 0.0 } else { spread })
+}

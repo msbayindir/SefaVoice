@@ -54,7 +54,8 @@ use sv_net::verifier::keys_equal;
 use sv_secrets::store::{MAX_PEER_ADDRS, PinPolicy, SecretRecord, SecretStore, SecretsError};
 
 use crate::controller::{
-    Controller, MediaConfirmWatch, MediaIndicator, busy_retry_delay, describe_net_error,
+    Controller, MediaConfirmWatch, MediaIndicator, RxChainFactory, TxChainFactory,
+    busy_retry_delay, describe_net_error,
 };
 use crate::pipeline::{DeviceBackend, PipelineConfig};
 
@@ -1031,6 +1032,22 @@ impl<L: PeerLink> Session<L> {
             other => {
                 tracing::debug!(?other, "session: unhandled command");
             }
+        }
+    }
+
+    /// DSP zinciri kurucularını denetleyiciye kaydeder (T008). Pipeline başladığında (ve
+    /// yeniden başlatmada) zincirler bunlarla kurulur. `None` alan değiştirilmez.
+    pub fn set_chain_factories(&mut self, f: ChainFactories) {
+        if let Some(tx) = f.tx
+            && let Err(e) = self.controller.set_tx_chain_factory(tx)
+        {
+            // Kurucu kaydedildi; gönderilemeyen zincir `poll`da yeniden denenir.
+            tracing::debug!(error = %e, "session: tx chain pending");
+        }
+        if let Some(rx) = f.rx
+            && let Err(e) = self.controller.set_rx_chain_factory(rx)
+        {
+            tracing::debug!(error = %e, "session: rx chain pending");
         }
     }
 
@@ -2903,6 +2920,28 @@ pub type BackendFactory = Box<dyn FnOnce() -> Option<Box<dyn DeviceBackend>> + S
 /// UI'nın yeni olay geldiğinde uyandırılması (ör. `egui::Context::request_repaint`).
 pub type Notifier = Arc<dyn Fn() + Send + Sync>;
 
+/// DSP zinciri kurucuları (T008; [`Session::set_chain_factories`]).
+#[derive(Default)]
+pub struct ChainFactories {
+    /// Giden zincir kurucusu.
+    pub tx: Option<TxChainFactory>,
+    /// Gelen zincir kurucusu.
+    pub rx: Option<RxChainFactory>,
+}
+
+impl core::fmt::Debug for ChainFactories {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChainFactories")
+            .field("tx", &self.tx.is_some())
+            .field("rx", &self.rx.is_some())
+            .finish()
+    }
+}
+
+/// [`ChainFactories`] üreticisi: oturum thread'inde bir kez çağrılır. `Arc` olduğu için
+/// başlatma yeniden denenirken (ör. port doluysa) aynı üretici yeniden verilebilir.
+pub type ChainFactoryMaker = Arc<dyn Fn() -> ChainFactories + Send + Sync>;
+
 /// Davet adayları kaynağı.
 #[derive(Debug, Clone)]
 pub enum CandidateSource {
@@ -3417,12 +3456,24 @@ impl Driver {
 
 impl SessionHandle {
     /// Oturumu başlatır: kimliği yükler/üretir, uç noktayı bağlar (dinleme kapalı), kontrol
-    /// thread'ini başlatır.
+    /// thread'ini başlatır. DSP zinciri kurulmaz ([`Self::start_with_chains`]).
     pub fn start(
         cfg: RuntimeConfig,
         store: Arc<dyn SecretStore>,
         backend: Option<BackendFactory>,
         notify: Option<Notifier>,
+    ) -> Result<Self, SessionError> {
+        Self::start_with_chains(cfg, store, backend, notify, None)
+    }
+
+    /// [`Self::start`] + DSP zinciri kurucuları (T008): oturum thread'inde, oturum kurulur
+    /// kurulmaz `chains` çağrılır ve sonuç denetleyiciye kaydedilir.
+    pub fn start_with_chains(
+        cfg: RuntimeConfig,
+        store: Arc<dyn SecretStore>,
+        backend: Option<BackendFactory>,
+        notify: Option<Notifier>,
+        chains: Option<ChainFactoryMaker>,
     ) -> Result<Self, SessionError> {
         cfg.session
             .pipeline
@@ -3482,6 +3533,9 @@ impl SessionHandle {
                             return;
                         }
                     };
+                if let Some(make) = chains {
+                    session.set_chain_factories(make());
+                }
                 ep.set_pinned_peer(session.pinned_peer());
                 st.publish(&session);
                 let _ = ready_tx.send(Ok(()));

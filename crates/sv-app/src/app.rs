@@ -7,6 +7,9 @@
 //!   yeni olay bildirince (`request_repaint`) çalışır ve olay kuyruğunu boşaltır.
 //! - Varsayılan kip açık mikrofondur (denetleyici susturulmamış başlar; PTT T011).
 //! - Davet metni, SAS kelimeleri ve IP loglanmaz.
+//! - Gürültü azaltma (T008): giden zincir `sv-dsp` ile kurulur (varsayılan `Hafif`); "Gürültü
+//!   azaltma" kutusu kipi [`DspControl`] üzerinden atomik olarak değiştirir (zincir yeniden
+//!   kurulmaz, ses yolunda kilit/allocation yok). Seçim kalıcı değildir (ayar dosyası T011).
 
 use std::sync::Arc;
 
@@ -14,11 +17,14 @@ use eframe::egui;
 use std::time::{Duration, Instant};
 
 use sv_core::engine::{EngineEvent, SessionCommand, SessionState};
+use sv_core::pipeline::NsMode;
 use sv_core::redact::SecretString;
+use sv_dsp::chain::{DspConfig, DspControl, build_rx_chain, build_tx_chain};
 use sv_engine::controller::MediaConfirmWatch;
 use sv_engine::session::{
-    BackendFactory, InternetAddress, RuntimeConfig, SessionError, SessionEvent, SessionHandle,
-    StatusView, address_input_error_text, parse_internet_address,
+    BackendFactory, ChainFactories, ChainFactoryMaker, InternetAddress, RuntimeConfig,
+    SessionError, SessionEvent, SessionHandle, StatusView, address_input_error_text,
+    parse_internet_address,
 };
 use sv_secrets::store::SecretStore;
 
@@ -42,6 +48,27 @@ pub struct Startup {
     pub firewall_note_seen: bool,
     /// Ön açıklama onaylanınca çağrılır (işaret dosyası).
     pub mark_firewall_note_seen: fn(),
+}
+
+/// DSP zinciri kurucuları (oturum thread'inde, RT dışında çağrılır). Kip `control`'dan
+/// okunur; denetleyicinin `TxChainContext::ns_mode`'u kullanılmaz (kip yalnız atomikle
+/// değişir, `SetNsMode` gönderilmez — zincir yeniden kurulursa NS yeniden uyarlanırdı).
+fn chain_maker(control: DspControl) -> ChainFactoryMaker {
+    Arc::new(move || {
+        let ctl = control.clone();
+        ChainFactories {
+            tx: Some(Box::new(move |_ctx| {
+                match build_tx_chain(&DspConfig::default(), &ctl) {
+                    Ok(chain) => Some(chain),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "app: dsp chain build failed");
+                        None
+                    }
+                }
+            })),
+            rx: Some(Box::new(|_after_restart| Some(build_rx_chain()))),
+        }
+    })
 }
 
 /// SAS istemi.
@@ -84,6 +111,10 @@ pub struct SefaApp {
     /// Birincil LAN adresi (önbellek; her karede soket açılmaz). Oturum başlarken ve ağ
     /// değişiminde yenilenir. Loglanmaz.
     pub lan_ip: Option<std::net::IpAddr>,
+    /// Gürültü azaltma kipi (UI ↔ ses thread'i, atomik). Varsayılan `Hafif`.
+    pub dsp: DspControl,
+    /// "Gürültü azaltma" kutusu (açık = `Hafif`, kapalı = `Ham`).
+    pub noise_reduction: bool,
     pub ctx: egui::Context,
 }
 
@@ -111,6 +142,8 @@ impl SefaApp {
             watch: MediaConfirmWatch::default(),
             status: StatusView::default(),
             lan_ip: None,
+            dsp: DspControl::new(NsMode::Light),
+            noise_reduction: true,
             ctx: ctx.clone(),
         }
     }
@@ -158,19 +191,22 @@ impl SefaApp {
         };
         let ctx = self.ctx.clone();
         let notify: sv_engine::session::Notifier = Arc::new(move || ctx.request_repaint());
-        let started = SessionHandle::start(
+        let chains = chain_maker(self.dsp.clone());
+        let started = SessionHandle::start_with_chains(
             s.runtime.clone(),
             s.store.clone(),
             s.backend.map(|f| f()),
             Some(notify.clone()),
+            Some(chains.clone()),
         )
         .or_else(|e| match e {
             // Sabit port doluysa sistem seçsin (eşleşmiş aramada adresi karşı taraf girer).
-            SessionError::Net(_) => SessionHandle::start(
+            SessionError::Net(_) => SessionHandle::start_with_chains(
                 s.runtime_fallback.clone(),
                 s.store.clone(),
                 s.backend.map(|f| f()),
                 Some(notify),
+                Some(chains),
             ),
             other => Err(other),
         });
@@ -206,6 +242,14 @@ impl SefaApp {
                 });
             }
         }
+    }
+
+    /// "Gürültü azaltma" kutusu: açık = `Hafif`, kapalı = `Ham`. Görüşme sürerken de anında
+    /// uygulanır (20 ms yumuşak geçiş).
+    pub fn set_noise_reduction(&mut self, on: bool) {
+        self.noise_reduction = on;
+        self.dsp
+            .set_mode(if on { NsMode::Light } else { NsMode::Raw });
     }
 
     /// Komutu oturuma verir. `false`: oturum yok ya da sınırlı kuyruk dolu (komut atıldı;

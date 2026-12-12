@@ -1,6 +1,6 @@
 # T008 — DSP zinciri ve AI gürültü bastırma bake-off'u
 
-**Durum:** IN_PROGRESS — kademe A (2026-12-12)
+**Durum:** Kademe A ACCEPTED (kısmi) — 2026-12-12, `main-rqaht3` `5fb5fe3`, CI 49018963148; gerçek cihazda dinleme ÇALIŞTIRILMADI ([REVIEW](../REVIEW.md) T008-GC). Kademe B PLANNED (M1'den sonra; ilk işi T008A-D1…6).
 
 ## Amaç
 Giden ve gelen ses işleme zincirlerini kurmak; `Ham` / `Hafif` / `Yüksek (AI)` kiplerini sağlamak; AI adayını kontrollü A/B ve ölçümle seçmek.
@@ -70,3 +70,10 @@ Aşamaların `process` yolunda allocation yok; model durumu önceden ayrılır. 
 
 ## Rapor formatı
 [README](README.md) + bake-off tablosu.
+
+## Elle test — kademe A (tek PC yeter; henüz ÇALIŞTIRILMADI)
+Paket: yeşil CI koşusunun `sefavoice-windows-x64` çıktısı.
+1. `call.exe --local --secs 60 --ns light` (kendi sesini duyarsın) ve karşılaştırma için `--ns none`: fan/oda uğultusu ne kadar azalıyor; ses doğal mı; "s/ş/f" sesleri kayboluyor mu; konuşma aralarında arka plan dalgalanıyor ("nefes alıyor") mu; alçak sesle konuşunca arka plan hışırtısı rahatsız edici biçimde yükseliyor mu.
+2. Çıktının sonundaki özet: `summary.result` CLEAN mi; `a.tx` p99 süresi.
+3. Uygulamada görüşme sırasında "Gürültü azaltma" kutusunu aç/kapa: tık ya da patlama var mı (iki PC gerekir; M1 ile birlikte).
+4. Sustur → hemen aç: kısık bir kuyruk duyuluyor mu.

@@ -38,5 +38,9 @@ tracing-subscriber.workspace = true
 windows = { workspace = true, features = ["Win32_System_Performance"] }
 
 [dev-dependencies]
+# Uçtan uca gizlilik/gecikme testleri gerçek DSP zinciriyle (T008-A). sv-dsp sv-engine'e bağlanmaz.
+# `eval-engines`: also covers the nnnoiseless comparison engine in `cargo test --workspace`
+# (dev-dependency features are not activated in release/product builds).
+sv-dsp = { workspace = true, features = ["eval-engines"] }
 [lints]
 workspace = true

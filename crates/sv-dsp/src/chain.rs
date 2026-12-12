@@ -1,1 +1,800 @@
-//! Giden/gelen zincir kurulumu (`TxChain`/`RxChain`). Sahibi: T008.
+//! Giden/gelen zincir kurulumu (`TxChain`/`RxChain`). Sahibi: T008 (kademe A).
+//!
+//! ## Giden zincir (ADR-005 sıra hipotezi; AEC3 kademe B'de)
+//! ```text
+//! pre_ns:  [giriş koruması (denormal/sonlu olmayan süpürme)] → [HPF/DC (sonora; yalnız
+//!          nnnoiseless ile — sonora NS HPF'yi kendi içinde uygular)]
+//! NS:      tek motor (sonora NS [+ iç HPF] | nnnoiseless — yalnız `eval-engines` feature'ı)
+//! post_ns: [AGC2 (sonora, adaptif dijital)] → [yumuşak limiter (sv-dsp-core)]
+//! ```
+//! - **Kipler** ([`DspControl`], atomik): `Ham` = HPF, NS ve AGC2 devre dışı (çıkış, girişin
+//!   NS gecikmesi kadar gecikmiş hâli; limiter eşik altında bit düzeyinde geçirgen),
+//!   `Hafif` = hepsi açık. `Yüksek (AI)` kademe A'da yoktur, `Hafif` gibi davranır.
+//! - **Kip değişimi** ses yolunda kilit/allocation olmadan: her blok başında atomik okunur;
+//!   işlenmiş (ıslak) ve işlenmemiş (kuru) yol [`CROSSFADE_SAMPLES`] boyunca doğrusal olarak
+//!   karıştırılır. Motorlar her iki kipte de çalışır (durumları sıcak kalır), kuru yol
+//!   motorun gecikmesi kadar geciktirilir: **zincir gecikmesi kipten bağımsız sabittir**
+//!   (gecikme beyanı kip değişince değişmez; zaman sıçraması ve tıkırtı yok).
+//! - **Susturma:** pipeline susturma sırasında zincire sıfır verir (T005-N3); aşamalar
+//!   sıfırla çalışmaya devam eder (iç gecikme hatları sessizlikle dolar). Aşama durumu
+//!   `TxContext::muted`'a göre değişmez.
+//!
+//! ## Gelen zincir
+//! Geçirgen: yalnız giriş denormal süpürmesi (T005 devir eki). Gecikme 0.
+//!
+//! ## Gerçek zamanlı sözleşme
+//! `process`/`suppress` allocation, kilit, log, sistem çağrısı yapmaz; tüm tamponlar
+//! kurulumda ayrılır. sonora `process` içinde MXCSR FTZ/DAZ bitlerini geçici olarak açar
+//! (CPU yönergesi, sistem çağrısı değil). Bu sözleşme ürün motoru (sonora) içindir ve
+//! zincir bir thread'de kurulup başka bir thread'de işlendiğinde de geçerlidir
+//! (`tests/no_alloc.rs`, çapraz thread).
+//!
+//! **nnnoiseless RT güvenli DEĞİLDİR** (T008-A F1): FFT planlayıcısı (easyfft) thread-local
+//! önbellek kullanır; kurulumdaki ısıtma yalnız kuran thread'i ısıtır, ses thread'indeki ilk
+//! `process` allocation yapar. Bu yüzden yalnız `eval-engines` feature'ı ile derlenir
+//! (`dsp_eval`, testler); uygulama ve `call` onu hiç içermez.
+
+use core::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
+use sv_core::audio::{AudioFrame, BLOCK_10MS};
+use sv_core::pipeline::{
+    NoiseSuppressor, NsMode, RxChain, RxContext, RxStage, StageStatus, TxChain, TxContext, TxStage,
+};
+use sv_dsp_core::limiter::{LimiterConfig, LimiterError, SoftLimiter};
+
+#[cfg(feature = "eval-engines")]
+use crate::nnnoise::NnnoiseNs;
+use crate::sonora_stage::{SonoraAgc2, SonoraHpf, SonoraNs, SonoraNsLevel};
+
+/// Kip değişiminde ıslak/kuru karışımının süresi (örnek): 20 ms @ 48 kHz.
+pub const CROSSFADE_SAMPLES: u32 = 960;
+
+/// Denormal süpürme eşiği. Kaynak: `sv-engine/src/pipeline/front.rs`
+/// (`DENORMAL_FLUSH_THRESHOLD`, REVIEW T005-N1); döngü olmasın diye (sv-dsp, sv-engine'e
+/// bağlanmaz) burada aynı değerle kopyalanmıştır. Ortak yere taşıma ayrı iştir.
+pub const DENORMAL_FLUSH_THRESHOLD: f32 = 1.0e-20;
+
+/// `|x| < 1e-20` olan örnekleri `+0.0` yapar, süpürülen örnek sayısını döndürür; NaN'a
+/// dokunmaz. `sv-engine` `pipeline::flush_denormals` ile aynı davranış (kaynak ve gerekçe
+/// orada). RT güvenli.
+#[inline]
+pub fn flush_denormals(x: &mut [f32]) -> usize {
+    let mut n = 0usize;
+    for s in x {
+        let tiny = s.abs() < DENORMAL_FLUSH_THRESHOLD;
+        n += usize::from(tiny);
+        *s = if tiny { 0.0 } else { *s };
+    }
+    n
+}
+
+/// Zincirin kurulumu sırasında oluşan hata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DspError {
+    /// Limiter ayarı geçersiz.
+    #[error("dsp: limiter config: {0}")]
+    Limiter(#[from] LimiterError),
+    /// Zincirde aşama yeri kalmadı (`MAX_STAGES`).
+    #[error("dsp: chain is full")]
+    ChainFull,
+}
+
+/// NS motoru seçimi (`Hafif` kip).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NsEngineKind {
+    /// sonora (WebRTC NS portu). Varsayılan (ADR-005).
+    #[default]
+    Sonora,
+    /// nnnoiseless (RNNoise portu). Yalnız karşılaştırma (`eval-engines`): RT güvenli
+    /// değildir, ses thread'inde ilk işlemede allocation yapar (modül belgesi).
+    #[cfg(feature = "eval-engines")]
+    Nnnoiseless,
+}
+
+impl NsEngineKind {
+    /// Bu derlemede kullanılabilen motorlar (ürün derlemesinde yalnız sonora).
+    pub const AVAILABLE: &'static [NsEngineKind] = &[
+        NsEngineKind::Sonora,
+        #[cfg(feature = "eval-engines")]
+        NsEngineKind::Nnnoiseless,
+    ];
+
+    /// Motor ayrı bir thread'de kurulup ses thread'inde işlendiğinde de sıcak yolda
+    /// allocation yapmaz mı (`tests/no_alloc.rs` ile sabitlenir).
+    pub const fn rt_safe_across_threads(self) -> bool {
+        match self {
+            NsEngineKind::Sonora => true,
+            #[cfg(feature = "eval-engines")]
+            NsEngineKind::Nnnoiseless => false,
+        }
+    }
+}
+
+/// Zincir yapılandırması.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DspConfig {
+    /// NS motoru.
+    pub engine: NsEngineKind,
+    /// sonora NS düzeyi (yalnız [`NsEngineKind::Sonora`]).
+    pub sonora_level: SonoraNsLevel,
+    /// HPF/DC aşaması. sonora NS motoru HPF'yi kendi içinde uygular (WebRTC: NS açıkken
+    /// HPF zorunlu); bu durumda ayrı aşama kurulmaz.
+    pub hpf: bool,
+    /// AGC2 aşaması.
+    pub agc: bool,
+    /// Son aşama limiter ayarı (her zaman açık).
+    pub limiter: LimiterConfig,
+}
+
+impl Default for DspConfig {
+    fn default() -> Self {
+        Self {
+            engine: NsEngineKind::Sonora,
+            sonora_level: SonoraNsLevel::Moderate,
+            hpf: true,
+            agc: true,
+            limiter: LimiterConfig::default(),
+        }
+    }
+}
+
+const MODE_RAW: u8 = 0;
+const MODE_LIGHT: u8 = 1;
+const MODE_HIGH: u8 = 2;
+
+fn mode_to_u8(m: NsMode) -> u8 {
+    match m {
+        NsMode::Raw => MODE_RAW,
+        NsMode::Light => MODE_LIGHT,
+        NsMode::High => MODE_HIGH,
+    }
+}
+
+fn mode_from_u8(v: u8) -> NsMode {
+    match v {
+        MODE_RAW => NsMode::Raw,
+        MODE_HIGH => NsMode::High,
+        _ => NsMode::Light,
+    }
+}
+
+/// Çalışma zamanında kip seçimi (UI ↔ ses thread'i). Klonlar aynı atomiği paylaşır.
+///
+/// ```
+/// use sv_core::pipeline::NsMode;
+/// use sv_dsp::chain::DspControl;
+///
+/// let c = DspControl::new(NsMode::Light);
+/// let ui = c.clone();
+/// ui.set_mode(NsMode::Raw);
+/// assert_eq!(c.mode(), NsMode::Raw);
+/// ```
+#[derive(Debug, Clone)]
+pub struct DspControl {
+    mode: Arc<AtomicU8>,
+}
+
+impl DspControl {
+    /// Yeni denetim.
+    pub fn new(mode: NsMode) -> Self {
+        Self {
+            mode: Arc::new(AtomicU8::new(mode_to_u8(mode))),
+        }
+    }
+
+    /// İstenen kip (RT güvenli: tek atomik yazma).
+    pub fn set_mode(&self, mode: NsMode) {
+        self.mode.store(mode_to_u8(mode), Ordering::Relaxed);
+    }
+
+    /// İstenen kip.
+    pub fn mode(&self) -> NsMode {
+        mode_from_u8(self.mode.load(Ordering::Relaxed))
+    }
+
+    /// Zincirin uyguladığı kip: kademe A'da `High` → `Light` (AI yok).
+    pub fn effective_mode(&self) -> NsMode {
+        match self.mode() {
+            NsMode::Raw => NsMode::Raw,
+            NsMode::Light | NsMode::High => NsMode::Light,
+        }
+    }
+}
+
+impl Default for DspControl {
+    fn default() -> Self {
+        Self::new(NsMode::Light)
+    }
+}
+
+/// 10 ms blok işleyici (zincirdeki motorların ortak iç arayüzü).
+pub trait BlockProcessor: Send {
+    /// Teşhis adı.
+    fn name(&self) -> &'static str;
+    /// Algoritmik gecikme (48 kHz örnek), sabit.
+    fn latency_samples(&self) -> u32;
+    /// `input` (480 örnek) → `output` (480 örnek). `false`: blok işlenemedi (çıktı
+    /// tanımsız; sarmalayıcı kuru yolu kullanır). RT güvenli olmalı.
+    fn process(&mut self, input: &[f32], output: &mut [f32]) -> bool;
+}
+
+/// Sabit gecikme hattı (önceden ayrılmış halka).
+#[derive(Debug)]
+struct DelayLine {
+    buf: Vec<f32>,
+    pos: usize,
+}
+
+impl DelayLine {
+    fn new(delay: usize) -> Self {
+        Self {
+            buf: vec![0.0; delay],
+            pos: 0,
+        }
+    }
+
+    /// `x`'i gecikmeli değeriyle değiştirir.
+    #[inline]
+    fn tick(&mut self, x: f32) -> f32 {
+        match self.buf.get_mut(self.pos) {
+            Some(slot) => {
+                let y = *slot;
+                *slot = x;
+                self.pos += 1;
+                if self.pos >= self.buf.len() {
+                    self.pos = 0;
+                }
+                y
+            }
+            None => x,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.pos = 0;
+    }
+}
+
+/// Bir motoru kipe bağlı ıslak/kuru karışımla saran aşama. `TxStage` ve
+/// `NoiseSuppressor` olarak kullanılabilir.
+pub struct Moded<P: BlockProcessor> {
+    proc: P,
+    control: DspControl,
+    dry: DelayLine,
+    wet: Box<[f32; BLOCK_10MS]>,
+    input: Box<[f32; BLOCK_10MS]>,
+    /// Islak yol ağırlığı (0 = kuru, 1 = ıslak).
+    mix: f32,
+    step: f32,
+}
+
+impl<P: BlockProcessor> core::fmt::Debug for Moded<P> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Moded")
+            .field("proc", &self.proc.name())
+            .field("mix", &self.mix)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: BlockProcessor> Moded<P> {
+    /// Sarar; başlangıç karışımı denetimdeki kipe göre (geçiş olmadan).
+    pub fn new(proc: P, control: DspControl) -> Self {
+        let delay = proc.latency_samples() as usize;
+        let mix = Self::target_for(&control);
+        Self {
+            proc,
+            control,
+            dry: DelayLine::new(delay),
+            wet: Box::new([0.0; BLOCK_10MS]),
+            input: Box::new([0.0; BLOCK_10MS]),
+            mix,
+            step: 1.0 / CROSSFADE_SAMPLES as f32,
+        }
+    }
+
+    fn target_for(control: &DspControl) -> f32 {
+        if control.effective_mode() == NsMode::Raw {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    /// İçteki motor.
+    pub fn inner(&self) -> &P {
+        &self.proc
+    }
+
+    /// Islak yol ağırlığı (test/teşhis).
+    pub fn mix(&self) -> f32 {
+        self.mix
+    }
+
+    fn run(&mut self, block: &mut AudioFrame) -> StageStatus {
+        let x = block.as_mut_slice();
+        if x.len() != BLOCK_10MS {
+            // Sözleşme dışı blok boyu: dokunma (pipeline hep 480 verir).
+            return StageStatus::Bypassed;
+        }
+        self.input.copy_from_slice(x);
+        let ok = self.proc.process(&self.input[..], &mut self.wet[..]);
+        // Motor çıkışı subnormal taşıyabilir (nnnoiseless sessizlikte; ölçüm
+        // `tests/behavior.rs`): sonraki aşamaya temiz girsin.
+        let _ = flush_denormals(&mut self.wet[..]);
+        let target = Self::target_for(&self.control);
+        let mut mix = self.mix;
+        for ((y, w), xin) in x.iter_mut().zip(self.wet.iter()).zip(self.input.iter()) {
+            let d = self.dry.tick(*xin);
+            if mix < target {
+                mix = (mix + self.step).min(target);
+            } else if mix > target {
+                mix = (mix - self.step).max(target);
+            }
+            let wv = if ok && w.is_finite() { *w } else { d };
+            *y = if mix >= 1.0 {
+                wv
+            } else if mix <= 0.0 {
+                d
+            } else {
+                wv * mix + d * (1.0 - mix)
+            };
+        }
+        self.mix = mix;
+        if ok {
+            StageStatus::Processed
+        } else {
+            StageStatus::Bypassed
+        }
+    }
+
+    /// `TxStage::reset`/`NoiseSuppressor::reset`. **Motor durumunu temizlemez**: motorların
+    /// allocation'sız sıfırlaması yok (sonora `initialize` ayırır), bu yüzden motorun iç
+    /// tamponları ve uyarlanmış durumu (gürültü kestirimi, örtüşme penceresi, AGC kazancı)
+    /// korunur ve sonraki bloklarla uyarlanarak toparlanır. Yalnız kuru gecikme hattı ve
+    /// karışım sıfırlanır.
+    ///
+    /// **Reset bir gizlilik mekanizması değildir** (T008-A F11): reset sonrası ilk bloklarda
+    /// motorun önceki sesten kalan iç durumu çıkışa sızabilir. Susturulmuş sesin
+    /// gönderilmemesi pipeline'ın susturmada zincire sıfır vermesine dayanır (T005-N3;
+    /// `sv-engine/tests/dsp_chain.rs`), reset'e değil.
+    fn clear(&mut self) {
+        self.dry.clear();
+        self.mix = Self::target_for(&self.control);
+    }
+}
+
+impl<P: BlockProcessor> TxStage for Moded<P> {
+    fn name(&self) -> &'static str {
+        self.proc.name()
+    }
+
+    fn latency_samples(&self) -> u32 {
+        self.proc.latency_samples()
+    }
+
+    fn process(&mut self, block: &mut AudioFrame, _ctx: &TxContext) -> StageStatus {
+        self.run(block)
+    }
+
+    fn reset(&mut self) {
+        self.clear();
+    }
+}
+
+impl<P: BlockProcessor> NoiseSuppressor for Moded<P> {
+    fn mode(&self) -> NsMode {
+        self.control.effective_mode()
+    }
+
+    fn latency_samples(&self) -> u32 {
+        self.proc.latency_samples()
+    }
+
+    fn suppress(&mut self, block: &mut AudioFrame, _ctx: &TxContext) -> StageStatus {
+        self.run(block)
+    }
+
+    fn reset(&mut self) {
+        self.clear();
+    }
+}
+
+/// Zincir girişindeki sonlu örneklerin sınırı (±8,0 ≈ +18 dBFS). Gerçek yakalama ±1,0
+/// aralığındadır; bunun çok üstündeki sonlu değerler (ör. 1e30, `f32::MAX`) motorların
+/// FFT/enerji hesaplarında taşmaya ve nnnoiseless/easyfft'te tanımsız davranışa yol açar
+/// (T008-A F2). Sınır, limiter'ın kendi aralığının (±1,0) üstünde kalır: makul aşırı
+/// sürmeyi bozmadan yalnız saçma değerleri keser.
+pub const INPUT_CLAMP: f32 = 8.0;
+
+/// Zincir girişi (T005 devir eki, T008-A F2): sonlu olmayan örnekleri sıfırlar, sonlu
+/// örnekleri ±[`INPUT_CLAMP`]'e sınırlar ve denormalleri süpürür. RT güvenli.
+#[derive(Debug, Default)]
+pub struct InputGuard;
+
+impl TxStage for InputGuard {
+    fn name(&self) -> &'static str {
+        "input-guard"
+    }
+
+    fn process(&mut self, block: &mut AudioFrame, _ctx: &TxContext) -> StageStatus {
+        guard(block.as_mut_slice());
+        StageStatus::Processed
+    }
+}
+
+impl RxStage for InputGuard {
+    fn name(&self) -> &'static str {
+        "input-guard"
+    }
+
+    fn process(&mut self, block: &mut AudioFrame, _ctx: &RxContext) -> StageStatus {
+        guard(block.as_mut_slice());
+        StageStatus::Processed
+    }
+}
+
+#[inline]
+fn guard(x: &mut [f32]) {
+    for s in x.iter_mut() {
+        *s = if s.is_finite() {
+            s.clamp(-INPUT_CLAMP, INPUT_CLAMP)
+        } else {
+            0.0
+        };
+    }
+    let _ = flush_denormals(x);
+}
+
+/// Son aşama: yumuşak limiter (`sv-dsp-core`; gecikmesiz, eşik altında bit düzeyinde
+/// geçirgen). Kipten bağımsız her zaman açıktır.
+#[derive(Debug)]
+pub struct LimiterStage {
+    lim: SoftLimiter,
+    clipped: u64,
+}
+
+impl LimiterStage {
+    /// Kurar.
+    pub fn new(cfg: LimiterConfig) -> Result<Self, DspError> {
+        Ok(Self {
+            lim: SoftLimiter::new(cfg)?,
+            clipped: 0,
+        })
+    }
+
+    /// Yumuşak kırpıcının devreye girdiği toplam örnek sayısı.
+    pub fn clipped(&self) -> u64 {
+        self.clipped
+    }
+}
+
+impl TxStage for LimiterStage {
+    fn name(&self) -> &'static str {
+        "limiter"
+    }
+
+    fn process(&mut self, block: &mut AudioFrame, _ctx: &TxContext) -> StageStatus {
+        let r = self.lim.process(block.as_mut_slice());
+        self.clipped = self.clipped.saturating_add(u64::from(r.clipped));
+        StageStatus::Processed
+    }
+
+    fn reset(&mut self) {
+        self.lim.reset();
+    }
+}
+
+fn push_pre(chain: &mut TxChain, s: Box<dyn TxStage>) -> Result<(), DspError> {
+    chain.pre_ns.push(s).map_err(|_| DspError::ChainFull)
+}
+
+fn push_post(chain: &mut TxChain, s: Box<dyn TxStage>) -> Result<(), DspError> {
+    chain.post_ns.push(s).map_err(|_| DspError::ChainFull)
+}
+
+/// NS motorunu kurar (RT dışında).
+pub fn build_noise_suppressor(cfg: &DspConfig, control: &DspControl) -> Box<dyn NoiseSuppressor> {
+    match cfg.engine {
+        NsEngineKind::Sonora => {
+            Box::new(Moded::new(SonoraNs::new(cfg.sonora_level), control.clone()))
+        }
+        #[cfg(feature = "eval-engines")]
+        NsEngineKind::Nnnoiseless => Box::new(Moded::new(NnnoiseNs::new(), control.clone())),
+    }
+}
+
+/// Var olan zincire (sonuna) DSP aşamalarını ekler: giriş koruması → HPF → NS → AGC2 →
+/// limiter. Zincirde NS zaten varsa değiştirilir. RT dışında çağrılır (allocation yapar).
+pub fn populate_tx_chain(
+    chain: &mut TxChain,
+    cfg: &DspConfig,
+    control: &DspControl,
+) -> Result<(), DspError> {
+    push_pre(chain, Box::new(InputGuard))?;
+    // sonora NS, WebRTC gibi HPF'yi kendisi uygular (NS açıkken HPF zorunlu; alt bantta,
+    // 16 kHz'de): ayrı HPF yalnız başka motorla eklenir (çift süzme olmasın).
+    if cfg.hpf && cfg.engine != NsEngineKind::Sonora {
+        push_pre(
+            chain,
+            Box::new(Moded::new(SonoraHpf::new(), control.clone())),
+        )?;
+    }
+    chain.noise_suppressor = Some(build_noise_suppressor(cfg, control));
+    if cfg.agc {
+        push_post(
+            chain,
+            Box::new(Moded::new(SonoraAgc2::new(), control.clone())),
+        )?;
+    }
+    push_post(chain, Box::new(LimiterStage::new(cfg.limiter)?))?;
+    Ok(())
+}
+
+/// Giden zinciri kurar (RT dışında).
+pub fn build_tx_chain(cfg: &DspConfig, control: &DspControl) -> Result<Box<TxChain>, DspError> {
+    let mut chain = Box::new(TxChain::new());
+    populate_tx_chain(&mut chain, cfg, control)?;
+    Ok(chain)
+}
+
+/// Gelen zinciri kurar: yalnız giriş koruması (geçirgen, gecikme 0).
+pub fn build_rx_chain() -> Box<RxChain> {
+    let mut chain = Box::new(RxChain::new());
+    // Boş listeye ilk ekleme başarısız olamaz; olursa zincir yine geçirgendir.
+    let _ = chain.stages.push(Box::new(InputGuard));
+    chain
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::float_cmp
+)]
+mod tests {
+    use super::*;
+
+    /// Sahte motor: `delay` örnek gecikmeyle `gain` uygular; `fail` iken başarısız.
+    struct Fake {
+        line: DelayLine,
+        delay: u32,
+        gain: f32,
+        fail: bool,
+    }
+
+    impl Fake {
+        fn new(delay: u32, gain: f32) -> Self {
+            Self {
+                line: DelayLine::new(delay as usize),
+                delay,
+                gain,
+                fail: false,
+            }
+        }
+    }
+
+    impl BlockProcessor for Fake {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn latency_samples(&self) -> u32 {
+            self.delay
+        }
+        fn process(&mut self, input: &[f32], output: &mut [f32]) -> bool {
+            for (o, i) in output.iter_mut().zip(input) {
+                *o = self.line.tick(*i) * self.gain;
+            }
+            !self.fail
+        }
+    }
+
+    fn ramp_block(start: usize) -> AudioFrame {
+        let mut b = AudioFrame::silence(BLOCK_10MS).unwrap();
+        for (k, s) in b.as_mut_slice().iter_mut().enumerate() {
+            *s = ((start + k) % 997) as f32 / 997.0 - 0.5;
+        }
+        b
+    }
+
+    #[test]
+    fn denormal_threshold_matches_engine() {
+        // sv-engine `pipeline::DENORMAL_FLUSH_THRESHOLD` ile aynı (kopya; T005-N1).
+        assert_eq!(DENORMAL_FLUSH_THRESHOLD, 1.0e-20);
+        let mut x = [
+            1e-21f32,
+            -1e-21,
+            1e-19,
+            0.0,
+            f32::MIN_POSITIVE / 2.0,
+            0.5,
+            f32::NAN,
+        ];
+        assert_eq!(flush_denormals(&mut x), 4);
+        assert_eq!(&x[..6], &[0.0, 0.0, 1e-19, 0.0, 0.0, 0.5]);
+        assert!(x[6].is_nan());
+    }
+
+    #[test]
+    fn control_maps_modes() {
+        let c = DspControl::default();
+        assert_eq!(c.mode(), NsMode::Light);
+        c.set_mode(NsMode::High);
+        assert_eq!(c.mode(), NsMode::High);
+        assert_eq!(c.effective_mode(), NsMode::Light);
+        c.set_mode(NsMode::Raw);
+        assert_eq!(c.clone().effective_mode(), NsMode::Raw);
+    }
+
+    #[test]
+    fn raw_is_delayed_passthrough_light_is_wet() {
+        let control = DspControl::new(NsMode::Raw);
+        let mut m = Moded::new(Fake::new(7, 2.0), control.clone());
+        let ctx = TxContext::default();
+        let mut input = Vec::new();
+        let mut out = Vec::new();
+        for i in 0..4 {
+            let mut b = ramp_block(i * BLOCK_10MS);
+            input.extend_from_slice(b.as_slice());
+            assert_eq!(m.suppress(&mut b, &ctx), StageStatus::Processed);
+            out.extend_from_slice(b.as_slice());
+        }
+        // Ham: girişin tam 7 örnek gecikmiş hâli (bit düzeyinde).
+        assert_eq!(&out[7..], &input[..input.len() - 7]);
+        assert!(out[..7].iter().all(|s| *s == 0.0));
+        assert_eq!(NoiseSuppressor::mode(&m), NsMode::Raw);
+        // Hafif'e geç: geçişten sonra çıkış = 2 × gecikmiş giriş.
+        control.set_mode(NsMode::Light);
+        let mut prev = *out.last().unwrap();
+        let mut max_step = 0.0f32;
+        for i in 4..12 {
+            let mut b = ramp_block(i * BLOCK_10MS);
+            input.extend_from_slice(b.as_slice());
+            m.suppress(&mut b, &ctx);
+            for s in b.as_slice() {
+                max_step = max_step.max((s - prev).abs());
+                prev = *s;
+            }
+            out.extend_from_slice(b.as_slice());
+        }
+        assert_eq!(m.mix(), 1.0);
+        let n = out.len();
+        for k in n - BLOCK_10MS..n {
+            assert_eq!(out[k], input[k - 7] * 2.0);
+        }
+        // Rampanın kendi sıçraması (997'de bir) dışında geçiş yumuşak: adım ≤ doğal sıçrama.
+        assert!(max_step <= 2.0 + 1e-3, "{max_step}");
+        // Gecikme beyanı kipten bağımsız.
+        assert_eq!(NoiseSuppressor::latency_samples(&m), 7);
+    }
+
+    #[test]
+    fn crossfade_is_bounded_by_both_paths() {
+        // Sabit 0.25 girişte ıslak 0.5, kuru 0.25: geçiş boyunca çıkış iki değer arasında ve
+        // örnek başına adım 0.25 / CROSSFADE_SAMPLES'tan büyük değil.
+        let control = DspControl::new(NsMode::Light);
+        let mut m = Moded::new(Fake::new(0, 2.0), control.clone());
+        let ctx = TxContext::default();
+        let mut b = AudioFrame::silence(BLOCK_10MS).unwrap();
+        b.as_mut_slice().fill(0.25);
+        m.process(&mut b, &ctx);
+        assert!(b.as_slice().iter().all(|s| *s == 0.5));
+        control.set_mode(NsMode::Raw);
+        let mut prev = 0.5f32;
+        for _ in 0..3 {
+            b.as_mut_slice().fill(0.25);
+            m.process(&mut b, &ctx);
+            for s in b.as_slice() {
+                assert!((0.25..=0.5).contains(s));
+                assert!((prev - s).abs() <= 0.25 / CROSSFADE_SAMPLES as f32 + 1e-6);
+                prev = *s;
+            }
+        }
+        assert_eq!(prev, 0.25);
+        assert_eq!(m.mix(), 0.0);
+    }
+
+    #[test]
+    fn failing_engine_bypasses_with_dry_signal() {
+        let control = DspControl::new(NsMode::Light);
+        let mut f = Fake::new(3, 5.0);
+        f.fail = true;
+        let mut m = Moded::new(f, control);
+        let mut b = ramp_block(0);
+        let input = b.as_slice().to_vec();
+        assert_eq!(
+            m.process(&mut b, &TxContext::default()),
+            StageStatus::Bypassed
+        );
+        // Kuru yol, aynı gecikmeyle.
+        assert_eq!(&b.as_slice()[3..], &input[..BLOCK_10MS - 3]);
+        // Sözleşme dışı blok boyu: dokunulmaz.
+        let mut short = AudioFrame::silence(100).unwrap();
+        short.as_mut_slice().fill(0.3);
+        assert_eq!(
+            m.process(&mut short, &TxContext::default()),
+            StageStatus::Bypassed
+        );
+        assert!(short.as_slice().iter().all(|s| *s == 0.3));
+    }
+
+    #[test]
+    fn input_guard_and_rx_chain() {
+        let mut rx = build_rx_chain();
+        assert_eq!(rx.latency_samples(), 0);
+        let mut b = AudioFrame::silence(BLOCK_10MS).unwrap();
+        let s = b.as_mut_slice();
+        s[0] = 1e-34;
+        s[1] = f32::NAN;
+        s[2] = f32::INFINITY;
+        s[3] = 0.25;
+        s[4] = 1e30;
+        s[5] = -f32::MAX;
+        s[6] = 7.5;
+        s[7] = f32::NEG_INFINITY;
+        let r = rx.process(&mut b, &RxContext::default());
+        assert_eq!(r.bypassed, 0);
+        assert_eq!(
+            &b.as_slice()[..8],
+            &[0.0, 0.0, 0.0, 0.25, INPUT_CLAMP, -INPUT_CLAMP, 7.5, 0.0]
+        );
+    }
+
+    #[test]
+    fn chain_layout_and_latency() {
+        let control = DspControl::default();
+        let sonora = build_tx_chain(&DspConfig::default(), &control).unwrap();
+        // sonora: giriş koruması (HPF NS içinde) | NS | AGC2, limiter.
+        let names: Vec<&str> = sonora.pre_ns.iter().map(|s| s.name()).collect();
+        assert_eq!(names, ["input-guard"]);
+        let names: Vec<&str> = sonora.post_ns.iter().map(|s| s.name()).collect();
+        assert_eq!(names, ["sonora-agc2", "limiter"]);
+        assert_eq!(
+            sonora.latency_samples(),
+            crate::sonora_stage::SONORA_NS_LATENCY
+        );
+        control.set_mode(NsMode::Raw);
+        assert_eq!(
+            sonora.latency_samples(),
+            crate::sonora_stage::SONORA_NS_LATENCY
+        );
+        assert_eq!(
+            sonora.noise_suppressor.as_deref().map(|n| n.mode()),
+            Some(NsMode::Raw)
+        );
+        control.set_mode(NsMode::Light);
+        #[cfg(feature = "eval-engines")]
+        {
+            let cfg = DspConfig {
+                engine: NsEngineKind::Nnnoiseless,
+                ..DspConfig::default()
+            };
+            let nn = build_tx_chain(&cfg, &control).unwrap();
+            let names: Vec<&str> = nn.pre_ns.iter().map(|s| s.name()).collect();
+            assert_eq!(names, ["input-guard", "sonora-hpf"]);
+            assert_eq!(nn.latency_samples(), crate::nnnoise::NNNOISE_LATENCY);
+            control.set_mode(NsMode::Raw);
+            assert_eq!(nn.latency_samples(), crate::nnnoise::NNNOISE_LATENCY);
+            assert_eq!(
+                nn.noise_suppressor.as_deref().map(|n| n.mode()),
+                Some(NsMode::Raw)
+            );
+        }
+        // Geçersiz limiter ayarı reddedilir.
+        let bad = DspConfig {
+            limiter: LimiterConfig {
+                threshold: 2.0,
+                ..LimiterConfig::default()
+            },
+            ..DspConfig::default()
+        };
+        assert!(matches!(
+            build_tx_chain(&bad, &control),
+            Err(DspError::Limiter(_))
+        ));
+    }
+}

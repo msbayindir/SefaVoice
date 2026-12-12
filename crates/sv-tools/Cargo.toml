@@ -11,6 +11,8 @@ repository.workspace = true
 sv-core.workspace = true
 sv-audio-io.workspace = true
 sv-dsp-core.workspace = true
+# dsp_eval ve call --ns (T008-A).
+sv-dsp.workspace = true
 sv-codec.workspace = true
 sv-jitter.workspace = true
 sv-net.workspace = true

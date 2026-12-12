@@ -3180,9 +3180,11 @@ dependencies = [
 name = "sv-dsp"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc",
  "nnnoiseless",
  "sonora",
  "sv-core",
+ "sv-dsp-core",
  "thiserror 2.0.21",
 ]
 
@@ -3205,6 +3207,7 @@ dependencies = [
  "sv-audio-io",
  "sv-codec",
  "sv-core",
+ "sv-dsp",
  "sv-dsp-core",
  "sv-jitter",
  "sv-net",
@@ -3277,6 +3280,7 @@ dependencies = [
  "sv-audio-io",
  "sv-codec",
  "sv-core",
+ "sv-dsp",
  "sv-dsp-core",
  "sv-engine",
  "sv-jitter",
