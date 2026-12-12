@@ -9,8 +9,13 @@ license.workspace = true
 repository.workspace = true
 [dependencies]
 sv-core.workspace = true
+# Son aşama yumuşak limiter (T008-A; entegratör onayı 2026-12-12).
+sv-dsp-core.workspace = true
 sonora.workspace = true
 nnnoiseless.workspace = true
 thiserror.workspace = true
+[dev-dependencies]
+# Sıcak yolda allocation yokluğu testi (tests/no_alloc.rs).
+assert_no_alloc.workspace = true
 [lints]
 workspace = true
