@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="SefaVoice logo">
+  <defs>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="20" y1="30" x2="108" y2="98">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#0f172a"/>
+  <!-- two peers -->
+  <circle cx="30" cy="64" r="9" fill="url(#g)"/>
+  <circle cx="98" cy="64" r="9" fill="url(#g)"/>
+  <!-- voice waveform travelling directly between them -->
+  <g stroke="url(#g)" stroke-width="6" stroke-linecap="round">
+    <line x1="48" y1="56" x2="48" y2="72"/>
+    <line x1="58" y1="44" x2="58" y2="84"/>
+    <line x1="68" y1="34" x2="68" y2="94"/>
+    <line x1="78" y1="50" x2="78" y2="78"/>
+  </g>
+</svg>

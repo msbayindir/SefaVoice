@@ -47,3 +47,16 @@ Kanıt: `spikes/s5-dsp-ai/RESULT.md` (dal `t000/dsp`), CI koşuları 47702753767
 - **Sert ölçütlere eklendi (5):** aday, TX sıcak yolunda allocation yapmaz **ya da** TX thread'inden SPSC ile beslenen, kendi thread'inde çalışan izole bir aşamada koşar; izole aşamanın eklediği gecikme ve deadline kaçırmada `Hafif`e düşme davranışı bake-off'ta ölçülür. DFN3 ancak bu izole biçimde aday kalır.
 - **Sabitleme:** DFN3 için tract `=0.21.4` ve ndarray `=0.15.6` (DeepFilterNet'in kendi lock'undaki sürümler). tract 0.21.20'nin uyumsuz olduğu **çıkarımdır, denenmedi.** Eski tract'e bağlılık + 2024-10'dan beri hareketsiz repo, DFN3 riskini büyütür.
 - Varsayılan kip **`Hafif` olarak kalır**; AI kipi T008 bake-off'una bağlıdır.
+
+## Ek B — tract güvenlik kaydı ve DFN3'ün workspace'ten çıkarılması (2026-12-06)
+Kanıt: T001 ilk CI koşusu (`cargo deny check advisories`, `cargo audit`): DFN3 için sabitlenen tract `=0.21.4` zincirinde `tract-nnef` için bilinen güvenlik kaydı (NNEF tensör ayrıştırıcısında tamsayı taşması → model yüklemede sınır dışı okuma) ve bakımsız `paste` / `anymap2` uyarıları.
+
+**Karar:** `deep_filter`, `tract-*` ve yalnız onlar için sabitlenen `ndarray` **T001 workspace'inden tamamen çıkarılır** (`[workspace.dependencies]`, `sv-ai` `dfn3` feature'ı, `Cargo.lock`, `deny.toml` `allow-git`). `deny.toml`'a istisna **yazılmaz**.
+
+Gerekçe: AI kipi isteğe bağlıdır ve hangi modelin gireceği T008 bake-off'unda belirlenecektir; o güne dek `Cargo.lock`'ta bilinen açık taşımanın karşılığı yok. İstisna kalıcılaşma eğilimindedir.
+
+Sonuçları:
+- `sv-ai` T001'de boş iskelet olarak kalır (bağımlılıksız).
+- T008 bake-off'una **sert ölçüt 6** eklenir: adayın bağımlılık zinciri `cargo deny check` ve `cargo audit`'ten **istisnasız** geçer. DFN3 ancak açığı kapatan bir tract sürümüyle derlenebiliyorsa aday kalır; aksi halde elenir. AI bağımlılıkları T008'de entegratör sırasından yeniden eklenir.
+- Ek A'daki "Sabitleme" maddesi (tract `=0.21.4`, ndarray `=0.15.6`) T001 için **geçersizdir**; yalnız T000 spike kaydı olarak kalır (`spikes/` workspace dışıdır ve denetime girmez).
+

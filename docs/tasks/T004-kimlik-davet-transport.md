@@ -1,6 +1,6 @@
 # T004 — Kimlik, davet ve güvenli transport (LAN)
 
-**Durum:** PLANNED
+**Durum:** ACCEPTED (kısmi) — 2026-12-07, `main-rqaht3` `323d998`; fuzz ≥1 saat bağımsız doğrulanmadı, paket yakalama çalıştırılmadı ([REVIEW](../REVIEW.md) "T004")
 
 ## Amaç
 Kimlik anahtarı ve sır deposu, davet biçimi, TLS doğrulayıcıları, Auth, quinn tabanlı `Transport`, tohumlu bozma katmanı ve sentetik uçtan uca test.
@@ -31,6 +31,12 @@ T001. T005 bunu bekler. T002 ve T003 ile paralel.
 - **Ön-yetki sınırları:** ≤4 bekleyen el sıkışma, IP başına sınır, token bucket, Retry, `max_concurrent_bidi_streams = 1`, uni = 0, küçük pencereler, 5 s Auth zaman aşımı, Auth öncesi datagram atma.
 - **mDNS:** yalnızca etkin davetle hosting sırasında; örnek adı `HMAC(sır, "mdns")` kısaltması.
 - **Bozma katmanı:** `Transport` sarmalayıcısı; tohumlu kayıp/burst/gecikme/jitter/yeniden sıralama/çoğaltma/hız sınırı/kopma.
+
+## İnceleme sonrası kararlar (2026-12-07, bağlayıcı)
+- "5 hata daveti yakar" kuralı kaldırıldı ([SECURITY §4](../SECURITY.md)).
+- TX uyandırma çağrısı (frame başına bir `unpark`): kural istisnası **kullanıcı tarafından onaylandı (2026-12-07)** — [ARCHITECTURE §2](../ARCHITECTURE.md); ölçüm testi bu görevde eklenir.
+- mDNS soketi T006'ya taşındı; bu görev yalnız örnek adı türetir.
+- Ayrıntı ve ertelenenler: [REVIEW](../REVIEW.md) "T004".
 
 ## Güvenlik / gerçek zamanlı sınırlar
 Özel kripto yok. Sır/anahtar/davet/IP hiçbir düzeyde loglanmaz. Tüm ağ girdisi boyut ve aralık denetimli; ayrıştırıcılar panik üretmez. Varsayılanda eş dışında hiçbir hedefe paket gönderilmez. Firewall/UPnP'ye dokunulmaz. Ses datagramı gönderim/alım yolunda allocation'dan kaçınılır (ölçülür, raporlanır).

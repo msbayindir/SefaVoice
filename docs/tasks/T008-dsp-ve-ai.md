@@ -1,6 +1,6 @@
 # T008 — DSP zinciri ve AI gürültü bastırma bake-off'u
 
-**Durum:** PLANNED
+**Durum:** IN_PROGRESS — kademe A (2026-12-12)
 
 ## Amaç
 Giden ve gelen ses işleme zincirlerini kurmak; `Ham` / `Hafif` / `Yüksek (AI)` kiplerini sağlamak; AI adayını kontrollü A/B ve ölçümle seçmek.
@@ -17,6 +17,13 @@ T007. T012 bunu bekler. T009, T010, T011 ile paralel.
 ## Yetkili dosyalar/modüller
 `crates/sv-dsp/**`, `crates/sv-ai/**`, `models/**`, `crates/sv-tools/src/bin/dsp_eval.rs`. `pipeline.rs`'e **yazılmaz**; `TxStage` / `RxStage` / `NoiseSuppressor` kullanılır.
 
+### Kapsam ve sıra kararı (entegratör, 2026-12-12 — bağlayıcı)
+Kullanıcı Windows PC'sinden uzakta; M1 (T007) koşulamıyor. Beklemek yerine T008 **iki kademeye** bölündü (plan sapması: "T007 kabul edilmiş" önkoşulu kademe A için kaldırıldı):
+- **Kademe A (şimdi):** klasik zincir — `Ham` ve `Hafif` kipleri (HPF → tek NS motoru [sonora NS; nnnoiseless karşılaştırma adayı] → AGC2 → limiter), giden zincir; gelen zincir geçirgen. Varsayılan `Hafif`. Devir eklerinin tümü (denormal, gecikme beyanı, susturma/gizlilik). `dsp_eval` yalnız **sentetik** sinyallerle (gerçek değerlendirme kümesi yok; ViSQOL/DNSMOS bu kademede yok). AEC3 bu kademede **bağlanmaz** (varsayılan kapalı; kademe B). Yeni bağımlılık yok (`sonora`, `nnnoiseless` zaten workspace'te); `Cargo.lock` değişmemeli.
+- **Kademe B (M1'den sonra):** AI bake-off, AEC, kör dinleme, iki PC'de süre ölçümü, model lisansları.
+- **Ek yetkili dosyalar (kademe A):** `crates/sv-app/src/**` (yalnız zincir fabrikalarının bağlanması ve "Gürültü azaltma" aç/kapa kutusu), `crates/sv-engine/tests/**` (gizlilik/gecikme testleri), `crates/sv-tools/src/bin/call.rs` (yalnız `--ns ham|hafif` bayrağı; varsayılan davranışı CI için değişmeyecekse). `pipeline*` ve `sv-core` **yasak**; sözleşme yetmiyorsa dur ve bildir.
+- Kademe A kabulü: kod + CI; gerçek cihazda dinleme ve süre ölçümü **T008-GC** olarak kullanıcıya kalır.
+
 ## İlgili ADR
 [005](../adr/ADR-005-dsp-ve-ai.md), [009](../adr/ADR-009-paketleme.md)
 
@@ -29,6 +36,13 @@ T007. T012 bunu bekler. T009, T010, T011 ile paralel.
 - **Deadline koruması:** NS frame süresi p99 bütçeyi aşarsa histerezisle `Hafif`e düş; `EngineEvent` ile UI'ya bildir.
 - 50 Hz/harmonik uğultu ve impuls/click için hafif filtreler **yalnızca** A/B'de ünsüzleri ve transiyentleri bozmadığı gösterilirse eklenir.
 - `dsp_eval`: dosya kümesi üzerinde kip/zincir karşılaştırması; SI-SDR, STOI, ViSQOL, DNSMOS; frame süre histogramı.
+
+## Devir ekleri (2026-12-07, bağlayıcı — T005 incelemesinden)
+- **Denormal:** RxChain ve TxChain **girişinde** `flush_denormals` uygulanır (bugün aşamalar süpürülmemiş girdi alıyor: RX'te çözücünün ≈1e-34 değerleri, TX'in 48 kHz yolunda ham yakalama). Her aşama için sayısal sessizlikte süre testi.
+- **Gecikme beyanı (T005-D7):** gecikme ekleyen her aşama `latency_samples()` değerini doğru bildirir ve testle sabitlenir; yanlış beyan, susturma öncesi sesi açılıştan sonra gönderir.
+- **Susturma:** aşamalar `TxContext::muted` iken sıfır girdiyle kararlı çalışır; gizlilik kuralı ("mute/deafen etkinken yakalanan hiçbir örnek gönderilmez") aşama eklenince `privacy` testleriyle yeniden doğrulanır.
+- **AEC referansı:** `take_aec_reference()` / `renew_aec_reference()` kullanılır; cihaz zamanı hizası gerekiyorsa `sv-core` sözleşme isteği (T002-D2).
+- Zincir, `set_tx_chain_factory` / `set_rx_chain_factory` genişleme noktalarından bağlanır; `pipeline.rs`'e yazılmaz.
 
 ## Güvenlik / gerçek zamanlı sınırlar
 Aşamaların `process` yolunda allocation yok; model durumu önceden ayrılır. Model dosyası güvenilmeyen girdidir (özet + boyut denetimi). `ort` kullanılırsa `default-features = false` ve yalnızca statik bağlama. Ağırlık lisansı belirsiz model depoya ve dağıtıma **girmez**.

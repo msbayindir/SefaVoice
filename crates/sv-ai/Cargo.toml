@@ -1,0 +1,16 @@
+[package]
+name = "sv-ai"
+description = "AI gürültü bastırma adayları (T008; ADR-005 Ek B: bağımlılıklar bake-off sonrası)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sv-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

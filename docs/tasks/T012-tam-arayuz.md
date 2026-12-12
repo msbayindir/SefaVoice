@@ -32,6 +32,11 @@ T008–T011. T013 bunu bekler.
 - Tray'e küçültme, otomatik yeniden bağlanma göstergesi, isteğe bağlı Windows ile başlat (varsayılan kapalı).
 - Görünürken istatistik için `request_repaint_after(250 ms)`; gizliyken çizim yok.
 
+## Devir ekleri (2026-12-07, bağlayıcı — T005/T006 incelemelerinden)
+- **SAS istemi (T006-D3):** istem bağlantı nesil numarasıyla eşlenir; güvenlik açısından kritik olaylar (SAS istemi, eş değiştirme uyarısı, hata) dolu kuyrukta atılmaz; `dropped_events` istatistik ekranında görünür.
+- Susturma/sağırlaştırma göstergesi `media_status().confirmed` ile; reddedilen komuttan sonra UI durumu iyimser olmaz.
+- Gerekirse `EngineEvent::LocalMediaState` ve `sv-net` erişimcisi için sözleşme isteği (T005-SC).
+
 ## Güvenlik / gerçek zamanlı sınırlar
 UI motoru bloke etmez; uzun işler UI thread'inde yapılmaz. Davet ve SAS metinleri loglanmaz. Tehlikeli eylemler (eşi unut, kimlik yenile, UPnP) açık onay ister. Varsayılanlar güvenli: STUN/UPnP/otomatik başlat kapalı.
 

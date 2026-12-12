@@ -1,0 +1,4 @@
+# Statik CRT (ADR-009): release ikilisi VC çalışma zamanı DLL'lerine bağlanmaz.
+# Doğrulama: CI'da `dumpbin /dependents` adımı.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

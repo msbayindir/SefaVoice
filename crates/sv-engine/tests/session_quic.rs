@@ -1,0 +1,1241 @@
+//! Oturum: gerçek QUIC (yalnız loopback; dış ağ yok, ses aygıtı yok).
+//!
+//! - MITM düzeneği: araya giren (davet metnini değiştirmiş) iki ayrı TLS oturumu kurar;
+//!   iki gerçek ucun gördüğü SAS kelimeleri farklıdır.
+//! - Uçtan uca `SessionHandle`: davet → çift SAS onayı → eşleşme; ret → iz yok; kullanılmış
+//!   davet açık hata; "yeniden başlatma" (yeni tutamaç, aynı depo) sonrası davetsiz arama.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sv_core::engine::{SessionCommand, SessionState};
+use sv_core::net::control::{Candidate, CandidateList};
+use sv_core::redact::SecretString;
+use sv_engine::session::{
+    CandidateSource, RuntimeConfig, SessionConfig, SessionEvent, SessionHandle, sas_words_text,
+    text,
+};
+use sv_net::identity::Identity;
+use sv_net::invite::InviteCode;
+use sv_net::transport::{EndpointOptions, SvEndpoint};
+use sv_secrets::memory::MemoryStore;
+use sv_secrets::store::SecretStore;
+
+const T10: Duration = Duration::from_secs(10);
+
+fn lo(last: u8) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)), 0)
+}
+
+fn ep_at(last: u8) -> SvEndpoint {
+    SvEndpoint::bind(
+        lo(last),
+        Identity::generate().unwrap(),
+        EndpointOptions::default(),
+    )
+    .unwrap()
+}
+
+fn cands(addr: SocketAddr) -> CandidateList {
+    let mut l = CandidateList::new();
+    l.push(Candidate::new(addr).unwrap()).unwrap();
+    l
+}
+
+/// Alice davet açar; Mallory davet metnini ele geçirip Bob'a kendi davetini verir ve iki
+/// ayrı bağlantı kurar (Alice↔Mallory, Mallory↔Bob). Her bağlantının iki ucu aynı SAS'ı
+/// görür, ama Alice ile Bob'un gördüğü kelimeler farklıdır: sesli karşılaştırmada MITM
+/// ortaya çıkar.
+#[test]
+fn mitm_yields_different_sas_on_the_two_real_ends() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let alice = ep_at(1);
+        let mallory_as_joiner = ep_at(2);
+        let mallory_as_host = ep_at(3);
+        let bob = ep_at(4);
+
+        let a_addr = alice.local_addr().unwrap();
+        let (_ia, code_a) = alice
+            .host_invite(cands(a_addr), Duration::from_secs(300))
+            .unwrap();
+        let code_a = InviteCode::decode(code_a.encode().expose()).unwrap();
+        let m_addr = mallory_as_host.local_addr().unwrap();
+        let (_im, code_m) = mallory_as_host
+            .host_invite(cands(m_addr), Duration::from_secs(300))
+            .unwrap();
+        let code_m = InviteCode::decode(code_m.encode().expose()).unwrap();
+
+        // Mallory → Alice (çalınan davetle).
+        let (m1, a_acc) = tokio::join!(mallory_as_joiner.dial_invite(a_addr, &code_a), async {
+            tokio::time::timeout(T10, alice.accept()).await
+        });
+        let m1 = m1.unwrap();
+        let a_side = a_acc.unwrap().unwrap().transport;
+        // Bob → Mallory (değiştirilmiş davetle).
+        let (b_side, m_acc) = tokio::join!(bob.dial_invite(m_addr, &code_m), async {
+            tokio::time::timeout(T10, mallory_as_host.accept()).await
+        });
+        let b_side = b_side.unwrap();
+        let m2 = m_acc.unwrap().unwrap().transport;
+
+        let sas_alice = a_side.sas().unwrap();
+        let sas_bob = b_side.sas().unwrap();
+        // Her bacağın iki ucu tutarlı (Mallory her iki tarafa da "doğru" görünür)...
+        assert_eq!(m1.sas().unwrap(), sas_alice);
+        assert_eq!(m2.sas().unwrap(), sas_bob);
+        // ...ama gerçek uçlar farklı kelimeler görür.
+        assert_ne!(sas_alice, sas_bob, "MITM altında SAS'lar ayrışmalı");
+        assert_ne!(sas_words_text(&sas_alice), sas_words_text(&sas_bob));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Uçtan uca SessionHandle
+// ---------------------------------------------------------------------------
+
+fn runtime_cfg(last: u8) -> RuntimeConfig {
+    RuntimeConfig {
+        bind: lo(last),
+        session: SessionConfig {
+            allow_loopback_candidates: true,
+            call_window: Duration::from_secs(20),
+            ..SessionConfig::default()
+        },
+        candidates: CandidateSource::Fixed(vec![lo(last)]),
+        tick: Duration::from_millis(10),
+    }
+}
+
+fn start(last: u8, store: &Arc<MemoryStore>) -> SessionHandle {
+    start_at(last, 0, store)
+}
+
+/// Sabit portla başlatır (uygulama da sabit port kullanır; yeniden başlatmada aynı port).
+fn start_at(last: u8, port: u16, store: &Arc<MemoryStore>) -> SessionHandle {
+    let s: Arc<dyn SecretStore> = store.clone();
+    let mut cfg = runtime_cfg(last);
+    cfg.bind.set_port(port);
+    SessionHandle::start(cfg, s, None, None).unwrap()
+}
+
+/// Depodaki eş adresleri (yalnız testte açılır).
+fn stored_addrs(store: &MemoryStore) -> Vec<SocketAddr> {
+    store
+        .load()
+        .unwrap()
+        .unwrap()
+        .peer_addrs()
+        .map(|a| a.expose())
+        .collect()
+}
+
+fn loopback(last: u8, port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)), port)
+}
+
+/// `pred` tutan olayı bekler; arada gelenleri `seen`'e ekler.
+fn wait_event(
+    h: &SessionHandle,
+    seen: &mut Vec<SessionEvent>,
+    mut pred: impl FnMut(&SessionEvent) -> bool,
+) -> SessionEvent {
+    let end = Instant::now() + T10;
+    while Instant::now() < end {
+        while let Some(e) = h.try_event() {
+            if pred(&e) {
+                return e;
+            }
+            seen.push(e);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("olay gelmedi; görülenler: {seen:?}");
+}
+
+fn wait_state(h: &SessionHandle, want: SessionState) {
+    let end = Instant::now() + T10;
+    while Instant::now() < end {
+        if h.status().state == want {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("durum {want:?} olmadı; şu an {:?}", h.status().state);
+}
+
+fn pinned(store: &MemoryStore) -> Option<[u8; 32]> {
+    store
+        .load()
+        .unwrap()
+        .unwrap()
+        .peer()
+        .map(|p| *p.public_key.as_bytes())
+}
+
+/// Davet → iki tarafta SAS istemi (aynı kelimeler) → döndürür.
+fn invite_to_prompts(
+    a: &SessionHandle,
+    b: &SessionHandle,
+) -> ([String; 4], [String; 4], SecretString) {
+    let mut seen = Vec::new();
+    assert!(a.command(SessionCommand::CreateRoom));
+    let SessionEvent::InviteReady(code) =
+        wait_event(a, &mut seen, |e| matches!(e, SessionEvent::InviteReady(_)))
+    else {
+        unreachable!()
+    };
+    let code2 = SecretString::new(code.expose().to_owned());
+    assert!(b.command(SessionCommand::JoinWithInvite(code)));
+    let SessionEvent::SasPrompt { words: wb, .. } = wait_event(b, &mut seen, |e| {
+        matches!(e, SessionEvent::SasPrompt { .. })
+    }) else {
+        unreachable!()
+    };
+    let SessionEvent::SasPrompt { words: wa, .. } = wait_event(a, &mut seen, |e| {
+        matches!(e, SessionEvent::SasPrompt { .. })
+    }) else {
+        unreachable!()
+    };
+    (wa, wb, code2)
+}
+
+#[test]
+fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
+    let logs = global_logs();
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(11, &sa);
+    let b = start(12, &sb);
+    let (pa, pb) = (a.status().local_port, b.status().local_port);
+    let (wa, wb, used_code) = invite_to_prompts(&a, &b);
+    assert_eq!(wa, wb, "iki taraf aynı kelimeleri görmeli");
+    assert_eq!(a.status().state, SessionState::ConnectedProvisional);
+    assert_eq!(b.status().state, SessionState::ConnectedProvisional);
+    assert!(pinned(&sa).is_none() && pinned(&sb).is_none());
+
+    // Yalnız A onaylar: hiçbir taraf sabitlemez.
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    let mut seen = Vec::new();
+    wait_event(&b, &mut seen, |e| {
+        matches!(e, SessionEvent::PeerConfirmedSas)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(pinned(&sa).is_none() && pinned(&sb).is_none());
+    assert_eq!(a.status().state, SessionState::ConnectedProvisional);
+    // Geçici eşin adresi yazılmaz.
+    assert!(!a.status().has_stored_peer_address && !b.status().has_stored_peer_address);
+
+    // B de onaylar: iki taraf da sabitler ve Bağlı.
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::Paired));
+    wait_event(&b, &mut seen, |e| matches!(e, SessionEvent::Paired));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(pinned(&sa).is_some() && pinned(&sb).is_some());
+    assert!(a.status().media_on && b.status().media_on);
+    // Eşleşmeyle birlikte eşin bağlanılan adresi (tek uç noktası: dinleme portu) saklanır;
+    // katılımcının davet adayı aynı adres olduğundan bir kez.
+    assert_eq!(stored_addrs(&sa), vec![loopback(12, pb)]);
+    assert_eq!(stored_addrs(&sb), vec![loopback(11, pa)]);
+    assert!(a.status().has_stored_peer_address && b.status().has_stored_peer_address);
+
+    // Kullanılmış davetle üçüncü kişi: açık hata, etkin görüşme etkilenmez.
+    let sc = Arc::new(MemoryStore::new());
+    let c = start(13, &sc);
+    assert!(c.command(SessionCommand::JoinWithInvite(used_code)));
+    let e = wait_event(&c, &mut seen, |e| matches!(e, SessionEvent::Error(_)));
+    let SessionEvent::Error(msg) = e else {
+        unreachable!()
+    };
+    // Host davet kullanılınca daveti iptal eder; katılımcı (yerel süre denetimi geçmişken)
+    // TLS reddini görür: kullanılmış ya da iptal; başkası kullanmış olabilir uyarısı.
+    assert_eq!(msg, text::INVITE_NOT_OPEN);
+    assert_eq!(
+        msg,
+        "Bu davet zaten kullanılmış ya da iptal edilmiş. Siz kullanmadıysanız başkası \
+         kullanmış olabilir; davet sahibine haber verin."
+    );
+    assert_eq!(a.status().state, SessionState::Connected);
+    c.shutdown();
+
+    // B kapatır: A'da görüşme biter.
+    assert!(b.command(SessionCommand::HangUp));
+    let e = wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::Ended(_)));
+    assert!(
+        matches!(e, SessionEvent::Ended(m) if m == text::PEER_HUNG_UP),
+        "{e:?}"
+    );
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+
+    // "Yeniden başlatma": tutamaçlar kapanır, aynı depolarla ve aynı (uygulamadaki gibi
+    // sabit) portlarla yenileri açılır. Hiçbir tarafa adres verilmez: depodaki adres kullanılır.
+    a.shutdown();
+    b.shutdown();
+    let blob_a = sa.raw_blob().unwrap().to_vec();
+    let blob_b = sb.raw_blob().unwrap().to_vec();
+    let a = start_at(11, pa, &sa);
+    let b = start_at(12, pb, &sb);
+    for h in [&a, &b] {
+        let st = h.status();
+        assert!(st.paired && st.has_stored_peer_address && st.knows_peer_address);
+    }
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    assert!(b.command(SessionCommand::CallPairedPeer));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    // Adres değişmedi: depo yeniden yazılmadı.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(sa.raw_blob().unwrap().to_vec(), blob_a, "gereksiz yazım");
+    assert_eq!(sb.raw_blob().unwrap().to_vec(), blob_b, "gereksiz yazım");
+    // Davetsiz bağlantıda SAS istemi yok.
+    let mut late = Vec::new();
+    while let Some(e) = a.try_event() {
+        late.push(e);
+    }
+    assert!(
+        !late
+            .iter()
+            .any(|e| matches!(e, SessionEvent::SasPrompt { .. }))
+    );
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&b, SessionState::Idle);
+
+    // "Eşi unut": sabitleme ve kayıtlı adres birlikte silinir.
+    assert!(b.command(SessionCommand::ForgetPeer));
+    let end = Instant::now() + T10;
+    while b.status().paired && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!b.status().paired && !b.status().has_stored_peer_address);
+    assert!(pinned(&sb).is_none());
+    assert!(stored_addrs(&sb).is_empty());
+    a.shutdown();
+    b.shutdown();
+
+    // Saklanan adresler hiçbir log düzeyinde yazılmaz (ürün süzgeci, TRACE).
+    let out = logs.text();
+    assert!(
+        out.contains("log-yakalama-kanaryasi"),
+        "yakalama çalışmıyor"
+    );
+    for (last, port) in [(11, pa), (12, pb)] {
+        let ip = loopback(last, port).ip().to_string();
+        assert!(!out.contains(&ip), "eş adresi logda");
+        assert!(!out.contains(&format!(":{port}")), "eş portu logda");
+    }
+}
+
+#[test]
+fn end_to_end_rejection_leaves_no_trace() {
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(21, &sa);
+    let b = start(22, &sb);
+    let before_a = sa.raw_blob().unwrap().to_vec();
+    let before_b = sb.raw_blob().unwrap().to_vec();
+    let _ = invite_to_prompts(&a, &b);
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(false)));
+    let mut seen = Vec::new();
+    let e = wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::Ended(_)));
+    assert!(
+        matches!(e, SessionEvent::Ended(m) if m == text::PEER_REJECTED_SAS || m == text::PROVISIONAL_CLOSED),
+        "{e:?}"
+    );
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(sa.raw_blob().unwrap().to_vec(), before_a);
+    assert_eq!(sb.raw_blob().unwrap().to_vec(), before_b);
+    a.shutdown();
+    b.shutdown();
+}
+
+/// Sahte ses arka ucuyla: eşleşmeden sonra iki tarafta pipeline çalışır (gerçek QUIC
+/// datagram yolu, `for_transport` kuyruk politikası); kapatınca durur.
+#[test]
+fn end_to_end_with_fake_audio_backend_starts_and_stops_pipeline() {
+    use sv_audio_io::fake::{FakeBackend, FakeConfig, FakePacing, FakeSignal};
+    use sv_engine::session::BackendFactory;
+    fn fake() -> BackendFactory {
+        Box::new(|| {
+            let b = FakeBackend::new(FakeConfig {
+                signal: FakeSignal::Sine {
+                    freq_hz: 440.0,
+                    amplitude: 0.2,
+                },
+                pacing: FakePacing::RealTime,
+                ..FakeConfig::default()
+            })
+            .ok()?;
+            Some(Box::new(b) as Box<dyn sv_engine::pipeline::DeviceBackend>)
+        })
+    }
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let mut ca = runtime_cfg(31);
+    let mut cb = runtime_cfg(32);
+    // Sahte arka uç: damgalar QPC değildir.
+    ca.session.pipeline.capture_timebase = sv_engine::pipeline::CaptureTimebase::Unknown;
+    cb.session.pipeline.capture_timebase = sv_engine::pipeline::CaptureTimebase::Unknown;
+    ca.session.pipeline.mmcss = false;
+    cb.session.pipeline.mmcss = false;
+    let a = SessionHandle::start(ca, sa.clone(), Some(fake()), None).unwrap();
+    let b = SessionHandle::start(cb, sb.clone(), Some(fake()), None).unwrap();
+    let _ = invite_to_prompts(&a, &b);
+    // Geçici bağlantıda ses akar (ARCHITECTURE §5).
+    assert!(a.status().pipeline_running && b.status().pipeline_running);
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    // Mute: istenen durum + pipeline onayı.
+    assert!(a.command(SessionCommand::SetMuted(true)));
+    let end = Instant::now() + T10;
+    while Instant::now() < end && !(a.status().user_muted && a.status().confirmed) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(a.status().user_muted && a.status().confirmed);
+    // Eş, susturmayı MediaState ile öğrenir.
+    let end = Instant::now() + T10;
+    while Instant::now() < end && !b.status().peer_muted {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(b.status().peer_muted);
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&b, SessionState::Idle);
+    wait_state(&a, SessionState::Idle);
+    assert!(!a.status().pipeline_running && !b.status().pipeline_running);
+    a.shutdown();
+    b.shutdown();
+}
+
+/// İki tutamacı davetle eşleştirir (iki taraf onaylar), görüşmeyi kapatır.
+fn pair_and_hang_up(a: &SessionHandle, b: &SessionHandle) {
+    let _ = invite_to_prompts(a, b);
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_state(a, SessionState::Connected);
+    wait_state(b, SessionState::Connected);
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(a, SessionState::Idle);
+    wait_state(b, SessionState::Idle);
+    while a.try_event().is_some() || b.try_event().is_some() {}
+}
+
+/// Görüşmeyi bitiren beklenmedik ileti yok.
+fn assert_no_end(h: &SessionHandle, round: usize, what: &str) {
+    while let Some(e) = h.try_event() {
+        assert!(
+            !matches!(e, SessionEvent::Ended(_) | SessionEvent::Error(_)),
+            "tur {round} ({what}): {e:?}"
+        );
+    }
+}
+
+/// ORTA-1: eşleşmiş iki gerçek tutamaç (loopback QUIC) aynı anda `CallPairedPeer` yapar;
+/// 20 turun hepsinde tek bacakta Bağlı'ya yakınsar ve kararlı kalır ("karşı taraf kapattı"
+/// yok). Her 5 turda bir ağ değişimi olayıyla `YenidenBağlanıyor` yolu da sürülür.
+#[test]
+fn simultaneous_paired_calls_converge_over_real_quic() {
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(31, &sa);
+    let b = start(32, &sb);
+    pair_and_hang_up(&a, &b);
+    let addr_of = |h: &SessionHandle, last: u8| {
+        SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)),
+            h.status().local_port,
+        )
+    };
+    assert!(a.set_peer_address(addr_of(&b, 32)));
+    assert!(b.set_peer_address(addr_of(&a, 31)));
+    let keep_leg_totals = || {
+        let (sa_, ra_) = a.keep_leg_counts();
+        let (sb_, rb_) = b.keep_leg_counts();
+        (sa_ + sb_, ra_ + rb_)
+    };
+    for round in 0..20usize {
+        // Aynı an (iki komut arka arkaya) ya da birkaç ms arayla, sıra değişerek.
+        let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let (sent0, recv0) = keep_leg_totals();
+        assert!(x.command(SessionCommand::CallPairedPeer));
+        if round % 3 == 1 {
+            std::thread::sleep(Duration::from_millis((round as u64 * 7) % 40));
+        }
+        assert!(y.command(SessionCommand::CallPairedPeer));
+        wait_state(&a, SessionState::Connected);
+        wait_state(&b, SessionState::Connected);
+        // Çapraz bacak tekilleştirmesi bitene kadar kararlı kalmalı.
+        std::thread::sleep(Duration::from_millis(1200));
+        // T010-B DÜŞÜK-3: yakınsama `KeepLeg` yolundan geçti (karar veren gönderdi, takipçi
+        // aldı).
+        let (sent1, recv1) = keep_leg_totals();
+        assert!(
+            sent1 > sent0 && recv1 > recv0,
+            "tur {round}: KeepLeg yolu kullanılmadı ({sent0}→{sent1}, {recv0}→{recv1})"
+        );
+        assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
+        assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
+        assert_no_end(&a, round, "arama");
+        assert_no_end(&b, round, "arama");
+        if round % 5 == 4 {
+            // Yeniden bağlanma yolu: ağ değişimi → YenidenBağlanıyor → bağlantı sağ → Bağlı.
+            a.engine_event(sv_core::engine::EngineEvent::NetworkChanged);
+            b.engine_event(sv_core::engine::EngineEvent::NetworkChanged);
+            wait_state(&a, SessionState::Reconnecting);
+            wait_state(&a, SessionState::Connected);
+            wait_state(&b, SessionState::Connected);
+            assert_no_end(&a, round, "yeniden bağlanma");
+            assert_no_end(&b, round, "yeniden bağlanma");
+        }
+        assert!(a.status().media_on && b.status().media_on, "tur {round}");
+        assert!(y.command(SessionCommand::HangUp));
+        wait_state(&a, SessionState::Idle);
+        wait_state(&b, SessionState::Idle);
+        while a.try_event().is_some() || b.try_event().is_some() {}
+    }
+    a.shutdown();
+    b.shutdown();
+}
+
+/// Kimliği önceden üretilmiş depo çifti: `new_smaller` ise A'nın (yeni sürüm) anahtarı
+/// B'ninkinden küçük (A karar veren), değilse büyük.
+fn stores_with_key_order(new_smaller: bool) -> (Arc<MemoryStore>, Arc<MemoryStore>) {
+    use sv_engine::session::load_or_create_identity;
+    loop {
+        let sa = Arc::new(MemoryStore::new());
+        let sb = Arc::new(MemoryStore::new());
+        let ka = load_or_create_identity(sa.as_ref()).unwrap().public_key();
+        let kb = load_or_create_identity(sb.as_ref()).unwrap().public_key();
+        let a_smaller = ka.cmp_lexicographic(&kb) == core::cmp::Ordering::Less;
+        if a_smaller == new_smaller {
+            return (sa, sb);
+        }
+    }
+}
+
+/// T010 inceleme ORTA-1 (karışık sürüm): B, v1.0 eşini benzetir — `Hello`'da `KeepLeg`
+/// yeteneğini bildirmez ve T006 varsayılan bekleme süresini (`dial_grace` 3 s) kullanır. Yeni
+/// sürüm A bunu görünce bacak kimliğini kullanmaz; iki uç da T006 tek bacak kuralını uygular
+/// ("KeepLeg bekle → zaman aşımı → kapat → yeniden ara" döngüsü yok). Davetle eşleşme ve 8 tur
+/// eşzamanlı eşleşmiş arama: her turda iki taraf `Bağlı`'ya yakınsar ve `KeepLeg` penceresinden
+/// (3 s) uzun kararlı kalır; bitiren/hata iletisi yok; **hiçbir uç `KeepLeg` göndermez ya da
+/// almaz** (eski kural yolu). Anahtar sırasının iki hali ayrı testlerdir (DÜŞÜK-A): yeni taraf
+/// karar veren (küçük anahtar) ya da takipçi (büyük anahtar). Not: B yeni kodun eski kural
+/// yolunu çalıştırır (T006 `pinned_up`/`invited_up` ile aynı); gerçek v1.0 ikilisiyle koşu elle.
+fn mixed_version_rounds(new_smaller: bool) {
+    let (sa, sb) = stores_with_key_order(new_smaller);
+    let a = start(61, &sa);
+    let b = {
+        let s: Arc<dyn SecretStore> = sb.clone();
+        let mut cfg = runtime_cfg(62);
+        cfg.session.endpoint.capabilities = sv_core::net::control::Capabilities::RECEIVER_REPORT;
+        cfg.session.dial_grace = Duration::from_secs(3);
+        SessionHandle::start(cfg, s, None, None).unwrap()
+    };
+    pair_and_hang_up(&a, &b);
+    assert!(a.set_peer_address(loopback(62, b.status().local_port)));
+    assert!(b.set_peer_address(loopback(61, a.status().local_port)));
+    let mut took_ms = Vec::new();
+    for round in 0..8usize {
+        let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let t0 = Instant::now();
+        assert!(x.command(SessionCommand::CallPairedPeer));
+        if round % 3 == 1 {
+            std::thread::sleep(Duration::from_millis((round as u64 * 11) % 50));
+        }
+        assert!(y.command(SessionCommand::CallPairedPeer));
+        assert!(
+            wait_state_for(&a, SessionState::Connected, Duration::from_secs(15))
+                && wait_state_for(&b, SessionState::Connected, Duration::from_secs(15)),
+            "tur {round}: yakınsamadı ({:?}/{:?})",
+            a.status().state,
+            b.status().state
+        );
+        took_ms.push(t0.elapsed().as_millis());
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
+        assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
+        assert!(a.status().media_on && b.status().media_on, "tur {round}");
+        assert_no_end(&a, round, "karışık sürüm arama");
+        assert_no_end(&b, round, "karışık sürüm arama");
+        assert_eq!(
+            a.keep_leg_counts(),
+            (0, 0),
+            "tur {round}: yeni uç KeepLeg yolunda"
+        );
+        assert_eq!(
+            b.keep_leg_counts(),
+            (0, 0),
+            "tur {round}: eski uç KeepLeg yolunda"
+        );
+        assert!(y.command(SessionCommand::HangUp));
+        wait_state(&a, SessionState::Idle);
+        wait_state(&b, SessionState::Idle);
+        while a.try_event().is_some() || b.try_event().is_some() {}
+    }
+    println!(
+        "ölçüm: karışık sürüm (yeni taraf {}) eşzamanlı arama yakınsama süreleri (ms, loopback): {took_ms:?}",
+        if new_smaller {
+            "küçük anahtarlı"
+        } else {
+            "büyük anahtarlı"
+        }
+    );
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn mixed_version_peer_falls_back_to_single_leg_rule_new_side_smaller_key() {
+    mixed_version_rounds(true);
+}
+
+#[test]
+fn mixed_version_peer_falls_back_to_single_leg_rule_new_side_larger_key() {
+    mixed_version_rounds(false);
+}
+
+/// T010-B DÜŞÜK-E (gerçek QUIC): kayıtlı ilk adreste **başka anahtarlı** dinleyen bir uç var,
+/// ikinci adreste gerçek eş. Sabitlenmiş arama ilk adresi yanlış anahtar diye eler (sürücü
+/// `AddrMismatch` bildirir), ikinci adresle bağlanır. Elenen adres kayıttan silinmez, sona
+/// düşer (DÜŞÜK-D). Yalnız geri döngü.
+#[test]
+fn pinned_dial_skips_wrong_key_address_and_connects_to_real_peer() {
+    use sv_core::redact::PeerAddr;
+    use sv_engine::session::load_or_create_identity;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(71, &sa);
+    let b = start(72, &sb);
+    pair_and_hang_up(&a, &b);
+    let ka = load_or_create_identity(sa.as_ref()).unwrap().public_key();
+    a.shutdown();
+    // Yanlış anahtarlı ama dürüst uç (A'yı sabitlemiş, dinliyor).
+    let impostor = {
+        let _g = rt.enter();
+        ep_at(73)
+    };
+    impostor.set_pinned_peer(Some(ka));
+    impostor.set_listening(true);
+    let wrong = impostor.local_addr().unwrap();
+    let b_addr = loopback(72, b.status().local_port);
+    {
+        let mut rec = sa.load().unwrap().unwrap();
+        assert!(
+            rec.set_peer_addrs(&[PeerAddr::new(wrong), PeerAddr::new(b_addr)])
+                .unwrap()
+        );
+        sa.save(&rec).unwrap();
+    }
+    let a = start(71, &sa);
+    // B oda açar: dinler, eşleşmiş eşin aramasını kabul eder (kendisi aramaz).
+    assert!(b.command(SessionCommand::CreateRoom));
+    wait_state(&b, SessionState::Listening);
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(
+        a.addr_mismatch_count() >= 1,
+        "sürücü AddrMismatch bildirmedi"
+    );
+    assert_eq!(
+        impostor
+            .accept_stats()
+            .delivered
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    // Elenen adres kayıtta korunur, sona düşer.
+    assert_eq!(stored_addrs(&sa), vec![b_addr, wrong]);
+    // Sahte uca gelen el sıkışmaları (kabul/ret/yok sayma toplamı): ilk arama ona ulaştı.
+    let impostor_handshakes = || {
+        let st = impostor.raw_endpoint().stats();
+        st.accepted_handshakes + st.refused_handshakes + st.ignored_handshakes
+    };
+    let first = impostor_handshakes();
+    assert!(first >= 1, "ilk arama sahte uca ulaşmadı");
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    // T010-B DÜŞÜK-3: aynı süreçte ikinci arama elenen adresi atlar (sahte uca yeni el
+    // sıkışma gelmez, yeni uyuşmazlık bildirimi yok). B önce dinlemiyor: eşin adresi ilk
+    // turda yanıt vermez, kademeli arama sıradaki adrese geçerdi — elenen adres listede
+    // olsaydı bu sürede aranırdı. Sonra B oda açar ve arama eşe bağlanır.
+    let mismatches = a.addr_mismatch_count();
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(impostor_handshakes(), first, "elenen adres yeniden arandı");
+    assert!(b.command(SessionCommand::CreateRoom));
+    assert!(wait_state_for(
+        &a,
+        SessionState::Connected,
+        Duration::from_secs(20)
+    ));
+    wait_state(&b, SessionState::Connected);
+    assert_eq!(impostor_handshakes(), first, "elenen adres yeniden arandı");
+    assert_eq!(a.addr_mismatch_count(), mismatches);
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    a.shutdown();
+    b.shutdown();
+    drop(impostor);
+    drop(rt);
+}
+
+/// REVIEW T006 DÜŞÜK-9: kontrol kanalları sınırlıdır. Kontrol thread'i takılıyken UI
+/// komutları bloke olmadan **reddedilir**; UI olayları boşaltmazsa en yeni olaylar atılır
+/// ve sayılır; dolu kuyrukta kapanış yine çalışır.
+#[test]
+fn bounded_control_queues_reject_without_blocking() {
+    use std::sync::{Condvar, Mutex};
+    use sv_engine::session::{CONTROL_QUEUE, EVENT_QUEUE};
+
+    // Bildirici kapı kapalıyken kontrol thread'ini durdurur (takılmış thread benzetimi).
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let g = gate.clone();
+    let notify: sv_engine::session::Notifier = Arc::new(move || {
+        let (m, c) = &*g;
+        let mut open = m.lock().unwrap();
+        while !*open {
+            open = c.wait(open).unwrap();
+        }
+    });
+    let st: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+    let h = SessionHandle::start(runtime_cfg(41), st, None, Some(notify)).unwrap();
+    // Eşleşme yok: her arama komutu bir hata olayı üretir → bildirici çağrılır → takılır.
+    assert!(h.command(SessionCommand::CallPairedPeer));
+    std::thread::sleep(Duration::from_millis(200));
+    let t0 = Instant::now();
+    let accepted = (0..CONTROL_QUEUE * 2)
+        .filter(|_| h.command(SessionCommand::CallPairedPeer))
+        .count();
+    let took = t0.elapsed();
+    assert!(
+        took < Duration::from_millis(500),
+        "dolu kuyrukta komut bloke etti: {took:?}"
+    );
+    assert!(
+        accepted <= CONTROL_QUEUE,
+        "kapasiteden fazla kabul: {accepted}"
+    );
+    assert!(accepted < CONTROL_QUEUE * 2, "hiç reddedilmedi");
+
+    // Kapı açılır: kuyruk boşalır. UI olayları hiç okumazken olay kuyruğu taşar.
+    {
+        let (m, c) = &*gate;
+        *m.lock().unwrap() = true;
+        c.notify_all();
+    }
+    let mut sent = 0usize;
+    let end = Instant::now() + T10;
+    while sent < EVENT_QUEUE * 2 && Instant::now() < end {
+        if h.command(SessionCommand::CallPairedPeer) {
+            sent += 1;
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(sent, EVENT_QUEUE * 2);
+    let end = Instant::now() + T10;
+    while h.dropped_events() == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.dropped_events() > 0, "taşma sayılmadı");
+    // Kalan komutlar işlenene kadar bekle (atılan sayısı durulur); sonra boşalt.
+    let mut last = h.dropped_events();
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = h.dropped_events();
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    let mut got = 0usize;
+    while h.try_event().is_some() {
+        got += 1;
+    }
+    assert!(got <= EVENT_QUEUE, "olay kuyruğu sınırı aşıldı: {got}");
+
+    // Kuyruk doluyken de kapanış çalışır (durdurma bayrağı).
+    for _ in 0..CONTROL_QUEUE * 2 {
+        let _ = h.command(SessionCommand::CallPairedPeer);
+    }
+    let t0 = Instant::now();
+    h.shutdown();
+    assert!(t0.elapsed() < Duration::from_secs(5));
+}
+
+/// Log yakalayıcı (bu ikilideki tek global abonelik için).
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// Süreç genelindeki log yakalayıcı: ilk çağrıda global abone kurulur (ürün süzgeci, kendi
+/// hedeflerimiz TRACE). Bu ikilideki tüm testlerin logları aynı tampona düşer; kontroller
+/// "hiçbir adres yazılmaz" olduğundan bu yalnız kapsamı genişletir.
+fn global_logs() -> LogBuf {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    static LOGS: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs = LogBuf::default();
+        let w = logs.clone();
+        let fmt = tracing_subscriber::fmt::layer()
+            .with_writer(move || w.clone())
+            .with_ansi(false);
+        let sub = tracing_subscriber::registry()
+            .with(fmt)
+            .with(sv_engine::logging::targets(
+                tracing::level_filters::LevelFilter::TRACE,
+            ));
+        tracing::subscriber::set_global_default(sub).unwrap();
+        tracing::info!(target: "sv_engine", "log-yakalama-kanaryasi");
+        logs
+    })
+    .clone()
+}
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// T007 hazırlığı: elle eklenen internet adresi davette **ilk** adaydır, LAN adresi sonra
+/// gelir. İlk aday ulaşılamaz (kapalı port) iken katılan taraf ikinci adayla makul sürede
+/// bağlanır. Elle girilen adres hiçbir log düzeyinde (ürün süzgeci, TRACE) yazılmaz.
+///
+/// `set_invite_extra_candidates_unchecked` yalnız `debug_assertions` ya da `test-util` ile
+/// derlenir; test aynı koşulla kapılanır ki `cargo test --release` derlensin (T007H-B-D1).
+#[cfg(any(debug_assertions, feature = "test-util"))]
+#[test]
+fn extra_internet_candidate_is_first_and_unreachable_first_candidate_falls_back() {
+    use sv_core::redact::PeerAddr;
+
+    // Ürün süzgeci, kendi hedeflerimiz TRACE: bu ikili süreçteki tüm loglar yakalanır.
+    let logs = global_logs();
+
+    // Ulaşılamayan ilk aday: bağlanıp bırakılan (kapalı) UDP portu, ayrı bir geri döngü IP'si.
+    let closed = {
+        let s = std::net::UdpSocket::bind("127.0.0.53:0").unwrap();
+        s.local_addr().unwrap()
+    };
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(51, &sa);
+    let b = start(52, &sb);
+    assert!(a.set_invite_extra_candidates_unchecked(vec![PeerAddr::new(closed)]));
+    let mut seen = Vec::new();
+    assert!(a.command(SessionCommand::CreateRoom));
+    let SessionEvent::InviteReady(code) =
+        wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::InviteReady(_)))
+    else {
+        unreachable!()
+    };
+    let inv = InviteCode::decode(code.expose()).unwrap();
+    let cands: Vec<SocketAddr> = inv
+        .candidates()
+        .as_slice()
+        .iter()
+        .map(Candidate::socket_addr)
+        .collect();
+    let lan = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 51)),
+        a.status().local_port,
+    );
+    assert_eq!(cands, vec![closed, lan], "elle aday ilk, LAN sonra");
+
+    let t0 = Instant::now();
+    assert!(b.command(SessionCommand::JoinWithInvite(code)));
+    let end = Instant::now() + Duration::from_secs(25);
+    while b.status().state != SessionState::ConnectedProvisional && Instant::now() < end {
+        if let Some(e) = b.try_event() {
+            assert!(
+                !matches!(e, SessionEvent::Error(_)),
+                "katılma hatası: {e:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let took = t0.elapsed();
+    assert_eq!(
+        b.status().state,
+        SessionState::ConnectedProvisional,
+        "ikinci adayla bağlanmadı ({took:?})"
+    );
+    println!("ölçüm: ilk aday kapalı portken katılma süresi {took:?} (loopback, Linux)");
+    assert!(
+        took < sv_engine::session::INVITE_DIAL_BUDGET,
+        "toplam süre sınırı aşıldı: {took:?}"
+    );
+    wait_state(&a, SessionState::ConnectedProvisional);
+    assert!(b.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    a.shutdown();
+    b.shutdown();
+
+    let out = logs.text();
+    assert!(
+        out.contains("log-yakalama-kanaryasi"),
+        "yakalama çalışmıyor"
+    );
+    let ip = closed.ip().to_string();
+    let port = closed.port().to_string();
+    assert!(!out.contains(&ip), "elle girilen adres logda");
+    assert!(
+        !out.contains(&format!(":{port}")),
+        "elle girilen port logda"
+    );
+}
+
+/// Davetle katılmada bir arama turu [`INVITE_DIAL_BUDGET`] ile sınırlıdır ve adaylar
+/// **kademeli paralel** denenir (ORTA-2/D4, [`DIAL_STAGGER`] arayla): davette 6 yanıtsız aday
+/// var (açık ama hiç yanıt vermeyen UDP soketleri; ICMP hatası da yok, her aday sv-net bağlantı
+/// süresinin (5 s) sonuna kadar bekletir). Sırayla deneme ~30 s (bütçeyle 20 s) sürerdi;
+/// kademeli paralel tur ≈ 5 × 0,3 s + 5 s ≈ 6,5 s'de biter ve **altı adayın hepsi** gerçekten
+/// denenir (her sokete paket gelir). Katılımcı tur bitince `Boşta`'ya dönmez: yanıt kodunu
+/// gösterip host'un aramasını bekler ("karşı tarafa doğrudan ulaşılamadı" bildirimi) ve geri
+/// çekilerek yeniden dener; ölçülen süre ilk turun sonudur. Gerçek saat, yalnız geri döngü.
+///
+/// [`INVITE_DIAL_BUDGET`]: sv_engine::session::INVITE_DIAL_BUDGET
+/// [`DIAL_STAGGER`]: sv_engine::session::DIAL_STAGGER
+#[test]
+fn invite_dial_with_many_silent_candidates_is_bounded_by_budget() {
+    use sv_core::redact::PublicKey;
+    use sv_engine::session::{DIAL_STAGGER, INVITE_DIAL_BUDGET};
+    use sv_net::invite::HostInvite;
+
+    // Yanıtsız adaylar: bağlı kalan ama okunmayan soketler (paketler sessizce düşer).
+    let silent: Vec<std::net::UdpSocket> = (91..97u8)
+        .map(|last| std::net::UdpSocket::bind(lo(last)).unwrap())
+        .collect();
+    let mut list = CandidateList::new();
+    for s in &silent {
+        list.push(Candidate::new(s.local_addr().unwrap()).unwrap())
+            .unwrap();
+    }
+    assert_eq!(list.as_slice().len(), 6);
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_host, code) = HostInvite::create(
+        PublicKey::from_bytes([0xA5; 32]),
+        list,
+        Duration::from_secs(300),
+        unix,
+        Instant::now(),
+    )
+    .unwrap();
+
+    let sb = Arc::new(MemoryStore::new());
+    let b = start(81, &sb);
+    let t0 = Instant::now();
+    assert!(b.command(SessionCommand::JoinWithInvite(code.encode())));
+    wait_state(&b, SessionState::Connecting);
+    let end = t0 + Duration::from_secs(45);
+    let mut err = None;
+    let mut response = false;
+    while err.is_none() && Instant::now() < end {
+        match b.try_event() {
+            Some(SessionEvent::Error(m)) => err = Some(m),
+            Some(SessionEvent::Notice(m)) if m == text::WAITING_FOR_HOST => err = Some(m),
+            Some(SessionEvent::ResponseReady(_)) => response = true,
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let took = t0.elapsed();
+    let msg = err.unwrap_or_else(|| panic!("katılma {took:?} içinde bitmedi"));
+    println!(
+        "ölçüm: 6 yanıtsız adayla kademeli paralel katılma turu {took:?} sonra bekleme bildirimi (loopback)"
+    );
+    assert_eq!(msg, text::WAITING_FOR_HOST, "beklenen ileti");
+    assert!(response, "yanıt kodu üretildi");
+    assert_eq!(b.status().state, SessionState::Connecting);
+    // Alt sınır: adaylar gerçekten denendi (bağlantı süresi dolana kadar, hemen düşmedi);
+    // üst sınır: kademeli paralel tur (5 × kademe + bağlantı süresi) + pay, bütçenin altında.
+    assert!(
+        took >= Duration::from_secs(4),
+        "adaylar denenmeden bitti: {took:?}"
+    );
+    let parallel_bound = DIAL_STAGGER * 5 + Duration::from_secs(5) + Duration::from_secs(3);
+    assert!(
+        took < parallel_bound && took < INVITE_DIAL_BUDGET,
+        "kademeli paralel tur sınırı aşıldı: {took:?}"
+    );
+    // Her aday gerçekten arandı (sokete en az bir QUIC Initial geldi).
+    for s in &silent {
+        s.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(s.recv_from(&mut buf).is_ok(), "aday aranmadı");
+    }
+    // Kullanıcı vazgeçer: katılma iptal edilir.
+    assert!(b.command(SessionCommand::CancelInvite));
+    wait_state(&b, SessionState::Idle);
+    b.shutdown();
+    drop(silent);
+}
+
+// ---------------------------------------------------------------------------
+// T010: gecikme/kayıp/kara delik vekilli gerçek QUIC çapraz bacak yakınsaması
+// ---------------------------------------------------------------------------
+
+/// Yol ölümünü hızlı görmek için kısaltılmış keep-alive/boşta süresi (yalnız bu test).
+fn fast_cfg(last: u8) -> RuntimeConfig {
+    let mut cfg = runtime_cfg(last);
+    cfg.session.endpoint.keepalive = Duration::from_millis(500);
+    cfg.session.endpoint.idle_timeout = Duration::from_secs(2);
+    cfg.session.pipeline =
+        sv_engine::pipeline::PipelineConfig::default().for_transport(&cfg.session.endpoint);
+    cfg
+}
+
+fn wait_state_for(h: &SessionHandle, want: SessionState, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if h.status().state == want {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// ADR-002 Ek A (T006-D1 devri): iki gerçek tutamaç, aralarında **iki gecikme/kayıp
+/// vekili** (A→B ve B→A yolları ayrı; 25 ms + 0–20 ms titreşim, %3 kayıp, iki yön) ile
+/// eşleşmiş aramayı **aynı anda** başlatır. Her turda iki bacak da kurulabilir; küçük
+/// anahtarlı taraf `KeepLeg` ile birini seçer, iki taraf **tek bacakta** `Bağlı`'ya yakınsar ve
+/// 3 s'lik `KeepLeg` penceresinden uzun süre kararlı kalır; "karşı taraf kapattı"/bağlantı
+/// kaybı iletisi çıkmaz. Turlar arasında:
+/// - bir yol kara delikteyken arama (yalnız diğer yön bağlanır),
+/// - görüşme sırasında iki yol 3 s kara delik → iki taraf `YenidenBağlanıyor` → yol açılınca
+///   yeniden bağlanır (aynı oturum, sabit kip).
+///
+/// Gerçek saat, yalnız geri döngü. Yaklaşık 60–90 s.
+#[test]
+fn cross_legs_converge_over_impaired_real_quic() {
+    use sv_net::impair::{ImpairConfig, ImpairProxy};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let start_fast = |last: u8, store: &Arc<MemoryStore>| {
+        let s: Arc<dyn SecretStore> = store.clone();
+        SessionHandle::start(fast_cfg(last), s, None, None).unwrap()
+    };
+    let a = start_fast(51, &sa);
+    let b = start_fast(52, &sb);
+    pair_and_hang_up(&a, &b);
+    let a_addr = loopback(51, a.status().local_port);
+    let b_addr = loopback(52, b.status().local_port);
+    let imp = |seed: u64| ImpairConfig {
+        seed,
+        loss: 0.03,
+        delay: Duration::from_millis(25),
+        jitter: Duration::from_millis(20),
+        ..ImpairConfig::default()
+    };
+    let rounds = 8usize;
+    let mut took_ms = Vec::new();
+    for round in 0..rounds {
+        let seed = 100 + round as u64;
+        // Her tur yeni vekiller (vekil ilk göndereni istemci sayar).
+        let (to_b, to_a) = rt.block_on(async {
+            (
+                ImpairProxy::start(lo(53), b_addr, imp(seed), imp(seed + 50))
+                    .await
+                    .unwrap(),
+                ImpairProxy::start(lo(54), a_addr, imp(seed + 100), imp(seed + 150))
+                    .await
+                    .unwrap(),
+            )
+        });
+        assert!(a.set_peer_address(to_b.front_addr()));
+        assert!(b.set_peer_address(to_a.front_addr()));
+        std::thread::sleep(Duration::from_millis(50));
+        // Tur 3: A→B yolu kara delikte; yalnız B'nin bacağı kurulabilir.
+        if round == 3 {
+            to_b.set_blackhole(true);
+        }
+        let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let (sent0, recv0) = {
+            let (sa0, ra0) = a.keep_leg_counts();
+            let (sb0, rb0) = b.keep_leg_counts();
+            (sa0 + sb0, ra0 + rb0)
+        };
+        let t0 = Instant::now();
+        assert!(x.command(SessionCommand::CallPairedPeer));
+        if round % 3 == 1 {
+            std::thread::sleep(Duration::from_millis((round as u64 * 13) % 60));
+        }
+        assert!(y.command(SessionCommand::CallPairedPeer));
+        assert!(
+            wait_state_for(&a, SessionState::Connected, Duration::from_secs(20))
+                && wait_state_for(&b, SessionState::Connected, Duration::from_secs(20)),
+            "tur {round}: yakınsamadı ({:?}/{:?})",
+            a.status().state,
+            b.status().state
+        );
+        took_ms.push(t0.elapsed().as_millis());
+        // ORTA-A: yakınsama `KeepLeg` yolundan geçti (eski tek bacak kuralı değil): karar veren
+        // gönderdi, takipçi aldı.
+        let (sa1, ra1) = a.keep_leg_counts();
+        let (sb1, rb1) = b.keep_leg_counts();
+        assert!(
+            sa1 + sb1 > sent0 && ra1 + rb1 > recv0,
+            "tur {round}: KeepLeg yolu kullanılmadı (gönderilen {sent0}→{}, alınan {recv0}→{})",
+            sa1 + sb1,
+            ra1 + rb1
+        );
+        // `KeepLeg` penceresinden (3 s) uzun kararlılık.
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
+        assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
+        assert!(a.status().media_on && b.status().media_on, "tur {round}");
+        assert_no_end(&a, round, "arama");
+        assert_no_end(&b, round, "arama");
+        to_b.set_blackhole(false);
+        if round == 5 {
+            // Görüşme sırasında iki yol kara delik: yol ölür, iki taraf yeniden bağlanmaya
+            // geçer; yol açılınca aynı vekiller üzerinden yeniden bağlanır.
+            to_b.set_blackhole(true);
+            to_a.set_blackhole(true);
+            assert!(wait_state_for(
+                &a,
+                SessionState::Reconnecting,
+                Duration::from_secs(10)
+            ));
+            assert!(wait_state_for(
+                &b,
+                SessionState::Reconnecting,
+                Duration::from_secs(10)
+            ));
+            std::thread::sleep(Duration::from_millis(1000));
+            to_b.set_blackhole(false);
+            to_a.set_blackhole(false);
+            assert!(
+                wait_state_for(&a, SessionState::Connected, Duration::from_secs(30))
+                    && wait_state_for(&b, SessionState::Connected, Duration::from_secs(30)),
+                "tur {round}: kara delikten sonra yeniden bağlanmadı ({:?}/{:?})",
+                a.status().state,
+                b.status().state
+            );
+            std::thread::sleep(Duration::from_millis(3500));
+            assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
+            assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
+            // Yol kaybı iletisi değil, yeniden bağlanma; "kapattı" yok.
+            assert_no_end(&a, round, "yeniden bağlanma");
+            assert_no_end(&b, round, "yeniden bağlanma");
+        }
+        assert!(y.command(SessionCommand::HangUp));
+        assert!(wait_state_for(&a, SessionState::Idle, T10), "tur {round}");
+        assert!(wait_state_for(&b, SessionState::Idle, T10), "tur {round}");
+        while a.try_event().is_some() || b.try_event().is_some() {}
+        drop((to_a, to_b));
+    }
+    println!("ölçüm: vekilli eşzamanlı arama yakınsama süreleri (ms, loopback): {took_ms:?}");
+    a.shutdown();
+    b.shutdown();
+}
+
+/// T010 iki yönlü davet uçtan uca: davetteki host adresi katılımcıdan **ulaşılamaz**
+/// (yanıtsız soket; tek yönlü yol kapalı). Katılımcı yanıt kodunu gösterir; host yapıştırınca
+/// katılımcıyı arar; iki tarafta aynı SAS → çift onay → eşleşme. Ardından eşleşmiş arama
+/// çalışır. STUN kapalı: hiçbir dış istek yok.
+#[test]
+fn two_way_invite_end_to_end_when_host_unreachable() {
+    let silent = std::net::UdpSocket::bind(lo(63)).unwrap();
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let mut ca = runtime_cfg(61);
+    ca.candidates = CandidateSource::Fixed(vec![silent.local_addr().unwrap()]);
+    let a = SessionHandle::start(ca, sa.clone(), None, None).unwrap();
+    let b = start(62, &sb);
+    let mut seen = Vec::new();
+    assert!(a.command(SessionCommand::CreateRoom));
+    let SessionEvent::InviteReady(code) =
+        wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::InviteReady(_)))
+    else {
+        unreachable!()
+    };
+    assert!(b.command(SessionCommand::JoinWithInvite(code)));
+    let SessionEvent::ResponseReady(resp) = wait_event(&b, &mut seen, |e| {
+        matches!(e, SessionEvent::ResponseReady(_))
+    }) else {
+        unreachable!()
+    };
+    assert!(resp.expose().starts_with("SVR1"));
+    assert_eq!(b.status().state, SessionState::Connecting);
+    let t0 = Instant::now();
+    assert!(a.command(SessionCommand::AcceptInviteResponse(resp)));
+    let SessionEvent::SasPrompt { words: wa, .. } = wait_event(&a, &mut seen, |e| {
+        matches!(e, SessionEvent::SasPrompt { .. })
+    }) else {
+        unreachable!()
+    };
+    let SessionEvent::SasPrompt { words: wb, .. } = wait_event(&b, &mut seen, |e| {
+        matches!(e, SessionEvent::SasPrompt { .. })
+    }) else {
+        unreachable!()
+    };
+    println!(
+        "ölçüm: yanıt kodu → iki tarafta SAS istemi {:?} (loopback)",
+        t0.elapsed()
+    );
+    assert_eq!(wa, wb, "iki uç aynı bacağı tuttu");
+    // ORTA-A: davet bacakları `KeepLeg` ile tekilleştirildi (Ek B).
+    let (ka, kb) = (a.keep_leg_counts(), b.keep_leg_counts());
+    assert!(
+        ka.0 + kb.0 > 0 && ka.1 + kb.1 > 0,
+        "KeepLeg yolu kullanılmadı: {ka:?} {kb:?}"
+    );
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(pinned(&sa).is_some() && pinned(&sb).is_some());
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    // Eşleşmiş arama (katılımcı, host'un kaydedilmiş adresini bilir).
+    assert!(b.set_peer_address(loopback(61, a.status().local_port)));
+    assert!(a.set_peer_address(loopback(62, b.status().local_port)));
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    assert!(b.command(SessionCommand::CallPairedPeer));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    a.shutdown();
+    b.shutdown();
+    drop(silent);
+}

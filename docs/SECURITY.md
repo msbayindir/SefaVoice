@@ -16,6 +16,7 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 |---|---|---|
 | Ed25519 kimlik özel anahtarı | DPAPI (CurrentUser) korumalı dosya, `sv-secrets` | Kullanıcıya bağlı şifreleme + bütünlük |
 | Sabitlenmiş eş kaydı | Aynı DPAPI dosyası | Elle ekleme yapılamaz |
+| Eşin son bilinen adresleri (en çok 4; kullanıcı onayı 2026-12-07) | Aynı DPAPI dosyası (kayıt v2) | Loglanmaz; "eşi unut", kimlik yenileme ve eş değişimi siler. Aynı Windows kullanıcısı altındaki yazılım okuyabilir (#11 ile aynı sınır) → eşin IP geçmişi açığa çıkar |
 | Davet sırrı (16 B) | Yalnızca bellek | 5 dk ömür, tek katılımcı anahtarına bağlanır, yeniden başlatmada yok olur |
 | Ses içeriği | Yalnızca bellek, aktarımda TLS | Diske yazılmaz |
 | Ayarlar | `%APPDATA%\SefaVoice` | Sır içermez |
@@ -32,11 +33,11 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 | 5 | Üçüncü kişi bağlanması | İnternetteki herhangi biri | Sabitlenmiş kipte iki rolde TLS düzeyinde ret; etkin eş yerinden edilemez | — |
 | 6 | LAN saldırganı / mDNS sahteciliği | Aynı ağdaki cihaz | mDNS yalnızca adres verir, karar anahtarda; yayın yalnızca hosting sırasında ve tanınmaz adla | LAN'da varlık sızıntısı hosting süresince |
 | 7 | Bozuk / aşırı büyük paket | Kimliği doğrulanmış veya doğrulanmamış eş | Uzunluk ve aralık denetimleri; ≤1 KiB kontrol mesajı; ≤1275 B Opus; fuzz | Ayrıştırıcı hataları |
-| 8 | Açık UDP portuna sel, yükseltme, bekleyen yuva işgali | İnternetteki herhangi biri | QUIC Retry, token bucket, IP başına sınır, ≤4 bekleyen el sıkışma, 5 s Auth zaman aşımı, kısa dinleme penceresi | Hacimsel DoS ev bağlantısını doldurabilir |
+| 8 | Açık UDP portuna sel, yükseltme, bekleyen yuva işgali | İnternetteki herhangi biri | Adresi doğrulanmamış Initial'a kovadan bağımsız durumsuz QUIC Retry; token bucket (10/s) yalnız doğrulanmış gelenlere; **kaynak öneki** (IPv4 adresi, IPv6 /64) başına 1 bekleyen el sıkışma ve 1 Auth adayı; ≤4 bekleyen el sıkışma, havuz doluyken ≥500 ms yaşlı en eski bekleyen başka önekten gelen lehine çıkarılır; Auth zaman aşımı; kısa dinleme penceresi (T004) | Hacimsel DoS ev bağlantısını doldurabilir. Gerçek (doğrulanmış) adresli saldırgan >10/s ile küresel kovayı tüketip yeni bağlantıları geciktirebilir — adresi bellidir, engellenebilir. 500 ms'den uzun süren meşru el sıkışma saldırı altında çıkarılıp yeniden denemeye düşebilir. Davet kipinde Auth alt süresi 2 s; Auth adayı havuzu 2 ve aynı çıkarma kuralına tabi: ≈4 doğrulanmış el sıkışma/s ile iki yuvayı 500 ms'den genç tutan saldırgan meşru katılımcıyı olasılıksal olarak geciktirebilir (kilitleyemez). Hatalı Auth sonrası kapanış beklemesindeki (≤2 s) bağlantıları yalnız kova sınırlar (≈20–30). Süren görüşme etkilenmez. |
 | 9 | 0-RTT tekrar saldırısı / oturum sürdürme karışıklığı | Ağ gözlemcisi | 0-RTT, early data ve biletler kapalı | — |
 | 10 | Sürüm düşürme | Aktif ağ saldırganı | Yalnızca TLS 1.3; ALPN zorunlu; ana sürüm uyuşmazlığı ret | — |
 | 11 | Kimlik anahtarının çalınması | Aynı Windows kullanıcısı altında kötü amaçlı yazılım | DPAPI | **Önlenemez**; "Kimliğimi yenile" + karşı tarafta "Eşi unut" |
-| 12 | Eş kaydının kurcalanması | Yerel saldırgan | Kayıt DPAPI blobu içinde | #11 ile aynı |
+| 12 | Eş kaydının kurcalanması | Yerel saldırgan | Kayıt DPAPI blobu içinde | #11 ile aynı; kayıt eşin son adreslerini de içerir (adres ifşası/yönlendirme) |
 | 13 | DLL arama sırası ele geçirme | İndirilenler klasörüne DLL koyan | `/DEPENDENTLOADFLAG:0x800`, `SetDefaultDllDirectories` | — |
 | 14 | Kötü amaçlı model dosyası | Taşınabilir klasörü değiştiren | SHA-256 özeti ikilide; uyuşmazlıkta yüklenmez | — |
 | 15 | Yükseltilmiş süreçte ağ ayrıştırıcıları | — | Ana süreç asla yükseltilmez | Yükseltilmiş oyunda PTT çalışmayabilir |
@@ -47,7 +48,7 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 
 ## 4. Kimlik doğrulama özeti
 1. **TLS:** iki yönde özel doğrulayıcı — SPKI sabit-zamanlı karşılaştırma, imza doğrulaması rustls sağlayıcısına devredilir, yalnızca Ed25519, TLS 1.2 her zaman hata.
-2. **Davet kipinde yetki:** `HMAC-SHA256(davet_sırrı, sürüm ‖ roller ‖ iki açık anahtar ‖ oturum kimliği ‖ exporter)`; sabit-zamanlı doğrulama; bağlantı başına tek deneme; 5 hata daveti yakar.
+2. **Davet kipinde yetki:** `HMAC-SHA256(davet_sırrı, sürüm ‖ roller ‖ iki açık anahtar ‖ oturum kimliği ‖ exporter)`; sabit-zamanlı doğrulama; bağlantı başına tek deneme; hatalı etiket bağlantıyı kapatır ve sayılır. **Hatalı denemeler daveti yakmaz** (T004 incelemesi, 2026-12-07: 128 bit sır kaba kuvvete kapalıdır; yakma yalnızca portu bilen bir yabancıya meşru daveti iptal ettirme gücü veriyordu). Davet yalnız süre dolması, iptal ya da başarılı kullanımla biter; Auth bekleyen aday sayısı kaynak öneki (IPv4 adresi, IPv6 /64) başına 1 ile sınırlıdır. Artık risk (kabul): yabancı Auth yuvalarını kısa süre meşgul edip katılımcıyı geciktirebilir.
 3. **Eşleşme:** Auth sonrası eş *geçici*; iki kullanıcı SAS'ı (≥4 kelime, 2048'lik liste, ayrı exporter etiketi) onaylayınca sabitlenir.
 4. **Sonraki bağlantılar:** Auth yok; yalnızca iki yönde sabitlenmiş anahtar eşleşmesi.
 
@@ -60,12 +61,20 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 | Eş değiştirmek | Tek eş sınırı; değiştirme açık UI onayı ister |
 | Klasör başka PC'ye taşındı | DPAPI blobu açılmaz → yeni kimlik + yeniden eşleşme |
 
+- **Tek taraflı sabitleme (T006 incelemesi, 2026-12-07):** eşleşmede bir taraf onaylayıp anahtarı sabitler, karşı tarafın onay iletisi bağlantı koptuğu için ya da 120 s'lik eşleşme zaman aşımı tam o anda dolduğu için ulaşmazsa diğer taraf sabitlemez. Sonuç: sabitleyen taraf sonraki aramada bağlanamaz, 60 s sonra "yeni davet gerekli" görür; yeni davetle eşleşme durumu toparlar. Güven düşmesi ya da kalıcı kilitlenme yoktur; kullanıcıya etkisi bir kez daha davet göndermektir.
+
+**Saklanan eş adresleri (T006-O3):** dinamik IP başkasına geçmiş olabilir; açılışta saklanan en çok 4 adrese QUIC el sıkışması gönderilir. Karşıdaki uç eşin sabitlenmiş anahtarını kanıtlayamazsa TLS düzeyinde reddedilir — ses ya da kimlik sızmaz, ancak o adres bizim IP'mizi ve bir bağlantı denemesini görür. Kabul edilen artık risk; "eşi unut" adresleri siler.
+
+**Sürüm geri dönüşü:** kayıt biçimi v2'ye (adresli) yükseldikten sonra eski bir sürüm çalıştırılırsa kayıt "okunamadı" görünür; eski sürüm dosyayı kendiliğinden **silmez/üzerine yazmaz** (kullanıcı "kimliğimi yenile" demedikçe). Yeni sürüme dönünce kayıt aynen açılır. Eski pakete dönülmesi önerilmez.
+
 ## 6. NAT, STUN, relay ve UPnP riskleri
 - **STUN (isteğe bağlı, kapalı):** sunucu kamu IP'nizi ve kullanım zamanınızı görür; yanıtlar kimliksizdir ama yalnızca aday listesini etkiler, kararı anahtar verir.
 - **Relay (yalnızca belge):** relay trafiği çözemez (uçtan uca TLS) ama meta veriyi (kim, ne zaman, ne kadar) görür ve kullanılabilirliği kontrol eder.
 - **UPnP (isteğe bağlı, her seferinde onay):** tek UDP portu, sınırlı kira süresi, çıkışta silinir. Modemde açık port dış dünyaya dinleyici demektir.
 - **Overlay (Tailscale vb.):** üçüncü taraf koordinasyon sunucusuna bağımlılık getirir; kullanıcının bilinçli tercihidir.
 - **Çift CGNAT:** doğrudan bağlantı garanti edilemez; bunu "çözdüğünü" iddia eden hiçbir varsayılan davranış yok.
+
+**T010 notları (2026-12-12):** STUN yanıtı ve eşten gelen aday güncellemeleri güvenilmeyen girdidir. Aday güncellemesi yalnız sabitlenmiş, bağlı eşten kabul edilir, hız sınırlıdır ve adres sınıfına göre süzülür; özel (RFC1918) adresler bilinçli olarak kabul edilir (iki uç aynı LAN'a döndüğünde gerekli) — sabitlenmiş eş, bizi kendi yerel ağımızdaki bir adrese QUIC el sıkışması göndermeye yöneltebilir (sınırlı: en çok 60 s, geri çekilmeli; el sıkışma anahtar kanıtı olmadan ilerlemez). Çift CGNAT yolu ve relay tasarımı: [ADR-002 Ek B](adr/ADR-002-baglanti-ve-davet.md).
 
 ## 7. Güvenlik testleri
 Tam liste ve geçme kuralları: [TEST_PLAN §Güvenlik](TEST_PLAN.md). Fuzz hedefleri: datagram başlığı, kontrol çerçevesi, davet/yanıt çözücü — hedef başına ≥1 saat, 0 çökme, derlem CI'da regresyon.

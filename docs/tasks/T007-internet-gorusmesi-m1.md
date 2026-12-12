@@ -9,6 +9,8 @@
 Hole punching, STUN, UPnP (T010). Yeni özellik. Bu görevde yalnızca bulunan hatalar düzeltilir.
 
 ## Önkoşullar
+**Sıra değişikliği (kullanıcı kararı 2026-12-12):** kullanıcı modemde kapı yönlendirmesi yapmayacak; M1'in internet ayağı T010 (delik açma) kabul edildikten sonra koşulur. Aşağıdaki "kamu IPv4 → kullanıcı port yönlendirir" yolu bu kararla kullanılmaz.
+
 - T006 kabul edilmiş.
 - **Engelleyici:** [PLAN §7.2](../PLAN.md) ağ kontrolünün iki ev için sonucu (kamu IP mi CGNAT mı; IPv6 var mı).
 
@@ -30,6 +32,12 @@ Ağ durumuna göre yol:
 | Çift CGNAT ve IPv6 yok | Kullanıcının kuracağı overlay (ör. Tailscale) üzerinden; sonuç "overlay ile" olarak kaydedilir; doğrudan bağlantı T010'a kalır |
 
 Kullanıcıya adım adım yönerge hazırlanır (port yönlendirme, güvenlik duvarı istemi, davet paylaşımı, SAS karşılaştırma).
+
+## Devir ekleri (2026-12-07, bağlayıcı — T002/T005/T006 incelemelerinden)
+- **Önce elle testler:** T002-GC, T005-GC, T006-GC, T004-PC ([REVIEW](../REVIEW.md)) bu görevle birlikte koşulur; sonuçlar donanım/Windows sürümü/ses cihazı/ağ koşulu ile kaydedilir.
+- **T006-O3:** eş adresini kalıcı saklama kullanıcı kararına bağlı; karar yoksa adres elle girilir.
+- **Kulakla değerlendirilecekler:** susturma açılışında 10–20 ms cümle başı kaybı (T005-D3); SAS sözde-kelimelerinin sesli karşılaştırılabilirliği (T006-D6).
+- Yeniden bağlanma T006'da iskelettir (T006-D1); bu görevde bağlantı koparsa yeni arama beklenen davranıştır.
 
 ## Güvenlik / gerçek zamanlı sınırlar
 Uygulama modem/firewall ayarı değiştirmez. Test sırasında gerçek davetler güvenilen kanaldan paylaşılır; loglar paylaşılmadan önce sır/IP içermediği doğrulanır.

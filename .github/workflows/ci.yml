@@ -1,0 +1,273 @@
+name: ci
+
+# T001: yedi test kapisi (CLAUDE.md "Test kapilari") + statik CRT dogrulamasi.
+# Dis sunucuya istek yok (cargo indirmeleri ve RustSec veritabani haric).
+
+on:
+  push:
+    branches: [main, "main-*", "t0*/**"]
+    paths-ignore: ["**/*.md", "spikes/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build:
+    name: build (windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ortam kaydi
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $os = Get-CimInstance Win32_OperatingSystem
+          "donanim: GitHub-hosted windows-latest runner (PC-A degil)"
+          "cpu: $($cpu.Name.Trim()) | cores=$($cpu.NumberOfCores) logical=$($cpu.NumberOfLogicalProcessors)"
+          "ram_gb: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1))"
+          "os: $($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          rustc -Vv
+          rustup show
+          cargo -V
+          cargo clippy -V
+          cargo fmt --version
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ci-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            ci-build-${{ runner.os }}-
+
+      - name: cargo fetch
+        run: cargo fetch --locked
+
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
+      # Kapi komutlari CLAUDE.md'dekiyle ayni; `cargo fetch --locked` sonrasi `--offline`
+      # eklenir: derleme/test sirasinda ag erisimi olmadigi da dogrulanir.
+      - name: cargo check --workspace --locked (--offline)
+        if: success() || failure()
+        run: cargo check --workspace --locked --offline
+
+      - name: cargo clippy --workspace --all-targets --locked -- -D warnings (--offline)
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+
+      - name: cargo test --workspace --locked (--offline)
+        if: success() || failure()
+        run: cargo test --workspace --locked --offline
+
+      - name: cargo build --release --locked (--offline)
+        id: release
+        if: success() || failure()
+        run: cargo build --release --locked --offline
+
+      # T005-N10: MMCSS kayit sonucu (Registered/Failed + HRESULT) logda gorunsun diye ayri,
+      # --nocapture ile. (Ayni test yukaridaki `cargo test` adiminda da kosar.)
+      - name: MMCSS kayit raporu (tests/mmcss.rs --nocapture)
+        if: success() || failure()
+        run: cargo test -p sv-engine --test mmcss --locked --offline -- --nocapture
+
+      # T005-D5: denormal hiz orani (sessizlik/sinus medyan orani) Windows logunda gorunsun
+      # diye ayri, --nocapture ile. (Ayni test yukaridaki `cargo test` adiminda da kosar.)
+      - name: Denormal hiz orani raporu (tests/denormal.rs --nocapture)
+        if: success() || failure()
+        run: cargo test -p sv-engine --test denormal --locked --offline -- --nocapture
+
+      # T006 ORTA-5: pano testinin sonucu (ya da "ATLANDI: neden" satiri) Windows logunda
+      # gorunsun diye ayri, --nocapture ile. (Ayni test yukaridaki `cargo test` adiminda da kosar.)
+      - name: Pano dislama bicimleri raporu (sv-app clipboard --nocapture)
+        if: success() || failure()
+        run: cargo test -p sv-app --locked --offline clipboard -- --nocapture
+
+      # T005-B8/N9: sahte cihazla tam yol (pipeline + QUIC loopback) release'de. Paylasimli
+      # runner gurultusune karsi kural: 3 denemede en az 2 CLEAN. DIRTY denemeler
+      # ::warning:: ile isaretlenir; her denemenin summary.* satirlari loga basilir.
+      - name: call --local --backend fake --expect-clean (3 denemede en az 2 CLEAN)
+        if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $clean = 0
+          for ($i = 1; $i -le 3; $i++) {
+            "=== deneme $i/3"
+            $out = & cargo run --release --locked --offline -p sv-tools --bin call -- --local --backend fake --secs 10 --expect-clean 2>&1
+            $rc = $LASTEXITCODE
+            $out | ForEach-Object { "$_" } | Where-Object { $_ -like 'summary.*' }
+            "cikis kodu: $rc"
+            if ($rc -eq 0) {
+              $clean++
+              "CLEAN (deneme $i/3)"
+            } else {
+              "::warning title=call DIRTY::deneme $i/3 CLEAN degil (cikis kodu $rc); summary.* satirlari yukarida"
+            }
+            if ($clean -ge 2) { "GECTI: $clean CLEAN / $i deneme"; exit 0 }
+            if (($clean + (3 - $i)) -lt 2) { break }
+          }
+          "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
+          exit 1
+
+      - name: dumpbin /dependents (VC runtime DLL olmamali)
+        if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin bulunamadi" }
+          $bad = 0
+          $exes = Get-ChildItem target/release -Filter *.exe
+          if ($exes.Count -eq 0) { throw "release exe yok" }
+          foreach ($exe in $exes) {
+            "=== $($exe.Name) ($($exe.Length) bayt)"
+            $out = & $dumpbin /nologo /dependents $exe.FullName
+            $rc = $LASTEXITCODE
+            $out
+            if ($rc -ne 0) { "HATA: dumpbin $($exe.Name) icin cikis kodu $rc"; $bad++; continue }
+            if (-not ($out | Select-String -SimpleMatch 'Image has the following dependencies')) {
+              "HATA: $($exe.Name) icin bagimlilik listesi okunamadi"; $bad++; continue
+            }
+            $hits = $out | Select-String -Pattern '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)'
+            if ($hits) { "HATA: $($exe.Name) VC/UCRT calisma zamanina bagli"; $bad++ }
+          }
+          if ($bad -gt 0) { exit 1 }
+
+      # T007 hazirligi: derlenmis programlar indirilebilsin. Yalniz onceki tum adimlar
+      # basariliysa (varsayilan `success()`): kirmizi derleme dagitilmaz.
+      - name: Derlenmis programlari yukle (sefavoice.exe, call.exe)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sefavoice-windows-x64
+          path: |
+            target/release/sefavoice.exe
+            target/release/call.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  supply-chain:
+    name: supply-chain (cargo-deny, cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_AUDIT_VERSION: "0.23.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ortam kaydi
+        run: |
+          rustc -Vv
+          cargo -V
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-audit
+          key: ci-tools-${{ runner.os }}-deny-${{ env.CARGO_DENY_VERSION }}-audit-${{ env.CARGO_AUDIT_VERSION }}
+
+      - name: Araclari kur (cargo install --locked, sabit surum)
+        run: |
+          if ! cargo deny --version 2>/dev/null | grep -q " ${CARGO_DENY_VERSION}$"; then
+            cargo install --locked --force "cargo-deny@${CARGO_DENY_VERSION}"
+          fi
+          if ! cargo audit --version 2>/dev/null | grep -q " ${CARGO_AUDIT_VERSION}$"; then
+            cargo install --locked --force "cargo-audit@${CARGO_AUDIT_VERSION}"
+          fi
+          cargo deny --version
+          cargo audit --version
+
+      - name: cargo fetch
+        run: cargo fetch --locked
+
+      - name: cargo deny check
+        run: cargo deny --locked check
+
+      - name: cargo audit
+        if: success() || failure()
+        run: cargo audit
+
+      - name: Negatif ornek - bilinmeyen git kaynagi reddedilmeli
+        if: success() || failure()
+        run: |
+          # Workspace'te git bagimliligi yok (ADR-005 Ek B). Gercek deny.toml ile, gecici
+          # bir ornek manifest uzerinde denenir; workspace ve Cargo.lock'a dokunulmaz.
+          # Git kaynagi RUNNER_TEMP altindaki yerel bir depodur (file://): ag istegi yok.
+          neg="$RUNNER_TEMP/neg-git"
+          rm -rf "$neg" && mkdir -p "$neg/dep/src" "$neg/probe/src"
+          cat > "$neg/dep/Cargo.toml" <<'TOML'
+          [package]
+          name = "neg-git-dep"
+          version = "0.1.0"
+          edition = "2021"
+          license = "MIT"
+          publish = false
+          TOML
+          : > "$neg/dep/src/lib.rs"
+          git -C "$neg/dep" init -q
+          git -C "$neg/dep" add -A
+          git -C "$neg/dep" -c user.name=ci -c user.email=ci@invalid commit -q -m dep
+          rev=$(git -C "$neg/dep" rev-parse HEAD)
+          cat > "$neg/probe/Cargo.toml" <<TOML
+          [package]
+          name = "neg-git-probe"
+          version = "0.1.0"
+          edition = "2021"
+          license = "MIT"
+          publish = false
+
+          [dependencies]
+          neg-git-dep = { git = "file://$neg/dep", rev = "$rev" }
+
+          [workspace]
+          TOML
+          : > "$neg/probe/src/lib.rs"
+          cargo generate-lockfile --manifest-path "$neg/probe/Cargo.toml"
+          set +e
+          cargo deny --locked --manifest-path "$neg/probe/Cargo.toml" --config "$GITHUB_WORKSPACE/deny.toml" check sources 2>&1 | tee "$neg/sources.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "cikis kodu: $rc"
+          if [ "$rc" -eq 0 ]; then echo "HATA: bilinmeyen git kaynagi reddedilmedi"; exit 1; fi
+          grep -q 'source not explicitly allowed' "$neg/sources.log" || { echo "HATA: beklenen ret mesaji yok"; exit 1; }
+          grep -q 'neg-git-dep' "$neg/sources.log" || { echo "HATA: ret beklenen crate icin degil"; exit 1; }
+          # Kontrol: yalniz `unknown-git` politikasi gevsetilince kabul edilmeli (ret bu kuraldan gelir).
+          sed 's|^unknown-git = "deny"|unknown-git = "allow"|' "$GITHUB_WORKSPACE/deny.toml" > "$neg/allow.toml"
+          grep -q '^unknown-git = "allow"' "$neg/allow.toml" || { echo "HATA: kontrol yapilandirmasi uretilemedi"; exit 1; }
+          cargo deny --locked --manifest-path "$neg/probe/Cargo.toml" --config "$neg/allow.toml" check sources
+
+      - name: Negatif ornek - izin listesinde olmayan lisans reddedilmeli
+        if: success() || failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/neg"
+          # MIT'i izin listesinden cikar: yalniz-MIT crate'ler reddedilmeli.
+          sed '/^    "MIT",$/d' deny.toml > "$RUNNER_TEMP/neg/licenses.toml"
+          if grep -q '^    "MIT",$' "$RUNNER_TEMP/neg/licenses.toml"; then echo "sed basarisiz"; exit 1; fi
+          set +e
+          cargo deny --locked --config "$RUNNER_TEMP/neg/licenses.toml" check licenses 2>&1 | tee "$RUNNER_TEMP/neg/licenses.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "cikis kodu: $rc"
+          if [ "$rc" -eq 0 ]; then echo "HATA: izinsiz lisans reddedilmedi"; exit 1; fi
+          grep -q 'rejected' "$RUNNER_TEMP/neg/licenses.log"

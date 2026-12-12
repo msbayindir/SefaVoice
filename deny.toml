@@ -1,0 +1,64 @@
+# cargo-deny yapılandırması (T001; SECURITY §3 #17 tedarik zinciri).
+# Sürüm: cargo-deny 0.22.3 (CI'da `cargo install --locked` ile sabit).
+
+[graph]
+# Yalnızca hedef platform: Windows x64 MSVC.
+targets = ["x86_64-pc-windows-msvc"]
+# İsteğe bağlı bağımlılıklar da (ör. sv-audio-io `cpal-fallback`) denetlensin.
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Varsayılan RustSec veritabanı. Bilinen her istisna gerekçesiyle buraya yazılır.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+# Lisans beyaz listesi (CLAUDE.md "Yeni bağımlılık = entegratör onayı + lisans beyaz listesi").
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+exceptions = [
+    # egui'nin gömülü yazı tipleri (Ubuntu-Light, Hack, emoji): yalnızca bu crate için.
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    # Debug derlemede RT allocation denetimi (CLAUDE.md "assert_no_alloc").
+    { crate = "assert_no_alloc", allow = ["BSD-1-Clause"] },
+]
+
+[licenses.private]
+# Workspace crate'leri de (MIT, `publish = false`) aynı izin listesiyle denetlenir.
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+# T002-D1: wasapi crate'i `log` ile cihaz adı/kimliğini ve RT (ses callback) yolunda trace
+# basıyor. Bir `log` arka ucu bağlanırsa cihaz adı (kişisel veri) loglara düşer ve RT
+# yolunda log/allocation kuralı bozulur. Bu yüzden `log` arka uçları yasaktır.
+deny = [
+    { crate = "tracing-log", reason = "log→tracing köprüsü wasapi'nin cihaz adı/RT trace loglarını açar (T002-D1)" },
+    { crate = "env_logger", reason = "log arka ucu wasapi'nin cihaz adı/RT trace loglarını açar (T002-D1)" },
+]
+
+[sources]
+# Bilinmeyen kayıt ve git kaynağı reddedilir; izinliler açıkça listelidir.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Workspace'te git bağımlılığı yok (ADR-005 Ek B). Eklenecek her git kaynağı `rev` ile
+# sabitlenir ve entegratör sırasıyla buraya yazılır.
+allow-git = []

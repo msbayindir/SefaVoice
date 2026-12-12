@@ -29,6 +29,11 @@ T007. T012 bunu bekler. T008, T010, T011 ile paralel.
 - **Zaman kutulu spike'lar (her biri ≤1 gün):** (1) `neteq` crate'i MSVC'de derlenir mi ve harici Opus çözücüyle beslenebilir mi; (2) DRED/Deep PLC/OSCE — `opusic-sys` feature'ları, ağırlık gömme, sarmalayıcı erişimi. Sonuç benimse/benimseme önerisi olarak raporlanır.
 - İsteğe bağlı "Düşük gecikme" profili (10 ms frame, küçük tampon) yalnızca öneri olarak değerlendirilir.
 
+## Devir ekleri (2026-12-07, bağlayıcı — T003/T005 incelemelerinden)
+- **Frame süresi değişimi (T005-D6):** alıcıdaki 200 ms şerit beklemesi yüzünden frame süresi/profil değişimleri **≥1 s aralıklı** yapılır; testte değişim başına kayıp ≤ bir jitter hedefi. `rx_frame_switch_silence_frames` izlenir.
+- **Jitter (T003-D1, D3, D5):** yüksek kayıpta hedefe geri çekme; "gelecek" sıra numaralı paketle öne itilmeye karşı önlem; halka taraması ve +1 frame atma.
+- Politika `set_jitter_policy_factory` genişleme noktasından bağlanır; `pipeline.rs`'e yazılmaz. T004-D5 (sabit pencereli tıkanıklık denetleyicisi) burada değerlendirilir.
+
 ## Güvenlik / gerçek zamanlı sınırlar
 Karşıdan gelen rapor güvenilmeyen girdidir: değerler sınırlandırılır, kötü niyetli eş bitrate'i sınır dışına ya da tamponu sınırsız büyümeye itemez. Uyarlama kararları RT dışı thread'de; pipeline'a yalnızca atomik/komutla iletilir.
 

@@ -5,11 +5,66 @@ Bu dosya plan ve (ileride) kod incelemelerinin kaydıdır: önem, kanıt, Fable 
 ## Açık kalemler
 | ID | Önem | Kalem | Nerede kapanacak | Durum |
 |---|---|---|---|---|
-| N7 | YÜKSEK | İki yönlü davette çapraz bağlantı ile davet tüketimi: düzeltme plana yazıldı, bağımsızca yeniden doğrulanmadı | T000/S1 geçme ölçütü + T004 incelemesi | AÇIK (doğrulama bekliyor) |
-| N8–N11 | ORTA | Düzeltmeler plana yazıldı, yeniden denetlenmedi | T004 / T005 görev incelemeleri | AÇIK (doğrulama bekliyor) |
+| T001-O1 | ORTA | İki yönlü davetin **yanıt kodu** bayt biçimi `sv-core`'da yok (yalnız opak `SessionCommand::AcceptInviteResponse`) | T010 (tel protokolüne ekleme; sözleşme değişikliği isteği) | ERTELENDİ |
+| T001-Y1 | DÜŞÜK | Taşma sözleşmesi: tüketici durup uyanınca en çok `hedef` kadar (≈40–80 ms) bayat ses bir kez işlenebilir | Yakalama tarafı T002'de **kapandı** (testli); kalan: T004/T005 (TX kuyruğu): tüketici doluluğa **ek olarak yaşa göre** de atar; test edilir | **KAPALI** — TX tarafı T005'te: yaşa göre atma, `sim.rs` `stalled_tx_drops_stale_audio_instead_of_sending_it` |
+| T001-Y3 | DÜŞÜK | `ByeReason`'da SAS reddi için ayrı neden yok (UI "kardeşin onaylamadı" diyemez) | T006 başında sözleşme değişikliği isteği (`ByeReason::SasRejected`) — önceden onaylı | **KAPALI** — T006 `5350a65`: `ByeReason::SasRejected` tel kodu 4, testle sabit |
+| T001-Y2 | DÜŞÜK | CI `--offline` adımları henüz önbelleksiz (sıfırdan) derlemede sınanmadı; `--offline` build.rs'in kendi ağ erişimini engellemez | `Cargo.lock` değişen ilk koşuda (T002–T004) log kontrolü; T013 | AÇIK |
+| T001-D12 | DÜŞÜK | `PanicReport.file` derleme makinesi yolunu taşıyabilir | T013 (`--remap-path-prefix`) | ERTELENDİ |
+| T002-GC | — | T002'nin gerçek cihaz kabul kriterleri **ÇALIŞTIRILMADI**: 10 dk loopback (underrun/overrun 0), gerçek WASAPI callback'inde 0 allocation, 44.1 kHz biçim bildirimi, gidiş-dönüş gecikmesi, S6 kategori/ducking | Kullanıcının PC'sinde elle koşu ([T002 "Elle test"](tasks/T002-ses-giris-cikis.md)); SAC kararına bağlı | AÇIK (kullanıcı bekleniyor) |
+| T002-D2 | DÜŞÜK | Yakalama QPC zaman damgası ve discontinuity bayrağı halkada atılıyor (AEC referans hizası ve gecikme aracı cihaz zamanını alamıyor) | T008 (AEC hizası gerekirse `sv-core` sözleşme isteği). Not: sink zaten paket başına `CaptureInfo.qpc_position_100ns` alıyor; T005-D1 çözümü sözleşme istemez | ERTELENDİ |
+| T002-D7 | DÜŞÜK | Açılış zaman aşımında COM'da takılan thread ayrık kalır (sınırlı, belgeli) | T011/T013 izleme | ERTELENDİ |
+| T002-Y3 | DÜŞÜK | Olaysız 2 s (100 ms × 20) sonrası `DeviceLost`: uyku/modern standby/Bluetooth HFP geçişinde yanlış alarm olasılığı; gerçek cihazda DOĞRULANMADI | T011 (yeniden açma + bu senaryoların elle testi) | AÇIK |
+| N9, N10 | ORTA | Plan denetimi düzeltmeleri (paralel görevlerin dosya bağımlılığı; `RxStage` alanları) yeniden denetlenmedi | T008 / T009 başlangıcı (T005 incelemelerinde ayrıca ele alınmadı; T005'in "N1–N11" bulguları bunlardan **ayrıdır**, aşağıda `T005-N…` diye geçer) | AÇIK (doğrulama bekliyor) |
+| T003-GK | — | T003'te ölçülmeyenler: **gerçek konuşmayla** PLC oranı ve TOC histogramı (ölçümler sentetik sinyalle); libopus C tarafında allocation; **önbelleksiz** MSVC+cmake derlemesi (CI koşuları önbellekliydi; aynı `opusic-sys` 0.7.9 için temiz derleme kanıtı T000/S4'te) | T007 (gerçek ses), T013 (önbelleksiz CI koşusu) | AÇIK (DOĞRULANMADI) |
+| T003-D1 | DÜŞÜK | Jitter buffer, yüksek kayıpta gecikme: %50 kayıp + gecikme sıçramasında en büyük kalış 121–140 ms (taban 80–96), ortalama +8…+19 ms; %80'de 340–393 ms (frame'lerin ≈%1'i). Kayıpsızda değişmedi. Benzetim, gerçek ağ değil | T009 (uyarlamalı politika / hedefe geri çekme); belge ve test yorumu düzeltmesi T005 başında | ERTELENDİ |
+| T003-D3 | DÜŞÜK | Kimliği doğrulanmış ama hatalı eşten gelen "gelecek" sıra numaralı paket oynatmayı kalıcı öne itiyor (30 ms jitterde ≈%43 geç paket, kendini toparlamıyor). Doğru göndericiyle tetiklenmez | T009 (açıklığı ikinci en uzak paketle ölçme ya da yeniden tamponlama; testli) | ERTELENDİ |
+| T003-D4 | DÜŞÜK | Susma sözleşmesi: susmada sıra numarası artmaz, **zaman damgası ilerler**; ilerlemezse ve susma <200 ms ise cümle başı kırpılır (6 frame'e kadar). Son SILENCE paketinin 2–3 kez gönderilmesi önerisi | T005 (gönderici sözleşmesi + test) | **KAPALI** — T005: `sim.rs` `mute_sends_repeated_silence_and_no_plc`, `lost_silence_packets_do_not_clip_talkspurt_start`, `short_silences_with_lost_silence_packets_do_not_clip_restart` |
+| T003-D5 | DÜŞÜK | Halka taraması O(kapasite) (64'te sorun yok); kayma denetleyicisi gerçek `rubato` ile uçtan uca sınanmadı; `new_unvalidated_for_measurement` pub+`doc(hidden)` (ürün kodunda kullanılmıyor); yığın gelen taze paketlerde +1 frame atma; `sv-tools` manifestinde kullanılmayan `sv-dsp`/`sv-engine` | T005 (rubato testi, manifest), T009 (tarama) | Kısmen kapalı: rubato testi ve manifest T005'te yapıldı; kalan (halka taraması, +1 frame atma) T009 |
+| T004-FZ | — | Fuzz kriteri (hedef başına ≥1 saat, 0 çökme): geliştirici raporuna dayanır, **bağımsızca yeniden koşulmadı**; derlem depoda (895 dosya) | T013 (uzun fuzz koşusu CI/elle) | AÇIK (DOĞRULANMADI) |
+| T004-PC | — | "Varsayılanda sıfır dış istek" paket yakalamayla **ÇALIŞTIRILMADI** (elle Windows testi) | Kullanıcının PC'sinde elle; T007 öncesi | AÇIK (kullanıcı bekleniyor) |
+| T004-O7 | ORTA | mDNS duyurusu/soketi bu görevde yok (yalnız örnek adı türetimi) | T006'da yapılmaz (yeni bağımlılık + ağ davranışı; ayrı karar, en erken T010) | ERTELENDİ (kapsam kararı) |
+| T004-O8 | ORTA | quinn TRACE düzeyinde IP:port basabilir | T005/T013: üçüncü taraf log hedefleri en çok DEBUG; log kanaryası | **KAPALI** — T005: `LogFilter` (üçüncü taraf hedefler varsayılan kapalı, `quinn_udp` hep kapalı), `log_canary` testi |
+| T004-D1 | DÜŞÜK | Auth yuvalarında "genç tutma": saldırgan ≈4 doğrulanmış el sıkışma/s ile iki yuvayı 500 ms'den genç tutup meşru katılımcıyı olasılıksal geciktirebilir (kilitleme değil) | SECURITY #8'e yazıldı; T010'da `MAX_AWAITING_AUTH` 3–4 değerlendirilir | KABUL EDİLEN ARTIK RİSK |
+| T004-D2 | DÜŞÜK | Ret sonrası ≤2 s kapanış beklemesindeki bağlantılar yuva sayılmıyor; üst sınır yalnız kova (≈20–30 bağlantı) | T006 (bekleme 500 ms'ye kısaltma ya da sınır) | AÇIK |
+| T004-D3 | DÜŞÜK | Kararsız testler `pinned.rs` `alpn_mismatch_is_rejected` ve `forget_peer_and_renewed_identity`: başarısız el sıkışmanın kapı yuvası sunucu görevinde geç bırakılıyor, aynı önekten hemen gelen girişim önek başına 1 sınırıyla `Busy` alıyor (geliştirici yük altında sayaçlarla gösterdi; incelemeci kod okumasıyla tutarlı buldu, deneyle yeniden üretmedi) | `1475329`: yalnız test (`wait_gate_idle`, daraltılmış hata eşleşmesi, `refused==0`); CI 47746774904 | **KAPALI** (artığı T004-D11) |
+| T004-D4…D10 | DÜŞÜK | 2. tur ertelenenleri: D4/D9/D10 (T006), D5 sabit pencereli tıkanıklık denetleyicisi (T009), D7 anahtar sıfırlama sınırı (SECURITY notu) | Yanında yazılı | ERTELENDİ |
+| T004-SC | — | `sv-core` toplu sözleşme isteği: `MAX_AUTH_FAILURES` kaldırıldı; `InviteRevoked` belgesi düzeltildi (tel baytı testle sabit); `TransportError::PeerKeyMismatch`/`RejectedByPeer` eklendi | `1475329` (ana dalda `1868841`); ayrı `sv-reviewer` dar tur: KRİTİK 0, YÜKSEK 0; CI 47746774904 yeşil | **KAPALI** |
+| T004-D11 | DÜŞÜK | Başarısız/yarıda kalan el sıkışmadan hemen sonra aynı adresten yeniden deneme `Busy` alabilir (TLS reddinde ms mertebesi; istemci el sıkışma ortasında düşerse 3 s'ye kadar) | Otomatik yeniden bağlanmayı yazan görev (T006/T011): `AuthRejected(Busy)` için sınırlı bekleme (birkaç yüz ms … 3 s) | **KAPALI** — T006: `AuthRejected(Busy)` için 300 ms…3 s, 6 deneme (≈10,5 s) sınırlı bekleme |
+| T004-D12 | DÜŞÜK | `From<NetError> for TransportError` kayıplı: Auth reddi/sürüm uyuşmazlığı `NotConnected` görünür (güvenlik sonucu yok; UI yanlış neden gösterebilir). `wait_gate_idle` yalnız TLS öncesi kapıyı izler | T005/T006: UI hata metni `NetError`'dan üretilir ya da yüksüz karşılıklar için sözleşme isteği; yardımcıya belge notu | **KAPALI** — T006: UI hata metinleri `NetError`'dan üretiliyor |
+| T005-GC | — | T005'in gerçek cihaz kriterleri **ÇALIŞTIRILMADI**: gerçek mikrofon → QUIC → kulaklık; 30 dk'da underrun/overrun 0; ilk ağızdan-kulağa gecikme ölçümü. Windows'ta denormal hız oranı da görülmedi (T005-D5) | Kullanıcının PC'sinde elle koşu ([T005 "Elle test"](tasks/T005-pipeline-ve-yerel-gorusme.md)); SAC kararına bağlı | KISMEN: gerçek cihazda 60 s ve **30 dk** koşuları `CLEAN` (PC-A, 2026-12-07; ayrıntı [HANDOFF](HANDOFF.md)); duyulan "cızırtı" işlenmemiş ortam gürültüsü (T008). Kalan: ağızdan-kulağa gecikme ölçümü, ortam bilgisi kaydı, oyun yükü altında koşu |
+| T005-D1 | DÜŞÜK | Susturma açılışında, **yakalama ≥50 ms takılmışken** açılır ve cihaz birikimi ≥7 ms aralıklı parçalarla gelirse, susturma sırasında yakalanmış ses gönderilebiliyor (ölçüm, release, sahte cihaz: 2 paket = 40 ms, genlik 0,27; paket paket 6 ms aralıkta 5 paket gönderildi, alıcıda çalınmadı). "Kalanı 5 ms içinde gelir" sezgiseldir, garanti değil | **T006** (seri görev): açılış anının QPC değeri atomiğe yazılır, sink bundan eski damgalı paketleri atar/sıfırlar; testli. Sözleşme değişikliği gerekmez | **KAPALI** — T006 `03992bf` + `973aa90`: QPC tabanlı kesim, tek paylaşılan `CaptureCut`; test düzeltme kapatılınca kalıyor (dişi var). Gerçek cihazda QPC tabanı DOĞRULANMADI (T006-GC); artığı T006-D2 |
+| T005-D2 | DÜŞÜK | `Controller::attach` public ve susturulmamış başlamış pipeline'ı kabul ediyor; denetleyici PTT yapılandırmasını tutmuyor (PTT kullanıcısında ilk `SetPtt`'ye kadar mikrofon açık başlayabilir) | T006: yalnız `start_pipeline`; `attach` uyuşmazlığı reddeder; PTT yapılandırması denetleyicide | **KAPALI** — T006: `start_pipeline` + `check_start_config`; PTT yapılandırması denetleyicide |
+| T005-D3 | DÜŞÜK | Normal susturma açılışında cümle başından 10 ms (frame sınırı) / 20 ms (frame ortası) atılır; nadir yarışta +1 periyot +5 ms | Kabul edilen davranış (gizlilik kuralının bedeli); T007'de kulakla değerlendirilir | KABUL EDİLDİ |
+| T005-D4 | DÜŞÜK | Pipeline thread'i tam `apply_command` ile sayaç artışı arasında panikle düşerse `confirmed` o pipeline için true olmaz (kapalı-güvenli: UI "uygulanıyor"da kalır) | T006: restart'ta sayaç uzlaştırması ya da UI'da zaman aşımlı uyarı | Kısmen: UI'da 1 s onaysızlık uyarısı T006'da yapıldı; sayaç uzlaştırması T011 |
+| T005-D5 | DÜŞÜK | Windows CI `denormal` testinin oran satırını göstermiyor (`--nocapture` yok); oran yalnız Linux'ta ölçüldü | T006 ile birlikte `ci.yml` adımı (entegratör) | **KAPALI** — T006: CI denormal `--nocapture` adımı; Windows oranı 0,99–1,00 (debug, CI koşucusu) |
+| T005-D6 | DÜŞÜK | Alıcıda frame süresi şeridi 200 ms bekler: 200 ms içinde ikinci meşru geçişte kayıp ≈ kalan bekleme + jitter hedefi (en kötü ≈240 ms) | T009: frame süresi değişimleri ≥1 s aralıklı; test | ERTELENDİ |
+| T005-D7 | DÜŞÜK | Gecikmesini yanlış (0) bildiren 100 ms'lik TX aşaması kısa susturmada susturma **öncesi** sesi açılıştan sonra gönderir (≈+80 ms; susturma sırasındaki ses değil) | T008: her aşama `latency_samples()` doğru bildirir, testle sabitlenir | ERTELENDİ |
+| T005-SC | — | Sözleşme/belge istekleri: `SessionCommand` PttGate belgesi (`Controller::set_ptt_gate` kullanılır); `sv-net` `tx_wake_signal` belgesindeki "onay bekliyor" ifadesi (onay 2026-12-07 verildi); `sv-net`'te `EndpointOptions`/TX kuyruk politikası erişimcisi (şimdilik `for_transport`/`check_transport` yeterli); isteğe bağlı `EngineEvent::LocalMediaState` | Belge düzeltmeleri T006 başında entegratör sırasıyla (`ByeReason::SasRejected` ile birlikte); erişimci ve olay T012'de gerekirse | **KAPALI** — belge düzeltmeleri T006 `5350a65`; erişimci/olay istekleri gerekirse T012 |
+| T006-GC | — | T006'nın iki-PC kriterleri **ÇALIŞTIRILMADI**: LAN'da çift yönlü şifreli ses (15 dk), yeniden başlatmadan sonra davetsiz arama, paket yakalamada yalnız eş trafiği, pencere gizliyken sesin sürmesi; WASAPI damgasının QPC tabanı (T005-D1 çözümünün gerçek cihazdaki geçerliliği) | Kullanıcı + kardeşi ([T006 "Elle test"](tasks/T006-oturum-ve-lan-gorusmesi.md)); T007 ile birlikte | AÇIK (kullanıcı bekleniyor) |
+| T006-O3 | ORTA | Yeniden başlatmadan sonra davetsiz arama, eşin adresi elle girilirse çalışıyor (adres yalnız bellekte). Görev metni "son bilinen adresle" diyor | **Kullanıcı onayı 2026-12-07 ("saklansın")**: son eş adresi `sv-secrets` DPAPI kaydında (kayıt v2, v1 okunur) saklanır; "eşi unut" adresi de siler; adres loglanmaz. T007 hazırlığında, entegratör sırasıyla | **KAPALI** — `c5cfbb1` (kayıt v2, 171 B; v1 okunur, yazınca yükseltilir; unut/yenile/eş değişimi adresleri siler). Bağımsız inceleme 2026-12-12: KABUL. Artıkları T007H-O1, T007H-O3, T007H-D… |
+| T007H-O1 | ORTA | Sürüm geri dönüşü: yeni sürümün yükselttiği (v2) kaydı **eski** ikili `Corrupt` sayar, "Kayıt dosyası okunamadı" gösterir; veri kaybolmaz, yeni sürüme dönünce kayıt açılır. Belgelenmemişti | Belge notu: [SECURITY §5](SECURITY.md) (yazıldı); paketleme/sürüm notu T013 | KAPALI (belge) — T013'te sürüm notuna girer |
+| T007H-O3 | ORTA | Gelen bağlantıda görülen (NAT sonrası, kısa ömürlü olabilen) kaynak adres saklanan listenin **başına** yazılıyor; kullanıcının verdiği/davetten gelen kararlı adres geriye düşüyor | **T010**: aday sıralaması ve saklama politikası (kararlı adres önce) | **KAPALI** — T010 `48f3f8c` (testli; 2. inceleme mutantları öldü) |
+| T007H-D1 | DÜŞÜK | Saklanan adreste `PeerKeyMismatch` (adres başkasına geçmiş) ölümcül sayılıyor; listedeki diğer adresler denenmiyor | **T010** | **KAPALI** — T010 `48f3f8c` (FSM testli); artıkları T010-D-C/D/E |
+| T007H-D3 | DÜŞÜK | IPv6 adresi kabul ediliyor ama uç nokta yalnız IPv4'e bağlı; kapsam kimliği (scope id) düşüyor; IPv4-eşlemeli adresler saklarken tekilleştirilmiyor | **T010** (çift yığın + kanonik biçim) | KISMEN — kanonik biçim ve kapsam kimliği reddi T010'da; çift yığın soket açık (T010-D-IPv6) |
+| T007H-D4 | DÜŞÜK | Adaylar sırayla deneniyor (ölü aday başına ≈5 s) | **T010** (paralel deneme) | **KAPALI** — T010 `48f3f8c` (kademeli paralel, 300 ms) |
+| T007H-D7 | DÜŞÜK | Tek seferlik `.github/workflows/probe-stun.yml` hâlâ depoda | **T010** (kaldırılır) | **KAPALI** — T010 `a49b497` |
+| T007H-B | — | Bakım turu (2026-12-12): serde yank, fuzz belge/tohum üreticisi, test boşlukları (M13, M17), `…_unchecked` release derlemesinden çıkarıldı | `82717a1`, `bb056f8`, `d219b23`, `83e6042` (birleştirme `d1e124c`); dar `sv-reviewer`: KABUL (KRİTİK/YÜKSEK/ORTA 0); Windows CI 48968632611 iki iş de yeşil | **KAPALI** |
+| T007H-B-D1 | DÜŞÜK | `cargo test --release` `session_quic` için `--features sv-engine/test-util` ister (CI'da release testi yok); bütçe testi üst payı 4 s ("tam 20 s"yi değil "bütçe var"ı kanıtlar); testin Windows süresi ayrıca ölçülmedi (CI'da geçti) | T010 geliştiricisi `session_quic`'e dokunurken: testi aynı `cfg` ile kapıla; payı Windows ölçümüne göre daralt | KISMEN — release test derlemesi T010'da düzeldi; artığı T010-D-F |
+| T010-GC | — | T010'un elle kriterleri **ÇALIŞTIRILMADI**: gerçek ağ matrisi (ev NAT↔ev NAT, ev NAT↔hotspot/CGNAT, IPv6, overlay; başarı ve süre), paket yakalama (varsayılanda sıfır dış istek; STUN açıkken yalnız yapılandırılan sunucu), eski pakete (`8a09de1`) karşı karışık sürüm, çok kartlı/VPN'li makinede aday listesi | Kullanıcı + kardeşi ([T010 "Elle test"](tasks/T010-nat-ve-yeniden-baglanma.md)); T007/M1 ile birlikte | AÇIK (kullanıcı bekleniyor) |
+| T010-O-A | ORTA | Gerçek QUIC yakınsama testi `KeepLeg` yolunu zorunlu kılmıyordu | T010-B `e859c69`: sayaç iddiası; `KEEP_LEG` kapatılınca 2 test kalıyor (incelemeci doğruladı) | **KAPALI** |
+| T010-D-A…F | DÜŞÜK | T010 2. inceleme düşükleri (A, C, D, E, F) | T010-B `e859c69` + `d866a9d`; iki dar inceleme (son: KABUL). B (karışık sürümde ≈0,4 s yeniden bağlanma) kabul edildi | **KAPALI** |
+| T010-B-D1 | DÜŞÜK | `try_pin`: elenmiş adres listesi kayıt yazımından **önce** temizleniyor; yazım başarısız olursa eski eşin listesi boşalmış olur (bir kez yeniden dener; güvenlik etkisi yok). "Ara" yeniden deneme testinde 3 iddia eksik (davranış incelemecinin sondasıyla doğru) | `session.rs`'e dokunan bir sonraki görevde (T009/T011/T012) | AÇIK (ertelendi) |
+| T010-D-IPv6 | DÜŞÜK | Çift yığın (IPv6) soket yok — `socket2` bağımlılığı ister | M1 sonrası entegratör kararı (gerçek ağda IPv6 gerekip gerekmediğine göre) | AÇIK (ertelendi) |
+| T010-U | — | UPnP uygulanmadı | Kullanıcı kararı "modeme dokunmayalım" (2026-12-12); kullanıcı isterse yeniden açılır | ERTELENDİ |
+| T006-D1 | DÜŞÜK | Çapraz bacak kuralı ADR-002 Ek A'nın basitleştirilmişi (`leg_id`/`KeepLeg` yok): bayat bacakta 15 s'ye kadar bağla-kapat çalkalanması; asılı arama yeni aramayı 15 s'ye kadar bekletebilir; kapatma sırasında iptal edilen arama eşte "kapattı" görünebilir; bayat sabit-kip bacak `Listening`'de kabul edilebilir (kuramsal) | T010 (Ek A kural 1/2; gecikme/kayıp vekilli gerçek QUIC yakınsama testi CI'a) | ERTELENDİ |
+| T006-D2 | DÜŞÜK | WASAPI `timestamp_error` bayrağı iletilmiyor; damgası 0 olan paket yalnız 5 ms sezgiseline kalıyor | T011 (`sv-audio-io`): hatalı damga 0 sayılıp tutma penceresinde atılır | ERTELENDİ |
+| T006-D3 | DÜŞÜK | Olay kuyruğu (256) taşarsa en yeni olay atılır; SAS istemi atılırsa onay düğmesi çıkmaz (kapalı-güvenli). Kuramsal: eski SAS kelimeleri yeni bağlantıda kalabilir (kelimeler eşle uyuşmaz) | T012: SAS istemi bağlantı nesil numarasıyla eşlenir; kritik olay sınıfı atılmaz; `dropped_events` istatistik ekranında | ERTELENDİ |
+| T006-D4 | DÜŞÜK | Pano: sahip pencere oluşturma hatasında davet baytları sıfırlanmadan serbest kalır; sıfırlama derleyicice elenebilir (volatile değil) | T013 (sertleştirme): `Owner::new` tampon öncesine; `write_volatile` + `compiler_fence` | ERTELENDİ |
+| T006-D5 | DÜŞÜK | T005 testi `pipeline_threads::realtime_fake_devices_two_pipelines` yük altında bir kez kaldı (`rx_concealed 10 > rx_late 7`); sonraki 15+ turda görülmedi | T013 (kararsız test taraması) | AÇIK |
+| T006-D6 | DÜŞÜK | Davet adayı tek adres (varsayılan rotanın IPv4'ü; çok kartlı/VPN'li makinede yanlış olabilir, IPv6 yok); `RenewIdentity` yeniden başlatınca geçerli; reddedilen `engine_event` atılıyor; SAS kelimeleri sözde-kelime (ı/i, ö/o karışabilir) | T010 (adaylar), T011 (`engine_event`), T012 (kelime listesi kullanılabilirliği T007'de kulakla değerlendirilir) | ERTELENDİ |
 
 ## Kod incelemeleri
-_Henüz kod yok; görev başına inceleme kayıtları buraya eklenecek._
+Görev başına kayıtlar aşağıda: [T000](#t000--spike-incelemesi-2026-12-07), [T001](#t001--workspace-ci-sv-core-2026-12-06), [T002](#t002--ses-gç-ve-loopback-2026-12-07), [T004](#t004--kimlik-davet-güvenli-transport-2026-12-07), [T003](#t003--codec-jitter-buffer-resampler-2026-12-07), [T005](#t005--pipeline-ve-yerel-quic-loopback-2026-12-07), [T006](#t006--oturum-eşleşme-asgari-arayüz-2026-12-07).
 
 ## Plan denetimi (2026-12-06)
 
@@ -112,3 +167,188 @@ Sonuç: önceki 9 kalemin **tümü KAPALI**. Revizyonun getirdiği yeni bulgular
 - **N8 (ORTA):** iki rolde sabitleme ve yalnız tek yönlü host'ta bilinmeyen anahtar kabulü çalışma zamanında doğrulandı; yanıt kodu içeriği uygulanmadı → T004/T010.
 - **N9, N10 (ORTA):** değişmedi → T005/T008/T009 incelemesinde.
 - **N11 (ORTA):** S1 kapsamında **kapalı** (NAT ölçütü "ÇALIŞTIRILAMADI" olarak raporlandı, yanlış başarısızlık üretmedi; elle koşu talimatı önkoşulu taşıyor).
+
+## T001 — workspace, CI, `sv-core` (2026-12-06)
+Uygulama: `sv-implementer` (dal `main-rqaht3`, `e0adffe` + `83d726f`, `8c8d149`, `e16f9ec`, `ea282fd`, `7d9d5ed`). İnceleme: ayrı `sv-reviewer`, 2 tur; kapıları kendi yeniden çalıştırdı, CI loglarını kendi okudu. **Sonuç: KRİTİK 0, YÜKSEK 0; kabul.**
+
+Kanıt (GitHub `windows-latest`, Windows Server 2025 10.0.26100, rustc 1.100.1; PC-A/PC-B **değil**): CI koşusu 47718798761 (`7d9d5ed`) — fmt, check, clippy `-D warnings`, test (`sv-core` 54 birim + 17 doctest), release, `cargo deny` (advisories/bans/licenses/sources ok, istisnasız), `cargo audit` (418 crate, bulgu yok); dumpbin: 5 exe yalnız KERNEL32/ntdll/api-ms-win-core-synch (exe'ler henüz boş iskelet); olumsuz örnekler ret üretti (git kaynağı rc 8, lisans rc 4). Önceki koşular: 47715070185 KALDI (ilk), 47716254789 geçti.
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| O1 | ORTA | "Yanıt kodu" `AuthResult` ile karıştırılmış; yanıt kodu tipi yok | Etiket düzeltildi; tip T010'a ertelendi (T010 zaten "tel protokolüne ekleme" diyor) | Ertelendi → T001-O1 |
+| O2 | ORTA | SAS çift onayı mesajı, SAS'ı UI'ya taşıyan olay, mute/deafen/NS komutları yok | Donmadan eklendi: `ControlMessage::SasConfirmed` (0x0A), `EngineEvent::SasReady/PeerConfirmedSas`, `SessionCommand::SetMuted/SetDeafened/SetNsMode` | Kapalı (2. tur) |
+| D1/D2 | DÜŞÜK | "En eskiyi at" üreticiye yüklenmiş; `rtrb` üreticisi öğe çıkaramaz | Yeni bağımlılık/unsafe halka yok. Sözleşme: birikmeyi **tüketici** en eskiyi atarak önler; dolu kuyrukta üretici yeniyi sayaçla düşürür; bloklama yok ([ARCHITECTURE §2](ARCHITECTURE.md)) | Kapalı; artığı T001-Y1 |
+| D3, D4, D7, D15 | DÜŞÜK | dumpbin sağlamlığı; `cargo deny --locked`; araç zinciri sabit değil; `--offline` yok | Düzeltildi (toolchain `1.100.1`) | Kapalı; D15 artığı T001-Y2 |
+| D8–D11, D13 | DÜŞÜK | Aday adres denetimi, ayrılmış alan, ileri uyumluluk kuralı, aritmetik/indeks lint'leri, panik kancası testi | Düzeltildi | Kapalı |
+| D5, D6 | — | Sapma: CI izni `read-all` yerine daha dar `contents: read`; deny/audit `ubuntu-latest`'te (hedef grafiği Windows) | Kabul edilen sapma | Kayıt |
+| D12 | DÜŞÜK | Panik raporunda derleme yolu | T013 | Ertelendi |
+| D14 | DÜŞÜK | cargo 1.100 "unused dependency" manifest uyarıları (184) iskelet crate'lerde | Crate'ler doldukça kaybolur; T005 kabulünde sıfır olmalı | Kabul |
+| Y1–Y3 | DÜŞÜK | 2. tur yeni bulguları | Yukarıdaki "Açık kalemler" | Açık |
+
+Ek doğrulamalar: cargo metadata (255) ile cargo-deny (248) paket farkı Windows derlemesine girmeyen platform fazlalığıdır — denetim dışı crate yok. tract/DFN3 `Cargo.lock`'tan tamamen çıktı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)). **Doğrulanamayan:** Action SHA'larının etiket karşılığı (API 403); ilk koşuda `deep_filter`'ın cargo-deny grafiğinde görünmemesinin kök nedeni (T008'de AI bağımlılığı eklenirken `cargo deny list` ile aday crate'in grafikte olduğu gösterilmeli).
+
+## T002 — ses G/Ç ve loopback (2026-12-07)
+Uygulama: `sv-implementer` (ayrı worktree; `fa9b33f`, `117e6ee`, `9174864`; ana dalda `d07e19d`). İnceleme: ayrı `sv-reviewer`, 2 tur; Linux kapılarını kendi çalıştırdı (yük altında 15 tekrar dahil), CI loglarını kendi okudu. **Sonuç: KRİTİK 0, YÜKSEK 0, ORTA 0 açık → kod kabul; gerçek cihaz kriterleri açık (T002-GC).**
+
+Kanıt (GitHub `windows-latest`, ses cihazı YOK, PC-A/PC-B değil): CI 47725042409 (`d07e19d`) — yedi kapı yeşil; `sv-audio-io` 55 test (1 ignore: alt süreç kanaryası), `wasapi_device` 1 geçti / 2 ignore (gerçek cihaz ister), `loopback` 4 test; `loopback.exe` VC runtime'sız. Önceki koşu 47722650525 (ilk tur).
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| O1 | ORTA | Olay gelmezse cihaz kaybı algılanmıyor, thread sonsuza dek dönüyor; `WAIT_FAILED` zaman aşımı sayılıyor | `supervisor.rs`: zaman aşımında cihaz yoklama, art arda sınır → `DeviceLost`, `WAIT_FAILED` ayrı ve anında çıkış; sahte arka uçta arıza enjeksiyonuyla testli | Kapalı; artığı T002-Y3 |
+| O2 | ORTA | `loopback` yanlış CLEAN verebilir (cihaz hataları, atılan örnekler, akmayan ses sayılmıyor) | `Verdict` sıkılaştırıldı; ısınma penceresi yalnız köprü atmalarını muaf tutar | Kapalı (son ek `38f8e8e`: yakalama karesi > 0 ve köprü yazımı şartı; CI 47725688983 yeşil, ayrıca incelenmedi) |
+| O3 | ORTA | Gecikme ölçümü sınanmamış; ≤1 ms sapma | 30/60 ms sahte kablo testi (CI'da koşuyor), belirsizlik çıktıda. **`device_path` ≈ kablo + 1 periyot** (cihaz tamponu dahil) — kabul edilen tanım | Kapalı |
+| D1 | DÜŞÜK | `wasapi` crate'i `log` ile cihaz adı/kimliği ve RT yolunda trace basıyor (arka uç yokken etkisiz) | `deny.toml`'da `tracing-log`, `env_logger` yasak; T013 log kanaryasına sahte cihaz adı eklenecek | Kapalı (kanarya T013) |
+| D3–D6, D8, D9 | DÜŞÜK | Panikte Stop, yazma hatasında underrun, köprü MMCSS, manifest, belge, argüman/çıkış kodları | Düzeltildi | Kapalı |
+| D2, D7 | DÜŞÜK | Zaman damgası halkada kayboluyor; açılışta ayrık thread | Ertelendi | Yukarıda |
+
+Doğrulananlar: RT yolunda (WASAPI döngüsü, işlemciler, halka, dönüşüm, köprü) allocation/kilit/log bulunmadı; `assert_no_alloc` tüm cycle gövdesini sarıyor ve korumanın devrede olduğu alt süreç kanaryasıyla kanıtlı (sınır: release'te kapalı, COM/OS heap'ini görmez); unsafe yalnız FFI'da (COM, QPC, MMCSS, `WaitForSingleObject`), SAFETY gerekçeleri doğru; taşma sözleşmesi ve T001-Y1'in yakalama tarafı testli; cihaz adı/kimliği loglanmıyor, ses diske yazılmıyor. **Doğrulanamayan:** `wasapi_list_and_probe_without_opening` CI'da hangi daldan geçti (runner'da uç nokta yok).
+
+
+## T004 — kimlik, davet, güvenli transport (2026-12-07)
+Uygulama: `sv-implementer` (ayrı worktree; `ca5e45c`, `a11c4e7`, `7d3b17e`, `8c00c79`, `7045e05`, `cb55615`; ana dalda son birleştirme `323d998`). İnceleme: ayrı `sv-reviewer`, 2 tam tur + 1 dar tur (N-1/N-2); Linux'ta testleri kendi koştu (yüksüz 2 + yük altında 5 tur), CI loglarını kendi okudu. **Sonuç: KRİTİK 0, YÜKSEK 0, ORTA 0 açık (O7/O8 kapsam kararıyla ertelendi) → kod kabul; iki kriter doğrulanmadı (T004-FZ, T004-PC).**
+
+Kanıt (GitHub `windows-latest`, PC-A/PC-B değil; sayılar tek koşu, ölçüm değil gösterge): CI 47741849440 (`323d998`) — yedi kapı + supply-chain yeşil. Önceki koşular 47737241132 ve 47738840948: el sıkışma seli (200 deneme, 20 adres) bellek tepe farkı ≈346 KB, CPU 78 ms (sınır 2 MiB / 1000 ms); sahte adresli sel altında meşru bağlantı en kötü 7,35 ms; sürekli yuva işgali altında meşru katılımcı 4,5–6,9 ms; TX gecikmesi (kuyruğa giriş → alıcı, yerel döngü, n=500) uyandırmasız p50 8,3 / p99 16,2 ms, uyandırmalı p50 0,30 / p99 0,37 ms.
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| N7 (plan) | YÜKSEK | İki yönlü davette çapraz bağlantı ile davet tüketimi | Davet kipinde bacak seçimi = tüm bacaklarda en küçük `leg_id` ([ADR-002 Ek B](adr/ADR-002-baglanti-ve-davet.md)); yerel döngü, bozulmuş ağ ve iki bacaklı davet testleriyle doğrulandı | **Kapalı** |
+| N8 (plan) | ORTA | Role göre TLS kuralları; yanıt kodu | İki rolde sabitleme testli; yanıt kodu biçimi T001-O1 olarak T010'da | Kapalı (artığı T001-O1) |
+| Y1, O1–O6 | YÜKSEK/ORTA | 1. tur: Auth öncesi DoS (durumsuz Retry, kova yalnız doğrulanmışa, önek başına sınır), hata ayrımı (`PeerKeyMismatch`/`RejectedByPeer`), bayat ses, bellek/CPU sınırının sayıyla sabitlenmesi | Düzeltildi (`8c00c79`); "5 hata daveti yakar" kuralı kaldırıldı ([SECURITY §4](SECURITY.md)) | Kapalı |
+| O3 | ORTA | Bekleyen el sıkışma havuzu işgali | Dolu havuzda ≥500 ms yaşlı en eski bekleyen, başka önekten gelen lehine çıkarılır (`7045e05`) | Kapalı |
+| N-1 | ORTA | Auth yuvaları (2) işgal edilebiliyor | Aynı çıkarma kuralı + davet kipinde 2 s Auth alt süresi; yuva Auth okununca bırakılır; yarım Auth daveti bağlayamaz (3. turda doğrulandı) | Kapalı; artığı T004-D1, D2 |
+| N-2 | DÜŞÜK | Pompa durunca bayat ses | Referans >5 s öndeyse kuyruğun tamamı atılır; sarma testli | Kapalı (T001-Y1'in TX tarafı transportta kapandı; pipeline tarafı T005) |
+| N-4 | — | Geliştirici `Cargo.lock`'u değiştirdi | Entegratör onayı: yalnız görev bağımlılıklarının kilit kayıtları | Onaylandı |
+| O7, O8, D1–D10 | ORTA/DÜŞÜK | mDNS, quinn TRACE, artık riskler, kararsız test | Ertelendi | "Açık kalemler" |
+
+Açık karar: TX uyandırma çağrısı (frame başına bir beklemesiz `unpark`) "sıcak yolda sistem çağrısı yok" kuralına dar istisna ister — **kullanıcı onayı bekliyor** ([ARCHITECTURE §2](ARCHITECTURE.md)); onaya kadar pipeline uyandırmayı çağırmaz.
+
+**Doğrulanamayan:** hedef başına 1 saatlik fuzz (T004-FZ); paket yakalama (T004-PC); DPAPI gidiş-dönüşü yalnız CI runner'ında koştu, kullanıcı PC'sinde değil; `alpn_mismatch` kararsızlığının kök nedeni.
+
+## T003 — codec, jitter buffer, resampler (2026-12-07)
+Uygulama: `sv-implementer` (ilk çalışma `7eb31cd` — izin sistemi ajanın commit'ini reddettiği için **kullanıcının açık onayıyla entegratör commit etti**; düzeltmeler `0f164ef`, `feaef43`; ana dalda `43dc351`). İnceleme: her turda **ayrı** `sv-reviewer`, 3 tur; her biri Linux'ta testleri kendi koştu (yüksüz 2 + yük altında 5 tur), kendi benzetim düzeneğini kurdu, CI logunu kendi okudu. **Sonuç: KRİTİK 0, YÜKSEK 0, ORTA 0 açık → kod kabul; ölçülmeyenler T003-GK.**
+
+Kanıt (GitHub `windows-latest`, PC-A/PC-B değil): CI 47796922055 (`43dc351`) yedi kapı + supply-chain yeşil; önceki 47789260165, 47793331674. Sayılar benzetimdir (sahte saat, sentetik sinyal), ölçüm değil: %5 kayıpta PLC oranı FEC kapalı %5,6 → Dayanıklı profil %2,2; kayıp frame'lerde SNR −0,3 → ≈10,5 dB.
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| 1.tur ORTA-1 | ORTA | Kayıp SILENCE paketi sonrası yeni konuşmanın ilk ~200 ms'i `Late` atılıyor | `heard_seq` (gerçekten çalınan son sıra): Idle'da taban oraya çekilir; zaman damgası sıçrayan yeni konuşma gizleme sürerken yakalanır (`0f164ef`). 3. turda gerileme yok | Kapalı; artığı T003-D4 |
+| 2.tur ORTA-A | ORTA | 1. tur düzeltmesi kayıplı ağda gecikme sınırını gevşetti (%50 kayıpta 80 → 300 ms) | Atma kararı açıklığa göre, yalnız bekleyen > hedef iken (`feaef43`): %50'de 140 ms, %0'da değişmedi | Kapalı; artığı T003-D1 |
+| DÜŞÜK-B | DÜŞÜK | Idle sonrası bayat tek paket çapa olup taze konuşmayı attırıyor | Oynatma başlamadan çapa taze pakete taşınır; testli | Kapalı |
+| DÜŞÜK-1,2,3,5,C | DÜŞÜK | Kullanılmayan `thiserror`; no_alloc kanaryası yok; sayaç boş yuvaları sayıyor; matris FEC1+plp0 satırını ölçemiyor; belge fazla iddialı | Düzeltildi; kanaryalar Windows CI'da geçti | Kapalı |
+| Süreç | — | Geliştirici crate `Cargo.toml` (dev-bağımlılık `assert_no_alloc`, `thiserror` kaldırma) ve `Cargo.lock` değiştirdi | Entegratör onayı (yeni bağımlılık yok) | Onaylandı |
+
+Doğrulananlar: sıcak yolda (encode/decode/FEC/PLC, jitter push/pop, resample/limiter) Rust tarafında 0 allocation, koruma alt süreç kanaryasıyla kanıtlı; bozuk/rastgele girdide panik ve sınırsız bellek yok (2 milyon işlemlik fuzz); aynı sıra uzayında çalınmış ses yeniden çalınmıyor (399 tohum); Opus kaynağı paketle gelen libopus, derleme zamanı indirme yok.
+
+## T005 — pipeline ve yerel QUIC loopback (2026-12-07)
+Uygulama: `sv-implementer` (ilk çalışma `05f898f`, ana dalda `21f141a`; 1. düzeltme turu ana dalda `2219c82`; 2. düzeltme turu ana dalda `1873391`). İnceleme: her turda **ayrı** `sv-reviewer`, 3 tur; her biri kapıları Linux'ta kendi koştu, kendi senaryolarını kopya ağaçlarda yazdı, Windows CI logunu kendi okudu. **Sonuç (3. tur): KRİTİK 0, YÜKSEK 0, ORTA 0 açık → kod kabul; gerçek cihaz kriterleri T005-GC.** 3. inceleme başarısız olsaydı blocker ilan edilecekti; gerek kalmadı.
+
+Kanıt (GitHub `windows-latest`, ses cihazı yok, PC-A/PC-B değil): CI 47841355217 (`1873391`) yedi kapı + supply-chain yeşil; `call --local --backend fake --secs 10 --expect-clean` 2/2 CLEAN; MMCSS TX ve RX "Registered (Pro Audio)". Önceki koşular 47814378670, 47826487667. 3. incelemecinin Linux koşuları: `cargo test -p sv-engine -p sv-tools` 10/10 tur (8'i nproc×3 yük altında), tur başına 92 test; `call … --expect-clean` release 6/6 CLEAN. `cargo deny`/`cargo audit` yalnız Windows CI'da koştu.
+
+Sayılar benzetimdir (sahte cihaz, gerçek donanım değil): uçtan uca p50 137,7 ms (30 ms sahte kablo dahil; pipeline ≈107 ms); tel ≈95 kbps (tahminden +%5,6); `RxCore::produce` medyanı release'de sinüs 36,9–38,2 µs, sayısal sessizlik 29,2–31,6 µs (süpürmesiz kopyada 674–690 µs).
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| 1.tur B1 | engelleyici | Susturma, PTT kuyruğu/ön-kayıt üzerinden sızıyordu | Kural: "mute/deafen etkinken yakalanan hiçbir örnek gönderilmez"; gizlilik testleri (Windows'ta 10 test geçti) | Kapalı |
+| 1.tur B2 | engelleyici | `quinn_udp` WARN düzeyinde eş IP'sini logluyordu | Üçüncü taraf log hedefleri varsayılan kapalı, `quinn_udp` hep kapalı; `log_canary` | Kapalı (T004-O8 de kapandı) |
+| 1.tur diğer | — | 1. turun kalan bulguları (toplam 10 bulgu) | 2. incelemede 10 bulgudan 8'i kapalı bulundu; kalanlar ve yeni bulgular T005-N olarak izlendi | Kapalı |
+| T005-N1 | ORTA | Sayısal sessizlikte RX ≈35× yavaşlıyordu (denormal) | `flush_denormals` (\|x\|<1e-20→0; unsafe/MXCSR yok); test süpürmesiz kopyada kalıyor (dişi var) | Kapalı; Windows oranı T005-D5 |
+| T005-N2 | ORTA | Render yeniden açılınca AEC referans okuyucusu TX'e yeniden verilmiyordu | `reopen` → `dirty.tx_chain`; restart/reopen iki sırada da testli | Kapalı |
+| T005-N3 | DÜŞÜK | Gecikmeli aşamada susturma sızıntısı kuşkusu | 3. tur içerik denetimi (3,7 kHz işaret, 10/40/100 ms × 5 susturma süresi): susturma sırasındaki ses 0 ms | Kapalı; artığı T005-D7 |
+| T005-N4 | DÜŞÜK→gerçek sızıntı | Yakalama takılması + susturma açma | İlk birikimi atma + 5 ms tutma; anlatılan yol kapandı | Kısmen; artığı **T005-D1** |
+| T005-N5 | DÜŞÜK | `confirmed` yanlış true verebilir mi | Sayaç şeması (Release/Acquire sırası) doğrulandı; yanlış true üretilemedi | Kapalı; kenar durum T005-D4 |
+| T005-N6 | DÜŞÜK | Başlangıç durumu kapalı-güvenli değil | `MediaStart` + `Controller::start_pipeline` | Kapalı; açık uçlar T005-D2 |
+| T005-N7 | DÜŞÜK | Frame süresi şeridi dalgalanan eşte çırpınıyor | 200 ms en kısa bekleme | Kapalı; bedeli T005-D6 |
+| T005-N8 | DÜŞÜK | Log izin listesi önek eşleşmesi gevşek | `LogFilter` tam ad ya da `ad::` öneki | Kapalı |
+| T005-N9, N10 | DÜŞÜK | CI `call` adımı kararsız; MMCSS sonucu logda yok | "3 denemede en az 2 CLEAN"; ayrı `mmcss --nocapture` adımı | Kapalı |
+| T005-N11 | DÜŞÜK | TX kuyruk politikası iki yerde tanımlı | `PipelineConfig::for_transport` + bağlamada `check_transport` | Kapalı |
+| Süreç | — | Geliştirici `.github/workflows/ci.yml`, `sv-jitter/src/drift.rs` (yalnız yorum), crate `Cargo.toml`/`Cargo.lock` değiştirdi | Entegratör onayı (devir ekleri + N9/N10 gereği; yeni dış bağımlılık yok) | Onaylandı |
+
+Doğrulananlar: sıcak yolda 0 allocation (`AllocDisabler`'lı testler, alt süreç kanaryası); RX yalnız render uyandırmasıyla sürülür, serbest zamanlayıcı yok; pipeline thread'i panikte yeniden başlar; eklenen satırlarda yeni `unsafe` yok, kütüphanede `unwrap`/`expect`/`panic!` yok; kendi 13 log çağrımızın hiçbiri adres/anahtar/davet içermiyor.
+
+Sonraki görevlere taşınan bağlayıcı maddeler ilgili görev dosyalarının "Devir ekleri" bölümlerinde: T006 (D1, D2, D4, D5, T005-SC belge düzeltmeleri, `check_transport`), T008 (zincir girişinde `flush_denormals`, doğru `latency_samples()`, susturulmuşken kararlılık), T009 (frame süresi değişim aralığı), T011 (reopen sırasında susturma açma testi, `Controller::set_ptt_gate`).
+
+## T006 — oturum, eşleşme, asgari arayüz (2026-12-07)
+Uygulama: `sv-implementer` (ilk çalışma ana dalda `a510a5b`; 1. düzeltme turu `afceb3e`; 2. düzeltme turu `411be85`). İnceleme: her turda **ayrı** `sv-reviewer`, 3 tur. **Sonuç (3. tur): KRİTİK 0, YÜKSEK 0 açık → kod kabul.** Açık ORTA: yalnız T006-O3 (kullanıcı kararı). İki-PC kriterleri T006-GC.
+
+Kanıt (GitHub `windows-latest`, Windows Server 2025, ses cihazı yok, PC-A/PC-B değil): CI 47877745272 (`411be85`) 31 adım + supply-chain yeşil; `sefavoice.exe` 17 942 016 bayt, yalnız sistem DLL'leri (VC/UCRT yok); session_fsm 31, session_quic 6, privacy 13; pano testi gerçekten koştu ("üç hariç tutma biçimi + DWORD 0 + metin doğrulandı"); `call --expect-clean` 2/2 CLEAN; MMCSS Registered. Önceki koşular: 47855410391 (yeşil), 47869830194 (**kırmızı**: `sv-app` clippy `dead_code` — 2. tur YÜKSEK-1).
+
+| ID | Önem | Bulgu | Karar | Durum |
+|---|---|---|---|---|
+| 1.tur ORTA-1 | ORTA | Eşzamanlı eşleşmiş aramada görüşme düşüyor (incelemeci: 20 turda 5 yakınsama) | Tüm yollarda küçük anahtar hemen arar, büyük 3 s bekler; tek arama; geç bacak `DuplicateLeg` (`c76d9d6`). 2. incelemeci gerçek QUIC + gecikme/kara delik vekiliyle 135 turda 0 hata | Kapalı; artığı T006-D1 |
+| 1.tur ORTA-2 | ORTA | "Davet kullanılmış" iletisine gerçek akışta ulaşılamıyor | Yerel süre denetimi geçmişken eş reddi için ayrı, uyarıcı metin; e2e testte birebir | Kapalı |
+| 1.tur ORTA-3 | ORTA | Yeniden başlatmadan sonra adres elle giriliyor | Kullanıcı kararı | **Açık: T006-O3** |
+| 1.tur ORTA-4 | ORTA | Oda kapanınca pano siliniyordu (ADR-002 / S-08 ile çelişki) | Davranış kaldırıldı | Kapalı |
+| 1.tur ORTA-5 | ORTA | Pano hariç tutma biçimleri hiçbir testte koşmuyordu | `cfg(windows)` testi + CI `--nocapture` adımı; yalnız mesaj alan sahip pencere | Kapalı |
+| 1.tur ORTA-6 | ORTA | Onay ekranında yerel onaydan sonra çıkış yok | Her zaman "Kapat"; 120 s geçici durum zaman aşımı (sahte saatle testli) | Kapalı |
+| 1.tur DÜŞÜK-1,3,4,5,6,8,9 | DÜŞÜK | Paylaşılan kesim; `attach` denetimi; exporter bağlaması testi; tek taraflı sabitleme; adres önbelleği/IP uyarısı; SAS liste eşitliği; sınırsız kanallar | Düzeltildi/testlendi; tek taraflı sabitleme [SECURITY §5](SECURITY.md) | Kapalı |
+| 2.tur YÜKSEK-1 | YÜKSEK | Windows CI kırmızı: `ClipboardError::Unsupported` Windows'ta ölü kod (Linux kapısı `sv-app`'i dışarıda bıraktığı için görülmedi) | `#[cfg(not(windows))]` (`9f7726e`); CI 47877745272 yeşil | Kapalı |
+| 2.tur DÜŞÜK-A,B,G | DÜŞÜK | Reddedilen SAS onayı "gönderildi" görünüyor; eski SAS istemi kalabilir; pano tamponu yeniden ayırma | Düzeltildi; 3. tur yarış analizi: geçerli istem silinmiyor | Kapalı; artıklar T006-D3, D4 |
+| 2.tur DÜŞÜK-C,D,E,F | DÜŞÜK | Çapraz bacak artıkları; 120 s zaman aşımı tek taraflı sabitlemeyi tetikleyebilir | E: SECURITY notu; diğerleri T010 | T006-D1 |
+| Süreç | — | `sv-engine`'e `sv-secrets`/`tokio`, `sv-app`'e `sv-audio-io` ve `windows` özellikleri; `ci.yml` iki adım (denormal, pano) | Entegratör onayı (yeni dış paket yok) | Onaylandı |
+
+Doğrulananlar: SAS kendi kripto tasarımı değil (TLS exporter, ayrı etiket, 4 kelime × 11 bit = 44 bit); sabitleme yalnız çift onayla (incelemeci koşulu silince 4 test kaldı); onaysız kapanış/ret/zaman aşımında depo değişmiyor; geçici eşe yeniden bağlanma yok; log ve `Debug` çıktılarında davet/SAS/IP/anahtar yok; yakalama sıcak yoluna yalnız atomik okuma eklendi; UI motorla yalnız kanal/atomik üzerinden konuşuyor, dolu kuyrukta bloklamıyor.
+
+## T007 hazırlık — elle dış adres ve eş adresi saklama (2026-12-12)
+Uygulama: `sv-implementer` (`2ef1f6a` elle dış adres; `c5cfbb1` T006-O3 adres saklama; `d82d17c` fuzz hedefi). İnceleme: ayrı `sv-reviewer`, 1 tur, aralık `73a5089..d82d17c` (ilk inceleme kullanıcı isteğiyle yarıda durdurulmuştu; baştan yapıldı). **Sonuç: A (elle dış adres) KABUL; B (adres saklama) KABUL. A/B içinde KRİTİK 0, YÜKSEK 0.** T007'nin kendisi kabul edilmedi (iki-PC koşuları yok).
+
+Çalıştırılanlar (incelemeci, Linux bulut kabı; `sv-app`/`sv-platform` hariç): fmt 0, clippy 0, 452 test × 4 tur (2'si yük altında) geçti; `cargo deny --offline` bans/licenses/sources ok; 16 mutasyon (11 öldü; 3 eşdeğer; 2 test boşluğu: M13, M17); `secrets_record` fuzz hedefi 300 s, çökme yok. Windows: CI 47918302722 **build işi yeşil** (461 test; `call --expect-clean` 2/2 CLEAN), **supply-chain işi KIRMIZI**.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| CI supply-chain | YÜKSEK (kapı; A/B dışı) | `cargo deny`: `serde 1.0.229`, `serde_core`, `serde_derive` 2026-12-07'den sonra yanked | Bakım turu T007H-B; yeşil koşu olmadan yeni paket önerilmez |
+| ORTA-1 | ORTA | Sürüm geri dönüşü belgesiz | T007H-O1 (belge yazıldı) |
+| ORTA-2 | ORTA | Fuzz README `-max_len` 128 v2'yi (171 B) dışlıyor; `gen_seeds` v1 tohumlarının üzerine v2 yazar | T007H-B |
+| ORTA-3 | ORTA | Gelen NAT kaynak adresi liste başına | T007H-O3 → T010 |
+| DÜŞÜK-1 | DÜŞÜK | Anahtar uyuşmazlığında diğer saklı adresler denenmiyor | T007H-D1 → T010 |
+| DÜŞÜK-2 | DÜŞÜK | Test boşlukları M13 (`invite_addrs.clear()`), M17 (20 s bütçe) | T007H-B |
+| DÜŞÜK-3 | DÜŞÜK | IPv6 kabul ama uç nokta IPv4 | T007H-D3 → T010 |
+| DÜŞÜK-4 | DÜŞÜK | Sıralı aday denemesi | T007H-D4 → T010 |
+| DÜŞÜK-5 | DÜŞÜK | `set_invite_extra_candidates_unchecked` `pub` | T007H-B |
+| DÜŞÜK-6 | DÜŞÜK | IPv4-eşlemeli adres tekilleştirilmiyor | T007H-D3 → T010 |
+| DÜŞÜK-7 | DÜŞÜK | `probe-stun.yml` depoda | T007H-D7 → T010 |
+
+**Bakım turu (T007H-B) incelemesi (2026-12-12):** ayrı `sv-reviewer`, aralık `37fbb6b..d1e124c` → **KABUL**, DÜŞÜK 3 (T007H-B-D1). İncelemeci (Linux): `Cargo.lock` yalnız serde üçlüsü; `cargo deny --locked check` ve `cargo audit` çıkış 0; `gen_seeds` çıktısı depodaki tohumlarla bayt bayt aynı; iki yeni testin dişi var (M13 üç dalda, M17 30,0 s ile kaldı); bütçe testi yük altında 6/6 (20,00–20,01 s); 454 test geçti. Windows: CI 48968632611 build ve supply-chain **yeşil** (incelemeci Windows koşmadı; kanıt CI'dır).
+
+## T010 — NAT geçişi, iki yönlü davet, STUN, yeniden bağlanma (2026-12-12)
+Uygulama: `sv-implementer` (`a49b497`, birleştirme `60a6e8f`; geliştirici commit atmadı, entegratör çalışma ağacını tek commit olarak kaydetti). **1. inceleme (ayrı `sv-reviewer`, aralık `8a09de1..60a6e8f`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 3, DÜŞÜK 11.**
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı, 4 vCPU; `sv-app`/`sv-platform` hariç): fmt 0; clippy 0; workspace testleri 3 tur (1'i yük altında) çıkış 0 (session_fsm 52, session_quic 10, two_way 11, nat_sim 4); gerçek QUIC yakınsama testleri 10/10 yüksüz + 5/5 yük altında (koşu başına 8 vekilli tur); `cargo deny`/`cargo audit` 0; fuzz `response_code` ve `stun_response` 150'şer s, çökme yok; 23 mutasyon → 19 öldü (yaşayan: M2, M16, M18, M20-zararsız). Windows: CI 48973393560 (`60a6e8f`) build + supply-chain **yeşil** (sv-app clippy dahil). Gerçek ağ/iki-PC/paket yakalama: ÇALIŞTIRILMADI.
+
+Doğrulanan olumlular: yanıt kodu MAC'i etiket+majör+host anahtarı+sürüm+oturum+katılımcı anahtarı+adayları bağlıyor (sabit zamanlı doğrulama); yanıt başka davete taşınamıyor; etkin eş yerinden edilemiyor; SAS'tan önce sabitleme yok; STUN tüm yollarda çift kapılı, varsayılan kapalı, kalıcı değil; yeni log/`Debug` çıktılarında adres/kod/sunucu adı yok; 60 s penceresi duruyor.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| ORTA-1 | ORTA | Karışık sürüm: T010 öncesi eş `KeepLeg` göndermez → yeni (büyük anahtarlı) taraf 60 s bağla-kapat döngüsüne girer; yetenek biti/sürüm notu yok | 1. düzeltme turu |
+| ORTA-2 | ORTA | T007H-O3, D1, D4 kapanmamış, bildirilmemiş | 1. düzeltme turu |
+| ORTA-3 | ORTA | Kriter teslimleri yok: ağ matrisi, paket yakalama, çift CGNAT yolu, relay notu | Belge: entegratör ([ADR-002 Ek B](adr/ADR-002-baglanti-ve-davet.md)); elle olanlar **T010-GC** |
+| DÜŞÜK-1 | DÜŞÜK | STUN sorgusu sürerken RX yolunda paket başına `Mutex` (≈3,5 s, görüşme yokken) | 1. düzeltme turu |
+| DÜŞÜK-2 | DÜŞÜK | Eşzamanlı iki STUN sorgusunda bekleyici yarışı | 1. düzeltme turu |
+| DÜŞÜK-3 | DÜŞÜK | STUN sonucu geri döngü/özel adresi kabul ediyor (M18 yaşadı) | 1. düzeltme turu |
+| DÜŞÜK-4 | DÜŞÜK | Test boşlukları: TLS düzeyi `expected_joiner` (M2), MAC'te host anahtarı (M16) | 1. düzeltme turu |
+| DÜŞÜK-5/6 | DÜŞÜK | UI metninde fazla boşluk; olmayan dosyaya yorum atfı | 1. düzeltme turu |
+| DÜŞÜK-7 | DÜŞÜK | `CancelDials` davet/yanıt üretimi görevlerini de iptal eder (kuramsal) | 1. düzeltme turu (ucuzsa) |
+| DÜŞÜK-8 | DÜŞÜK | Davet kipinde karar veren ilk gelen bacağı seçiyor (Ek A "en küçük `leg_id`" metninden sapma; bağlayıcı olan `KeepLeg`, yakınsama doğru) | Kabul; ADR-002 Ek B notu |
+| DÜŞÜK-9 | DÜŞÜK | Yeniden eşleşmede `Pinned`, `InviteHost`'u gölgeler; host→katılımcı araması `AUTH_TIMEOUT`'a kadar asılı | 1. düzeltme turu (ucuzsa) |
+| DÜŞÜK-10 | DÜŞÜK | Katılımcı davet süresince (5 dk, ≤8 s geri çekilme) yeniden arar | Kabul (sınırlı); belgelendi |
+| DÜŞÜK-11 | DÜŞÜK | Gelen aday güncellemesi özel (RFC1918) adresleri kabul eder — yalnız sabitlenmiş eşten, hız sınırlı | Kabul: aynı LAN'a dönüş senaryosu için gerekli; SECURITY §6 notu |
+
+Ertelenenler (bu tur dışı, gerekçeli): çift yığın (IPv6) soket — `socket2` bağımlılığı ister, M1'den sonra karar (T010-D-IPv6); davet beklerken NAT canlı tutma — yanıt kodu akışında delik iki taraf aynı anda aramaya başlayınca açıldığı için gerekmiyor, gerçek ağ sonucuna göre yeniden bakılır; UPnP (T010-U, kullanıcı kararı); öğrenilen adayların kalıcı saklanması.
+
+**1. düzeltme turu:** `48f3f8c` (birleştirme `cc4d58d`). **2. inceleme (ayrı `sv-reviewer`, aralık `60a6e8f..cc4d58d`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 1 (test boşluğu, T010-O-A), DÜŞÜK 6 (T010-D-A…F).** 1. turun düzeltilecek bulgularının tümü kapandı (çoğu dişli testle; DÜŞÜK-7 testsiz).
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı, 4 vCPU): fmt 0; clippy 0; workspace testleri 3 tur (1 yük altında) çıkış 0 (session_fsm 57, session_quic 11, two_way 14, nat_sim 4, sv-net lib 76); `session_quic` 10/10 (5 yük altında); deny/audit 0; fuzz `stun_response` 131 s ve `response_code` 131 s çökme yok; 19 mutant (10 öldü, `orta1_peer` 3/5; yaşayanlar yukarıdaki kalemlerde). Kendi deneyleri (scratch, gerçek QUIC + gecikmeli vekil): paralel aramalı davet eşleşmesi yeni host 28/28, eski-sürüm benzetimi host 52/52 tutarlı (aynı SAS, çift onay, tek etkin bacak); iki yeni uç çok adresli eşzamanlı arama 20/20 kararlı; karışık sürümde 80 turda 3 kısa (≈0,4 s) yeniden bağlanma. Eski ayrıştırıcı (`8a09de1`) bilinmeyen yetenek bitini reddetmiyor (kod okuması + mevcut test). Windows: CI 48978031139 (`cc4d58d`) build + supply-chain **yeşil** (session_quic 11, two_way 14; sv-app clippy dahil). Gerçek ağ, iki PC, paket yakalama, gerçek STUN sunucusu: **ÇALIŞTIRILMADI** (T010-GC).
+
+**Karar (entegratör, 2026-12-12): T010 ACCEPTED (kısmi).** Kritik/yüksek açık yok; tek ORTA bir test boşluğu ve hemen bakım turunda (T010-B) kapatılıyor; elle kriterler T010-GC. UPnP ve çift yığın soket gerekçeli ertelendi.
+
+**Bakım turu T010-B (2026-12-12):** `e859c69` (birleştirme `22d3103`). Dar inceleme (ayrı `sv-reviewer`, aralık `8a43995..22d3103`): **FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 1, DÜŞÜK 3.** İncelemeci (Linux): fmt/clippy 0; 529 test × 2 tur (1 yük altında); `session_quic` 8/8 (4 yük altında, 13 test); release test derlemesi 0 uyarı; deny/audit 0; 13 mutasyon. Windows CI 48986270357 (`22d3103`) build + supply-chain yeşil. T010-O-A kapandı (iki gerçek QUIC testi `KEEP_LEG` kapatılınca kalıyor); T010-D-A, C, F kapandı.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| B-ORTA-1 | ORTA | Gerileme: eş değişince (yeni anahtarla sabitleme) bellekteki elenmiş adres listesi temizlenmiyor → yeniden başlatılana dek bu taraf eşin gerçek adresini aramıyor (eş bizi ararsa bağlanır). Scratch sondasıyla üretildi; `8a43995`'te yok | Düzeltme turu (sürüyor) |
+| B-DÜŞÜK-1 | DÜŞÜK | Tüm adresler elendikten sonra "Ara" arama yapmıyor, açıklamıyor (gerileme değil) | Düzeltme turu: kullanıcı "Ara" deyince liste temizlenir |
+| B-DÜŞÜK-2 | DÜŞÜK | Temizleme kolları ve 16 sınırı testsiz | Düzeltme turu |
+| B-DÜŞÜK-3 | DÜŞÜK | Üçüncü yakınsama testinde sayaç iddiası yok; gerçek QUIC eleme testi yalnız sayaçla dişli | Düzeltme turu |
+
+Gözlem (kusur değil): eski sürüm eşle, yeni taraf küçük anahtarlı olup önce ararsa ilk bağlantı ≈1 s sürer (eş henüz dinlemiyor; QUIC Initial yeniden gönderimi). Yalnız karışık sürümde.
+
+**T010-B düzeltmesi (2026-12-12):** `d866a9d` (birleştirme `dbb09d6`). Dar inceleme (ayrı `sv-reviewer`, aralık `30a5e35..dbb09d6`): **KABUL — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 2 (T010-B-D1).** İncelemeci (Linux): 12 mutasyonun 12'si öldü (`KEEP_LEG` kapatılınca üç gerçek QUIC testi de kalıyor); "Ara"ya 5 kez art arda basma sondası: basış başına tek arama turu, otomatik yeniden deneme yok; 534 test × 2 tur (1 yük altında); `session_quic` 8/8 (4 yük altında); fmt/clippy/deny/audit 0; release test derlemesi uyarısız. Windows CI 48989920013 (`dbb09d6`) build + supply-chain **yeşil**. B-ORTA-1, B-DÜŞÜK-1…3 kapandı.

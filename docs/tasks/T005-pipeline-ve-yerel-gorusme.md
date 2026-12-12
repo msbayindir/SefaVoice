@@ -1,6 +1,6 @@
 # T005 — Pipeline thread'leri ve yerel QUIC loopback
 
-**Durum:** PLANNED
+**Durum:** ACCEPTED (kısmi) — 2026-12-07, `main-rqaht3` `1873391`, CI 47841355217. Gerçek cihaz kriterleri ÇALIŞTIRILMADI ([REVIEW](../REVIEW.md) T005-GC; adımlar aşağıda "Elle test").
 
 ## Amaç
 TX ve RX pipeline'larını, motor denetleyicisini ve genişleme noktalarını kurmak; tek makinede gerçek ses cihazı + gerçek (loopback) QUIC bağlantısı üzerinden uçtan uca ses geçirmek. Yalnızca CLI.
@@ -29,6 +29,17 @@ T002–T004. T006 bunu bekler.
 - Pipeline thread'i panikte yeniden başlatılır; süreç düşmez.
 - `call` aracı: `--listen` / `--connect <adres>` ile aynı makinede iki süreç ya da tek süreçte iki uç; T004'ün test anahtarı/davet API'sini kullanır.
 
+## Devir ekleri (2026-12-07, bağlayıcı — T002–T004 incelemelerinden)
+- **Yetkili dosyalar (ek, entegratör onaylı):** `crates/sv-engine/src/**` (yeni alt modüller ve `lib.rs` modül bildirimi), `crates/sv-engine/tests/**`, `crates/sv-engine/Cargo.toml` ve `crates/sv-tools/Cargo.toml` (yalnız workspace'te **zaten bulunan** bağımlılıkları bağlamak ve kullanılmayan `sv-dsp`/`sv-engine` uyarısını gidermek için; yeni dış bağımlılık yok), bunun doğal sonucu olarak `Cargo.lock`. `sv-jitter` içinde yalnız belge/test yorumu düzeltmesi (T003-D1/D2: "kayıp oranı gecikme üst sınırını büyütmemeli" iddiasını "gerileme bekçisi" olarak daralt; kod davranışı değişmez). `sv-core` değişikliği gerekiyorsa **dur ve bildir** (sözleşme değişikliği isteği).
+- **TX uyandırma:** kuyruğa yazan thread tüketiciyi frame başına en çok bir kez, bloklamayan tek çağrıyla uyandırır (kullanıcı onaylı istisna, [CLAUDE.md](../../CLAUDE.md)); pipeline `sv-net`'in `tx_wake_signal` yolunu kullanır, 2 ms yoklama yalnız yedek.
+- **Susma sözleşmesi (T003-D4):** mute/PTT/DTX susmasında gönderici sıra numarasını artırmaz, **zaman damgası gerçek zamanla ilerler**; susmaya girerken SILENCE bayraklı son paket 2–3 kez (aynı sıra numarasıyla) gönderilir. Testle sabitlenir (kayıp SILENCE sonrası cümle başı kırpılmaz).
+- **Bayat ses (T001-Y1 TX tarafı):** TX kuyruğu tüketicisi doluluğa ek olarak yaşa göre de atar; test edilir.
+- **Kayma (T003-D5):** `DriftController` → gerçek `rubato` resampler zinciri için uçtan uca test.
+- **Zaman damgası (T002-D2):** yakalama QPC damgası/discontinuity bayrağı gerekiyorsa `sv-core` sözleşme isteği olarak bildir; bu görevde zorunlu değil.
+- **Allocation koruması:** `call` ikilisi ve pipeline testleri debug derlemede `assert_no_alloc::AllocDisabler`'ı küresel ayırıcı yapar; alt süreç kanaryası ekle.
+- **Log (T004-O8, ADR-010):** üçüncü taraf log hedefleri (quinn, rustls, wasapi…) en çok DEBUG; IP/anahtar/davet hiçbir düzeyde yazılmaz. UI hata metni `NetError`'dan üretilir (T004-D12). Otomatik yeniden deneme yazılırsa `AuthRejected(Busy)` için sınırlı bekleme (T004-D11).
+- **Elle kriterler** (gerçek cihaz, 30 dk, click ölçümü, pktmon) bu bulut ortamında koşulamaz: "ÇALIŞTIRILMADI" yazılır, kullanıcı için adım adım talimat rapora eklenir.
+
 ## Güvenlik / gerçek zamanlı sınırlar
 [CLAUDE.md](../../CLAUDE.md) gerçek zamanlı kuralların tamamı. Frame başına süre histogramı ve deadline-miss sayacı zorunlu. Kuyruk boyutları sabit ve gerekçeli. Loglama RT dışı yazıcıya kilitsiz kuyrukla.
 
@@ -55,3 +66,11 @@ T002–T004. T006 bunu bekler.
 
 ## Rapor formatı
 [README](README.md).
+
+## Elle test (kullanıcının Windows PC'sinde; henüz ÇALIŞTIRILMADI)
+Önkoşul: SAC kararı (kendi derlediğimiz `call.exe` çalışabilmeli). Kulaklık tak (hoparlörle yankı olur). Sonuçlar donanım, Windows sürümü ve ses cihazı adıyla birlikte kaydedilir.
+1. `call.exe --local --secs 60` — kendi sesini kısa gecikmeyle duymalısın; çıtırtı/kesilme not edilir.
+2. `call.exe --local --secs 1800 --expect-clean` — 30 dk; sonunda `CLEAN` yazmalı (underrun/overrun/deadline-miss 0).
+3. `call.exe --local --latency --secs 20` — ağızdan-kulağa gecikme tahmini (yöntem: araç çıktısı; gerçek akustik ölçüm T007/T014).
+4. İki pencere: `call.exe --listen` ve `call.exe --connect <adres>` — aynı makinede iki süreç.
+5. `call.exe --local --loss 0.05 --jitter-ms 15 --secs 60` — kayıp/jitter altında ses anlaşılır kalmalı.
