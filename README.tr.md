@@ -1,6 +1,24 @@
-# SefaVoice
+<p align="center">
+  <img src="docs/assets/logo.svg" width="112" alt="SefaVoice logo">
+</p>
 
-[English](README.md) · **Türkçe**
+<h1 align="center">SefaVoice</h1>
+
+<p align="center"><b>İki kişi için özel, düşük gecikmeli sesli görüşme. Sunucu yok. Hesap yok.</b></p>
+
+<p align="center">
+  <a href="../../actions/workflows/ci.yml"><img src="https://github.com/msbayindir/SefaVoice/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6" alt="Windows 10/11 x64">
+  <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust" alt="Rust">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
+  <img src="https://img.shields.io/badge/status-pre--release-yellow" alt="pre-release">
+</p>
+
+<p align="center"><a href="README.md">English</a> · <b>Türkçe</b></p>
+
+<p align="center">
+  <img src="docs/assets/how-it-works.svg" width="720" alt="İki bilgisayar doğrudan ve şifreli bağlı; arada sunucu yok">
+</p>
 
 İki kişi için Windows'ta çalışan, şifreli, düşük gecikmeli, **sunucusuz** (P2P) sesli görüşme uygulaması; Rust ile yazılıyor. Oyun oynarken konuşmak için tasarlandı: önce doğal ses, oyunun ping ve FPS'ine dokunmamak ve üçüncü taraf bir servise bağımlı olmamak.
 
@@ -8,7 +26,7 @@ Hesap yok. Telemetri yok. Ses kaydı yok. Uygulama varsayılan olarak hiçbir d�
 
 > **Durum: erken geliştirme (ön sürüm).** Çekirdek, otomatik testlerde ve tek bir gerçek bilgisayarda yerel döngüde çalışıyor. İki gerçek ev arasında internet üzerinden görüşme **henüz denenmedi**. Günlük kullanıma hazır değil. Güncel durum: [docs/STATUS.md](docs/STATUS.md).
 
-## Neden?
+## 🎯 Neden?
 
 Yaygın sesli sohbet uygulamaları sesi bir şirketin sunucusundan geçirir, hesap ister ve arka planda bir tarayıcı motoru çalıştırır. SefaVoice'un hedefi tersi:
 
@@ -18,7 +36,7 @@ Yaygın sesli sohbet uygulamaları sesi bir şirketin sunucusundan geçirir, hes
 - **Hafif.** Saf Rust; Electron, tarayıcı motoru ya da ek çalışma zamanı yok. Arayüz gizliyken çizim yapmaz.
 - **Taşınabilir.** Kurulum gerektirmeyen tek klasör.
 
-## Bugün çalışanlar
+## ✅ Bugün çalışanlar
 
 Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'da yeşil. Aksi belirtilmedikçe "çalışıyor" *otomatik testlerde* demektir.
 
@@ -36,7 +54,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 
 Şimdiye kadarki gerçek cihaz kanıtı tek bir makine: 30 dakikalık yerel döngü koşusu; kesinti, taşma ve kaçan süre sayısı sıfır. Ayrıntı ve yöntem: [docs/HANDOFF.md](docs/HANDOFF.md).
 
-## Henüz yapılmayanlar
+## 🚧 Henüz yapılmayanlar
 
 - **İki ev arasında gerçek internet görüşmesi** (M1 kilometre taşı) — elle test bekliyor.
 - **Gürültü bastırma** — klasik DSP zinciri yazılıyor; yapay zekâ destekli bastırma ve yankı önleme M1'den sonra.
@@ -44,7 +62,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 - Bas-konuş, sistem tepsisi, Windows ile başlama.
 - Tam arayüz, sağlamlaştırma, paketleme ve kod imzalama.
 
-## Bilinen sınırlar
+## ⚠️ Bilinen sınırlar
 
 - Yalnız Windows 10/11 x64.
 - Tam iki kişi. Grup görüşmesi yok.
@@ -52,13 +70,13 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 - İkililer kod imzalı değil. Windows Akıllı Uygulama Denetimi engelleyebilir.
 - Bağımsız bir güvenlik denetimi yapılmadı. Hassas iletişim için buna güvenmeyin.
 
-## Denemek için
+## 🚀 Denemek için
 
 Ön sürüm derlemelerini CI üretir: [Actions](../../actions) altındaki en son yeşil **ci** koşusunu açın ve `sefavoice-windows-x64` çıktısını indirin (`sefavoice.exe` ve `call.exe` test aracı). Çıktılar 30 gün sonra silinir ve indirmek için GitHub girişi gerekir.
 
 İki kişi de aynı derlemeyi kullanmalı.
 
-## Kaynaktan derleme
+## 🛠️ Kaynaktan derleme
 
 Gerekenler: Windows 10/11 x64, Rust ([rust-toolchain.toml](rust-toolchain.toml) içinde sabitlenen sürüm, MSVC araç zinciri), Visual Studio Build Tools (C/C++) ve CMake (Opus için).
 
@@ -83,7 +101,7 @@ cargo audit
 target\release\call.exe --local --secs 60
 ```
 
-## Nasıl geliştiriliyor?
+## 🤖 Nasıl geliştiriliyor?
 
 Proje, yapay zekâ ajanlarıyla ama sıkı bir süreçle geliştiriliyor:
 
@@ -97,7 +115,7 @@ Mimari kararların gerekçeleri [docs/adr/](docs/adr/) altında, tehdit modeli [
 
 **Dil notu:** proje belgeleri ve eski commit iletileri Türkçedir. Yeni commit iletileri İngilizce yazılır.
 
-## Depo düzeni
+## 🗂️ Depo düzeni
 
 | Yol | İçerik |
 |---|---|
@@ -114,10 +132,10 @@ Mimari kararların gerekçeleri [docs/adr/](docs/adr/) altında, tehdit modeli [
 | [docs/](docs/) | Plan, mimari, kararlar (ADR), güvenlik, test planı, durum |
 | [spikes/](spikes/) | Tasarımı doğrulamak için yazılmış atılabilir denemeler ve sonuçları |
 
-## Güvenlik
+## 🔒 Güvenlik
 
 Bir güvenlik sorunu bulursanız lütfen herkese açık bir issue açmak yerine GitHub'ın **Report a vulnerability** özelliğini kullanın.
 
-## Lisans
+## 📄 Lisans
 
 [MIT](LICENSE). Bağımlılıkların lisansları kendi sahiplerine aittir.

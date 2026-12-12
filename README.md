@@ -1,6 +1,24 @@
-# SefaVoice
+<p align="center">
+  <img src="docs/assets/logo.svg" width="112" alt="SefaVoice logo">
+</p>
 
-**English** · [Türkçe](README.tr.md)
+<h1 align="center">SefaVoice</h1>
+
+<p align="center"><b>Private, low-latency voice chat for two. No servers. No accounts.</b></p>
+
+<p align="center">
+  <a href="../../actions/workflows/ci.yml"><img src="https://github.com/msbayindir/SefaVoice/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6" alt="Windows 10/11 x64">
+  <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust" alt="Rust">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
+  <img src="https://img.shields.io/badge/status-pre--release-yellow" alt="pre-release">
+</p>
+
+<p align="center"><b>English</b> · <a href="README.tr.md">Türkçe</a></p>
+
+<p align="center">
+  <img src="docs/assets/how-it-works.svg" width="720" alt="Two PCs connected directly with encrypted audio; no server in between">
+</p>
 
 Encrypted, low-latency, **serverless** (peer-to-peer) voice chat for two people on Windows, written in Rust. Built for talking while gaming: natural sound first, no impact on the game's ping or FPS, and no dependence on a third-party service.
 
@@ -8,7 +26,7 @@ No accounts. No telemetry. No audio recording. By default the app makes no reque
 
 > **Status: early development (pre-release).** The core works in automated tests and on one real PC in local loopback. A call between two real homes over the internet **has not been tested yet**. Not ready for everyday use. Live status: [docs/STATUS.md](docs/STATUS.md) (Turkish).
 
-## Why
+## 🎯 Why
 
 Mainstream voice apps route audio through a company's servers, require an account, and run a browser engine in the background. SefaVoice aims for the opposite:
 
@@ -18,7 +36,7 @@ Mainstream voice apps route audio through a company's servers, require an accoun
 - **Lightweight.** Pure Rust; no Electron, no browser engine, no extra runtime. The UI does not draw while hidden.
 - **Portable.** A single folder, no installer.
 
-## What works today
+## ✅ What works today
 
 Each item below is implemented, independently reviewed, and green on Windows CI. "Works" here means *in automated tests* unless stated otherwise.
 
@@ -36,7 +54,7 @@ Each item below is implemented, independently reviewed, and green on Windows CI.
 
 Real-device evidence so far is a single machine: a 30-minute local loopback run with zero underruns, overruns, or missed deadlines. Details and method: [docs/HANDOFF.md](docs/HANDOFF.md).
 
-## Not done yet
+## 🚧 Not done yet
 
 - **A real two-home internet call** (milestone M1) — pending manual testing.
 - **Noise suppression** — classical DSP chain in progress; AI-assisted suppression and echo cancellation come after M1.
@@ -44,7 +62,7 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 - Push-to-talk, system tray, start with Windows.
 - The full UI, hardening, packaging, and code signing.
 
-## Known limits
+## ⚠️ Known limits
 
 - Windows 10/11 x64 only.
 - Exactly two people. No group calls.
@@ -52,13 +70,13 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 - Binaries are not code-signed. Windows Smart App Control may block them.
 - No independent security audit has been performed. Do not rely on this for sensitive communication.
 
-## Try it
+## 🚀 Try it
 
 Pre-release builds are produced by CI: open the latest green **ci** run under [Actions](../../actions) and download the `sefavoice-windows-x64` artifact (`sefavoice.exe` and the `call.exe` test tool). Artifacts expire after 30 days and need a GitHub login.
 
 Both people must use the same build.
 
-## Build from source
+## 🛠️ Build from source
 
 Requirements: Windows 10/11 x64, Rust (the version pinned in [rust-toolchain.toml](rust-toolchain.toml), MSVC toolchain), Visual Studio Build Tools (C/C++), and CMake (for Opus).
 
@@ -83,7 +101,7 @@ A quick local audio check without a second person (you hear your own microphone 
 target\release\call.exe --local --secs 60
 ```
 
-## How it is developed
+## 🤖 How it is developed
 
 The project is built with AI agents under a strict process:
 
@@ -97,7 +115,7 @@ Architecture decisions are in [docs/adr/](docs/adr/); the threat model is in [do
 
 **Language note:** the project documentation and older commit messages are in Turkish. New commit messages are in English.
 
-## Repository layout
+## 🗂️ Repository layout
 
 | Path | Contents |
 |---|---|
@@ -114,10 +132,10 @@ Architecture decisions are in [docs/adr/](docs/adr/); the threat model is in [do
 | [docs/](docs/) | Plan, architecture, decisions (ADR), security, test plan, status |
 | [spikes/](spikes/) | Throwaway experiments used to validate the design, with results |
 
-## Security
+## 🔒 Security
 
 If you find a security issue, please use GitHub's **Report a vulnerability** feature instead of opening a public issue.
 
-## License
+## 📄 License
 
 [MIT](LICENSE). Dependencies remain under their own licenses.
