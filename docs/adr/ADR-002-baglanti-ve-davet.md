@@ -59,3 +59,16 @@ Kanıt: `crates/sv-net/src/punch.rs` (`select_leg_invite`), test `invite_two_leg
 - Ek A'daki "5 hatalı MAC daveti yakar" davranışı **kaldırıldı** ([SECURITY §4](../SECURITY.md)).
 - Açık kalan (T010): `KeepLeg` penceresi, yeniden arama kuralı (kural 3), çoklu aday; gerçek LAN (T006) ve iki-NAT (T010).
 
+## Ek B — T010 sonuçları, çift CGNAT yolu ve relay tasarım notu (2026-12-12)
+
+**Uygulama notu (Ek A'dan sapma):** davet kipinde karar veren (küçük anahtarlı) taraf, "en küçük `leg_id`" yerine ilk hazır bacağı seçer; bağlayıcı olan `KeepLeg` bildirimidir, iki uç aynı bacakta yakınsar (testli). Katılımcı, davet süresi boyunca (5 dk) en çok 8 s geri çekilmeyle yeniden arar.
+
+**Delik açmanın sınırı (yalnız süreç içi benzetim; gerçek ağda DOĞRULANMADI):** koni ↔ koni ve tam koni ↔ simetrik NAT'ta bağlantı kurulur; port-kısıtlı ↔ simetrik ve simetrik ↔ simetrik NAT'ta **kurulmaz**. Operatör CGNAT'ı ve mobil ağlar çoğunlukla simetrik davranır.
+
+**Çift CGNAT / simetrik NAT'ta kullanıcıya önerilen yol (sırayla):**
+1. Taraflardan birinin IPv6'sı ya da kamu IPv4'ü varsa o taraf oda sahibi olur (kamu IPv4'te delik açma çoğunlukla yeter).
+2. Operatörden CGNAT dışına alınmayı istemek (Türkiye'de çoğu operatörde ücretsiz/ucuz talep; DOĞRULANMADI, operatöre göre değişir).
+3. Overlay ağ (ör. Tailscale/ZeroTier): üçüncü taraf servis; yalnız kullanıcının kendi kararıyla. Uygulama overlay arayüz adresini aday olarak zaten kabul eder.
+4. Relay (aşağıda) — maliyet ve yeni dış servis demektir; **kullanıcı kararı olmadan yapılmaz**.
+
+**Relay tasarım notu (uygulanmadı):** küçük bir VPS ya da ev sunucusunda çalışan UDP aktarıcı (TURN ya da iroh-relay benzeri). Varsayılan kapalı; yalnız açık kullanıcı onayıyla ve yalnız doğrudan bağlantı/delik açma başarısız olduğunda kullanılır. Relay yalnız şifreli QUIC paketlerini görür; uçtan uca TLS 1.3 ve anahtar sabitleme değişmez (relay sesi çözemez, ama iki ucun IP adresini ve trafik zamanlamasını/hacmini görür). Erişim, davet sırrından türetilen kısa ömürlü HMAC belirteciyle; bağlantı ve bant genişliği hız sınırlı; IP adresi loglanmaz. Ek gecikme = iki ucun relay'e uzaklığı. Açık sorular: barındırma maliyeti ve kimin işleteceği (kullanıcı kararı), belirteç yenileme, kötüye kullanım sınırı.

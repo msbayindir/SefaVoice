@@ -118,6 +118,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T010 IMPLEMENTED → REVIEW (2026-12-12):** geliştirici commit atmadı (kendi kuralı); entegratör çalışma ağacını tek commit (`a49b497`) olarak kaydedip `60a6e8f` ile birleştirdi. Geliştirici beyanı (Linux kabı; doğrulanması incelemecide): kademe 1–4 tam, kademe 5 kısmi (kanonik adres var, çift yığın soket yok — `socket2` bağımlılığı ister, entegratör kararı), relay yalnız tasarım notu; 509 test yüksüz/yük altında geçti; fuzz 2 hedef ≈121 s çökme yok; `Cargo.lock` değişmedi. Bilinen sınır (benzetim): simetrik NAT ↔ simetrik/port-kısıtlı NAT'ta delik açılmıyor. Dikkat edilecek davranış değişiklikleri: `dial_grace` varsayılanı 0; düşürülen bağlantı `Busy` ile kapanıyor. Açık karar: davet beklerken NAT canlı tutma ("sürekli yoklama yok" ile gerilim). Windows kanıtı: `60a6e8f` koşusu bekleniyor.
 
+**T010 1. inceleme (2026-12-12): FIX_REQUIRED**, KRİTİK/YÜKSEK yok ([REVIEW](REVIEW.md) "T010"). Windows CI 48973393560 (`60a6e8f`) tam yeşil. 1. düzeltme turu aynı geliştiriciyle sürüyor (karışık sürüm/`KeepLeg` yeteneği; T007H-O3/D1/D4; STUN sonucu süzme; test boşlukları; küçükler). Entegratör belgeleri yazdı: ADR-002 Ek B (çift CGNAT yolu + relay tasarım notu), SECURITY §6 notu. Düzeltme gelince: kaydet/birleştir → push → Windows CI → 2. inceleme (ayrı incelemeci). Elle kriterler T010-GC olarak kalacak (ağ matrisi, paket yakalama).
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).

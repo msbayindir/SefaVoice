@@ -302,3 +302,28 @@ Uygulama: `sv-implementer` (`2ef1f6a` elle dış adres; `c5cfbb1` T006-O3 adres 
 | DÜŞÜK-7 | DÜŞÜK | `probe-stun.yml` depoda | T007H-D7 → T010 |
 
 **Bakım turu (T007H-B) incelemesi (2026-12-12):** ayrı `sv-reviewer`, aralık `37fbb6b..d1e124c` → **KABUL**, DÜŞÜK 3 (T007H-B-D1). İncelemeci (Linux): `Cargo.lock` yalnız serde üçlüsü; `cargo deny --locked check` ve `cargo audit` çıkış 0; `gen_seeds` çıktısı depodaki tohumlarla bayt bayt aynı; iki yeni testin dişi var (M13 üç dalda, M17 30,0 s ile kaldı); bütçe testi yük altında 6/6 (20,00–20,01 s); 454 test geçti. Windows: CI 48968632611 build ve supply-chain **yeşil** (incelemeci Windows koşmadı; kanıt CI'dır).
+
+## T010 — NAT geçişi, iki yönlü davet, STUN, yeniden bağlanma (2026-12-12)
+Uygulama: `sv-implementer` (`a49b497`, birleştirme `60a6e8f`; geliştirici commit atmadı, entegratör çalışma ağacını tek commit olarak kaydetti). **1. inceleme (ayrı `sv-reviewer`, aralık `8a09de1..60a6e8f`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 3, DÜŞÜK 11.**
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı, 4 vCPU; `sv-app`/`sv-platform` hariç): fmt 0; clippy 0; workspace testleri 3 tur (1'i yük altında) çıkış 0 (session_fsm 52, session_quic 10, two_way 11, nat_sim 4); gerçek QUIC yakınsama testleri 10/10 yüksüz + 5/5 yük altında (koşu başına 8 vekilli tur); `cargo deny`/`cargo audit` 0; fuzz `response_code` ve `stun_response` 150'şer s, çökme yok; 23 mutasyon → 19 öldü (yaşayan: M2, M16, M18, M20-zararsız). Windows: CI 48973393560 (`60a6e8f`) build + supply-chain **yeşil** (sv-app clippy dahil). Gerçek ağ/iki-PC/paket yakalama: ÇALIŞTIRILMADI.
+
+Doğrulanan olumlular: yanıt kodu MAC'i etiket+majör+host anahtarı+sürüm+oturum+katılımcı anahtarı+adayları bağlıyor (sabit zamanlı doğrulama); yanıt başka davete taşınamıyor; etkin eş yerinden edilemiyor; SAS'tan önce sabitleme yok; STUN tüm yollarda çift kapılı, varsayılan kapalı, kalıcı değil; yeni log/`Debug` çıktılarında adres/kod/sunucu adı yok; 60 s penceresi duruyor.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| ORTA-1 | ORTA | Karışık sürüm: T010 öncesi eş `KeepLeg` göndermez → yeni (büyük anahtarlı) taraf 60 s bağla-kapat döngüsüne girer; yetenek biti/sürüm notu yok | 1. düzeltme turu |
+| ORTA-2 | ORTA | T007H-O3, D1, D4 kapanmamış, bildirilmemiş | 1. düzeltme turu |
+| ORTA-3 | ORTA | Kriter teslimleri yok: ağ matrisi, paket yakalama, çift CGNAT yolu, relay notu | Belge: entegratör ([ADR-002 Ek B](adr/ADR-002-baglanti-ve-davet.md)); elle olanlar **T010-GC** |
+| DÜŞÜK-1 | DÜŞÜK | STUN sorgusu sürerken RX yolunda paket başına `Mutex` (≈3,5 s, görüşme yokken) | 1. düzeltme turu |
+| DÜŞÜK-2 | DÜŞÜK | Eşzamanlı iki STUN sorgusunda bekleyici yarışı | 1. düzeltme turu |
+| DÜŞÜK-3 | DÜŞÜK | STUN sonucu geri döngü/özel adresi kabul ediyor (M18 yaşadı) | 1. düzeltme turu |
+| DÜŞÜK-4 | DÜŞÜK | Test boşlukları: TLS düzeyi `expected_joiner` (M2), MAC'te host anahtarı (M16) | 1. düzeltme turu |
+| DÜŞÜK-5/6 | DÜŞÜK | UI metninde fazla boşluk; olmayan dosyaya yorum atfı | 1. düzeltme turu |
+| DÜŞÜK-7 | DÜŞÜK | `CancelDials` davet/yanıt üretimi görevlerini de iptal eder (kuramsal) | 1. düzeltme turu (ucuzsa) |
+| DÜŞÜK-8 | DÜŞÜK | Davet kipinde karar veren ilk gelen bacağı seçiyor (Ek A "en küçük `leg_id`" metninden sapma; bağlayıcı olan `KeepLeg`, yakınsama doğru) | Kabul; ADR-002 Ek B notu |
+| DÜŞÜK-9 | DÜŞÜK | Yeniden eşleşmede `Pinned`, `InviteHost`'u gölgeler; host→katılımcı araması `AUTH_TIMEOUT`'a kadar asılı | 1. düzeltme turu (ucuzsa) |
+| DÜŞÜK-10 | DÜŞÜK | Katılımcı davet süresince (5 dk, ≤8 s geri çekilme) yeniden arar | Kabul (sınırlı); belgelendi |
+| DÜŞÜK-11 | DÜŞÜK | Gelen aday güncellemesi özel (RFC1918) adresleri kabul eder — yalnız sabitlenmiş eşten, hız sınırlı | Kabul: aynı LAN'a dönüş senaryosu için gerekli; SECURITY §6 notu |
+
+Ertelenenler (bu tur dışı, gerekçeli): çift yığın (IPv6) soket — `socket2` bağımlılığı ister, M1'den sonra karar (T010-D-IPv6); davet beklerken NAT canlı tutma — yanıt kodu akışında delik iki taraf aynı anda aramaya başlayınca açıldığı için gerekmiyor, gerçek ağ sonucuna göre yeniden bakılır; UPnP (T010-U, kullanıcı kararı); öğrenilen adayların kalıcı saklanması.

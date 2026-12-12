@@ -74,6 +74,8 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 - **Overlay (Tailscale vb.):** üçüncü taraf koordinasyon sunucusuna bağımlılık getirir; kullanıcının bilinçli tercihidir.
 - **Çift CGNAT:** doğrudan bağlantı garanti edilemez; bunu "çözdüğünü" iddia eden hiçbir varsayılan davranış yok.
 
+**T010 notları (2026-12-12):** STUN yanıtı ve eşten gelen aday güncellemeleri güvenilmeyen girdidir. Aday güncellemesi yalnız sabitlenmiş, bağlı eşten kabul edilir, hız sınırlıdır ve adres sınıfına göre süzülür; özel (RFC1918) adresler bilinçli olarak kabul edilir (iki uç aynı LAN'a döndüğünde gerekli) — sabitlenmiş eş, bizi kendi yerel ağımızdaki bir adrese QUIC el sıkışması göndermeye yöneltebilir (sınırlı: en çok 60 s, geri çekilmeli; el sıkışma anahtar kanıtı olmadan ilerlemez). Çift CGNAT yolu ve relay tasarımı: [ADR-002 Ek B](adr/ADR-002-baglanti-ve-davet.md).
+
 ## 7. Güvenlik testleri
 Tam liste ve geçme kuralları: [TEST_PLAN §Güvenlik](TEST_PLAN.md). Fuzz hedefleri: datagram başlığı, kontrol çerçevesi, davet/yanıt çözücü — hedef başına ≥1 saat, 0 çökme, derlem CI'da regresyon.
 
