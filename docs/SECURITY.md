@@ -16,6 +16,7 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 |---|---|---|
 | Ed25519 kimlik özel anahtarı | DPAPI (CurrentUser) korumalı dosya, `sv-secrets` | Kullanıcıya bağlı şifreleme + bütünlük |
 | Sabitlenmiş eş kaydı | Aynı DPAPI dosyası | Elle ekleme yapılamaz |
+| Eşin son bilinen adresleri (en çok 4; kullanıcı onayı 2026-12-07) | Aynı DPAPI dosyası (kayıt v2) | Loglanmaz; "eşi unut", kimlik yenileme ve eş değişimi siler. Aynı Windows kullanıcısı altındaki yazılım okuyabilir (#11 ile aynı sınır) → eşin IP geçmişi açığa çıkar |
 | Davet sırrı (16 B) | Yalnızca bellek | 5 dk ömür, tek katılımcı anahtarına bağlanır, yeniden başlatmada yok olur |
 | Ses içeriği | Yalnızca bellek, aktarımda TLS | Diske yazılmaz |
 | Ayarlar | `%APPDATA%\SefaVoice` | Sır içermez |
@@ -36,7 +37,7 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 | 9 | 0-RTT tekrar saldırısı / oturum sürdürme karışıklığı | Ağ gözlemcisi | 0-RTT, early data ve biletler kapalı | — |
 | 10 | Sürüm düşürme | Aktif ağ saldırganı | Yalnızca TLS 1.3; ALPN zorunlu; ana sürüm uyuşmazlığı ret | — |
 | 11 | Kimlik anahtarının çalınması | Aynı Windows kullanıcısı altında kötü amaçlı yazılım | DPAPI | **Önlenemez**; "Kimliğimi yenile" + karşı tarafta "Eşi unut" |
-| 12 | Eş kaydının kurcalanması | Yerel saldırgan | Kayıt DPAPI blobu içinde | #11 ile aynı |
+| 12 | Eş kaydının kurcalanması | Yerel saldırgan | Kayıt DPAPI blobu içinde | #11 ile aynı; kayıt eşin son adreslerini de içerir (adres ifşası/yönlendirme) |
 | 13 | DLL arama sırası ele geçirme | İndirilenler klasörüne DLL koyan | `/DEPENDENTLOADFLAG:0x800`, `SetDefaultDllDirectories` | — |
 | 14 | Kötü amaçlı model dosyası | Taşınabilir klasörü değiştiren | SHA-256 özeti ikilide; uyuşmazlıkta yüklenmez | — |
 | 15 | Yükseltilmiş süreçte ağ ayrıştırıcıları | — | Ana süreç asla yükseltilmez | Yükseltilmiş oyunda PTT çalışmayabilir |
@@ -61,6 +62,10 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 | Klasör başka PC'ye taşındı | DPAPI blobu açılmaz → yeni kimlik + yeniden eşleşme |
 
 - **Tek taraflı sabitleme (T006 incelemesi, 2026-12-07):** eşleşmede bir taraf onaylayıp anahtarı sabitler, karşı tarafın onay iletisi bağlantı koptuğu için ya da 120 s'lik eşleşme zaman aşımı tam o anda dolduğu için ulaşmazsa diğer taraf sabitlemez. Sonuç: sabitleyen taraf sonraki aramada bağlanamaz, 60 s sonra "yeni davet gerekli" görür; yeni davetle eşleşme durumu toparlar. Güven düşmesi ya da kalıcı kilitlenme yoktur; kullanıcıya etkisi bir kez daha davet göndermektir.
+
+**Saklanan eş adresleri (T006-O3):** dinamik IP başkasına geçmiş olabilir; açılışta saklanan en çok 4 adrese QUIC el sıkışması gönderilir. Karşıdaki uç eşin sabitlenmiş anahtarını kanıtlayamazsa TLS düzeyinde reddedilir — ses ya da kimlik sızmaz, ancak o adres bizim IP'mizi ve bir bağlantı denemesini görür. Kabul edilen artık risk; "eşi unut" adresleri siler.
+
+**Sürüm geri dönüşü:** kayıt biçimi v2'ye (adresli) yükseldikten sonra eski bir sürüm çalıştırılırsa kayıt "okunamadı" görünür; eski sürüm dosyayı kendiliğinden **silmez/üzerine yazmaz** (kullanıcı "kimliğimi yenile" demedikçe). Yeni sürüme dönünce kayıt aynen açılır. Eski pakete dönülmesi önerilmez.
 
 ## 6. NAT, STUN, relay ve UPnP riskleri
 - **STUN (isteğe bağlı, kapalı):** sunucu kamu IP'nizi ve kullanım zamanınızı görür; yanıtlar kimliksizdir ama yalnızca aday listesini etkiler, kararı anahtar verir.

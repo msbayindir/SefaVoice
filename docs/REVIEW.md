@@ -41,7 +41,14 @@ Bu dosya plan ve (ileride) kod incelemelerinin kaydıdır: önem, kanıt, Fable 
 | T005-D7 | DÜŞÜK | Gecikmesini yanlış (0) bildiren 100 ms'lik TX aşaması kısa susturmada susturma **öncesi** sesi açılıştan sonra gönderir (≈+80 ms; susturma sırasındaki ses değil) | T008: her aşama `latency_samples()` doğru bildirir, testle sabitlenir | ERTELENDİ |
 | T005-SC | — | Sözleşme/belge istekleri: `SessionCommand` PttGate belgesi (`Controller::set_ptt_gate` kullanılır); `sv-net` `tx_wake_signal` belgesindeki "onay bekliyor" ifadesi (onay 2026-12-07 verildi); `sv-net`'te `EndpointOptions`/TX kuyruk politikası erişimcisi (şimdilik `for_transport`/`check_transport` yeterli); isteğe bağlı `EngineEvent::LocalMediaState` | Belge düzeltmeleri T006 başında entegratör sırasıyla (`ByeReason::SasRejected` ile birlikte); erişimci ve olay T012'de gerekirse | **KAPALI** — belge düzeltmeleri T006 `5350a65`; erişimci/olay istekleri gerekirse T012 |
 | T006-GC | — | T006'nın iki-PC kriterleri **ÇALIŞTIRILMADI**: LAN'da çift yönlü şifreli ses (15 dk), yeniden başlatmadan sonra davetsiz arama, paket yakalamada yalnız eş trafiği, pencere gizliyken sesin sürmesi; WASAPI damgasının QPC tabanı (T005-D1 çözümünün gerçek cihazdaki geçerliliği) | Kullanıcı + kardeşi ([T006 "Elle test"](tasks/T006-oturum-ve-lan-gorusmesi.md)); T007 ile birlikte | AÇIK (kullanıcı bekleniyor) |
-| T006-O3 | ORTA | Yeniden başlatmadan sonra davetsiz arama, eşin adresi elle girilirse çalışıyor (adres yalnız bellekte). Görev metni "son bilinen adresle" diyor | **Kullanıcı onayı 2026-12-07 ("saklansın")**: son eş adresi `sv-secrets` DPAPI kaydında (kayıt v2, v1 okunur) saklanır; "eşi unut" adresi de siler; adres loglanmaz. T007 hazırlığında, entegratör sırasıyla | ONAYLANDI — uygulama sırada |
+| T006-O3 | ORTA | Yeniden başlatmadan sonra davetsiz arama, eşin adresi elle girilirse çalışıyor (adres yalnız bellekte). Görev metni "son bilinen adresle" diyor | **Kullanıcı onayı 2026-12-07 ("saklansın")**: son eş adresi `sv-secrets` DPAPI kaydında (kayıt v2, v1 okunur) saklanır; "eşi unut" adresi de siler; adres loglanmaz. T007 hazırlığında, entegratör sırasıyla | **KAPALI** — `c5cfbb1` (kayıt v2, 171 B; v1 okunur, yazınca yükseltilir; unut/yenile/eş değişimi adresleri siler). Bağımsız inceleme 2026-12-12: KABUL. Artıkları T007H-O1, T007H-O3, T007H-D… |
+| T007H-O1 | ORTA | Sürüm geri dönüşü: yeni sürümün yükselttiği (v2) kaydı **eski** ikili `Corrupt` sayar, "Kayıt dosyası okunamadı" gösterir; veri kaybolmaz, yeni sürüme dönünce kayıt açılır. Belgelenmemişti | Belge notu: [SECURITY §5](SECURITY.md) (yazıldı); paketleme/sürüm notu T013 | KAPALI (belge) — T013'te sürüm notuna girer |
+| T007H-O3 | ORTA | Gelen bağlantıda görülen (NAT sonrası, kısa ömürlü olabilen) kaynak adres saklanan listenin **başına** yazılıyor; kullanıcının verdiği/davetten gelen kararlı adres geriye düşüyor | **T010**: aday sıralaması ve saklama politikası (kararlı adres önce) | AÇIK |
+| T007H-D1 | DÜŞÜK | Saklanan adreste `PeerKeyMismatch` (adres başkasına geçmiş) ölümcül sayılıyor; listedeki diğer adresler denenmiyor | **T010** | AÇIK |
+| T007H-D3 | DÜŞÜK | IPv6 adresi kabul ediliyor ama uç nokta yalnız IPv4'e bağlı; kapsam kimliği (scope id) düşüyor; IPv4-eşlemeli adresler saklarken tekilleştirilmiyor | **T010** (çift yığın + kanonik biçim) | AÇIK |
+| T007H-D4 | DÜŞÜK | Adaylar sırayla deneniyor (ölü aday başına ≈5 s) | **T010** (paralel deneme) | AÇIK |
+| T007H-D7 | DÜŞÜK | Tek seferlik `.github/workflows/probe-stun.yml` hâlâ depoda | **T010** (kaldırılır) | AÇIK |
+| T007H-B | — | Bakım turu (2026-12-12): CI supply-chain kırmızısı (serde yank), fuzz belge/tohum üreticisi v2, test boşlukları (M13, M17), `set_invite_extra_candidates_unchecked` ürün derlemesinden çıkarma | `sv-implementer` (ayrı worktree) → dar `sv-reviewer` → Windows CI | SÜRÜYOR |
 | T006-D1 | DÜŞÜK | Çapraz bacak kuralı ADR-002 Ek A'nın basitleştirilmişi (`leg_id`/`KeepLeg` yok): bayat bacakta 15 s'ye kadar bağla-kapat çalkalanması; asılı arama yeni aramayı 15 s'ye kadar bekletebilir; kapatma sırasında iptal edilen arama eşte "kapattı" görünebilir; bayat sabit-kip bacak `Listening`'de kabul edilebilir (kuramsal) | T010 (Ek A kural 1/2; gecikme/kayıp vekilli gerçek QUIC yakınsama testi CI'a) | ERTELENDİ |
 | T006-D2 | DÜŞÜK | WASAPI `timestamp_error` bayrağı iletilmiyor; damgası 0 olan paket yalnız 5 ms sezgiseline kalıyor | T011 (`sv-audio-io`): hatalı damga 0 sayılıp tutma penceresinde atılır | ERTELENDİ |
 | T006-D3 | DÜŞÜK | Olay kuyruğu (256) taşarsa en yeni olay atılır; SAS istemi atılırsa onay düğmesi çıkmaz (kapalı-güvenli). Kuramsal: eski SAS kelimeleri yeni bağlantıda kalabilir (kelimeler eşle uyuşmaz) | T012: SAS istemi bağlantı nesil numarasıyla eşlenir; kritik olay sınıfı atılmaz; `dropped_events` istatistik ekranında | ERTELENDİ |
@@ -273,3 +280,22 @@ Kanıt (GitHub `windows-latest`, Windows Server 2025, ses cihazı yok, PC-A/PC-B
 | Süreç | — | `sv-engine`'e `sv-secrets`/`tokio`, `sv-app`'e `sv-audio-io` ve `windows` özellikleri; `ci.yml` iki adım (denormal, pano) | Entegratör onayı (yeni dış paket yok) | Onaylandı |
 
 Doğrulananlar: SAS kendi kripto tasarımı değil (TLS exporter, ayrı etiket, 4 kelime × 11 bit = 44 bit); sabitleme yalnız çift onayla (incelemeci koşulu silince 4 test kaldı); onaysız kapanış/ret/zaman aşımında depo değişmiyor; geçici eşe yeniden bağlanma yok; log ve `Debug` çıktılarında davet/SAS/IP/anahtar yok; yakalama sıcak yoluna yalnız atomik okuma eklendi; UI motorla yalnız kanal/atomik üzerinden konuşuyor, dolu kuyrukta bloklamıyor.
+
+## T007 hazırlık — elle dış adres ve eş adresi saklama (2026-12-12)
+Uygulama: `sv-implementer` (`2ef1f6a` elle dış adres; `c5cfbb1` T006-O3 adres saklama; `d82d17c` fuzz hedefi). İnceleme: ayrı `sv-reviewer`, 1 tur, aralık `73a5089..d82d17c` (ilk inceleme kullanıcı isteğiyle yarıda durdurulmuştu; baştan yapıldı). **Sonuç: A (elle dış adres) KABUL; B (adres saklama) KABUL. A/B içinde KRİTİK 0, YÜKSEK 0.** T007'nin kendisi kabul edilmedi (iki-PC koşuları yok).
+
+Çalıştırılanlar (incelemeci, Linux bulut kabı; `sv-app`/`sv-platform` hariç): fmt 0, clippy 0, 452 test × 4 tur (2'si yük altında) geçti; `cargo deny --offline` bans/licenses/sources ok; 16 mutasyon (11 öldü; 3 eşdeğer; 2 test boşluğu: M13, M17); `secrets_record` fuzz hedefi 300 s, çökme yok. Windows: CI 47918302722 **build işi yeşil** (461 test; `call --expect-clean` 2/2 CLEAN), **supply-chain işi KIRMIZI**.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| CI supply-chain | YÜKSEK (kapı; A/B dışı) | `cargo deny`: `serde 1.0.229`, `serde_core`, `serde_derive` 2026-12-07'den sonra yanked | Bakım turu T007H-B; yeşil koşu olmadan yeni paket önerilmez |
+| ORTA-1 | ORTA | Sürüm geri dönüşü belgesiz | T007H-O1 (belge yazıldı) |
+| ORTA-2 | ORTA | Fuzz README `-max_len` 128 v2'yi (171 B) dışlıyor; `gen_seeds` v1 tohumlarının üzerine v2 yazar | T007H-B |
+| ORTA-3 | ORTA | Gelen NAT kaynak adresi liste başına | T007H-O3 → T010 |
+| DÜŞÜK-1 | DÜŞÜK | Anahtar uyuşmazlığında diğer saklı adresler denenmiyor | T007H-D1 → T010 |
+| DÜŞÜK-2 | DÜŞÜK | Test boşlukları M13 (`invite_addrs.clear()`), M17 (20 s bütçe) | T007H-B |
+| DÜŞÜK-3 | DÜŞÜK | IPv6 kabul ama uç nokta IPv4 | T007H-D3 → T010 |
+| DÜŞÜK-4 | DÜŞÜK | Sıralı aday denemesi | T007H-D4 → T010 |
+| DÜŞÜK-5 | DÜŞÜK | `set_invite_extra_candidates_unchecked` `pub` | T007H-B |
+| DÜŞÜK-6 | DÜŞÜK | IPv4-eşlemeli adres tekilleştirilmiyor | T007H-D3 → T010 |
+| DÜŞÜK-7 | DÜŞÜK | `probe-stun.yml` depoda | T007H-D7 → T010 |
