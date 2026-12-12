@@ -4,7 +4,7 @@
 //! ```text
 //! pre_ns:  [giriş koruması (denormal/sonlu olmayan süpürme)] → [HPF/DC (sonora; yalnız
 //!          nnnoiseless ile — sonora NS HPF'yi kendi içinde uygular)]
-//! NS:      tek motor (sonora NS [+ iç HPF] | nnnoiseless)
+//! NS:      tek motor (sonora NS [+ iç HPF] | nnnoiseless — yalnız `eval-engines` feature'ı)
 //! post_ns: [AGC2 (sonora, adaptif dijital)] → [yumuşak limiter (sv-dsp-core)]
 //! ```
 //! - **Kipler** ([`DspControl`], atomik): `Ham` = HPF, NS ve AGC2 devre dışı (çıkış, girişin
@@ -25,7 +25,14 @@
 //! ## Gerçek zamanlı sözleşme
 //! `process`/`suppress` allocation, kilit, log, sistem çağrısı yapmaz; tüm tamponlar
 //! kurulumda ayrılır. sonora `process` içinde MXCSR FTZ/DAZ bitlerini geçici olarak açar
-//! (CPU yönergesi, sistem çağrısı değil).
+//! (CPU yönergesi, sistem çağrısı değil). Bu sözleşme ürün motoru (sonora) içindir ve
+//! zincir bir thread'de kurulup başka bir thread'de işlendiğinde de geçerlidir
+//! (`tests/no_alloc.rs`, çapraz thread).
+//!
+//! **nnnoiseless RT güvenli DEĞİLDİR** (T008-A F1): FFT planlayıcısı (easyfft) thread-local
+//! önbellek kullanır; kurulumdaki ısıtma yalnız kuran thread'i ısıtır, ses thread'indeki ilk
+//! `process` allocation yapar. Bu yüzden yalnız `eval-engines` feature'ı ile derlenir
+//! (`dsp_eval`, testler); uygulama ve `call` onu hiç içermez.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -36,6 +43,7 @@ use sv_core::pipeline::{
 };
 use sv_dsp_core::limiter::{LimiterConfig, LimiterError, SoftLimiter};
 
+#[cfg(feature = "eval-engines")]
 use crate::nnnoise::NnnoiseNs;
 use crate::sonora_stage::{SonoraAgc2, SonoraHpf, SonoraNs, SonoraNsLevel};
 
@@ -78,8 +86,29 @@ pub enum NsEngineKind {
     /// sonora (WebRTC NS portu). Varsayılan (ADR-005).
     #[default]
     Sonora,
-    /// nnnoiseless (RNNoise portu). Karşılaştırma adayı / fallback.
+    /// nnnoiseless (RNNoise portu). Yalnız karşılaştırma (`eval-engines`): RT güvenli
+    /// değildir, ses thread'inde ilk işlemede allocation yapar (modül belgesi).
+    #[cfg(feature = "eval-engines")]
     Nnnoiseless,
+}
+
+impl NsEngineKind {
+    /// Bu derlemede kullanılabilen motorlar (ürün derlemesinde yalnız sonora).
+    pub const AVAILABLE: &'static [NsEngineKind] = &[
+        NsEngineKind::Sonora,
+        #[cfg(feature = "eval-engines")]
+        NsEngineKind::Nnnoiseless,
+    ];
+
+    /// Motor ayrı bir thread'de kurulup ses thread'inde işlendiğinde de sıcak yolda
+    /// allocation yapmaz mı (`tests/no_alloc.rs` ile sabitlenir).
+    pub const fn rt_safe_across_threads(self) -> bool {
+        match self {
+            NsEngineKind::Sonora => true,
+            #[cfg(feature = "eval-engines")]
+            NsEngineKind::Nnnoiseless => false,
+        }
+    }
 }
 
 /// Zincir yapılandırması.
@@ -321,9 +350,17 @@ impl<P: BlockProcessor> Moded<P> {
         }
     }
 
+    /// `TxStage::reset`/`NoiseSuppressor::reset`. **Motor durumunu temizlemez**: motorların
+    /// allocation'sız sıfırlaması yok (sonora `initialize` ayırır), bu yüzden motorun iç
+    /// tamponları ve uyarlanmış durumu (gürültü kestirimi, örtüşme penceresi, AGC kazancı)
+    /// korunur ve sonraki bloklarla uyarlanarak toparlanır. Yalnız kuru gecikme hattı ve
+    /// karışım sıfırlanır.
+    ///
+    /// **Reset bir gizlilik mekanizması değildir** (T008-A F11): reset sonrası ilk bloklarda
+    /// motorun önceki sesten kalan iç durumu çıkışa sızabilir. Susturulmuş sesin
+    /// gönderilmemesi pipeline'ın susturmada zincire sıfır vermesine dayanır (T005-N3;
+    /// `sv-engine/tests/dsp_chain.rs`), reset'e değil.
     fn clear(&mut self) {
-        // Motorların allocation'sız sıfırlaması yok (sonora `initialize` ayırır): motor durumu
-        // korunur, uyarlanarak toparlanır. Kuru hat ve karışım sıfırlanır.
         self.dry.clear();
         self.mix = Self::target_for(&self.control);
     }
@@ -365,7 +402,15 @@ impl<P: BlockProcessor> NoiseSuppressor for Moded<P> {
     }
 }
 
-/// Zincir girişi: denormal ve sonlu olmayan örnekleri sıfırlar (T005 devir eki).
+/// Zincir girişindeki sonlu örneklerin sınırı (±8,0 ≈ +18 dBFS). Gerçek yakalama ±1,0
+/// aralığındadır; bunun çok üstündeki sonlu değerler (ör. 1e30, `f32::MAX`) motorların
+/// FFT/enerji hesaplarında taşmaya ve nnnoiseless/easyfft'te tanımsız davranışa yol açar
+/// (T008-A F2). Sınır, limiter'ın kendi aralığının (±1,0) üstünde kalır: makul aşırı
+/// sürmeyi bozmadan yalnız saçma değerleri keser.
+pub const INPUT_CLAMP: f32 = 8.0;
+
+/// Zincir girişi (T005 devir eki, T008-A F2): sonlu olmayan örnekleri sıfırlar, sonlu
+/// örnekleri ±[`INPUT_CLAMP`]'e sınırlar ve denormalleri süpürür. RT güvenli.
 #[derive(Debug, Default)]
 pub struct InputGuard;
 
@@ -394,9 +439,11 @@ impl RxStage for InputGuard {
 #[inline]
 fn guard(x: &mut [f32]) {
     for s in x.iter_mut() {
-        if !s.is_finite() {
-            *s = 0.0;
-        }
+        *s = if s.is_finite() {
+            s.clamp(-INPUT_CLAMP, INPUT_CLAMP)
+        } else {
+            0.0
+        };
     }
     let _ = flush_denormals(x);
 }
@@ -448,12 +495,13 @@ fn push_post(chain: &mut TxChain, s: Box<dyn TxStage>) -> Result<(), DspError> {
     chain.post_ns.push(s).map_err(|_| DspError::ChainFull)
 }
 
-/// NS motorunu kurar (RT dışında; nnnoiseless ısıtılır).
+/// NS motorunu kurar (RT dışında).
 pub fn build_noise_suppressor(cfg: &DspConfig, control: &DspControl) -> Box<dyn NoiseSuppressor> {
     match cfg.engine {
         NsEngineKind::Sonora => {
             Box::new(Moded::new(SonoraNs::new(cfg.sonora_level), control.clone()))
         }
+        #[cfg(feature = "eval-engines")]
         NsEngineKind::Nnnoiseless => Box::new(Moded::new(NnnoiseNs::new(), control.clone())),
     }
 }
@@ -684,9 +732,16 @@ mod tests {
         s[1] = f32::NAN;
         s[2] = f32::INFINITY;
         s[3] = 0.25;
+        s[4] = 1e30;
+        s[5] = -f32::MAX;
+        s[6] = 7.5;
+        s[7] = f32::NEG_INFINITY;
         let r = rx.process(&mut b, &RxContext::default());
         assert_eq!(r.bypassed, 0);
-        assert_eq!(&b.as_slice()[..4], &[0.0, 0.0, 0.0, 0.25]);
+        assert_eq!(
+            &b.as_slice()[..8],
+            &[0.0, 0.0, 0.0, 0.25, INPUT_CLAMP, -INPUT_CLAMP, 7.5, 0.0]
+        );
     }
 
     #[test]
@@ -702,20 +757,33 @@ mod tests {
             sonora.latency_samples(),
             crate::sonora_stage::SONORA_NS_LATENCY
         );
-        let cfg = DspConfig {
-            engine: NsEngineKind::Nnnoiseless,
-            ..DspConfig::default()
-        };
-        let nn = build_tx_chain(&cfg, &control).unwrap();
-        let names: Vec<&str> = nn.pre_ns.iter().map(|s| s.name()).collect();
-        assert_eq!(names, ["input-guard", "sonora-hpf"]);
-        assert_eq!(nn.latency_samples(), crate::nnnoise::NNNOISE_LATENCY);
         control.set_mode(NsMode::Raw);
-        assert_eq!(nn.latency_samples(), crate::nnnoise::NNNOISE_LATENCY);
         assert_eq!(
-            nn.noise_suppressor.as_deref().map(|n| n.mode()),
+            sonora.latency_samples(),
+            crate::sonora_stage::SONORA_NS_LATENCY
+        );
+        assert_eq!(
+            sonora.noise_suppressor.as_deref().map(|n| n.mode()),
             Some(NsMode::Raw)
         );
+        control.set_mode(NsMode::Light);
+        #[cfg(feature = "eval-engines")]
+        {
+            let cfg = DspConfig {
+                engine: NsEngineKind::Nnnoiseless,
+                ..DspConfig::default()
+            };
+            let nn = build_tx_chain(&cfg, &control).unwrap();
+            let names: Vec<&str> = nn.pre_ns.iter().map(|s| s.name()).collect();
+            assert_eq!(names, ["input-guard", "sonora-hpf"]);
+            assert_eq!(nn.latency_samples(), crate::nnnoise::NNNOISE_LATENCY);
+            control.set_mode(NsMode::Raw);
+            assert_eq!(nn.latency_samples(), crate::nnnoise::NNNOISE_LATENCY);
+            assert_eq!(
+                nn.noise_suppressor.as_deref().map(|n| n.mode()),
+                Some(NsMode::Raw)
+            );
+        }
         // Geçersiz limiter ayarı reddedilir.
         let bad = DspConfig {
             limiter: LimiterConfig {

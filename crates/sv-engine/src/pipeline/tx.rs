@@ -36,10 +36,11 @@
 //!   tüketimi ve iç durumları kesintisiz kalır; `TxContext::muted` yine `true`). Zinciri hiç
 //!   çağırmamak yerine sıfır seçildi: aşamaların gecikme hatları susturma süresince sessizlikle
 //!   dolar ve AEC referans halkası boşaltılmaya devam eder. Susturmadan çıkışta zincirin
-//!   [`TxChain::latency_samples`] kadar çıkışı gönderilmez (içeren frame'ler kirli); böylece
-//!   gecikme hattında susturma **öncesinden** kalan ses de susturma sonrası gitmez
-//!   (kapalı-güvenli). Aşamanın gecikme beyanı yanlış olsa da susturma sırasında yakalanan ses
-//!   zincire hiç girmez.
+//!   [`TxChain::latency_samples`] kadar çıkışı gönderilmez (içeren frame'ler kirli).
+//!   `latency_samples` **grup gecikmesidir, kuyruk uzunluğu değildir** (T008-A F4): kısa bir
+//!   susturmadan sonra susturma **öncesi** sesin zayıflamış kuyruğu (HPF/NS çınlaması,
+//!   ≈ 100 ms) yine gönderilebilir. Susturma **sırasında** yakalanan ses ise hiçbir zaman
+//!   gönderilmez: zincire hiç girmez (aşamanın gecikme beyanı yanlış olsa da).
 //!
 //! - **Açılış kesimi (REVIEW T005-D1):** susturma/sağırlık açılınca TX açılış anının zamanını
 //!   (yakalama damgasıyla aynı taban; WASAPI'de mutlak QPC) [`super::front::CaptureCut`]'a

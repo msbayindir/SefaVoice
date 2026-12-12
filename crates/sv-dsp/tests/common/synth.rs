@@ -293,36 +293,58 @@ pub fn agc_settle(out: &[f32], active: &[bool], delay: usize) -> (Option<f32>, f
     (settle, fin)
 }
 
-/// Duraklama içi gürültü yükselmesi (pompalama): her duraklamanın ilk ve son 100 ms'i
-/// arasındaki çıkış düzeyi farkının (dB) en büyüğü, ve duraklama düzeylerinin yayılımı.
-pub fn pumping(out: &[f32], active: &[bool], delay: usize, from: usize) -> (f32, f32) {
-    let mut pauses: Vec<(usize, usize)> = Vec::new();
+/// Gerçek konuşma araları (≥ 0,5 s, `from`dan sonra), ölçüme uygun iç bölgeleriyle: ilk
+/// 100 ms (önceki konuşmanın kuyruğu/geçiş) ve son 50 ms atlanır. Son 50 ms'in atlanma
+/// nedeni: `active` zarf > 0,05 ile işaretlenir; hece zarfı sin² olduğundan konuşma, işaret
+/// başlamadan 12–24 ms önce yükselmeye başlar (girdinin kendisi; pompalama değil).
+pub fn gaps(active: &[bool], from: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
     let mut start = None;
     for (i, a) in active.iter().enumerate().skip(from) {
         match (start, *a) {
             (None, false) => start = Some(i),
             (Some(s), true) => {
                 if i - s >= 24_000 {
-                    pauses.push((s, i));
+                    out.push((s + 4_800, i - 2_400));
                 }
                 start = None;
             }
             _ => {}
         }
     }
-    let lvl = |a: usize, b: usize| -> f32 {
-        let seg: Vec<f32> = (a..b).filter_map(|i| out.get(i + delay).copied()).collect();
-        dbfs(&seg)
-    };
+    out
+}
+
+fn seg_dbfs(x: &[f32], a: usize, b: usize, delay: usize) -> f32 {
+    let seg: Vec<f32> = (a..b).filter_map(|i| x.get(i + delay).copied()).collect();
+    dbfs(&seg)
+}
+
+/// Konuşma aralarındaki ([`gaps`]) ortalama düzey (dBFS): yalnız gürültü (ve işlemenin
+/// artığı); hece vadileri dahil edilmez (bkz. [`masked_dbfs`]).
+pub fn gap_dbfs(x: &[f32], active: &[bool], delay: usize, from: usize) -> f32 {
+    let (mut e, mut c) = (0.0f64, 0usize);
+    for (a, b) in gaps(active, from) {
+        for i in a..b {
+            if let Some(s) = x.get(i + delay) {
+                e += f64::from(*s) * f64::from(*s);
+                c += 1;
+            }
+        }
+    }
+    10.0 * ((e / c.max(1) as f64).max(1e-20)).log10() as f32
+}
+
+/// Duraklama içi gürültü yükselmesi (pompalama): her aranın ([`gaps`]) ilk ve son 100 ms'i
+/// arasındaki çıkış düzeyi farkının (dB) en büyüğü, ve ara düzeylerinin yayılımı.
+pub fn pumping(out: &[f32], active: &[bool], delay: usize, from: usize) -> (f32, f32) {
     let mut rise = f32::MIN;
     let mut levels = Vec::new();
-    for (s, e) in &pauses {
-        // Kuyruk/geçişi atla: ilk 100 ms.
-        let a = s + 4_800;
-        let first = lvl(a, a + 4_800);
-        let last = lvl(e - 4_800, *e);
+    for (a, e) in gaps(active, from) {
+        let first = seg_dbfs(out, a, a + 4_800, delay);
+        let last = seg_dbfs(out, e - 4_800, e, delay);
         rise = rise.max(last - first);
-        levels.push(lvl(a, *e));
+        levels.push(seg_dbfs(out, a, e, delay));
     }
     let spread = levels.iter().copied().fold(f32::MIN, f32::max)
         - levels.iter().copied().fold(f32::MAX, f32::min);

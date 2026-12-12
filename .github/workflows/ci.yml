@@ -127,6 +127,31 @@ jobs:
           "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
           exit 1
 
+      # T008-A: ayni adim, gonderen tarafta DSP zinciri (sonora HPF+NS+AGC2+limiter) bagliyken.
+      - name: call --local --backend fake --ns light --expect-clean (3 denemede en az 2 CLEAN)
+        if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $clean = 0
+          for ($i = 1; $i -le 3; $i++) {
+            "=== deneme $i/3"
+            $out = & cargo run --release --locked --offline -p sv-tools --bin call -- --local --backend fake --secs 10 --ns light --expect-clean 2>&1
+            $rc = $LASTEXITCODE
+            $out | ForEach-Object { "$_" } | Where-Object { $_ -like 'summary.*' }
+            "cikis kodu: $rc"
+            if ($rc -eq 0) {
+              $clean++
+              "CLEAN (deneme $i/3)"
+            } else {
+              "::warning title=call --ns light DIRTY::deneme $i/3 CLEAN degil (cikis kodu $rc); summary.* satirlari yukarida"
+            }
+            if ($clean -ge 2) { "GECTI: $clean CLEAN / $i deneme"; exit 0 }
+            if (($clean + (3 - $i)) -lt 2) { break }
+          }
+          "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
+          exit 1
+
       - name: dumpbin /dependents (VC runtime DLL olmamali)
         if: steps.release.outcome == 'success'
         shell: pwsh

@@ -1,6 +1,13 @@
-//! Sıcak yolda 0 allocation: giden zincir (sonora ve nnnoiseless motorlarıyla; kip değişimi,
-//! susturma ve sayısal sessizlik dahil) ve gelen zincir `assert_no_alloc` altında
-//! (debug'da allocation = süreç durur). Kurulum (allocation yapar) korumanın dışındadır.
+//! Sıcak yolda 0 allocation: giden zincir (kip değişimi, susturma ve sayısal sessizlik
+//! dahil) ve gelen zincir `assert_no_alloc` altında (debug'da allocation = süreç durur).
+//! Kurulum (allocation yapar) korumanın dışındadır.
+//!
+//! İki durum ayrı sınanır (T008-A F1):
+//! - **aynı thread**: kurulum ve işleme aynı thread'de (derlemedeki tüm motorlar);
+//! - **çapraz thread**: zincir A thread'inde kurulur, yeni bir B thread'inde işlenir (uygulama
+//!   ve `call` böyle çalışır: zinciri kontrol thread'i kurar, ses thread'i işler). Ürün motoru
+//!   sonora geçmelidir. nnnoiseless (yalnız `eval-engines`) bu durumda allocation yapar; bu
+//!   belgelenmiş sınırlama alt süreçte açıkça sabitlenir (süreç durmalı).
 
 #![cfg(debug_assertions)]
 #![allow(
@@ -54,11 +61,11 @@ fn alloc_guard_is_armed() {
 }
 
 #[test]
-fn tx_chain_hot_path_does_not_allocate() {
+fn tx_chain_hot_path_does_not_allocate_same_thread() {
     let n = 3 * 48_000;
     let sp = speech_like(n, 41, -20.0);
     let x = add(&sp.x, &white(n, 42, -40.0));
-    for engine in [NsEngineKind::Sonora, NsEngineKind::Nnnoiseless] {
+    for &engine in NsEngineKind::AVAILABLE {
         let control = DspControl::new(NsMode::Light);
         let cfg = DspConfig {
             engine,
@@ -118,4 +125,172 @@ fn rx_chain_hot_path_does_not_allocate() {
         }
     });
     assert!(block.as_slice().iter().all(|s| *s == 0.0));
+}
+
+/// Zinciri `blocks` blok boyunca işler (kip değişimi, susturma, aşırı/sonlu olmayan girdi).
+fn drive(chain: &mut sv_core::pipeline::TxChain, control: &DspControl, x: &[f32]) -> u32 {
+    let mut block = AudioFrame::silence(BLOCK_10MS).unwrap();
+    let mut blocks = 0u32;
+    for (k, chunk) in x.chunks(BLOCK_10MS).enumerate() {
+        if k % 40 == 20 {
+            control.set_mode(if control.mode() == NsMode::Raw {
+                NsMode::Light
+            } else {
+                NsMode::Raw
+            });
+        }
+        let muted = (100..150).contains(&k);
+        let b = block.as_mut_slice();
+        if muted {
+            b.fill(0.0);
+        } else {
+            b.copy_from_slice(chunk);
+        }
+        if k == 160 {
+            b[0] = 1e-35;
+            b[1] = f32::NAN;
+            b[2] = 1e30;
+            b[3] = f32::MAX;
+        }
+        let ctx = TxContext {
+            timestamp: (k * BLOCK_10MS) as u32,
+            muted,
+        };
+        let _ = chain.process(&mut block, &ctx);
+        blocks += 1;
+    }
+    blocks
+}
+
+fn test_signal() -> Vec<f32> {
+    let n = 3 * 48_000;
+    let sp = speech_like(n, 41, -20.0);
+    add(&sp.x, &white(n, 42, -40.0))
+}
+
+/// Ürün motorları: A thread'inde (test thread'i) kurulur, yeni B thread'inde işlenir.
+#[test]
+fn tx_chain_cross_thread_does_not_allocate() {
+    let x = test_signal();
+    let mut checked = 0;
+    for &engine in NsEngineKind::AVAILABLE {
+        if !engine.rt_safe_across_threads() {
+            continue;
+        }
+        let control = DspControl::new(NsMode::Light);
+        let cfg = DspConfig {
+            engine,
+            ..DspConfig::default()
+        };
+        let mut chain = build_tx_chain(&cfg, &control).unwrap();
+        let xs = x.clone();
+        let blocks = std::thread::spawn(move || {
+            // B thread'inde korumanın dışında hiçbir ısıtma yapılmaz.
+            assert_no_alloc(|| {
+                let n = drive(&mut chain, &control, &xs);
+                chain.reset();
+                n
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(blocks as usize, x.len() / BLOCK_10MS, "{engine:?}");
+        checked += 1;
+    }
+    assert!(checked >= 1, "ürün motoru (sonora) sınanmadı");
+}
+
+/// RX zinciri de çapraz thread.
+#[test]
+fn rx_chain_cross_thread_does_not_allocate() {
+    let mut chain = build_rx_chain();
+    std::thread::spawn(move || {
+        let mut block = AudioFrame::silence(BLOCK_10MS).unwrap();
+        assert_no_alloc(|| {
+            for k in 0..200u32 {
+                block
+                    .as_mut_slice()
+                    .fill(if k % 2 == 0 { 1e-34 } else { 1e30 });
+                let _ = chain.process(&mut block, &RxContext::default());
+            }
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(feature = "eval-engines")]
+const NN_CHILD_ENV: &str = "SV_DSP_NN_CROSS_THREAD";
+
+/// Yalnız [`nnnoiseless_cross_thread_limitation_is_documented`] tarafından alt süreçte
+/// çalıştırılır. `cold`: B thread'inde ısıtma yok (allocation beklenir, süreç durur);
+/// `warm`: B thread'inde korumanın dışında bir blok işlenir (sonra allocation yok).
+#[cfg(feature = "eval-engines")]
+#[test]
+#[ignore = "alt süreç; nnnoiseless_cross_thread_limitation_is_documented çalıştırır"]
+fn nnnoiseless_cross_thread_child() {
+    let Some(kind) = std::env::var_os(NN_CHILD_ENV) else {
+        return;
+    };
+    let warm = kind == "warm";
+    let x = test_signal();
+    let control = DspControl::new(NsMode::Light);
+    let cfg = DspConfig {
+        engine: NsEngineKind::Nnnoiseless,
+        ..DspConfig::default()
+    };
+    let mut chain = build_tx_chain(&cfg, &control).unwrap();
+    std::thread::spawn(move || {
+        if warm {
+            let mut b = AudioFrame::silence(BLOCK_10MS).unwrap();
+            let _ = chain.process(&mut b, &TxContext::default());
+        }
+        let n = assert_no_alloc(|| drive(&mut chain, &control, &x));
+        println!("NN-CROSS-THREAD-SURVIVED {n}");
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(feature = "eval-engines")]
+fn run_nn_child(kind: &str) -> (bool, String) {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "nnnoiseless_cross_thread_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(NN_CHILD_ENV, kind)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (
+        out.status.success() && text.contains("NN-CROSS-THREAD-SURVIVED"),
+        text,
+    )
+}
+
+/// Belgelenmiş sınırlama (T008-A F1): nnnoiseless, kurulduğu thread'den farklı bir thread'de
+/// ilk işlemede allocation yapar (easyfft thread-local önbelleği). Bu yüzden RT güvenli
+/// sayılmaz ve ürün derlemelerine girmez. Aynı süreçte B thread'i önce (koruma dışında)
+/// ısıtılırsa allocation görülmez: neden thread-local ısıtmadır.
+#[cfg(feature = "eval-engines")]
+#[test]
+fn nnnoiseless_cross_thread_limitation_is_documented() {
+    assert!(!NsEngineKind::Nnnoiseless.rt_safe_across_threads());
+    let (cold_ok, cold) = run_nn_child("cold");
+    assert!(
+        !cold_ok,
+        "nnnoiseless çapraz thread'de allocation yapmadı; sınırlama belgesi güncellenmeli:\n{cold}"
+    );
+    assert!(!cold.contains("NN-CROSS-THREAD-SURVIVED"));
+    let (warm_ok, warm) = run_nn_child("warm");
+    assert!(warm_ok, "B thread'i ısıtılınca da allocation var:\n{warm}");
 }

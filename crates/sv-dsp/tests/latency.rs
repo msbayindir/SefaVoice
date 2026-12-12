@@ -16,6 +16,7 @@ use common::run_chain;
 use common::synth::{Rng, best_lag};
 use sv_core::pipeline::NsMode;
 use sv_dsp::chain::{BlockProcessor, DspConfig, DspControl, NsEngineKind, build_tx_chain};
+#[cfg(feature = "eval-engines")]
 use sv_dsp::nnnoise::{NNNOISE_LATENCY, NnnoiseNs};
 use sv_dsp::sonora_stage::{
     SONORA_AGC2_LATENCY, SONORA_NS_LATENCY, SonoraAgc2, SonoraHpf, SonoraNs, SonoraNsLevel,
@@ -97,6 +98,7 @@ fn sonora_ns_latency_matches_declaration() {
     );
 }
 
+#[cfg(feature = "eval-engines")]
 #[test]
 fn nnnoiseless_latency_matches_declaration() {
     let mut ns = NnnoiseNs::new();
@@ -121,7 +123,7 @@ fn agc2_latency_matches_declaration() {
 /// `Ham` kipte zincir saf gecikmedir: impuls tam `latency_samples()` sonra, aynı genlikle çıkar.
 #[test]
 fn raw_chain_impulse_lands_at_declared_latency() {
-    for engine in [NsEngineKind::Sonora, NsEngineKind::Nnnoiseless] {
+    for &engine in NsEngineKind::AVAILABLE {
         let control = DspControl::new(NsMode::Raw);
         let cfg = DspConfig {
             engine,
@@ -144,7 +146,7 @@ fn raw_chain_impulse_lands_at_declared_latency() {
 /// `Hafif` kipte tüm zincirin (NS + AGC2 + limiter) ölçülen gecikmesi beyana eşittir.
 #[test]
 fn light_chain_latency_matches_declaration() {
-    for engine in [NsEngineKind::Sonora, NsEngineKind::Nnnoiseless] {
+    for &engine in NsEngineKind::AVAILABLE {
         let control = DspControl::new(NsMode::Light);
         let cfg = DspConfig {
             engine,

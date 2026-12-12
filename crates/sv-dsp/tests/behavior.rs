@@ -20,10 +20,13 @@ mod common;
 use std::time::Instant;
 
 use common::run_chain;
-use common::synth::{add, agc_settle, dbfs, masked_dbfs, pink, pumping, speech_like, white};
+use common::synth::{
+    add, agc_settle, dbfs, gap_dbfs, masked_dbfs, pink, pumping, speech_like, white,
+};
 use sv_core::audio::{AudioFrame, BLOCK_10MS};
 use sv_core::pipeline::{NsMode, TxChain, TxContext};
 use sv_dsp::chain::{BlockProcessor, DspConfig, DspControl, NsEngineKind, build_tx_chain};
+#[cfg(feature = "eval-engines")]
 use sv_dsp::nnnoise::NnnoiseNs;
 use sv_dsp::sonora_stage::{SonoraAgc2, SonoraHpf, SonoraNs, SonoraNsLevel};
 
@@ -51,10 +54,12 @@ fn noise_suppression_reduces_noise() {
         let noisy = add(&sp.x, &noise);
         let in_noise = masked_dbfs(&noisy, &sp.active, false, 0, WARM);
         let in_speech = masked_dbfs(&noisy, &sp.active, true, 0, WARM);
-        for (engine, min_db) in [
-            (NsEngineKind::Sonora, 6.0),
-            (NsEngineKind::Nnnoiseless, 8.0),
-        ] {
+        for &engine in NsEngineKind::AVAILABLE {
+            let min_db = match engine {
+                NsEngineKind::Sonora => 6.0,
+                #[cfg(feature = "eval-engines")]
+                NsEngineKind::Nnnoiseless => 8.0,
+            };
             let (mut c, _) = chain(engine, NsMode::Light, false);
             let d = c.latency_samples() as usize;
             let y = run_chain(&mut c, &noisy, false);
@@ -85,7 +90,7 @@ fn limiter_bounds_peak() {
     let sq: Vec<f32> = (0..2 * 48_000)
         .map(|i| if (i / 120) % 2 == 0 { 4.0 } else { -4.0 })
         .collect();
-    for engine in [NsEngineKind::Sonora, NsEngineKind::Nnnoiseless] {
+    for &engine in NsEngineKind::AVAILABLE {
         for mode in [NsMode::Raw, NsMode::Light] {
             for agc in [false, true] {
                 let (mut c, _) = chain(engine, mode, agc);
@@ -94,6 +99,44 @@ fn limiter_bounds_peak() {
                 assert!(y.iter().all(|s| s.is_finite()));
                 assert!(peak <= 1.0, "{engine:?}/{mode:?}/agc={agc}: tepe {peak}");
             }
+        }
+    }
+}
+
+/// Aşırı büyük sonlu girdi (T008-A F2): 1e30 ve ±`f32::MAX` blokları zincir girişinde
+/// ±`INPUT_CLAMP`'e sınırlanır; her motor/kipte çıkış sonlu, tepe ≤ 1,0 ve sonrasında
+/// normal konuşma yine iletilir (motor durumu bozulmaz).
+#[test]
+fn huge_finite_input_is_clamped() {
+    let n = 4 * 48_000;
+    let sp = speech_like(n, 21, -20.0);
+    let mut x = add(&sp.x, &white(n, 22, -45.0));
+    // 1. s'de 0,3 s boyunca saçma değerler (blok içinde karışık).
+    for (i, s) in x[48_000..48_000 + 14_400].iter_mut().enumerate() {
+        *s = match i % 4 {
+            0 => 1e30,
+            1 => f32::MAX,
+            2 => -f32::MAX,
+            _ => -1e30,
+        };
+    }
+    for &engine in NsEngineKind::AVAILABLE {
+        for mode in [NsMode::Raw, NsMode::Light] {
+            let (mut c, _) = chain(engine, mode, true);
+            let d = c.latency_samples() as usize;
+            let y = run_chain(&mut c, &x, false);
+            assert!(
+                y.iter().all(|s| s.is_finite()),
+                "{engine:?}/{mode:?}: sonlu olmayan çıkış"
+            );
+            let peak = y.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!(peak <= 1.0, "{engine:?}/{mode:?}: tepe {peak}");
+            // Son 1,5 s'deki konuşma yine geçer (sessizlik ya da kalıcı bozulma yok).
+            let tail = masked_dbfs(&y, &sp.active, true, d, n - 72_000);
+            assert!(
+                tail > -40.0 && tail.is_finite(),
+                "{engine:?}/{mode:?}: sonrası konuşma {tail:.1} dBFS"
+            );
         }
     }
 }
@@ -122,6 +165,58 @@ fn agc_raises_quiet_speech_without_pumping() {
     assert!(spread <= 3.0, "duraklama yayılımı {spread:.1} dB");
 }
 
+/// AGC2 pompalama ve gürültü kaldırma, düşük gürültü düzeylerinde (T008-A F6): konuşma
+/// −23/−40 dBFS, pembe gürültü −35/−50/−60 dBFS; ürün zinciri (sonora, `Hafif`, AGC açık).
+/// Ölçülenler yazdırılır (`--nocapture`); eşikler ölçümün üstünde paylıdır. Ölçülen (bulut,
+/// 12 s): artış ≤ 0,4 dB, yayılım ≤ 1,3 dB; normal konuşmada AGC ara gürültüsünü ≈ +1 dB,
+/// sessiz (−40) konuşmada ≈ +18 dB kaldırır (konuşma kazancıyla aynı; SNR korunur).
+#[test]
+fn agc_pumping_at_low_noise_levels() {
+    let n = SECS * 48_000;
+    for (speech_db, noise_db) in [
+        (-23.0f32, -35.0f32),
+        (-23.0, -50.0),
+        (-23.0, -60.0),
+        (-40.0, -50.0),
+        (-40.0, -60.0),
+    ] {
+        let sp = speech_like(n, 5, speech_db);
+        let x = add(&sp.x, &pink(n, 6, noise_db));
+        let in_gap = gap_dbfs(&x, &sp.active, 0, WARM);
+        let (in_rise, in_spread) = pumping(&x, &sp.active, 0, WARM);
+        let (mut c, _) = chain(NsEngineKind::Sonora, NsMode::Light, true);
+        let d = c.latency_samples() as usize;
+        let y = run_chain(&mut c, &x, false);
+        let (rise, spread) = pumping(&y, &sp.active, d, WARM);
+        let agc_gap = gap_dbfs(&y, &sp.active, d, WARM);
+        let agc_speech = masked_dbfs(&y, &sp.active, true, d, WARM);
+        let (mut c0, _) = chain(NsEngineKind::Sonora, NsMode::Light, false);
+        let y0 = run_chain(&mut c0, &x, false);
+        let ns_gap = gap_dbfs(&y0, &sp.active, d, WARM);
+        let ns_speech = masked_dbfs(&y0, &sp.active, true, d, WARM);
+        println!(
+            "konuşma {speech_db} / pembe {noise_db}: ara düzeyi giriş {in_gap:.1} | NS {ns_gap:.1} | NS+AGC \
+             {agc_gap:.1} dBFS (AGC'nin ara gürültüsünü kaldırması {:+.1} dB; konuşma NS \
+             {ns_speech:.1} → NS+AGC {agc_speech:.1}); artış/yayılım giriş {in_rise:.1}/\
+             {in_spread:.1}, çıkış {rise:.1}/{spread:.1} dB",
+            agc_gap - ns_gap
+        );
+        assert!(rise <= 3.0, "{noise_db}: duraklama içi artış {rise:.1} dB");
+        assert!(
+            spread <= 3.0,
+            "{noise_db}: duraklama yayılımı {spread:.1} dB"
+        );
+        // AGC2 aralarda gürültü kapısı uygulamaz: ara gürültüsünü konuşmayla aynı kazançla
+        // kaldırır (sessiz konuşmada ≈ +18 dB; ölçüm yukarıda yazdırılır, bilinen davranış).
+        // Sınanan: AGC SNR'yi bozmaz (gürültü kazancı − konuşma kazancı ≤ 1,5 dB).
+        let snr_loss = (agc_gap - ns_gap) - (agc_speech - ns_speech);
+        assert!(
+            snr_loss <= 1.5,
+            "{speech_db}/{noise_db}: AGC SNR kaybı {snr_loss:.1} dB"
+        );
+    }
+}
+
 /// Kip değişimi (her 250 ms'de Ham ↔ Hafif): ardışık örnek farkı, iki kipin kendi
 /// çıkışlarındaki en büyük farkın 1,5 katını aşmaz (çapraz geçiş tıkırtı üretmez).
 #[test]
@@ -134,7 +229,7 @@ fn mode_switch_has_no_clicks() {
             .windows(2)
             .fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()))
     };
-    for engine in [NsEngineKind::Sonora, NsEngineKind::Nnnoiseless] {
+    for &engine in NsEngineKind::AVAILABLE {
         let (mut a, _) = chain(engine, NsMode::Raw, true);
         let (mut b, _) = chain(engine, NsMode::Light, true);
         let ref_step =
@@ -166,7 +261,7 @@ fn mode_switch_has_no_clicks() {
 /// subnormalsizdir; susturma öncesi sesin kuyruğu sınırlıdır; açılınca zincir yeniden çalışır.
 #[test]
 fn mute_with_zeros_is_stable_and_does_not_leak() {
-    for engine in [NsEngineKind::Sonora, NsEngineKind::Nnnoiseless] {
+    for &engine in NsEngineKind::AVAILABLE {
         let (mut c, _) = chain(engine, NsMode::Light, true);
         let d = c.latency_samples() as usize;
         let n = 4 * 48_000;
@@ -231,6 +326,7 @@ fn digital_silence_has_no_denormal_slowdown() {
         Box::new(SonoraHpf::new()),
         Box::new(SonoraNs::new(SonoraNsLevel::Moderate)),
         Box::new(SonoraAgc2::new()),
+        #[cfg(feature = "eval-engines")]
         Box::new(NnnoiseNs::new()),
     ];
     for mut p in procs {

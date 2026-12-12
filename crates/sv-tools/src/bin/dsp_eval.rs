@@ -8,7 +8,18 @@
 //!
 //! ```text
 //! dsp_eval [--secs N] [--seed S]
+//! cargo run --release -p sv-tools --features sv-dsp/eval-engines --bin dsp_eval
 //! ```
+//! nnnoiseless varyantları yalnız `sv-dsp/eval-engines` feature'ı ile derlenir (RT güvenli
+//! olmadığından ürün derlemelerinde yoktur; T008-A F1); feature'sız yalnız sonora
+//! varyantları çıkar.
+//!
+//! SI-SDR iki referansla verilir: **HPF'li referans** (temiz sinyal zincirdeki HPF'den
+//! geçirilmiş; HPF'nin doğrusal etkisini metrikten çıkarır, NS/AGC bozulmasını ve artık
+//! gürültüyü ölçer) ve **ham referans** (temiz sinyalin kendisi; HPF dahil toplam fark).
+//! İyileşme, aynı referansla girişin SI-SDR'sine göredir. "Ara" düzeyi yalnız gerçek
+//! konuşma aralarıdır (≥ 0,5 s; hece vadileri hariç).
+//!
 //! Çıktı Markdown tablolarıdır. Süreler çalıştırılan makinenin ölçümüdür; rapora donanım
 //! ve yük koşuluyla birlikte yazılmalıdır.
 
@@ -30,8 +41,8 @@ use sv_dsp::chain::{BlockProcessor, DspConfig, DspControl, NsEngineKind, build_t
 use sv_dsp::sonora_stage::SonoraHpf;
 
 use synth::{
-    add, agc_settle, best_lag, count_above, hum, masked_dbfs, percentile, pink, pumping, si_sdr,
-    speech_like, white,
+    add, agc_settle, best_lag, count_above, gap_dbfs, hum, masked_dbfs, percentile, pink, pumping,
+    si_sdr, speech_like, white,
 };
 
 const USAGE: &str = "KULLANIM: dsp_eval [--secs N (5..=600, varsayilan 20)] [--seed S]";
@@ -66,48 +77,46 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(a))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Variant {
-    name: &'static str,
+    name: String,
     mode: NsMode,
     engine: NsEngineKind,
     agc: bool,
 }
 
-const VARIANTS: [Variant; 5] = [
-    Variant {
-        name: "Ham",
+fn engine_name(e: NsEngineKind) -> String {
+    format!("{e:?}").to_lowercase()
+}
+
+/// `Ham`, sonra derlemedeki her motor için `Hafif` (AGC'li) ve AGC'siz varyant.
+fn variants() -> Vec<Variant> {
+    let mut v = vec![Variant {
+        name: "Ham".into(),
         mode: NsMode::Raw,
         engine: NsEngineKind::Sonora,
         agc: true,
-    },
-    Variant {
-        name: "Hafif sonora (HPF+NS+AGC2+lim)",
-        mode: NsMode::Light,
-        engine: NsEngineKind::Sonora,
-        agc: true,
-    },
-    Variant {
-        name: "Hafif nnnoiseless (HPF+NS+AGC2+lim)",
-        mode: NsMode::Light,
-        engine: NsEngineKind::Nnnoiseless,
-        agc: true,
-    },
-    Variant {
-        name: "sonora HPF+NS+lim (AGC yok)",
-        mode: NsMode::Light,
-        engine: NsEngineKind::Sonora,
-        agc: false,
-    },
-    Variant {
-        name: "nnnoiseless HPF+NS+lim (AGC yok)",
-        mode: NsMode::Light,
-        engine: NsEngineKind::Nnnoiseless,
-        agc: false,
-    },
-];
+    }];
+    for &e in NsEngineKind::AVAILABLE {
+        v.push(Variant {
+            name: format!("Hafif {} (HPF+NS+AGC2+lim)", engine_name(e)),
+            mode: NsMode::Light,
+            engine: e,
+            agc: true,
+        });
+    }
+    for &e in NsEngineKind::AVAILABLE {
+        v.push(Variant {
+            name: format!("{} HPF+NS+lim (AGC yok)", engine_name(e)),
+            mode: NsMode::Light,
+            engine: e,
+            agc: false,
+        });
+    }
+    v
+}
 
-fn chain_for(v: Variant) -> Result<(Box<TxChain>, DspControl), String> {
+fn chain_for(v: &Variant) -> Result<(Box<TxChain>, DspControl), String> {
     let control = DspControl::new(v.mode);
     let cfg = DspConfig {
         engine: v.engine,
@@ -228,8 +237,8 @@ fn main() -> ExitCode {
         let sp = speech_like(n.min(10 * 48_000), a.seed, -23.0);
         add(&sp.x, &white(sp.x.len(), a.seed + 9, -45.0))
     };
-    for v in VARIANTS {
-        let Ok((mut chain, _)) = chain_for(v) else {
+    for v in variants() {
+        let Ok((mut chain, _)) = chain_for(&v) else {
             eprintln!("dsp_eval: zincir kurulamadi");
             return ExitCode::FAILURE;
         };
@@ -251,57 +260,52 @@ fn main() -> ExitCode {
 
     for sc in scenarios(n, a.seed) {
         println!("\n## {}\n", sc.name);
-        let in_sdr = si_sdr(&sc.clean, &sc.noisy, 0, warm);
-        // Ham'a göre iyileşme aynı referansla: Hafif için HPF'li temiz ↔ HPF'li gürültülü giriş.
-        let in_sdr_hpf = si_sdr(&hpf(&sc.clean), &hpf(&sc.noisy), 0, warm);
-        let in_noise = masked_dbfs(&sc.noisy, &sc.active, false, 0, warm);
-        let in_speech = masked_dbfs(&sc.noisy, &sc.active, true, 0, warm);
         let clean_hpf = hpf(&sc.clean);
+        // Aynı referansla giriş: HPF'li temiz ↔ HPF'li gürültülü giriş; ham ↔ ham.
+        let in_sdr_hpf = si_sdr(&clean_hpf, &hpf(&sc.noisy), 0, warm);
+        let in_sdr_raw = si_sdr(&sc.clean, &sc.noisy, 0, warm);
+        let in_gap = gap_dbfs(&sc.noisy, &sc.active, 0, warm);
+        let in_speech = masked_dbfs(&sc.noisy, &sc.active, true, 0, warm);
         println!(
-            "giris: SI-SDR {} dB, konusma {} dBFS, duraklama gurultusu {} dBFS\n",
-            fmt_db(in_sdr),
+            "giris: SI-SDR (HPF ref) {} dB, SI-SDR (ham ref) {} dB, konusma {} dBFS, ara \
+             gurultusu {} dBFS\n",
+            fmt_db(in_sdr_hpf),
+            fmt_db(in_sdr_raw),
             fmt_db(in_speech),
-            fmt_db(in_noise)
+            fmt_db(in_gap)
         );
         println!(
-            "| varyant | SI-SDR | iyilesme | konusma dBFS | duraklama dBFS | gurultu azalmasi dB | \
-             |y|>=0.999 | AGC yerlesme s | pompalama (duraklama ici artis / yayilim) dB | \
-             p50 / p95 / p99 / en cok us |"
+            "| varyant | SI-SDR HPF ref | iyilesme HPF ref | SI-SDR ham ref | iyilesme ham ref | \
+             konusma dBFS | ara dBFS | gurultu azalmasi dB | |y|>=0.999 | AGC yerlesme s | \
+             pompalama (ara ici artis / yayilim) dB | p50 / p95 / p99 / en cok us |"
         );
-        println!("|---|---|---|---|---|---|---|---|---|---|");
-        for v in VARIANTS {
-            let Ok((mut chain, _)) = chain_for(v) else {
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+        for v in variants() {
+            let Ok((mut chain, _)) = chain_for(&v) else {
                 eprintln!("dsp_eval: zincir kurulamadi");
                 return ExitCode::FAILURE;
             };
             let d = chain.latency_samples() as usize;
             let (y, times) = run(&mut chain, &sc.noisy);
-            let reference = if v.mode == NsMode::Raw {
-                &sc.clean
-            } else {
-                &clean_hpf
-            };
-            let sdr = si_sdr(reference, &y, d, warm);
+            let sdr_hpf = si_sdr(&clean_hpf, &y, d, warm);
+            let sdr_raw = si_sdr(&sc.clean, &y, d, warm);
             let sp = masked_dbfs(&y, &sc.active, true, d, warm);
-            let nz = masked_dbfs(&y, &sc.active, false, d, warm);
+            let nz = gap_dbfs(&y, &sc.active, d, warm);
             let clips = count_above(&y, 0.999);
             let (settle, _) = agc_settle(&y, &sc.active, d);
             let (rise, spread) = pumping(&y, &sc.active, d, warm);
             let t = &times[times.len().min(200)..];
             println!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} / {} | {:.0} / {:.0} / {:.0} / {:.0} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} / {} | {:.0} / {:.0} / \
+                 {:.0} / {:.0} |",
                 v.name,
-                fmt_db(sdr),
-                fmt_db(
-                    sdr - if v.mode == NsMode::Raw {
-                        in_sdr
-                    } else {
-                        in_sdr_hpf
-                    }
-                ),
+                fmt_db(sdr_hpf),
+                fmt_db(sdr_hpf - in_sdr_hpf),
+                fmt_db(sdr_raw),
+                fmt_db(sdr_raw - in_sdr_raw),
                 fmt_db(sp),
                 fmt_db(nz),
-                fmt_db(in_noise - nz),
+                fmt_db(in_gap - nz),
                 clips,
                 settle.map_or("-".into(), |s| format!("{s:.1}")),
                 fmt_db(rise),
@@ -320,8 +324,8 @@ fn main() -> ExitCode {
         "| varyant | sessizlik cikis en buyuk |y| | sessizlik p99 us | +12 dB kare dalga tepe |y| | -1 dBFS esigi ustu ornek orani |"
     );
     println!("|---|---|---|---|---|");
-    for v in VARIANTS {
-        let Ok((mut chain, _)) = chain_for(v) else {
+    for v in variants() {
+        let Ok((mut chain, _)) = chain_for(&v) else {
             return ExitCode::FAILURE;
         };
         let zeros = vec![0.0f32; 10 * 48_000];
