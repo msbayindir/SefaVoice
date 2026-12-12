@@ -108,6 +108,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **DURAKLATMA (kullanıcı kararı 2026-12-07):** "T007 hazırlık aşamasında duralım şimdilik." Yeni iş başlatılmaz; kullanıcı devam demeden düzeltme turu, T010 ya da başka görev açılmaz. Duraklama anındaki durum: T007 hazırlık kodu ana dalda (davete elle dış adres `469a136`/`4b18a33`; T006-O3 adres saklama `1b320fb`/`f234387`/`f4217d6`; fuzz hedefi düzeltmesi `1e96479`; tek seferlik `probe-stun.yml`), Windows CI `c5cfbb1` için yeşil; **bağımsız inceleme kullanıcı isteğiyle yarıda durduruldu, sonuç YOK** (devam edilirken yeni bir `sv-reviewer` ile baştan yapılır; aralık `73a5089..d82d17c`). Fuzz düzeltmesini içeren `d82d17c` için Windows CI koşusu (47918302722) kullanıcı isteğiyle **iptal edildi** — bu commit için Windows kanıtı yok. Açık kullanıcı seçimi: ilk iki-ev denemesi kapı yönlendirmesiyle şimdi mi, delik açma (T010) yazıldıktan sonra mı. Kardeşin evinin ağ kontrolü yapılmadı. Devam ederken: önce inceleme bulgularının triage'ı.
 
+**DEVAM (kullanıcı 2026-12-12: "kaldığın yerden devam et"):** duraklatma kalktı. T007 hazırlık incelemesi yeni bir `sv-reviewer` ile baştan başlatıldı (aralık `73a5089..d82d17c`); iptal edilen CI koşusu 47918302722 yeniden başlatıldı. Açık kullanıcı seçimi sürüyor: ilk iki-ev denemesi kapı yönlendirmesiyle mi, delik açma (T010) sonrası mı; kardeşin evinin ağ kontrolü yapılmadı.
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
