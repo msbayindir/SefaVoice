@@ -1,9 +1,13 @@
 //! nnnoiseless (RNNoise portu) `Hafif` NS motoru. Sahibi: T008 (kademe A).
 //!
 //! - nnnoiseless 16 bit ölçekli değer bekler (±32768): giriş ×32768, çıkış ÷32768.
-//! - İlk `process_frame` çağrısı tembel başlatmayla allocation yapar (S5: 48 allocation) →
-//!   kurulumda bir sessiz frame ile **ısıtılır**; RT yolunda allocation yok
-//!   (`tests/no_alloc.rs`).
+//! - **RT güvenli DEĞİL; yalnız `eval-engines` feature'ı (dsp_eval, testler).** İlk
+//!   `process_frame` çağrısı tembel başlatmayla allocation yapar (S5: 48 allocation).
+//!   Kurulumda bir sessiz frame ile ısıtılır, ama FFT planlayıcısı (easyfft) **thread-local**
+//!   önbellek kullandığından ısıtma yalnız kuran thread'de geçerlidir: zincir başka bir
+//!   thread'de (ses thread'i) işlenince ilk frame yine allocation yapar (T008-A F1;
+//!   `tests/no_alloc.rs` bu sınırlamayı açıkça sabitler). Aynı thread'de kurulup işlenirse
+//!   ısıtmadan sonra allocation görülmez.
 //! - Gecikme [`NNNOISE_LATENCY`] (pencereli örtüşmeli toplama; ölçüm `tests/latency.rs`).
 
 use nnnoiseless::DenoiseState;
@@ -34,7 +38,7 @@ impl core::fmt::Debug for NnnoiseNs {
 }
 
 impl NnnoiseNs {
-    /// Kurar ve bir sessiz frame ile ısıtır (RT dışında).
+    /// Kurar ve bir sessiz frame ile ısıtır (RT dışında; ısıtma yalnız bu thread için).
     pub fn new() -> Self {
         let mut st = DenoiseState::new();
         let silence = [0.0f32; BLOCK_10MS];

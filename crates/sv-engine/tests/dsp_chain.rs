@@ -25,6 +25,8 @@ use std::sync::Arc;
 
 use common::*;
 use sv_audio_io::fake::FakeSignal;
+use sv_core::net::datagram::MAX_DATAGRAM_LEN;
+use sv_core::net::transport::{DatagramSender, SendOutcome};
 use sv_core::pipeline::{NsMode, PipelineCommand, PttConfig};
 use sv_dsp::chain::{DspConfig, DspControl, NsEngineKind, build_tx_chain};
 
@@ -236,5 +238,122 @@ fn runtime_mode_switch_inside_pipeline() {
     // Sıra numaraları kesintisiz (kip değişimi paket düşürmez).
     for w in audio.windows(2) {
         assert_eq!(w[1].seq, w[0].seq.wrapping_add(1));
+    }
+}
+
+/// Gönderilen datagramların bayt kopyası (sıcak yolda allocation yok: önceden ayrılmış
+/// SPSC halka, sabit boyutlu yuva).
+struct Recorded {
+    len: usize,
+    buf: [u8; MAX_DATAGRAM_LEN],
+}
+
+struct Recorder {
+    inner: Box<dyn DatagramSender>,
+    out: rtrb::Producer<Recorded>,
+}
+
+impl DatagramSender for Recorder {
+    fn try_send(&mut self, datagram: &[u8]) -> SendOutcome {
+        if let Some(src) = datagram.get(..datagram.len().min(MAX_DATAGRAM_LEN)) {
+            let mut r = Recorded {
+                len: src.len(),
+                buf: [0; MAX_DATAGRAM_LEN],
+            };
+            r.buf[..src.len()].copy_from_slice(src);
+            assert!(self.out.push(r).is_ok(), "kayıt halkası doldu");
+        }
+        self.inner.try_send(datagram)
+    }
+}
+
+struct NullSender;
+
+impl DatagramSender for NullSender {
+    fn try_send(&mut self, _: &[u8]) -> SendOutcome {
+        SendOutcome::Rejected
+    }
+}
+
+const BURST_MUTE: (usize, usize) = (200, 230);
+const BURST_STEPS: usize = 450;
+
+/// Konuşma benzeri sinyal (işaretsiz); `burst` ise [`BURST_MUTE`] penceresinin içi (iki blok
+/// pay bırakılarak) yüksek geniş bantlı gürültüyle (±0,9, tohumlu) değiştirilir.
+fn burst_signal(burst: bool) -> FakeSignal {
+    let FakeSignal::Samples(base) = marked_signal(BURST_STEPS + 10, &[]) else {
+        unreachable!()
+    };
+    let mut v = base.to_vec();
+    if burst {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let (a, b) = ((BURST_MUTE.0 + 2) * BLOCK, (BURST_MUTE.1 - 2) * BLOCK);
+        for s in &mut v[a..b] {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *s = ((x >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * 0.9;
+        }
+    }
+    FakeSignal::Samples(Arc::from(v))
+}
+
+/// Bir koşu: zinciri kurar, [`BURST_MUTE`] boyunca susturur; gönderilen datagramlar.
+fn burst_run(engine: NsEngineKind, mode: NsMode, burst: bool) -> Vec<(usize, Vec<u8>)> {
+    let mut s = SimCall::new(SimConfig {
+        signal: burst_signal(burst),
+        tap_seconds: (BURST_STEPS / 100 + 1) as u32,
+        ..SimConfig::default()
+    });
+    install(&mut s, engine, mode);
+    let (prod, mut cons) = rtrb::RingBuffer::<Recorded>::new(1_024);
+    let inner = std::mem::replace(&mut s.tx_io.sender, Box::new(NullSender));
+    s.tx_io.sender = Box::new(Recorder { inner, out: prod });
+    let mut out = Vec::new();
+    for k in 0..BURST_STEPS {
+        if k == BURST_MUTE.0 {
+            s.tx_cmd(PipelineCommand::SetMuted(true));
+        }
+        if k == BURST_MUTE.1 {
+            s.tx_cmd(PipelineCommand::SetMuted(false));
+        }
+        s.step();
+        while let Ok(r) = cons.pop() {
+            out.push((k, r.buf[..r.len].to_vec()));
+        }
+    }
+    out
+}
+
+/// Bit düzeyinde gizlilik (T008-A F5): iki koşu, biri susturma sırasında yüksek geniş bantlı
+/// patlama yakalıyor; başka her şey aynı (deterministik sim). Susturma sırasında zincire
+/// sıfır verildiği için (T005-N3) zincirin ve kodlayıcının durumu iki koşuda aynı kalır:
+/// gönderilen **her** datagram (susturma açıldıktan sonrakiler dahil) bayt bayt aynıdır.
+/// Susturmada sıfır doldurma kaldırılırsa patlama NS/AGC2/kodlayıcı durumunu değiştirir ve
+/// açılış sonrası paketler farklılaşır (bu test kırılır; doğrulama: T008-A rapor F5).
+#[test]
+fn muted_burst_does_not_change_any_sent_byte() {
+    for (engine, mode) in CHAINS {
+        let quiet = burst_run(engine, mode, false);
+        let loud = burst_run(engine, mode, true);
+        let after = |v: &[(usize, Vec<u8>)]| v.iter().filter(|(k, _)| *k >= BURST_MUTE.1).count();
+        assert!(
+            after(&quiet) > 30,
+            "{engine:?}/{mode:?}: açılış sonrası datagram {}",
+            after(&quiet)
+        );
+        assert_eq!(
+            quiet.len(),
+            loud.len(),
+            "{engine:?}/{mode:?}: datagram sayısı farklı"
+        );
+        for ((kq, dq), (kl, dl)) in quiet.iter().zip(&loud) {
+            assert_eq!(kq, kl, "{engine:?}/{mode:?}: gönderim adımı farklı");
+            assert!(
+                dq == dl,
+                "{engine:?}/{mode:?}: adım {kq}'deki datagram farklı (susturma {:?})",
+                BURST_MUTE
+            );
+        }
     }
 }

@@ -8,7 +8,7 @@
 //! call --local --backend fake --latency  # sahte cihaz + 30 ms sahte kablo (araç sınaması)
 //! call --listen --secs 600               # davet üretir (stdout), bağlantıyı bekler
 //! call --connect 127.0.0.1:PORT          # daveti stdin'den okur, bağlanır
-//! call --local --ns hafif                # gönderen tarafta gürültü azaltma zinciri (T008)
+//! call --local --ns light                # gönderen tarafta gürültü azaltma zinciri (T008)
 //! ```
 //! Ayrıntılar: `call --help`. Çıktının sonundaki `summary` satırları PERFORMANCE.md'ye
 //! girilecek biçimdedir (donanım/Windows sürümü/cihaz elle eklenir).
@@ -69,8 +69,11 @@ KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
                              girisine akustik ya da kabloyla donmeli; fake'te 30 ms kablo)
   --click-interval-ms N      klik araligi (varsayilan 500)
   --threshold X              klik algilama esigi, dogrusal 0..1 (varsayilan 0.1)
-  --ns ham|hafif             gonderen taraf gurultu azaltma (varsayilan ham = DSP zinciri
-                             yok, T005 davranisi; hafif = HPF+NS(sonora)+AGC2+limiter, T008)
+  --ns none|raw|light        gonderen taraf DSP zinciri (T008). none (varsayilan) = zincir
+                             yok, T005 davranisi; raw = zincir Ham kipte (motorlar calisir,
+                             cikis gecikmeli ham ses; uygulamadaki onay kutusu kapali);
+                             light = HPF+NS(sonora)+AGC2+limiter (uygulama varsayilani).
+                             Esanlamlilar: ham = raw, hafif = light
   --expect-clean             CLEAN degilse cikis kodu 2
   --verbose                  sv_* loglari DEBUG
   --diag-third-party         YALNIZ GELISTIRICI: ucuncu taraf kutuphane loglarini (quinn,
@@ -108,8 +111,9 @@ struct Args {
     click_interval_ms: u32,
     threshold: f32,
     expect_clean: bool,
-    /// Gönderen taraf DSP zinciri (`--ns hafif`); `false` = zincir yok (T005 davranışı).
-    ns_light: bool,
+    /// Gönderen taraf DSP zinciri (`--ns raw|light`): zincirin kipi; `None` = zincir yok
+    /// (`--ns none`, varsayılan, T005 davranışı).
+    ns: Option<NsMode>,
     verbose: bool,
     diag_third_party: bool,
 }
@@ -136,7 +140,7 @@ impl Default for Args {
             click_interval_ms: 500,
             threshold: 0.1,
             expect_clean: false,
-            ns_light: false,
+            ns: None,
             verbose: false,
             diag_third_party: false,
         }
@@ -201,10 +205,11 @@ fn parse_args(it: impl Iterator<Item = String>) -> Result<Option<Args>, String> 
             "--threshold" => a.threshold = num(&val(&mut it, "--threshold")?, "--threshold")?,
             "--expect-clean" => a.expect_clean = true,
             "--ns" => {
-                a.ns_light = match val(&mut it, "--ns")?.as_str() {
-                    "ham" => false,
-                    "hafif" => true,
-                    _ => return Err("--ns: ham|hafif".into()),
+                a.ns = match val(&mut it, "--ns")?.as_str() {
+                    "none" => None,
+                    "raw" | "ham" => Some(NsMode::Raw),
+                    "light" | "hafif" => Some(NsMode::Light),
+                    _ => return Err("--ns: none|raw|light".into()),
                 }
             }
             "--verbose" => a.verbose = true,
@@ -230,6 +235,15 @@ fn parse_args(it: impl Iterator<Item = String>) -> Result<Option<Args>, String> 
 // ---------------------------------------------------------------------------
 // Arka uç
 // ---------------------------------------------------------------------------
+
+/// `--ns` kipinin insan okuyacağı adı (özet satırı için).
+fn ns_label(ns: Option<NsMode>) -> &'static str {
+    match ns {
+        None => "none (zincir yok)",
+        Some(NsMode::Raw) => "raw (zincir Ham kipte: motorlar calisir, cikis gecikmeli ham ses)",
+        Some(NsMode::Light | NsMode::High) => "light (sonora HPF+NS+AGC2+limiter)",
+    }
+}
 
 fn fake_backend(signal: FakeSignal) -> Result<Box<dyn DeviceBackend>, String> {
     FakeBackend::new(FakeConfig {
@@ -618,7 +632,7 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
         .map_err(|e| format!("B pipeline: {e}"))?;
 
     let log = Arc::new(LatencyLog::new());
-    if a.latency || a.ns_light {
+    if a.latency || a.ns.is_some() {
         let mut chain = TxChain::new();
         if a.latency {
             let probe = ClickProbe {
@@ -634,13 +648,9 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
             }
         }
         // Klik sondası (varsa) zincirin başında: ölçülen gecikme DSP gecikmesini de içerir.
-        if a.ns_light {
-            populate_tx_chain(
-                &mut chain,
-                &DspConfig::default(),
-                &DspControl::new(NsMode::Light),
-            )
-            .map_err(|e| format!("dsp zinciri: {e}"))?;
+        if let Some(mode) = a.ns {
+            populate_tx_chain(&mut chain, &DspConfig::default(), &DspControl::new(mode))
+                .map_err(|e| format!("dsp zinciri: {e}"))?;
         }
         if pa
             .send(PipelineCommand::ReplaceTxChain(Box::new(chain)))
@@ -649,14 +659,7 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
             return Err("gonderen zinciri kurulamadi".into());
         }
     }
-    eprintln!(
-        "call: gurultu azaltma (A gonderen): {}",
-        if a.ns_light {
-            "hafif (sonora HPF+NS+AGC2+limiter)"
-        } else {
-            "ham (zincir yok)"
-        }
-    );
+    eprintln!("call: gurultu azaltma (A gonderen): {}", ns_label(a.ns));
 
     let mut ctl_a = Controller::new();
     ctl_a.attach(pa).map_err(|e| e.to_string())?;
@@ -809,9 +812,9 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
     let mut ctl = Controller::new();
     ctl.start_pipeline(&mut *dev, ch, transport.tx_wake_signal(), cfg)
         .map_err(|e| format!("pipeline: {e}"))?;
-    if a.ns_light {
+    if let Some(mode) = a.ns {
         // Kurucu: pipeline yeniden başlarsa zincir yeniden kurulur (RT dışında).
-        let control = DspControl::new(NsMode::Light);
+        let control = DspControl::new(mode);
         ctl.set_tx_chain_factory(Box::new(move |_ctx| {
             let mut chain = Box::new(TxChain::new());
             populate_tx_chain(&mut chain, &DspConfig::default(), &control).ok()?;
@@ -819,10 +822,7 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
         }))
         .map_err(|e| format!("dsp zinciri: {e}"))?;
     }
-    eprintln!(
-        "call: gurultu azaltma (gonderen): {}",
-        if a.ns_light { "hafif" } else { "ham" }
-    );
+    eprintln!("call: gurultu azaltma (gonderen): {}", ns_label(a.ns));
     let _ = ctl.announce_media_state(&mut transport);
     let s0 = ctl.pipeline().map(Pipeline::snapshot).unwrap_or_default();
     let p0 = transport.path_stats();
@@ -995,10 +995,18 @@ mod tests {
         assert!(args(&["--listen", "--latency"]).is_err());
         assert!(args(&["--loss", "0.9"]).is_err());
         assert!(args(&["--bogus"]).is_err());
-        assert!(!args(&[]).unwrap().unwrap().ns_light);
-        assert!(args(&["--ns", "hafif"]).unwrap().unwrap().ns_light);
-        assert!(!args(&["--ns", "ham"]).unwrap().unwrap().ns_light);
+        assert_eq!(args(&[]).unwrap().unwrap().ns, None);
+        assert_eq!(args(&["--ns", "none"]).unwrap().unwrap().ns, None);
+        for (v, m) in [
+            ("raw", NsMode::Raw),
+            ("ham", NsMode::Raw),
+            ("light", NsMode::Light),
+            ("hafif", NsMode::Light),
+        ] {
+            assert_eq!(args(&["--ns", v]).unwrap().unwrap().ns, Some(m), "{v}");
+        }
         assert!(args(&["--ns", "yuksek"]).is_err());
+        assert!(args(&["--ns", "high"]).is_err());
         assert!(args(&["--ns"]).is_err());
         assert!(args(&["--threshold", "0"]).is_err());
         let l = args(&["--local", "--latency", "--backend", "fake", "--secs", "3"])
@@ -1155,11 +1163,17 @@ mod tests {
         assert!(played > 80, "{text}");
     }
 
-    /// `--ns hafif` (T008): DSP zinciri bağlıyken tam yol yapısal olarak sağlam (yeniden
+    /// `--ns raw|light` (T008): DSP zinciri bağlıyken tam yol yapısal olarak sağlam (yeniden
     /// başlatma yok, B çalıyor). CLEAN release'de `--expect-clean` ile denetlenir.
     #[test]
-    fn local_fake_call_with_ns_light_reaches_b() {
-        let t = run_local_blocking(&fake_args(&["--secs", "3", "--ns", "hafif"]));
+    fn local_fake_call_with_ns_chain_reaches_b() {
+        for mode in ["light", "raw"] {
+            local_fake_call_with_ns(mode);
+        }
+    }
+
+    fn local_fake_call_with_ns(mode: &str) {
+        let t = run_local_blocking(&fake_args(&["--secs", "3", "--ns", mode]));
         let text = t.lines.join("\n");
         assert!(
             text.split("restarts=")

@@ -79,7 +79,9 @@ fn run_apm(apm: &mut AudioProcessing, input: &[f32], output: &mut [f32]) -> bool
 
 /// WebRTC HPF'nin 48 kHz katsayıları (`modules/audio_processing/high_pass_filter.cc`;
 /// sonora 0.3.0 `high_pass_filter.rs` portundan aynen; BSD-3-Clause, telif: The WebRTC
-/// Project Authors ve sonora katkıcıları). Biçim: `[b0, b1, b2, a1, a2]`.
+/// Project Authors ve sonora katkıcıları). Lisans metninin tamamı (sonora 0.3.0 `LICENSE`
+/// dosyasının birebir kopyası): `licenses/third-party/sonora-webrtc-BSD-3-Clause.txt`.
+/// Biçim: `[b0, b1, b2, a1, a2]`.
 // Kaynaktaki basamaklarla aynen (f32'ye yuvarlanır); kaynakla karşılaştırma kolay olsun.
 #[allow(clippy::excessive_precision)]
 const HPF_48K: [[f32; 5]; 3] = [
