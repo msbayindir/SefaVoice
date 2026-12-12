@@ -2359,7 +2359,11 @@ impl SessionHandle {
     }
 
     /// Yalnız testler: doğrulamasız ham aday (ör. geri döngü). Ürün kodu
-    /// [`Self::set_invite_extra_candidates`] kullanır.
+    /// [`Self::set_invite_extra_candidates`] kullanır. Ürün (release) derlemesinde yoktur:
+    /// yalnız `debug_assertions` açık derlemede (`cargo test` varsayılanı) ya da
+    /// `test-util` özelliğiyle derlenir; ürün kodu bunu çağırırsa `cargo build --release`
+    /// derlenmez.
+    #[cfg(any(debug_assertions, feature = "test-util"))]
     #[doc(hidden)]
     #[must_use]
     pub fn set_invite_extra_candidates_unchecked(&self, addrs: Vec<PeerAddr>) -> bool {

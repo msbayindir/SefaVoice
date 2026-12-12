@@ -705,3 +705,71 @@ fn extra_internet_candidate_is_first_and_unreachable_first_candidate_falls_back(
         "elle girilen port logda"
     );
 }
+
+/// Davetle katılmada toplam deneme süresi [`INVITE_DIAL_BUDGET`] ile sınırlıdır: davette
+/// 6 yanıtsız aday var (açık ama hiç yanıt vermeyen UDP soketleri; ICMP hatası da yok,
+/// her aday sv-net bağlantı süresinin (5 s) sonuna kadar bekletir). Bütçe olmasa katılma
+/// ~30 s sürerdi; bütçeyle ~20 s'de hata verip `Boşta`'ya döner. Gerçek saat, yalnız
+/// geri döngü (dış ağ yok); ~20 s sürer.
+///
+/// [`INVITE_DIAL_BUDGET`]: sv_engine::session::INVITE_DIAL_BUDGET
+#[test]
+fn invite_dial_with_many_silent_candidates_is_bounded_by_budget() {
+    use sv_core::redact::PublicKey;
+    use sv_engine::session::INVITE_DIAL_BUDGET;
+    use sv_net::invite::HostInvite;
+
+    // Yanıtsız adaylar: bağlı kalan ama okunmayan soketler (paketler sessizce düşer).
+    let silent: Vec<std::net::UdpSocket> = (91..97u8)
+        .map(|last| std::net::UdpSocket::bind(lo(last)).unwrap())
+        .collect();
+    let mut list = CandidateList::new();
+    for s in &silent {
+        list.push(Candidate::new(s.local_addr().unwrap()).unwrap())
+            .unwrap();
+    }
+    assert_eq!(list.as_slice().len(), 6);
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_host, code) = HostInvite::create(
+        PublicKey::from_bytes([0xA5; 32]),
+        list,
+        Duration::from_secs(300),
+        unix,
+        Instant::now(),
+    )
+    .unwrap();
+
+    let sb = Arc::new(MemoryStore::new());
+    let b = start(81, &sb);
+    let t0 = Instant::now();
+    assert!(b.command(SessionCommand::JoinWithInvite(code.encode())));
+    wait_state(&b, SessionState::Connecting);
+    let end = t0 + Duration::from_secs(45);
+    let mut err = None;
+    while err.is_none() && Instant::now() < end {
+        match b.try_event() {
+            Some(SessionEvent::Error(m)) => err = Some(m),
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let took = t0.elapsed();
+    let msg = err.unwrap_or_else(|| panic!("katılma {took:?} içinde bitmedi"));
+    println!("ölçüm: 6 yanıtsız adayla katılma {took:?} sonra hata (loopback)");
+    assert_eq!(msg, text::FIREWALL, "beklenen ileti");
+    // Alt sınır: adaylar gerçekten denendi (hemen düşmedi); üst sınır: bütçe + pay.
+    assert!(
+        took >= INVITE_DIAL_BUDGET - Duration::from_secs(1),
+        "bütçeden önce bitti: {took:?}"
+    );
+    assert!(
+        took < INVITE_DIAL_BUDGET + Duration::from_secs(4),
+        "toplam süre bütçeyle sınırlanmadı: {took:?}"
+    );
+    wait_state(&b, SessionState::Idle);
+    b.shutdown();
+    drop(silent);
+}

@@ -10,7 +10,7 @@ workspace'in üyesi değildir** (kendi `[workspace]`'i ve `Cargo.lock`'u var); �
 | `control_frame` | `sv_core::net::control` (önek + gövde, `ControlMessage::decode_body`) | 4096 |
 | `invite_text` | `sv_net::invite::InviteCode::decode` (metin, base32) | 600 |
 | `invite_binary` | `sv_net::invite::InviteCode::decode_binary` (ilk bayt `0xFF` ise geçerli sağlama toplamı eklenip gövde de sınanır) | 300 |
-| `secrets_record` | `sv_secrets::store::SecretRecord::decode` (DPAPI sonrası düz metin blob) | 128 |
+| `secrets_record` | `sv_secrets::store::SecretRecord::decode` (DPAPI sonrası düz metin blob; v1 78 B, v2 171 B) | 256 |
 
 `seeds/<hedef>/` elle/`src/bin/gen_seeds.rs` ile üretilmiş tohumlar, `corpus/<hedef>/` fuzz
 koşusunun bulduğu küçültülmemiş derlem (sürüm denetiminde; regresyon koşusu bunu okur).
@@ -40,7 +40,10 @@ cargo build --release --locked --target x86_64-unknown-linux-gnu \
 ```
 
 `gen_seeds` (tohum üretici, libFuzzer'sız) sancov bayraklarıyla **bağlanamaz**; ayrıca ve
-bayraksız çalıştırılır: `cargo run --release --locked --bin gen_seeds`.
+bayraksız çalıştırılır: `cargo run --release --locked --bin gen_seeds -- <çıkış-dizini>`.
+`secrets_record` tohumları belirlenimcidir (v1 `no_peer`/`peer` sabit baytlarla, v2
+`v2_no_peer`/`v2_peer_no_addrs`/`v2_peer_addrs`/`v2_peer_4_addrs` ürün kodlayıcısıyla);
+`invite_*` tohumları her koşuda değişir (davet rastgele değer içerir).
 
 İkililer: `target/x86_64-unknown-linux-gnu/release/<hedef>`. Release profilinde
 `overflow-checks` ve `debug-assertions` açıktır (taşma/iddia = çökme). Adres temizleyici
