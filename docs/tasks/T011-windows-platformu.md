@@ -1,6 +1,6 @@
 # T011 — Windows platformu: cihaz olayları, güç/ağ, PTT, tray
 
-**Durum:** PLANNED
+**Durum:** IN_PROGRESS (2026-12-12)
 
 ## Amaç
 Ses cihazı değişimlerine, uyku/uyanmaya ve ağ değişimine dayanıklılık; oyun odaktayken çalışan push-to-talk ve kısayollar; tray simgesi; tek örnek.
@@ -16,6 +16,14 @@ T007. T012 bunu bekler. T008, T009, T010 ile paralel.
 
 ## Yetkili dosyalar/modüller
 `crates/sv-platform/**`, `crates/sv-engine/src/events.rs`, `crates/sv-audio-io/src/events.rs` (cihaz bildirimi modülü). `session.rs` ve `pipeline.rs`'e **yazılmaz**; `EngineEvent` ve `PipelineCommand` kullanılır.
+
+### Kapsam ve sıra kararı (entegratör, 2026-12-12 — bağlayıcı)
+Kullanıcı kararı (2026-12-12): Windows PC'ye uzun süre erişim yok; uygulama önce tamamlanır, gerçek cihaz testleri sonra topluca yapılır. "T007 kabul edilmiş" önkoşulu **kaldırıldı** (plan sapması).
+- Kabul: kod + Windows CI (derleme, birim testleri, sahte olay kaynağı). Gerçek donanım/oyun kriterlerinin tümü (cihaz tak/çıkar, uyku, ağ değişimi, oyunda PTT, yükseltilmiş oyun, tray davranışı) **T011-GC** olarak kullanıcıya kalır; `ÇALIŞTIRILMADI` yazılır.
+- Ek yetkili dosyalar: `crates/sv-app/src/**` (yalnız platform thread'inin başlatılması, tek örnek, tray, PTT bağlanması; PTT varsayılan **kapalı**, LL hook varsayılan kapalı), `crates/sv-platform/Cargo.toml` (yalnız zaten onaylı `windows` crate'inin feature listesi; yeni crate **yok**), `crates/sv-platform/src/lib.rs`, `crates/sv-engine/tests/**` (yalnız yeni olay testleri).
+- Yeni bağımlılık yok; `Cargo.lock` yalnız `windows` feature'ları yüzünden değişmemeli (feature'lar kilide girmez). Değişiyorsa dur ve bildir.
+- Otomatik başlatma, tuş atama arayüzü, ayar ekranı T012'dir; burada yalnız ayar dosyası alanları ve varsayılanlar.
+- Bulut makinesi Linux'tur: `sv-platform`/`sv-app` burada derlenmez. Platformdan bağımsız mantık (PTT zamanlaması, olay→komut eşlemesi, ayar ayrıştırma) Linux'ta da derlenen ve test edilen modüllerde tutulur; Win32 kısmı ince bir kabuk olur. Windows derlemesi CI'da doğrulanır (entegratör push eder).
 
 ## İlgili ADR
 [007](../adr/ADR-007-gui-ve-girdi.md), [003](../adr/ADR-003-windows-ses.md); [ARCHITECTURE §6, §8](../ARCHITECTURE.md)

@@ -152,3 +152,6 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 - Commit kimliği bulut oturumunda `Claude <noreply@anthropic.com>`; kişisel e-posta, gerçek ad, yerel kullanıcı yolu depoya/loglara yazılmaz.
 
 **Kullanıcı kararları (kalıcı):** T000–T014 için toplu kodlama onayı (aşamalar arası sorulmaz); depo herkese açık + MIT; kullanıcıyla sade, teknik olmayan Türkçe konuşulur. Durulacak yerler: SAC, iki-PC/kardeş testleri, modem/firewall/UPnP, yeni dış servis, ücret.
+
+### 2026-12-12 — sıra değişikliği (kullanıcı kararı)
+Kullanıcı Windows PC'sine uzun süre erişemeyecek: "uygulamayı tamamlayalım, sonra test eder, ona göre düzenleriz". M1 (T007) kapısı kodlamayı **artık bloke etmiyor**; sıra: T009 ∥ T011 → T008 kademe B → T012 → T013. Her görev kod + CI ile "ACCEPTED (kısmi)" olur; elle kriterler `…-GC` kalemleri olarak birikir ve kullanıcı dönünce topluca koşulur (T014 ile birlikte). `main` = `d432393` (PR #2, CI 49023757823 yeşil).
