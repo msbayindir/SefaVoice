@@ -26,6 +26,7 @@ use sv_core::engine::{EngineEvent, SessionCommand, SessionState};
 use sv_core::pipeline::{NsMode, PttConfig};
 use sv_core::redact::SecretString;
 use sv_dsp::chain::{DspConfig, DspControl, build_rx_chain, build_tx_chain};
+use sv_engine::adapt::AdaptSettings;
 use sv_engine::controller::MediaConfirmWatch;
 use sv_engine::events::MediaToggle;
 use sv_engine::session::{
@@ -67,9 +68,12 @@ pub struct Startup {
 /// DSP zinciri kurucuları (oturum thread'inde, RT dışında çağrılır). Kip `control`'dan
 /// okunur; denetleyicinin `TxChainContext::ns_mode`'u kullanılmaz (kip yalnız atomikle
 /// değişir, `SetNsMode` gönderilmez — zincir yeniden kurulursa NS yeniden uyarlanırdı).
+/// T009: uyarlamalı jitter politikası ve encoder uyarlayıcısı da buradan kurulur
+/// (`AdaptSettings::default()`, açık; UI anahtarı yok).
 fn chain_maker(control: DspControl) -> ChainFactoryMaker {
     Arc::new(move || {
         let ctl = control.clone();
+        let adapt = AdaptSettings::default();
         ChainFactories {
             tx: Some(Box::new(move |_ctx| {
                 match build_tx_chain(&DspConfig::default(), &ctl) {
@@ -81,6 +85,9 @@ fn chain_maker(control: DspControl) -> ChainFactoryMaker {
                 }
             })),
             rx: Some(Box::new(|_after_restart| Some(build_rx_chain()))),
+            // T009: uyarlamalı jitter + encoder uyarlaması (varsayılan açık).
+            jitter: Some(adapt.jitter_policy_factory()),
+            adapt: adapt.encoder_adapter(),
         }
     })
 }

@@ -51,6 +51,7 @@
 //! assert!(p.fec && p.packet_loss_perc >= 10);
 //! ```
 
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use sv_codec::profile;
@@ -555,8 +556,17 @@ impl RateController {
 /// Denetleyiciye bağlı encoder uyarlayıcısı (oturum thread'i; RT dışı).
 ///
 /// Oturumun periyodik bakımında (`Session::tick`, ~20–100 ms) çağrılır; kararı en çok
-/// saniyede bir verir. Pipeline yoksa durumu sıfırlar; yeni pipeline görünce (TX frame sayacı
-/// geri gitti) baştan başlar.
+/// saniyede bir verir. Pipeline yoksa durumu sıfırlar; yeni pipeline görünce (TX frame ya da
+/// alınan rapor sayacı geri gitti) baştan başlar. Oturum her görüşmenin pipeline'ı başlarken
+/// ayrıca [`Self::reset`] çağırır (önceki görüşmenin durumu taşınmaz).
+///
+/// **Bayat rapor (T009-W):** pipeline yalnız *son* alıcı raporunu tutar; karşının raporları
+/// kesilirse aynı rapor her saniye yeniden okunurdu ve kayıp tahmini (ör. FEC/düşük kademe)
+/// sonsuza dek sabit kalırdı. Uyarlayıcı pipeline'ın alınan rapor sayacını izler ve son
+/// **yeni** raporun geliş anını tutar: rapor en çok [`REPORT_MAX_AGE_MS`] yaşındaysa karara
+/// girer (rapor ve karar aralıkları ikisi de ~1 s; faz kayması yüzünden her karara yeni rapor
+/// düşmez — kısa yaş payı raporlar akarken ağırlığı değiştirmez); daha eskiyse karar yalnız
+/// yerel yol istatistiğiyle verilir ve süzülmüş kayıp yaşlanır.
 #[derive(Debug)]
 pub struct EncoderAdapter {
     ctrl: RateController,
@@ -564,11 +574,21 @@ pub struct EncoderAdapter {
     last_eval_ms: Option<u64>,
     pending: Option<EncoderParams>,
     last_tx_frames: u64,
+    /// Son karar turunda görülen alınan rapor sayısı (pipeline sayacı).
+    seen_reports: u64,
+    /// Son yeni raporun görüldüğü karar anı (ms, `epoch`'tan).
+    report_at_ms: Option<u64>,
+    /// Yeni rapor gelmediği için raporsuz verilen karar turu (gözlem/test).
+    stale_report_evals: u64,
     send_failures: u64,
 }
 
 /// Uyarlayıcının karar aralığı (ms): alıcı raporu saniyede bir gelir.
 pub const EVAL_INTERVAL_MS: u64 = 1_000;
+
+/// Karşının son raporunun karara girebileceği en büyük yaş (ms; yeni raporun görüldüğü karar
+/// turundan). Rapor aralığı 1 s: iki rapor kaçarsa (≈ 2,5 s) rapor bayat sayılır.
+pub const REPORT_MAX_AGE_MS: u64 = 2_500;
 
 impl EncoderAdapter {
     /// Kurar.
@@ -579,8 +599,28 @@ impl EncoderAdapter {
             last_eval_ms: None,
             pending: None,
             last_tx_frames: 0,
+            seen_reports: 0,
+            report_at_ms: None,
+            stale_report_evals: 0,
             send_failures: 0,
         }
+    }
+
+    /// Görüşme başı: karar makinesi başlangıç kademesine (`Kalite`, 64 kbps) döner, bekleyen
+    /// komut ve rapor/frame izleri silinir (ayarlar ve tanı sayaçları korunur).
+    pub fn reset(&mut self) {
+        self.ctrl.reset();
+        self.epoch = None;
+        self.last_eval_ms = None;
+        self.pending = None;
+        self.last_tx_frames = 0;
+        self.seen_reports = 0;
+        self.report_at_ms = None;
+    }
+
+    /// Rapor [`REPORT_MAX_AGE_MS`]'den eski olduğu için raporsuz verilen karar turu sayısı.
+    pub const fn stale_report_evals(&self) -> u64 {
+        self.stale_report_evals
     }
 
     /// Karar makinesi (gözlem).
@@ -597,17 +637,16 @@ impl EncoderAdapter {
     /// değeri (bağlantı yoksa `None`).
     pub fn tick(&mut self, now: Instant, controller: &mut Controller, path: Option<PathStats>) {
         let Some(p) = controller.pipeline_mut() else {
-            self.ctrl.reset();
-            self.pending = None;
-            self.last_eval_ms = None;
-            self.last_tx_frames = 0;
+            self.reset();
             return;
         };
+        // Sayaç anlık görüntüden önce okunur (Acquire): görüntüdeki rapor en az bu sayaca ait
+        // rapor kadar yenidir.
+        let reports = p.metrics().peer_reports.load(Ordering::Acquire);
         let snap = p.snapshot();
-        if snap.tx_frames < self.last_tx_frames {
+        if snap.tx_frames < self.last_tx_frames || reports < self.seen_reports {
             // Yeni pipeline: encoder varsayılanla başladı.
-            self.ctrl.reset();
-            self.pending = None;
+            self.reset();
         }
         self.last_tx_frames = snap.tx_frames;
         let epoch = *self.epoch.get_or_insert(now);
@@ -618,10 +657,23 @@ impl EncoderAdapter {
             .is_none_or(|t| now_ms.saturating_sub(t) >= EVAL_INTERVAL_MS);
         if due {
             self.last_eval_ms = Some(now_ms);
-            let input = RateInput {
-                report: snap.peer_report,
-                path,
+            if reports != self.seen_reports {
+                self.seen_reports = reports;
+                self.report_at_ms = Some(now_ms);
+            }
+            let fresh = self
+                .report_at_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) <= REPORT_MAX_AGE_MS);
+            let report = if fresh {
+                snap.peer_report
+            } else {
+                // Bayat rapor yeniden sayılmaz; kayıp tahmini yerel yolla yaşlanır.
+                if snap.peer_report.is_some() {
+                    self.stale_report_evals = self.stale_report_evals.saturating_add(1);
+                }
+                None
             };
+            let input = RateInput { report, path };
             if let Some(params) = self.ctrl.tick(now_ms, &input) {
                 self.pending = Some(params);
             }

@@ -128,6 +128,8 @@ fn call(a_last: u8, b_last: u8, loud: &Arc<AtomicU64>) -> (SessionHandle, Sessio
                     chain.stages.push(Box::new(Loud(l.clone()))).ok()?;
                     Some(chain)
                 })),
+                jitter: None,
+                adapt: None,
             }
         })
     };

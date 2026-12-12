@@ -489,6 +489,8 @@ fn end_to_end_chain_factories_install_dsp_chain() {
                     chain.stages.push(Box::new(Count(rxc.clone()))).ok()?;
                     Some(chain)
                 })),
+                jitter: None,
+                adapt: None,
             }
         })
     };

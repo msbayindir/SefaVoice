@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -54,9 +54,10 @@ use sv_net::transport::{ConnMode, EndpointOptions, QuicTransport, SvEndpoint, un
 use sv_net::verifier::keys_equal;
 use sv_secrets::store::{MAX_PEER_ADDRS, PinPolicy, SecretRecord, SecretStore, SecretsError};
 
+use crate::adapt::EncoderAdapter;
 use crate::controller::{
-    Controller, MediaConfirmWatch, MediaIndicator, RxChainFactory, TxChainFactory,
-    busy_retry_delay, describe_net_error,
+    Controller, JitterPolicyFactory, MediaConfirmWatch, MediaIndicator, RxChainFactory,
+    TxChainFactory, busy_retry_delay, describe_net_error,
 };
 use crate::pipeline::{DeviceBackend, PipelineConfig};
 
@@ -727,6 +728,9 @@ pub struct Session<L: PeerLink> {
     store: Arc<dyn SecretStore>,
     pinned: Option<PublicKey>,
     controller: Controller,
+    /// Encoder uyarlayıcısı (T009; [`ChainFactories::adapt`]). `None`: uyarlama kapalı, encoder
+    /// başlangıç parametrelerinde kalır.
+    adapter: Option<EncoderAdapter>,
     backend: Option<Box<dyn DeviceBackend>>,
     active: Option<Active<L>>,
     /// `Bye` gönderilmiş, kapanmayı bekleyen bağlantılar.
@@ -843,6 +847,7 @@ impl<L: PeerLink> Session<L> {
             store,
             pinned,
             controller: Controller::new(),
+            adapter: None,
             backend,
             active: None,
             closing: Vec::new(),
@@ -906,6 +911,11 @@ impl<L: PeerLink> Session<L> {
     /// Denetleyici (medya durumu, metrikler).
     pub const fn controller(&self) -> &Controller {
         &self.controller
+    }
+
+    /// Encoder uyarlayıcısı (T009; gözlem). `None`: uyarlama kapalı.
+    pub const fn encoder_adapter(&self) -> Option<&EncoderAdapter> {
+        self.adapter.as_ref()
     }
 
     /// PTT kapısı (T011): [`Controller::set_ptt_gate`]'e iletilir. Pipeline yoksa yok sayılır.
@@ -1053,8 +1063,9 @@ impl<L: PeerLink> Session<L> {
         }
     }
 
-    /// DSP zinciri kurucularını denetleyiciye kaydeder (T008). Pipeline başladığında (ve
-    /// yeniden başlatmada) zincirler bunlarla kurulur. `None` alan değiştirilmez.
+    /// DSP zinciri kurucularını denetleyiciye kaydeder (T008); T009 jitter politikası
+    /// kurucusunu ve encoder uyarlayıcısını kurar. Pipeline başladığında (ve yeniden
+    /// başlatmada) zincirler/politika bunlarla kurulur. `None` alan değiştirilmez.
     pub fn set_chain_factories(&mut self, f: ChainFactories) {
         if let Some(tx) = f.tx
             && let Err(e) = self.controller.set_tx_chain_factory(tx)
@@ -1066,6 +1077,14 @@ impl<L: PeerLink> Session<L> {
             && let Err(e) = self.controller.set_rx_chain_factory(rx)
         {
             tracing::debug!(error = %e, "session: rx chain pending");
+        }
+        if let Some(jitter) = f.jitter
+            && let Err(e) = self.controller.set_jitter_policy_factory(jitter)
+        {
+            tracing::debug!(error = %e, "session: jitter policy pending");
+        }
+        if let Some(adapter) = f.adapt {
+            self.adapter = Some(adapter);
         }
     }
 
@@ -2309,6 +2328,11 @@ impl<L: PeerLink> Session<L> {
         match started {
             Ok(()) => {
                 let _ = self.controller.announce_media_state(&mut active.link);
+                // Yeni görüşme: önceki görüşmenin uyarlama durumu taşınmaz (encoder varsayılan
+                // parametrelerle başladı).
+                if let Some(adapter) = self.adapter.as_mut() {
+                    adapter.reset();
+                }
             }
             Err(e) => {
                 tracing::error!(error = %e, "session: pipeline start failed");
@@ -2471,6 +2495,12 @@ impl<L: PeerLink> Session<L> {
         self.try_decide(now);
         self.drain_link(now);
         self.controller.poll();
+        if let Some(adapter) = self.adapter.as_mut() {
+            // T009: RT dışı karar; pipeline'a yalnız `Copy` bir komut gider. Bağlantı yoksa
+            // (görüşme dışı) yol istatistiği yok ve uyarlayıcı kendini sıfırlar.
+            let path = self.active.as_ref().map(|a| a.link.path_stats());
+            adapter.tick(now, &mut self.controller, path);
+        }
         if let Some(a) = self.active.as_mut()
             && let Some((seq, r)) = self.controller.receiver_report(now)
         {
@@ -2791,6 +2821,27 @@ pub struct SharedStatus {
     addr_mismatches: AtomicU64,
     /// TX'in uyguladığı PTT kapısı (T011, tanılama).
     ptt_applied: AtomicBool,
+    /// Encoder uyarlaması (T009, tanılama): [`AdaptView`] alanları.
+    adapt_enabled: AtomicBool,
+    adapt_bitrate_bps: AtomicU32,
+    adapt_fec: AtomicBool,
+    adapt_changes: AtomicU64,
+    encoder_bitrate_bps: AtomicU32,
+}
+
+/// Encoder uyarlamasının anlık görüntüsü (T009, tanılama/test; UI'da gösterilmez).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdaptView {
+    /// Uyarlayıcı kurulu (uyarlama açık).
+    pub enabled: bool,
+    /// Uyarlayıcının istediği (son gönderdiği) bitrate (bps; kapalıyken 0).
+    pub bitrate_bps: u32,
+    /// Uyarlayıcı FEC istiyor (`Dayanıklı`).
+    pub fec: bool,
+    /// Bu görüşmede gönderilen parametre değişikliği.
+    pub changes: u64,
+    /// TX'in uyguladığı bitrate (bps; pipeline metriği). 0: pipeline yok.
+    pub encoder_bitrate_bps: u32,
 }
 
 /// [`SharedStatus`]'un anlık görüntüsü.
@@ -2907,6 +2958,30 @@ impl SharedStatus {
         self.addr_mismatches
             .store(s.addr_mismatch_count(), Ordering::Release);
         w(&self.ptt_applied, m.applied.ptt_pressed);
+        let ad = s.adapter.as_ref().map(EncoderAdapter::controller);
+        w(&self.adapt_enabled, ad.is_some());
+        self.adapt_bitrate_bps
+            .store(ad.map_or(0, |c| c.current().bitrate_bps), Ordering::Release);
+        w(&self.adapt_fec, ad.is_some_and(|c| c.current().fec));
+        self.adapt_changes
+            .store(ad.map_or(0, |c| c.stats().changes), Ordering::Release);
+        self.encoder_bitrate_bps.store(
+            s.controller.pipeline().map_or(0, |p| {
+                p.metrics().encoder_bitrate_bps.load(Ordering::Relaxed)
+            }),
+            Ordering::Release,
+        );
+    }
+
+    /// Encoder uyarlaması (T009, tanılama).
+    pub fn adapt_view(&self) -> AdaptView {
+        AdaptView {
+            enabled: self.adapt_enabled.load(Ordering::Acquire),
+            bitrate_bps: self.adapt_bitrate_bps.load(Ordering::Acquire),
+            fec: self.adapt_fec.load(Ordering::Acquire),
+            changes: self.adapt_changes.load(Ordering::Acquire),
+            encoder_bitrate_bps: self.encoder_bitrate_bps.load(Ordering::Acquire),
+        }
     }
 
     /// TX'in uyguladığı PTT kapısı (basılı) ([`Session::set_ptt_gate`]).
@@ -2946,13 +3021,19 @@ pub type BackendFactory = Box<dyn FnOnce() -> Option<Box<dyn DeviceBackend>> + S
 /// UI'nın yeni olay geldiğinde uyandırılması (ör. `egui::Context::request_repaint`).
 pub type Notifier = Arc<dyn Fn() + Send + Sync>;
 
-/// DSP zinciri kurucuları (T008; [`Session::set_chain_factories`]).
+/// DSP zinciri kurucuları (T008) ve uyarlama parçaları (T009; [`Session::set_chain_factories`]).
 #[derive(Default)]
 pub struct ChainFactories {
     /// Giden zincir kurucusu.
     pub tx: Option<TxChainFactory>,
     /// Gelen zincir kurucusu.
     pub rx: Option<RxChainFactory>,
+    /// Jitter politikası kurucusu (T009; [`crate::adapt::AdaptSettings::jitter_policy_factory`]).
+    /// `None`: denetleyicinin varsayılanı (T003 sabit politika).
+    pub jitter: Option<JitterPolicyFactory>,
+    /// Encoder uyarlayıcısı (T009; [`crate::adapt::AdaptSettings::encoder_adapter`]). `None`:
+    /// encoder başlangıç parametrelerinde kalır.
+    pub adapt: Option<EncoderAdapter>,
 }
 
 impl core::fmt::Debug for ChainFactories {
@@ -2960,6 +3041,8 @@ impl core::fmt::Debug for ChainFactories {
         f.debug_struct("ChainFactories")
             .field("tx", &self.tx.is_some())
             .field("rx", &self.rx.is_some())
+            .field("jitter", &self.jitter.is_some())
+            .field("adapt", &self.adapt.is_some())
             .finish()
     }
 }
@@ -3715,6 +3798,11 @@ impl SessionHandle {
     /// TX'in uyguladığı PTT kapısı (tanılama; oturum thread'i bir tur sonra yayımlar).
     pub fn ptt_applied(&self) -> bool {
         self.status.ptt_applied()
+    }
+
+    /// Encoder uyarlaması (T009, tanılama; oturum thread'i her turda yayımlar).
+    pub fn adapt_view(&self) -> AdaptView {
+        self.status.adapt_view()
     }
 
     /// Dolu olay kuyruğu yüzünden atılan UI olayı sayısı.
