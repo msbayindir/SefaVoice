@@ -124,6 +124,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T010 ACCEPTED (kısmi) (2026-12-12):** 2. inceleme ACCEPT; Windows CI 48978031139 (`cc4d58d`) tam yeşil, paket üretildi. Açıklar: T010-GC (elle, kullanıcı + kardeşi), T010-O-A + T010-D-A/C/D/E/F → bakım turu T010-B (aynı geliştirici, sürüyor; bitince kaydet/birleştir → CI → dar inceleme). **Sıradaki: T007 (M1)** — kullanıcının iki-ev denemesi; adımlar T010 görev dosyası "Elle test". M1'den sonra T008 ∥ T009 ∥ T011. Kardeşin evinin ağ türü hâlâ bilinmiyor.
 
+**T010-B (2026-12-12):** bakım turu `e859c69`/`22d3103`; Windows CI 48986270357 yeşil; dar inceleme FIX_REQUIRED (ORTA 1: eş değişince elenmiş adres listesi temizlenmiyor — gerileme; DÜŞÜK 3). Düzeltme aynı geliştiricide sürüyor; gelince kaydet/birleştir → CI → aynı kapsamda dar inceleme. **Kullanıcıya önerilen paket: `cc4d58d` koşusu (48978031139)** — `22d3103` paketi bu gerilemeyi içerir (yalnız eş kimlik yenileyip yeniden eşleşince görünür).
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).
