@@ -122,6 +122,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T010 1. düzeltme turu geldi (2026-12-12):** `48f3f8c`, birleştirme `cc4d58d` (geliştirici yine commit atmadı; entegratör kaydetti). Beyan (Linux; doğrulama 2. incelemecide): 9 maddenin hepsi düzeltildi; `KEEP_LEG` yetenek biti + `PROTOCOL_MINOR=1`, eski eşle tek bacak kuralına düşülür; kademeli paralel arama (300 ms); anahtar uyuşmazlığında adres eleme (yalnız bellekte); STUN sonucu yalnız genel + 100.64/10; 523 test yüksüz/yük altında geçti. 2. inceleme (ayrı `sv-reviewer`) ve `cc4d58d` Windows CI koşusu sürüyor. Elle teste eklenecekler: eski pakete karşı karışık sürüm görüşmesi; aynı eşle yeniden eşleşme.
 
+**T010 ACCEPTED (kısmi) (2026-12-12):** 2. inceleme ACCEPT; Windows CI 48978031139 (`cc4d58d`) tam yeşil, paket üretildi. Açıklar: T010-GC (elle, kullanıcı + kardeşi), T010-O-A + T010-D-A/C/D/E/F → bakım turu T010-B (aynı geliştirici, sürüyor; bitince kaydet/birleştir → CI → dar inceleme). **Sıradaki: T007 (M1)** — kullanıcının iki-ev denemesi; adımlar T010 görev dosyası "Elle test". M1'den sonra T008 ∥ T009 ∥ T011. Kardeşin evinin ağ türü hâlâ bilinmiyor.
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).

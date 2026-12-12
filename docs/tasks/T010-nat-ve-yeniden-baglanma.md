@@ -1,6 +1,6 @@
 # T010 — NAT geçişi, iki yönlü davet ve yeniden bağlanma
 
-**Durum:** REVIEW (2. inceleme sürüyor; 1. düzeltme turu `48f3f8c`; uygulama `a49b497`, birleştirme `60a6e8f`)
+**Durum:** ACCEPTED (kısmi) — 2026-12-12, `main-rqaht3` `cc4d58d`, CI 48978031139. Gerçek ağ kriterleri ÇALIŞTIRILMADI ([REVIEW](../REVIEW.md) T010-GC; adımlar aşağıda "Elle test"). UPnP ve çift yığın soket ertelendi.
 
 ## Amaç
 Port yönlendirme yapılamayan ağlarda doğrudan bağlantı şansını artırmak (eşzamanlı arama ile hole punching), isteğe bağlı STUN ve onaylı UPnP eklemek, yol kaybında yeniden bağlanmayı tamamlamak.
@@ -77,3 +77,13 @@ Varsayılanda sıfır dış istek korunur; STUN/UPnP yalnızca açık kullanıc�
 
 ## Rapor formatı
 [README](README.md) + ağ matrisi tablosu.
+
+## Elle test (iki Windows PC, ayrı evler; henüz ÇALIŞTIRILMADI)
+Paket: yeşil CI koşusunun `sefavoice-windows-x64` çıktısı; **iki tarafta aynı paket**. Modem/firewall ayarı değiştirilmez. Windows güvenlik duvarı ilk açılışta sorarsa "özel ağlar" için izin yeterlidir (kullanıcının kendi kararı).
+1. **A (oda sahibi):** "Dış adresimi otomatik bul" kutusunu işaretler (bu, `stun.cloudflare.com`'a tek bir "adresim ne" sorusu gönderir) → oda oluşturur → davet kodunu B'ye (WhatsApp vb.) yollar.
+2. **B (katılan):** aynı kutuyu işaretler → davet kodunu yapıştırıp katılır. Doğrudan bağlanırsa 4. adıma geçilir. Bağlanamazsa ekranda **yanıt kodu** çıkar → B bunu A'ya yollar.
+3. **A:** yanıt kodunu yapıştırır. İki program birbirini aynı anda arar (≈15 s pencere).
+4. İki ekranda **aynı 4 kelime** görünmeli; telefonda/mesajda karşılaştırıp iki taraf da onaylar. Ses başlar.
+5. Not edilecekler: bağlandı mı; kaç saniyede; ekrandaki "bağlantı türü" satırı; 15 dk konuşmada kesilme oldu mu; iki programı kapatıp açınca **kodsuz** yeniden bağlandı mı.
+6. Bağlanamazsa: ekrandaki ileti, iki evin ağ türü (modem WAN IP'si ↔ "ip adresim" aynı mı), STUN kutusu açık mıydı. Başarısız deneme **başarısız** olarak kaydedilir.
+İsteğe bağlı: biri telefon hotspot'una geçip tekrar (CGNAT senaryosu); görüşme sürerken Wi-Fi'yi kapat-aç (≤60 s'de toparlanma); Wireshark ile varsayılanda dış istek olmadığı.
