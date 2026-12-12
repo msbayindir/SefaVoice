@@ -407,3 +407,30 @@ Uygulama: `sv-implementer` (birleştirme `636f7f7`). **1. inceleme (ayrı `sv-re
 | O2 | ORTA | İkinci örneğin kanal istemcisi kimliğe bürünmeyi sınırlamıyor; adı her yerel kullanıcı önceden alabilir | 1. düzeltme turu (`SECURITY_IDENTIFICATION`) |
 | O3 | ORTA | Taşınabilir kip `secrets.bin`'i de exe klasörüne taşıyor (devralınan ACL) | **Entegratör kararı:** sırlar her zaman `%APPDATA%\SefaVoice` altında; taşınabilir kip yalnız sır içermeyen dosyaları taşır ([SECURITY §2](SECURITY.md)) |
 | D1–D7 | DÜŞÜK | Kapanış sırası; çıkışta kanal thread'i takılabilir; oturum thread'i ölürse 10 ms'lik döngü; Raw Input/winit sıra bağımlılığı; öne getirmede sahte Alt; yeniden eşitleme boşlukları; 4 test boşluğu | 1. düzeltme turu |
+
+**T011 — 1. düzeltme turu:** `b765480`, birleştirme `e344c2e`. **2. inceleme (ayrı `sv-reviewer`, aralık `b6ea0d1..e344c2e`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 5 (T011-D1…5).** Y1, O1–O3, D1–D7 kapandı (kod ve birim testi düzeyinde).
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı, 4 vCPU): fmt/clippy 0; 695 test × 2 (1 yük altında); yeni testler 3×; msvc hedefi için `sv-platform`/`sv-audio-io` clippy (yalnız tür denetimi); deny (çevrim içi)/audit 0; 32 mutasyon (29 öldü, 3 yaşadı). Windows CI 49038419464 (`e344c2e`) build + supply-chain **yeşil** (704 test). Karışma olayı (başka ajanın mutasyon betiği bu worktree'de koştu) için artık arandı: kalıntı yok. **Win32 kabuğunu (pencere, kancalar, Raw Input, kanal, tray) yerelde de CI'da da hiçbir test çalıştırmıyor**; gerçek Windows davranışının tamamı ÇALIŞTIRILMADI (T011-GC).
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T011-D1 | DÜŞÜK | LL-hook yolunda "bırakma asla bastırılmaz" test edilmiyor | Ertelendi → T012 öncesi küçük tur |
+| T011-D2 | DÜŞÜK | `try_set_ptt_gate` `Full`/`Closed` eşlemesi testsiz | Ertelendi → aynı tur |
+| T011-D3 | DÜŞÜK (süreç) | `session.rs`'e görev dosyasındaki yasağa rağmen yazıldı | **Entegratör onayı vardı** (oturum içi, 2026-12-12): yalnız eklemeli `set_ptt_gate`/`set_ptt_config`/`try_set_ptt_gate`; görev dosyasına işlendi |
+| T011-D4 | DÜŞÜK | Kanal sunucusu PID denetimi kimlik doğrulama değil, derinlemesine savunma | Belge notu → aynı tur |
+| T011-D5 | DÜŞÜK | Bekçi/masaüstü/yükseltilmiş kaynaklı bırakmalar ayırt edilemiyor (sayaç yok) | Ertelendi → aynı tur (elle testte yanlış bırakmayı ölçmek için gerekli) |
+| T011-GC | — | Elle: fare yan tuşu PTT'si raw-input oyunda >5 s (bekçi kesmemeli); numpad tuşunda titreme; UAC/Win+L/yükseltilmiş pencerede kapanma; tray yokken gizlenmeme; ikinci örnek; çıkış süresi; taşınabilir kipte `secrets.bin` yeri; cihaz tak/çıkar, uyku, ağ değişimi | Kullanıcı (Windows'a dönünce) |
+
+**Karar (entegratör, 2026-12-12): T011 ACCEPTED (kısmi).**
+
+**T009 — bağlama + 1. düzeltme turu:** birleştirmeler `f1dfd9d`, `b6ea0d1`. **2. inceleme (ayrı `sv-reviewer`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, ORTA 3, DÜŞÜK 3.** O1–O4, D1, D3, D4 kapandı; D2 kısmen. Çalıştırdıkları: fmt/clippy 0; 670 test × 2 (1 yük altında); `call --adapt --expect-clean` 3/3 CLEAN (temiz yolda uyarlama hiçbir şey yapmıyor — uyarlamayı sınamaz); deny/audit 0; 24 mutasyon (11 öldü, 13 yaşadı); Windows CI 49036874464 (`b6ea0d1`) **yeşil**. Benzetim, gerçek ağ değil.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| Y1 | YÜKSEK | O4 düzeltmesinin (hızlı küçültme) getirdiği gerileme: 4,5–20 s aralıklı tekrarlayan gecikme patlamalarında hedef salınıyor; gizleme/atma/esnetme ≈10–60× artıyor (ör. 6 s'de bir +200 ms: 16 → 991) | 2. düzeltme turu. **Entegratör kararı:** önce doğal ses; hızlı toparlanma ancak buna zarar vermiyorsa kalır |
+| O1 | ORTA | Uygulamada uyarlama açık, çalışma zamanında kapatma anahtarı yok | Ayar dosyasına anahtar (T011 ayar deposu) — T009 2. turundan sonra küçük entegrasyon adımı |
+| O2 | ORTA | Yeni mantıkta 13 mutant yaşadı (10'u anlamlı) | 2. düzeltme turu |
+| O3 | ORTA | ≤5 s sınırında pay yok (birçok durumda tam 5000 ms) | 2. düzeltme turu |
+| D1–D3 | DÜŞÜK | Yeniden gönderme testi sabite ölçekleniyor; `path_stats` her tikte; uyumsuzluk yalnız bitrate'te aranıyor | 2. düzeltme turu |
+
+Yoklama maliyeti (kalıcı darboğaz, benzetim): 16 s üst sınır başlangıç değeri olarak kalır; her yoklamanın maliyeti düşürülür (ilk kuyruk örneğinde vazgeç). Bu, T009'un **ikinci** başarısız incelemesidir; üçüncüsü blocker + çözüm planı demektir.

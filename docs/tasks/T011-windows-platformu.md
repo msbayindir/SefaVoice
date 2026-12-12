@@ -1,6 +1,6 @@
 # T011 — Windows platformu: cihaz olayları, güç/ağ, PTT, tray
 
-**Durum:** FIX_REQUIRED (2026-12-12, 1. düzeltme turu sürüyor)
+**Durum:** ACCEPTED (kısmi) — 2026-12-12, `main-rqaht3` `e344c2e`, CI 49038419464; gerçek donanım/oyun kriterlerinin tümü ÇALIŞTIRILMADI ([REVIEW](../REVIEW.md) T011-GC)
 
 ## Amaç
 Ses cihazı değişimlerine, uyku/uyanmaya ve ağ değişimine dayanıklılık; oyun odaktayken çalışan push-to-talk ve kısayollar; tray simgesi; tek örnek.
@@ -21,6 +21,7 @@ T007. T012 bunu bekler. T008, T009, T010 ile paralel.
 Kullanıcı kararı (2026-12-12): Windows PC'ye uzun süre erişim yok; uygulama önce tamamlanır, gerçek cihaz testleri sonra topluca yapılır. "T007 kabul edilmiş" önkoşulu **kaldırıldı** (plan sapması).
 - Kabul: kod + Windows CI (derleme, birim testleri, sahte olay kaynağı). Gerçek donanım/oyun kriterlerinin tümü (cihaz tak/çıkar, uyku, ağ değişimi, oyunda PTT, yükseltilmiş oyun, tray davranışı) **T011-GC** olarak kullanıcıya kalır; `ÇALIŞTIRILMADI` yazılır.
 - Ek yetkili dosyalar: `crates/sv-app/src/**` (yalnız platform thread'inin başlatılması, tek örnek, tray, PTT bağlanması; PTT varsayılan **kapalı**, LL hook varsayılan kapalı), `crates/sv-platform/Cargo.toml` (yalnız zaten onaylı `windows` crate'inin feature listesi; yeni crate **yok**), `crates/sv-platform/src/lib.rs`, `crates/sv-engine/tests/**` (yalnız yeni olay testleri).
+- Oturum içi entegratör onayları (2026-12-12): `crates/sv-engine/src/session.rs`'e **yalnız eklemeli** `SessionHandle::set_ptt_gate` / `set_ptt_config` / `try_set_ptt_gate` (ve gözlem için `ptt_applied`); `sv-platform/Cargo.toml`'da bağımlılıkların `cfg(windows)` altına alınması.
 - Yeni bağımlılık yok; `Cargo.lock` yalnız `windows` feature'ları yüzünden değişmemeli (feature'lar kilide girmez). Değişiyorsa dur ve bildir.
 - Otomatik başlatma, tuş atama arayüzü, ayar ekranı T012'dir; burada yalnız ayar dosyası alanları ve varsayılanlar.
 - Bulut makinesi Linux'tur: `sv-platform`/`sv-app` burada derlenmez. Platformdan bağımsız mantık (PTT zamanlaması, olay→komut eşlemesi, ayar ayrıştırma) Linux'ta da derlenen ve test edilen modüllerde tutulur; Win32 kısmı ince bir kabuk olur. Windows derlemesi CI'da doğrulanır (entegratör push eder).
@@ -73,3 +74,14 @@ Ana süreç **asla** yükseltilmez; yükseltilmiş oyunda PTT'nin çalışmayabi
 
 ## Rapor formatı
 [README](README.md) + donanım/oyun test tablosu.
+
+## Elle test — Windows'a dönünce (hepsi ÇALIŞTIRILMADI)
+Paket: yeşil CI koşusunun `sefavoice-windows-x64` çıktısı. Bas-konuş ve kısayollar şimdilik `%APPDATA%\SefaVoice\settings.toml` içinden açılır (ayar ekranı T012).
+1. Bas-konuş klavye tuşunda, sonra fare yan tuşunda: pencereli, çerçevesiz tam ekran ve özel tam ekran oyunda bas/bırak; tuş oyuna da ulaşıyor mu.
+2. **Tuşu 30 s basılı tut (özellikle fare yan tuşu, FPS oyununda): ses kendiliğinden kesiliyor mu?** (Bekçi yanlış bırakma riski — en önemli bilinmeyen.) Numpad tuşunda titreme var mı.
+3. Tuş basılıyken yönetici olarak çalışan bir pencereye (Görev Yöneticisi) geç, Win+L'ye bas, bir UAC penceresi aç: mikrofon ≈250 ms içinde kapanmalı.
+4. Pencereyi kapat (tray'e): ses sürüyor mu; tray → Göster; programı ikinci kez aç: ilk pencere öne geliyor, ikinci kapanıyor.
+5. Tray'den çık: 1 s içinde kapanıyor mu.
+6. Görüşmede USB kulaklığı çıkar/tak; varsayılan cihazı değiştir; uyut/uyandır; Wi-Fi ↔ kablo: ses <5 s içinde dönüyor mu.
+7. Taşınabilir kip (`SefaVoice.portable` dosyası exe yanında): `secrets.bin` yalnız `%APPDATA%\SefaVoice` altında mı.
+8. Günlükte cihaz adı, tuş kodu, kullanıcı yolu geçiyor mu (geçmemeli).

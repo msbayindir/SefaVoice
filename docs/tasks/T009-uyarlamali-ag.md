@@ -1,6 +1,6 @@
 # T009 — Uyarlamalı jitter buffer, bitrate/FEC ve saat kayması
 
-**Durum:** FIX_REQUIRED (2026-12-12, 1. düzeltme turu sürüyor)
+**Durum:** FIX_REQUIRED (2026-12-12, 2. düzeltme turu sürüyor)
 
 ## Amaç
 Ağ koşullarına göre jitter buffer hedefini, Opus profilini/bitrate'ini ve FEC'i uyarlamak; iki makinenin saat kaymasını telafi etmek; oyun pingini korumak için trafiği sınırlı tutmak.
