@@ -2,10 +2,13 @@
 //!
 //! - Schema: [`sv_core::settings::Settings`] (versioned) plus a `[platform]` table with
 //!   platform-only switches ([`PlatformPrefs`]; LL hook fallback, default **off**).
-//! - **Portable mode:** if a file named [`PORTABLE_MARKER`] exists next to the executable, all
-//!   data (settings, the DPAPI secret store, markers) lives in `<exe dir>\SefaVoice-data`
-//!   instead of `%APPDATA%\SefaVoice`. DPAPI still binds the secret store to the Windows user
-//!   (moving the folder to another PC does not move the identity).
+//! - **Portable mode:** if a file named [`PORTABLE_MARKER`] exists next to the executable, the
+//!   **non-secret** data (this settings file and the firewall-note marker, which only says "the
+//!   note was shown") lives in `<exe dir>\SefaVoice-data` instead of `%APPDATA%\SefaVoice`.
+//! - **Secrets never move:** the DPAPI secret store ([`SECRETS_FILE`]: identity key, pinned
+//!   peer, last addresses) is **always** `%APPDATA%\SefaVoice\secrets.bin`, also in portable
+//!   mode ([`resolve_secrets_dir`]; integrator decision T011 M3): a portable folder may sit on a
+//!   shared or removable drive, and the user's profile folder is the place Windows protects.
 //! - Version rule (sv-core): a file written by a **newer** schema is never modified; the app
 //!   runs on defaults and [`Loaded::read_only`] is set. Older/partial files get defaults for
 //!   missing fields; unknown fields are ignored; out-of-range values are clamped.
@@ -31,6 +34,8 @@ pub const PORTABLE_MARKER: &str = "SefaVoice.portable";
 pub const PORTABLE_DIR: &str = "SefaVoice-data";
 /// Data folder name under `%APPDATA%`.
 pub const APPDATA_DIR: &str = "SefaVoice";
+/// Secret store file name (always under `%APPDATA%\SefaVoice`).
+pub const SECRETS_FILE: &str = "secrets.bin";
 /// Largest settings file read (bytes).
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 
@@ -88,6 +93,18 @@ pub fn resolve_location(
         dir: PathBuf::from(base).join(APPDATA_DIR),
         portable: false,
     })
+}
+
+/// Folder of the secret store: `%APPDATA%\SefaVoice`, **independent of portable mode**
+/// (`None` without a usable `APPDATA`; the app then has no persistent identity and stops).
+pub fn resolve_secrets_dir(appdata: Option<&OsStr>) -> Option<PathBuf> {
+    let base = appdata.filter(|a| !a.is_empty())?;
+    Some(PathBuf::from(base).join(APPDATA_DIR))
+}
+
+/// Secret store folder of this process (`%APPDATA%`). Never logged (contains the user name).
+pub fn secrets_dir() -> Option<PathBuf> {
+    resolve_secrets_dir(std::env::var_os("APPDATA").as_deref())
 }
 
 /// Resolves the data folder of this process (`current_exe`, marker, `%APPDATA%`).
@@ -457,6 +474,50 @@ mod tests {
                 "{forbidden} in:\n{text}"
             );
         }
+    }
+
+    /// M3: the secret store stays under `%APPDATA%` in portable mode; only settings move.
+    #[test]
+    fn secrets_never_follow_portable_mode() {
+        let exe = Path::new("C:/Apps/SefaVoice");
+        let appdata = Some(OsStr::new("C:/Users/u/AppData/Roaming"));
+        let secrets = resolve_secrets_dir(appdata).unwrap();
+        assert_eq!(
+            secrets,
+            Path::new("C:/Users/u/AppData/Roaming").join(APPDATA_DIR)
+        );
+        let portable = resolve_location(Some(exe), true, appdata).unwrap();
+        assert!(portable.portable);
+        assert_ne!(
+            portable.dir, secrets,
+            "portable data dir is not the secret dir"
+        );
+        assert!(!secrets.starts_with(exe), "secrets never next to the exe");
+        let installed = resolve_location(Some(exe), false, appdata).unwrap();
+        assert_eq!(installed.dir, secrets, "installed: same folder as before");
+        assert_eq!(resolve_secrets_dir(None), None);
+        assert_eq!(resolve_secrets_dir(Some(OsStr::new(""))), None);
+        assert_eq!(SECRETS_FILE, "secrets.bin");
+    }
+
+    /// L7: a key can serve one slot only; PTT keeps it (mute and deafen duplicates of PTT are
+    /// dropped).
+    #[test]
+    fn duplicates_of_the_ptt_key_are_rejected() {
+        let mut s = Settings::default();
+        s.voice.ptt_key = Some(Hotkey::Keyboard(0x7C));
+        s.voice.mute_key = Some(Hotkey::Keyboard(0x7C));
+        s.voice.deafen_key = Some(Hotkey::Mouse(4));
+        assert!(sanitize_hotkeys(&mut s));
+        assert_eq!(s.voice.ptt_key, Some(Hotkey::Keyboard(0x7C)));
+        assert_eq!(s.voice.mute_key, None, "mute == ptt");
+        assert_eq!(s.voice.deafen_key, Some(Hotkey::Mouse(4)));
+        let mut s = Settings::default();
+        s.voice.ptt_key = Some(Hotkey::Mouse(5));
+        s.voice.deafen_key = Some(Hotkey::Mouse(5));
+        assert!(sanitize_hotkeys(&mut s));
+        assert_eq!(s.voice.deafen_key, None, "deafen == ptt");
+        assert!(!sanitize_hotkeys(&mut s), "already clean");
     }
 
     #[test]

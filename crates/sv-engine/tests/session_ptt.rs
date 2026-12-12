@@ -18,6 +18,7 @@ use sv_core::audio::AudioFrame;
 use sv_core::engine::{SessionCommand, SessionState};
 use sv_core::pipeline::{PttConfig, RxContext, RxStage, StageStatus};
 use sv_dsp::chain::build_rx_chain;
+use sv_engine::events::GateSend;
 use sv_engine::session::{
     BackendFactory, CandidateSource, ChainFactories, ChainFactoryMaker, RuntimeConfig,
     SessionConfig, SessionEvent, SessionHandle,
@@ -253,6 +254,9 @@ fn ptt_without_session_or_pipeline_is_harmless() {
     assert!(!h.ptt_applied());
     assert_eq!(h.status().state, SessionState::Idle);
     assert!(!h.status().pipeline_running);
+    // L3: the queue-aware variant reports an accepted edge (not "full", not "gone").
+    assert_eq!(h.try_set_ptt_gate(true), GateSend::Accepted);
+    assert_eq!(h.try_set_ptt_gate(false), GateSend::Accepted);
     // A config with PTT off again (open microphone default).
     assert!(h.set_ptt_config(PttConfig::default()));
     h.shutdown();

@@ -8,6 +8,9 @@
 //! `CallNextHookEx` — keys are never consumed, nothing is stored or logged, and the procedure
 //! does O(1) work so it stays far below the system's `LowLevelHooksTimeout`. Raw Input stays
 //! registered as well; duplicate edges are merged by `sv_engine::events::HotkeyRouter`.
+//! When the platform thread declares input lost (lock, desktop switch, elevated foreground, PTT
+//! watchdog) it posts [`crate::message_window::WM_SV_LL_RESET`] so this filter forgets held
+//! keys as well (otherwise the next press would look like auto-repeat).
 
 /// Converts low-level keyboard flags (`KBDLLHOOKSTRUCT.flags`) into Raw Input keyboard flags
 /// (`RI_KEY_BREAK`, `RI_KEY_E0`).
@@ -70,7 +73,7 @@ mod win {
     };
 
     use super::{ll_mouse_to_raw_flags, ll_to_raw_flags};
-    use crate::message_window::{WM_SV_HOTKEY, slot_code};
+    use crate::message_window::{WM_SV_HOTKEY, WM_SV_LL_RESET, slot_code};
     use crate::raw_input::{KeyBindings, KeyFilter, Slot};
 
     const HC_ACTION: i32 = 0;
@@ -196,6 +199,16 @@ mod win {
                     let mut msg = MSG::default();
                     // SAFETY: message loop of this thread (required for LL hooks).
                     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                        if msg.hwnd.is_invalid() && msg.message == WM_SV_LL_RESET {
+                            HOOK.with(|h| {
+                                if let Ok(mut g) = h.try_borrow_mut()
+                                    && let Some(st) = g.as_mut()
+                                {
+                                    st.filter.reset();
+                                }
+                            });
+                            continue;
+                        }
                         // SAFETY: `msg` filled by `GetMessageW`.
                         unsafe {
                             let _ = TranslateMessage(&msg);
@@ -219,6 +232,15 @@ mod win {
                     None
                 }
             }
+        }
+    }
+
+    impl LlHook {
+        /// Input lost: the hook thread forgets held keys (non-blocking post).
+        pub(crate) fn reset(&self) {
+            // SAFETY: thread message to the hook thread; fails harmlessly if it has ended.
+            let _ =
+                unsafe { PostThreadMessageW(self.thread_id, WM_SV_LL_RESET, WPARAM(0), LPARAM(0)) };
         }
     }
 

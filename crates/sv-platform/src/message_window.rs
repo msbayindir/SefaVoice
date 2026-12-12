@@ -6,15 +6,26 @@
 //! - optional LL hook fallback ([`crate::ll_hook`], default off) posting `WM_SV_HOTKEY`,
 //! - suspend/resume ([`crate::power`]) and network changes ([`crate::network`]) posted by
 //!   system callbacks,
-//! - session lock (`WM_WTSSESSION_CHANGE`) → [`PlatformEvent::InputLost`] (a key-up may
-//!   never arrive while the secure desktop has the input),
+//! - session lock / logoff / console or remote disconnect (`WM_WTSSESSION_CHANGE`) and desktop
+//!   switches (`EVENT_SYSTEM_DESKTOPSWITCH`: UAC prompt, secure desktop) →
+//!   [`PlatformEvent::InputLost`] (a key-up may never arrive while another desktop has the
+//!   input),
 //! - tray icon and menu ([`crate::tray`]),
 //! - requests from other threads through [`PlatformProxy`] (`PostMessageW`, non-blocking):
 //!   device events from `sv_audio_io::events::DeviceWatcher`, single-instance "show", tray
 //!   state, rebinding, shutdown,
 //! - elevated-foreground detection (`EVENT_SYSTEM_FOREGROUND`) while a hotkey is bound: Raw
 //!   Input from an elevated window does not reach this non-elevated process (UIPI); the edge
-//!   is reported as [`PlatformEvent::ElevatedForeground`] and logged without the process name.
+//!   is reported as [`PlatformEvent::ElevatedForeground`] (logged without the process name)
+//!   and `true` first releases every held key (fail closed),
+//! - the **PTT watchdog** ([`InputGuard`]): while PTT is held, every ~250 ms the physical key
+//!   state is confirmed with `GetAsyncKeyState`; if it reads "up" (it also reads 0 across
+//!   UIPI/desktop boundaries, which fails safe) the key is released. It runs only while PTT is
+//!   held and never stores or logs the key code.
+//!
+//! **Fail closed:** every way of losing input (lock, desktop switch, elevated foreground,
+//! watchdog, rebinding, failed registration, platform thread exit) ends with
+//! [`PlatformEvent::InputLost`], and the engine side closes the PTT gate on it.
 //!
 //! Decoded events go to a [`PlatformSink`] (in the app: `sv_engine::events::EventHub` + the
 //! lock-free mailbox). The sink runs on this thread and must not block. Nothing here is on the
@@ -23,13 +34,17 @@
 //! The event types, the sink trait and the request codecs are pure and unit-tested on every
 //! OS; the window itself is `cfg(windows)`.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sv_core::audio::Direction;
 use sv_core::engine::{DeviceChange, EngineEvent};
 
 use crate::power::PowerEvent;
-use crate::raw_input::Slot;
+use sv_core::settings::Hotkey;
+
+use crate::raw_input::{
+    KeyBindings, KeyFilter, RI_KEY_BREAK, RawReport, Slot, is_alt_vk, normalize_vk, probe_vk,
+};
 use crate::tray::TrayItem;
 
 /// Posted messages (`WM_APP` range).
@@ -52,6 +67,8 @@ pub const WM_SV_TRAY_STATE: u32 = WM_APP + 7;
 pub const WM_SV_BINDINGS: u32 = WM_APP + 8;
 /// Stop the thread.
 pub const WM_SV_SHUTDOWN: u32 = WM_APP + 9;
+/// Thread message to the LL hook thread: forget held keys (input lost).
+pub const WM_SV_LL_RESET: u32 = WM_APP + 10;
 
 /// Decoded platform event (no key code, device id/name, address or process name inside).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +81,8 @@ pub enum PlatformEvent {
         /// Down or up.
         pressed: bool,
     },
-    /// Input may have been lost (session locked, hotkeys re-registered).
+    /// Input may have been lost (session locked, desktop switch, elevated foreground, PTT
+    /// watchdog, hotkeys re-registered, platform thread stopping): release everything.
     InputLost,
     /// Suspend / resume.
     Power(PowerEvent),
@@ -77,8 +95,264 @@ pub enum PlatformEvent {
     /// A second instance asked to show the window.
     ShowRequested,
     /// The foreground window belongs to an elevated process (`true`) / no longer (`false`).
-    /// Hotkeys may not work while `true`.
+    /// Hotkeys may not work while `true`. Always preceded by [`Self::InputLost`] when `true`.
     ElevatedForeground(bool),
+    /// Result of registering the bound hotkeys (`ok = false`: neither Raw Input nor the LL
+    /// hook fallback is active although a hotkey is bound).
+    HotkeyRegistration {
+        /// Hotkeys can be received.
+        ok: bool,
+    },
+    /// The tray icon exists (`true`) / is gone (`false`: the platform thread is stopping).
+    TrayAvailable(bool),
+}
+
+/// `WM_WTSSESSION_CHANGE` codes after which held keys may never report their release:
+/// session lock (7), logoff (6), console disconnect (2), remote disconnect (4).
+pub const fn wts_loses_input(code: u32) -> bool {
+    matches!(code, 2 | 4 | 6 | 7)
+}
+
+/// [`InputGuard`] timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardConfig {
+    /// PTT watchdog period: while PTT is held, the physical key state is confirmed this often.
+    pub probe_interval: Duration,
+    /// After a "show window" request, Alt **presses** are ignored this long: winit's focus
+    /// workaround injects an Alt press/release (`SendInput`) to obtain the foreground, which
+    /// must not become a PTT/mute edge.
+    pub focus_alt_suppress: Duration,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            probe_interval: Duration::from_millis(250),
+            focus_alt_suppress: Duration::from_millis(1_000),
+        }
+    }
+}
+
+/// Edges one report can produce at most (down and up per slot).
+const MAX_EDGES: usize = 6;
+
+/// Pure input state of the platform thread: the Raw Input [`KeyFilter`], the PTT watchdog,
+/// the elevated-foreground state and the focus-Alt suppression. Every way of losing input
+/// goes through [`Self::input_lost`] (filter reset + [`PlatformEvent::InputLost`]). Holds no
+/// key code beyond the configured bindings; logs nothing.
+#[derive(Debug, Clone)]
+pub struct InputGuard {
+    cfg: GuardConfig,
+    filter: KeyFilter,
+    ptt_down: bool,
+    next_probe: Option<Instant>,
+    suppress_alt_until: Option<Instant>,
+    elevated: bool,
+}
+
+impl InputGuard {
+    /// New guard.
+    pub fn new(bindings: KeyBindings, cfg: GuardConfig) -> Self {
+        Self {
+            cfg,
+            filter: KeyFilter::new(bindings),
+            ptt_down: false,
+            next_probe: None,
+            suppress_alt_until: None,
+            elevated: false,
+        }
+    }
+
+    /// Current bindings.
+    pub const fn bindings(&self) -> KeyBindings {
+        self.filter.bindings()
+    }
+
+    /// PTT held (as far as this thread saw).
+    pub const fn ptt_down(&self) -> bool {
+        self.ptt_down
+    }
+
+    /// The foreground window is elevated.
+    pub const fn elevated(&self) -> bool {
+        self.elevated
+    }
+
+    /// When the watchdog must probe next (`None`: PTT not held, no timer).
+    pub const fn next_probe(&self) -> Option<Instant> {
+        self.next_probe
+    }
+
+    /// Key to probe with `GetAsyncKeyState` (`None`: no PTT binding).
+    pub fn probe_key(&self) -> Option<u16> {
+        self.filter.bindings().ptt.and_then(probe_vk)
+    }
+
+    fn alt_suppressed(&self, now: Instant) -> bool {
+        self.suppress_alt_until.is_some_and(|t| now < t)
+    }
+
+    fn edge(
+        &mut self,
+        slot: Slot,
+        pressed: bool,
+        now: Instant,
+        out: &mut dyn FnMut(PlatformEvent),
+    ) {
+        if slot == Slot::Ptt {
+            self.ptt_down = pressed;
+            self.next_probe = pressed
+                .then(|| now.checked_add(self.cfg.probe_interval))
+                .flatten();
+        }
+        out(PlatformEvent::Hotkey { slot, pressed });
+    }
+
+    fn edges(
+        &mut self,
+        edges: [Option<(Slot, bool)>; MAX_EDGES],
+        now: Instant,
+        out: &mut dyn FnMut(PlatformEvent),
+    ) {
+        for (slot, pressed) in edges.into_iter().flatten() {
+            self.edge(slot, pressed, now, out);
+        }
+    }
+
+    /// A raw keyboard report (`RAWKEYBOARD` fields).
+    pub fn keyboard(
+        &mut self,
+        vkey: u16,
+        make_code: u16,
+        flags: u16,
+        now: Instant,
+        out: &mut dyn FnMut(PlatformEvent),
+    ) {
+        let down = flags & RI_KEY_BREAK == 0;
+        if down
+            && self.alt_suppressed(now)
+            && normalize_vk(vkey, make_code, flags).is_some_and(is_alt_vk)
+        {
+            // Dropped before the filter: the matching (injected) release then finds nothing
+            // held and produces no edge either.
+            return;
+        }
+        let mut edges = [None; MAX_EDGES];
+        let mut n = 0usize;
+        self.filter.keyboard(vkey, make_code, flags, &mut |s, p| {
+            if let Some(e) = edges.get_mut(n) {
+                *e = Some((s, p));
+                n += 1;
+            }
+        });
+        self.edges(edges, now, out);
+    }
+
+    /// A raw mouse report (`RAWMOUSE.usButtonFlags`).
+    pub fn mouse(&mut self, button_flags: u16, now: Instant, out: &mut dyn FnMut(PlatformEvent)) {
+        let mut edges = [None; MAX_EDGES];
+        let mut n = 0usize;
+        self.filter.mouse(button_flags, &mut |s, p| {
+            if let Some(e) = edges.get_mut(n) {
+                *e = Some((s, p));
+                n += 1;
+            }
+        });
+        self.edges(edges, now, out);
+    }
+
+    /// A decoded Raw Input report.
+    pub fn report(&mut self, r: RawReport, now: Instant, out: &mut dyn FnMut(PlatformEvent)) {
+        match r {
+            RawReport::Keyboard {
+                vkey,
+                make_code,
+                flags,
+            } => self.keyboard(vkey, make_code, flags, now, out),
+            RawReport::Mouse { button_flags } => self.mouse(button_flags, now, out),
+        }
+    }
+
+    /// An edge from the LL hook fallback (already filtered on the hook thread).
+    pub fn hook_edge(
+        &mut self,
+        slot: Slot,
+        pressed: bool,
+        now: Instant,
+        out: &mut dyn FnMut(PlatformEvent),
+    ) {
+        let alt_binding = match slot {
+            Slot::Ptt => self.filter.bindings().ptt,
+            Slot::Mute => self.filter.bindings().mute,
+            Slot::Deafen => self.filter.bindings().deafen,
+        }
+        .is_some_and(|k| matches!(k, Hotkey::Keyboard(vk) if is_alt_vk(vk)));
+        if pressed && alt_binding && self.alt_suppressed(now) {
+            return;
+        }
+        self.edge(slot, pressed, now, out);
+    }
+
+    /// Input may be lost: forget held keys, stop the watchdog, release everything.
+    pub fn input_lost(&mut self, out: &mut dyn FnMut(PlatformEvent)) {
+        self.filter.reset();
+        self.ptt_down = false;
+        self.next_probe = None;
+        out(PlatformEvent::InputLost);
+    }
+
+    /// Desktop switch (UAC prompt, secure desktop, lock screen).
+    pub fn desktop_switch(&mut self, out: &mut dyn FnMut(PlatformEvent)) {
+        self.input_lost(out);
+    }
+
+    /// Foreground elevation changed. `true` releases first (the key-up from an elevated window
+    /// may never arrive); repeated values are ignored.
+    pub fn elevated_foreground(&mut self, elevated: bool, out: &mut dyn FnMut(PlatformEvent)) {
+        if elevated == self.elevated {
+            return;
+        }
+        self.elevated = elevated;
+        if elevated {
+            self.input_lost(out);
+        }
+        out(PlatformEvent::ElevatedForeground(elevated));
+    }
+
+    /// New bindings: held keys may never report their release under them.
+    pub fn set_bindings(&mut self, bindings: KeyBindings, out: &mut dyn FnMut(PlatformEvent)) {
+        self.filter = KeyFilter::new(bindings);
+        self.input_lost(out);
+    }
+
+    /// A "show window" request (tray, second instance, tray loss): start ignoring Alt presses
+    /// for [`GuardConfig::focus_alt_suppress`].
+    pub fn show_requested(&mut self, now: Instant) {
+        self.suppress_alt_until = now.checked_add(self.cfg.focus_alt_suppress);
+    }
+
+    /// Watchdog timer. `key_down`: the physical state of [`Self::probe_key`]
+    /// (`GetAsyncKeyState`; `None` if it could not be read). Anything but "still down" releases
+    /// (fail closed). Returns whether input was declared lost.
+    pub fn probe(
+        &mut self,
+        now: Instant,
+        key_down: Option<bool>,
+        out: &mut dyn FnMut(PlatformEvent),
+    ) -> bool {
+        let Some(due) = self.next_probe else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        if self.ptt_down && key_down == Some(true) {
+            self.next_probe = now.checked_add(self.cfg.probe_interval);
+            return false;
+        }
+        self.input_lost(out);
+        true
+    }
 }
 
 /// Receives decoded events on the platform thread. Must return quickly and never block.
@@ -196,25 +470,35 @@ mod win {
         GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
-        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG,
-        PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_INPUT, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-        WTS_SESSION_LOCK,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
+        GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WINEVENT_OUTOFCONTEXT, WM_INPUT, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+        WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
     };
     use windows::core::w;
 
     use super::{
-        PlatformEvent, PlatformSink, WM_SV_BINDINGS, WM_SV_DEVICE, WM_SV_HOTKEY, WM_SV_NETWORK,
-        WM_SV_POWER, WM_SV_SHOW, WM_SV_SHUTDOWN, WM_SV_TRAY, WM_SV_TRAY_STATE, decode_device,
-        encode_device, slot_from_code,
+        GuardConfig, InputGuard, PlatformEvent, PlatformSink, WM_SV_BINDINGS, WM_SV_DEVICE,
+        WM_SV_HOTKEY, WM_SV_NETWORK, WM_SV_POWER, WM_SV_SHOW, WM_SV_SHUTDOWN, WM_SV_TRAY,
+        WM_SV_TRAY_STATE, decode_device, encode_device, slot_from_code, wts_loses_input,
     };
     use crate::ll_hook::LlHook;
     use crate::network::NetworkRegistration;
     use crate::power::{self, PowerRegistration};
-    use crate::raw_input::{self, KeyBindings, KeyFilter};
+    use crate::raw_input::{self, KeyBindings};
     use crate::tray::{Tray, TrayItem, TrayState};
+
+    // The pure WTS decision covers exactly these Win32 codes.
+    const _: () = assert!(
+        wts_loses_input(WTS_SESSION_LOCK)
+            && wts_loses_input(WTS_SESSION_LOGOFF)
+            && wts_loses_input(WTS_CONSOLE_DISCONNECT)
+            && wts_loses_input(WTS_REMOTE_DISCONNECT)
+    );
 
     const TIMER_ID: usize = 1;
 
@@ -246,6 +530,7 @@ mod win {
         hwnd: isize,
         bindings: Arc<Mutex<Option<KeyBindings>>>,
         alive: Arc<AtomicBool>,
+        tray: Arc<AtomicBool>,
     }
 
     impl core::fmt::Debug for PlatformProxy {
@@ -304,6 +589,12 @@ mod win {
         pub fn shutdown(&self) -> bool {
             self.post(WM_SV_SHUTDOWN, 0, 0)
         }
+
+        /// A tray icon was really created and the platform thread still runs (hiding the
+        /// window is safe only then).
+        pub fn tray_active(&self) -> bool {
+            self.alive.load(Ordering::Acquire) && self.tray.load(Ordering::Acquire)
+        }
     }
 
     /// Running platform thread. Dropping it stops and joins the thread.
@@ -319,7 +610,8 @@ mod win {
     }
 
     impl PlatformHandle {
-        /// Starts the platform thread.
+        /// Starts the platform thread. The tray-creation result is known when this returns
+        /// ([`Self::tray_active`]).
         pub fn start(
             cfg: PlatformConfig,
             sink: Box<dyn PlatformSink>,
@@ -327,10 +619,15 @@ mod win {
             let (tx, rx) = std::sync::mpsc::sync_channel::<Option<isize>>(1);
             let bindings = Arc::new(Mutex::new(None));
             let alive = Arc::new(AtomicBool::new(false));
-            let (b2, a2) = (bindings.clone(), alive.clone());
+            let tray = Arc::new(AtomicBool::new(false));
+            let shared = Shared {
+                pending: bindings.clone(),
+                alive: alive.clone(),
+                tray: tray.clone(),
+            };
             let thread = std::thread::Builder::new()
                 .name("sv-platform".to_owned())
-                .spawn(move || run(cfg, sink, &b2, &a2, &tx))
+                .spawn(move || run(cfg, sink, &shared, &tx))
                 .map_err(|_| PlatformError::Spawn)?;
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Some(hwnd)) => Ok(Self {
@@ -338,6 +635,7 @@ mod win {
                         hwnd,
                         bindings,
                         alive,
+                        tray,
                     },
                     thread: Some(thread),
                 }),
@@ -352,6 +650,11 @@ mod win {
         pub fn proxy(&self) -> PlatformProxy {
             self.proxy.clone()
         }
+
+        /// See [`PlatformProxy::tray_active`].
+        pub fn tray_active(&self) -> bool {
+            self.proxy.tray_active()
+        }
     }
 
     impl Drop for PlatformHandle {
@@ -363,21 +666,28 @@ mod win {
         }
     }
 
+    /// State shared between the handle and the thread.
+    struct Shared {
+        pending: Arc<Mutex<Option<KeyBindings>>>,
+        alive: Arc<AtomicBool>,
+        tray: Arc<AtomicBool>,
+    }
+
     /// Per-thread state reached from the window procedure.
     struct State {
         hwnd: HWND,
         sink: Box<dyn PlatformSink>,
-        filter: KeyFilter,
+        guard: InputGuard,
         registered: KeyBindings,
         ll_enabled: bool,
         ll: Option<LlHook>,
         tray: Option<Tray>,
         pending_bindings: Arc<Mutex<Option<KeyBindings>>>,
         timer_armed: bool,
-        elevated_fg: bool,
         fg_hook: Option<HWINEVENTHOOK>,
-        _power: Option<PowerRegistration>,
-        _network: Option<NetworkRegistration>,
+        desktop_hook: Option<HWINEVENTHOOK>,
+        power: Option<PowerRegistration>,
+        network: Option<NetworkRegistration>,
         wts: bool,
     }
 
@@ -396,14 +706,46 @@ mod win {
         });
     }
 
+    /// Physical state of a key (`GetAsyncKeyState`, most significant bit). Reads "up" across
+    /// UIPI/desktop boundaries, which releases PTT (fail closed). The key code is not stored
+    /// or logged.
+    fn key_down(vk: u16) -> bool {
+        // SAFETY: plain query without pointers.
+        let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+        state < 0
+    }
+
     impl State {
         fn emit(&mut self, ev: PlatformEvent) {
             self.sink.event(ev, Instant::now());
             self.rearm();
         }
 
+        /// Runs `f` on the input guard with the sink as output; an `InputLost` also resets
+        /// the LL hook's filter.
+        fn with_guard(&mut self, f: impl FnOnce(&mut InputGuard, &mut dyn FnMut(PlatformEvent))) {
+            let now = Instant::now();
+            let mut lost = false;
+            {
+                let sink = &mut self.sink;
+                let mut out = |ev: PlatformEvent| {
+                    lost |= ev == PlatformEvent::InputLost;
+                    sink.event(ev, now);
+                };
+                f(&mut self.guard, &mut out);
+            }
+            if lost && let Some(ll) = self.ll.as_ref() {
+                ll.reset();
+            }
+            self.rearm();
+        }
+
         fn rearm(&mut self) {
-            match self.sink.next_deadline() {
+            let next = match (self.sink.next_deadline(), self.guard.next_probe()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            match next {
                 Some(t) => {
                     let ms = t
                         .saturating_duration_since(Instant::now())
@@ -424,56 +766,79 @@ mod win {
         }
 
         fn apply_bindings(&mut self, b: KeyBindings) {
-            let _ = raw_input::unregister(&self.registered);
+            // Only classes that are ours and no longer needed are removed (L4).
+            let raw_ok = raw_input::rebind(&self.registered, &b, self.hwnd);
             self.ll = None;
-            self.filter = KeyFilter::new(b);
             self.registered = b;
-            if !raw_input::register(&b, self.hwnd) {
+            // Held keys may never report their release under the new bindings.
+            self.with_guard(|g, out| g.set_bindings(b, out));
+            if !raw_ok {
                 tracing::warn!("platform: raw input registration failed");
             }
-            if self.ll_enabled && (b.needs_keyboard() || b.needs_mouse()) {
+            if self.ll_enabled && b.classes().any() {
                 self.ll = LlHook::start(b, self.hwnd);
                 if self.ll.is_none() {
                     tracing::warn!("platform: ll hook fallback not started");
                 }
             }
-            self.update_fg_hook();
-            // Held keys may never report their release under the new bindings.
-            self.emit(PlatformEvent::InputLost);
+            self.update_hooks();
+            let ok = !b.classes().any() || raw_ok || self.ll.is_some();
+            self.emit(PlatformEvent::HotkeyRegistration { ok });
         }
 
-        fn update_fg_hook(&mut self) {
-            let want = self.registered.needs_keyboard() || self.registered.needs_mouse();
-            match (want, self.fg_hook) {
-                (true, None) => {
-                    // SAFETY: out-of-context hook delivered on this thread while it pumps
-                    // messages; unhooked on drop/rebind.
-                    let h = unsafe {
-                        SetWinEventHook(
-                            EVENT_SYSTEM_FOREGROUND,
-                            EVENT_SYSTEM_FOREGROUND,
-                            None,
-                            Some(on_foreground),
-                            0,
-                            0,
-                            WINEVENT_OUTOFCONTEXT,
-                        )
-                    };
-                    if !h.is_invalid() {
-                        self.fg_hook = Some(h);
-                    }
-                    self.check_foreground();
+        fn update_hooks(&mut self) {
+            let want = self.registered.classes().any();
+            if want && self.fg_hook.is_none() {
+                // SAFETY: out-of-context hook delivered on this thread while it pumps
+                // messages; unhooked on drop/rebind.
+                let h = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(on_foreground),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                };
+                if !h.is_invalid() {
+                    self.fg_hook = Some(h);
                 }
-                (false, Some(h)) => {
-                    // SAFETY: hook handle from `SetWinEventHook`, removed once.
-                    let _ = unsafe { UnhookWinEvent(h) };
-                    self.fg_hook = None;
-                    if self.elevated_fg {
-                        self.elevated_fg = false;
-                        self.emit(PlatformEvent::ElevatedForeground(false));
-                    }
+                self.check_foreground();
+            }
+            if want && self.desktop_hook.is_none() {
+                // SAFETY: as above; `EVENT_SYSTEM_DESKTOPSWITCH` (UAC prompt, secure desktop).
+                let h = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_DESKTOPSWITCH,
+                        EVENT_SYSTEM_DESKTOPSWITCH,
+                        None,
+                        Some(on_desktop_switch),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                };
+                if !h.is_invalid() {
+                    self.desktop_hook = Some(h);
                 }
-                _ => {}
+            }
+            if !want {
+                self.unhook();
+                if self.guard.elevated() {
+                    self.with_guard(|g, out| g.elevated_foreground(false, out));
+                }
+            }
+        }
+
+        fn unhook(&mut self) {
+            for h in [self.fg_hook.take(), self.desktop_hook.take()]
+                .into_iter()
+                .flatten()
+            {
+                // SAFETY: hook handle from `SetWinEventHook`, removed once.
+                let _ = unsafe { UnhookWinEvent(h) };
             }
         }
 
@@ -481,29 +846,57 @@ mod win {
             let Some(elevated) = foreground_elevated() else {
                 return;
             };
-            if elevated != self.elevated_fg {
-                self.elevated_fg = elevated;
-                if elevated {
-                    tracing::info!(
-                        "platform: foreground application runs elevated; hotkeys may not reach SefaVoice"
-                    );
-                }
-                self.emit(PlatformEvent::ElevatedForeground(elevated));
+            if elevated && !self.guard.elevated() {
+                tracing::info!(
+                    "platform: foreground application runs elevated; hotkeys may not reach SefaVoice"
+                );
             }
+            self.with_guard(|g, out| g.elevated_foreground(elevated, out));
         }
-    }
 
-    impl Drop for State {
-        fn drop(&mut self) {
-            if let Some(h) = self.fg_hook.take() {
-                // SAFETY: hook handle from `SetWinEventHook`, removed once.
-                let _ = unsafe { UnhookWinEvent(h) };
+        fn show_requested(&mut self, ev: PlatformEvent) {
+            // winit may inject an Alt press to take the foreground (L5).
+            self.guard.show_requested(Instant::now());
+            self.emit(ev);
+        }
+
+        fn on_timer(&mut self) {
+            self.timer_armed = false;
+            // SAFETY: own window and timer id on this thread (timers repeat; re-armed below
+            // only if needed).
+            let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_ID) };
+            let now = Instant::now();
+            if self.guard.next_probe().is_some_and(|t| now >= t) {
+                let down = self.guard.probe_key().map(key_down);
+                self.with_guard(|g, out| {
+                    let _ = g.probe(now, down, out);
+                });
             }
-            if self.wts {
-                // SAFETY: own window, registered in `run`.
+            self.sink.timer(now);
+            self.rearm();
+        }
+
+        /// Ordered teardown while the window still exists (L1): release keys and report the
+        /// tray gone, then unhook, unregister session/power/network notifications, stop the
+        /// LL hook, remove our Raw Input registrations, remove the tray icon.
+        fn teardown(&mut self) {
+            self.with_guard(|g, out| g.input_lost(out));
+            self.emit(PlatformEvent::TrayAvailable(false));
+            self.unhook();
+            if std::mem::take(&mut self.wts) {
+                // SAFETY: own window (still alive), registered in `run`.
                 let _ = unsafe { WTSUnRegisterSessionNotification(self.hwnd) };
             }
-            let _ = raw_input::unregister(&self.registered);
+            self.power = None;
+            self.network = None;
+            self.ll = None;
+            let _ = raw_input::rebind(&self.registered, &KeyBindings::default(), self.hwnd);
+            self.registered = KeyBindings::default();
+            self.tray = None;
+            if std::mem::take(&mut self.timer_armed) {
+                // SAFETY: own window and timer id on this thread.
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_ID) };
+            }
         }
     }
 
@@ -565,30 +958,36 @@ mod win {
         with_state(State::check_foreground);
     }
 
+    unsafe extern "system" fn on_desktop_switch(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        _hwnd: HWND,
+        _id_object: i32,
+        _id_child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        with_state(|st| st.with_guard(|g, out| g.desktop_switch(out)));
+    }
+
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         let mut handled = true;
         match msg {
-            WM_INPUT => with_state(|st| {
-                let mut edges: [Option<(crate::raw_input::Slot, bool)>; 6] = [None; 6];
-                let mut n = 0usize;
-                raw_input::read_input(l, &mut st.filter, &mut |s, p| {
-                    if let Some(e) = edges.get_mut(n) {
-                        *e = Some((s, p));
-                        n += 1;
+            WM_INPUT => {
+                with_state(|st| {
+                    // Decoded into a stack value; unconfigured keys are dropped by the filter.
+                    if let Some(r) = raw_input::read_input(l) {
+                        let now = Instant::now();
+                        st.with_guard(|g, out| g.report(r, now, out));
                     }
                 });
-                for (slot, pressed) in edges.into_iter().flatten() {
-                    st.emit(PlatformEvent::Hotkey { slot, pressed });
-                }
                 // WM_INPUT must still reach DefWindowProc (system cleanup of the report).
                 handled = false;
-            }),
+            }
             WM_SV_HOTKEY => with_state(|st| {
                 if let Some(slot) = slot_from_code(w.0) {
-                    st.emit(PlatformEvent::Hotkey {
-                        slot,
-                        pressed: l.0 != 0,
-                    });
+                    let now = Instant::now();
+                    st.with_guard(|g, out| g.hook_edge(slot, l.0 != 0, now, out));
                 }
             }),
             WM_SV_POWER => with_state(|st| {
@@ -597,17 +996,17 @@ mod win {
                 }
             }),
             WM_SV_NETWORK => with_state(|st| st.emit(PlatformEvent::NetworkChanged)),
-            WM_SV_TRAY => with_state(|st| {
-                if let Some(item) = TrayItem::from_code(w.0) {
-                    st.emit(PlatformEvent::Tray(item));
-                }
+            WM_SV_TRAY => with_state(|st| match TrayItem::from_code(w.0) {
+                Some(TrayItem::Show) => st.show_requested(PlatformEvent::Tray(TrayItem::Show)),
+                Some(item) => st.emit(PlatformEvent::Tray(item)),
+                None => {}
             }),
             WM_SV_DEVICE => with_state(|st| {
                 if let Some(ev) = decode_device(w.0) {
                     st.emit(PlatformEvent::Device(ev));
                 }
             }),
-            WM_SV_SHOW => with_state(|st| st.emit(PlatformEvent::ShowRequested)),
+            WM_SV_SHOW => with_state(|st| st.show_requested(PlatformEvent::ShowRequested)),
             WM_SV_TRAY_STATE => with_state(|st| {
                 if let Some(t) = st.tray.as_mut() {
                     t.set_state(TrayState {
@@ -623,24 +1022,13 @@ mod win {
                 }
             }),
             WM_WTSSESSION_CHANGE => {
-                if u32::try_from(w.0).is_ok_and(|c| c == WTS_SESSION_LOCK) {
-                    with_state(|st| {
-                        st.filter.reset();
-                        st.emit(PlatformEvent::InputLost);
-                    });
+                if u32::try_from(w.0).is_ok_and(wts_loses_input) {
+                    with_state(|st| st.with_guard(|g, out| g.input_lost(out)));
                 }
             }
-            WM_TIMER if w.0 == TIMER_ID => with_state(|st| {
-                st.timer_armed = false;
-                // SAFETY: own window and timer id on this thread (timers repeat; re-armed
-                // below only if needed).
-                let _ = unsafe { KillTimer(Some(st.hwnd), TIMER_ID) };
-                st.sink.timer(Instant::now());
-                st.rearm();
-            }),
+            WM_TIMER if w.0 == TIMER_ID => with_state(State::on_timer),
             WM_SV_SHUTDOWN => {
-                // SAFETY: own window on this thread.
-                let _ = unsafe { DestroyWindow(hwnd) };
+                // Teardown and window destruction happen after the loop, in order (L1).
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
             }
@@ -687,8 +1075,7 @@ mod win {
     fn run(
         cfg: PlatformConfig,
         sink: Box<dyn PlatformSink>,
-        pending: &Arc<Mutex<Option<KeyBindings>>>,
-        alive: &AtomicBool,
+        shared: &Shared,
         ready: &std::sync::mpsc::SyncSender<Option<isize>>,
     ) {
         let Some(hwnd) = create_window() else {
@@ -703,31 +1090,33 @@ mod win {
         if network.is_none() {
             tracing::warn!("platform: network change notification not registered");
         }
-        // SAFETY: own window; unregistered in `State::drop`.
+        // SAFETY: own window; unregistered in `State::teardown`.
         let wts = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
         let tray = if cfg.tray { Tray::create(hwnd) } else { None };
         if cfg.tray && tray.is_none() {
             tracing::warn!("platform: tray icon not created");
         }
+        // The real result (M1): the app hides its window only if this is true.
+        shared.tray.store(tray.is_some(), Ordering::Release);
         let mut state = State {
             hwnd,
             sink,
-            filter: KeyFilter::default(),
+            guard: InputGuard::new(KeyBindings::default(), GuardConfig::default()),
             registered: KeyBindings::default(),
             ll_enabled: cfg.ll_hook,
             ll: None,
             tray,
-            pending_bindings: pending.clone(),
+            pending_bindings: shared.pending.clone(),
             timer_armed: false,
-            elevated_fg: false,
             fg_hook: None,
-            _power: power,
-            _network: network,
+            desktop_hook: None,
+            power,
+            network,
             wts,
         };
         state.apply_bindings(cfg.bindings);
         STATE.with(|s| *s.borrow_mut() = Some(state));
-        alive.store(true, Ordering::Release);
+        shared.alive.store(true, Ordering::Release);
         let _ = ready.send(Some(hwnd.0 as isize));
         tracing::info!("platform: thread started");
         let mut msg = MSG::default();
@@ -743,9 +1132,19 @@ mod win {
                 DispatchMessageW(&msg);
             }
         }
-        alive.store(false, Ordering::Release);
-        // Drop the state (tray, registrations) on this thread.
-        STATE.with(|s| s.borrow_mut().take());
+        // Proxies stop posting; the app no longer treats the tray as present.
+        shared.alive.store(false, Ordering::Release);
+        shared.tray.store(false, Ordering::Release);
+        // L1: release keys, unregister everything and remove the tray icon while the window
+        // still exists; destroy the window last.
+        let state = STATE.with(|s| s.borrow_mut().take());
+        if let Some(mut st) = state {
+            st.teardown();
+            drop(st);
+        }
+        // SAFETY: own window on this thread; destroyed once, after every registration that
+        // targets it was removed.
+        let _ = unsafe { DestroyWindow(hwnd) };
         tracing::info!("platform: thread stopped");
     }
 }
@@ -785,6 +1184,235 @@ mod tests {
         }
         assert_eq!(slot_from_code(0), None);
         assert_eq!(slot_from_code(4), None);
+    }
+
+    use std::time::Duration;
+
+    use crate::raw_input::{RI_KEY_BREAK, RI_KEY_E0};
+
+    const F13: u16 = 0x7C;
+    const VK_MENU: u16 = 0x12;
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    fn guard(ptt: Hotkey) -> InputGuard {
+        InputGuard::new(
+            KeyBindings {
+                ptt: Some(ptt),
+                mute: None,
+                deafen: None,
+            },
+            GuardConfig::default(),
+        )
+    }
+
+    fn press(g: &mut InputGuard, now: Instant, out: &mut Vec<PlatformEvent>) {
+        g.keyboard(F13, 0x64, 0, now, &mut |e| out.push(e));
+    }
+
+    const PTT_DOWN: PlatformEvent = PlatformEvent::Hotkey {
+        slot: Slot::Ptt,
+        pressed: true,
+    };
+    const PTT_UP: PlatformEvent = PlatformEvent::Hotkey {
+        slot: Slot::Ptt,
+        pressed: false,
+    };
+
+    /// H1(a): press → elevated foreground → InputLost first, and the filter is reset so the
+    /// next physical press is a fresh edge (not taken as auto-repeat).
+    #[test]
+    fn elevated_foreground_releases_and_resets_the_filter() {
+        let t0 = Instant::now();
+        let mut g = guard(Hotkey::Keyboard(F13));
+        let mut out = Vec::new();
+        press(&mut g, t0, &mut out);
+        g.elevated_foreground(true, &mut |e| out.push(e));
+        assert_eq!(
+            out,
+            [
+                PTT_DOWN,
+                PlatformEvent::InputLost,
+                PlatformEvent::ElevatedForeground(true)
+            ]
+        );
+        assert!(
+            !g.ptt_down() && g.next_probe().is_none(),
+            "watchdog stopped"
+        );
+        // Repeated `true`: nothing (no spurious InputLost).
+        g.elevated_foreground(true, &mut |e| out.push(e));
+        assert_eq!(out.len(), 3);
+        // The key is still physically down: Raw Input sends a repeat → a fresh press edge.
+        press(&mut g, t0 + MS(50), &mut out);
+        assert_eq!(out[3], PTT_DOWN);
+        // Back to a normal window: no release edge is invented.
+        g.elevated_foreground(false, &mut |e| out.push(e));
+        assert_eq!(out[4..], [PlatformEvent::ElevatedForeground(false)]);
+    }
+
+    /// H1(b): press → desktop switch (UAC / secure desktop) → InputLost.
+    #[test]
+    fn desktop_switch_releases() {
+        let t0 = Instant::now();
+        let mut g = guard(Hotkey::Mouse(4));
+        let mut out = Vec::new();
+        g.mouse(0x0040, t0, &mut |e| out.push(e)); // XBUTTON1 down
+        g.desktop_switch(&mut |e| out.push(e));
+        assert_eq!(out, [PTT_DOWN, PlatformEvent::InputLost]);
+        assert!(!g.ptt_down());
+        // The late real up is not an edge (filter reset).
+        g.mouse(0x0080, t0, &mut |e| out.push(e));
+        assert_eq!(out.len(), 2);
+    }
+
+    /// H1(c): the watchdog runs only while PTT is held, keeps a still-held key open and
+    /// releases when the key reads up (or cannot be read).
+    #[test]
+    fn ptt_watchdog_confirms_or_releases() {
+        let t0 = Instant::now();
+        let mut g = guard(Hotkey::Keyboard(F13));
+        let mut out = Vec::new();
+        assert_eq!(g.next_probe(), None, "not held: no timer");
+        assert_eq!(g.probe_key(), Some(F13));
+        press(&mut g, t0, &mut out);
+        assert_eq!(g.next_probe(), Some(t0 + MS(250)));
+        // Too early: nothing.
+        assert!(!g.probe(t0 + MS(100), Some(false), &mut |e| out.push(e)));
+        // Still down: stays open, re-armed, no edge.
+        for i in 1..=8u64 {
+            let t = t0 + MS(250 * i);
+            assert!(!g.probe(t, Some(true), &mut |e| out.push(e)));
+            assert_eq!(g.next_probe(), Some(t + MS(250)));
+        }
+        assert_eq!(out, [PTT_DOWN], "held key stays open, no spurious edge");
+        // Key reads up (lost key-up): released.
+        assert!(g.probe(t0 + MS(2_250), Some(false), &mut |e| out.push(e)));
+        assert_eq!(out[1..], [PlatformEvent::InputLost]);
+        assert_eq!(g.next_probe(), None, "stops when released");
+        // Unknown state also releases (fail closed).
+        press(&mut g, t0 + MS(3_000), &mut out);
+        assert!(g.probe(t0 + MS(3_300), None, &mut |e| out.push(e)));
+        assert_eq!(out.last(), Some(&PlatformEvent::InputLost));
+        // Normal release stops the watchdog.
+        press(&mut g, t0 + MS(4_000), &mut out);
+        g.keyboard(F13, 0x64, RI_KEY_BREAK, t0 + MS(4_100), &mut |e| {
+            out.push(e)
+        });
+        assert_eq!(out.last(), Some(&PTT_UP));
+        assert_eq!(g.next_probe(), None);
+        let n = out.len();
+        assert!(!g.probe(t0 + MS(5_000), Some(false), &mut |e| out.push(e)));
+        assert_eq!(out.len(), n, "no probe after a normal release");
+    }
+
+    /// LL hook edges arm the watchdog too; mouse PTT probes the right virtual key.
+    #[test]
+    fn hook_edges_arm_the_watchdog() {
+        let t0 = Instant::now();
+        let mut g = guard(Hotkey::Mouse(5));
+        assert_eq!(g.probe_key(), Some(0x06));
+        let mut out = Vec::new();
+        g.hook_edge(Slot::Ptt, true, t0, &mut |e| out.push(e));
+        assert_eq!(g.next_probe(), Some(t0 + MS(250)));
+        assert!(g.probe(t0 + MS(250), Some(false), &mut |e| out.push(e)));
+        assert_eq!(out, [PTT_DOWN, PlatformEvent::InputLost]);
+    }
+
+    /// Rebinding releases (held keys may never report their release under new bindings).
+    #[test]
+    fn rebinding_releases() {
+        let t0 = Instant::now();
+        let mut g = guard(Hotkey::Keyboard(F13));
+        let mut out = Vec::new();
+        press(&mut g, t0, &mut out);
+        g.set_bindings(KeyBindings::default(), &mut |e| out.push(e));
+        assert_eq!(out, [PTT_DOWN, PlatformEvent::InputLost]);
+        assert_eq!(g.next_probe(), None);
+        assert_eq!(g.probe_key(), None);
+    }
+
+    /// L5: winit's injected Alt (press + release, reported as right Alt because of
+    /// KEYEVENTF_EXTENDEDKEY) right after a show request is not a PTT edge; other keys, later
+    /// Alt presses and releases still pass.
+    #[test]
+    fn injected_focus_alt_is_not_an_edge() {
+        let t0 = Instant::now();
+        let mut g = InputGuard::new(
+            KeyBindings {
+                ptt: Some(Hotkey::Keyboard(VK_MENU)),
+                mute: Some(Hotkey::Keyboard(F13)),
+                deafen: None,
+            },
+            GuardConfig::default(),
+        );
+        let mut out = Vec::new();
+        g.show_requested(t0);
+        // Injected Alt down/up (E0 = extended) 30 ms later.
+        g.keyboard(VK_MENU, 0x38, RI_KEY_E0, t0 + MS(30), &mut |e| out.push(e));
+        g.keyboard(
+            VK_MENU,
+            0x38,
+            RI_KEY_E0 | RI_KEY_BREAK,
+            t0 + MS(31),
+            &mut |e| out.push(e),
+        );
+        // Same through the LL hook path.
+        g.hook_edge(Slot::Ptt, true, t0 + MS(32), &mut |e| out.push(e));
+        assert!(out.is_empty(), "{out:?}");
+        // Non-Alt keys are not suppressed.
+        g.keyboard(F13, 0x64, 0, t0 + MS(40), &mut |e| out.push(e));
+        assert_eq!(
+            out,
+            [PlatformEvent::Hotkey {
+                slot: Slot::Mute,
+                pressed: true
+            }]
+        );
+        // After the window: a real Alt press is an edge.
+        out.clear();
+        g.keyboard(VK_MENU, 0x38, 0, t0 + MS(1_000), &mut |e| out.push(e));
+        assert_eq!(out, [PTT_DOWN]);
+        // A release is never suppressed (fail closed), even inside a new window.
+        g.show_requested(t0 + MS(1_100));
+        g.keyboard(VK_MENU, 0x38, RI_KEY_BREAK, t0 + MS(1_150), &mut |e| {
+            out.push(e)
+        });
+        assert_eq!(out, [PTT_DOWN, PTT_UP]);
+    }
+
+    /// The guard's and the decoded report's `Debug` print no key code.
+    #[test]
+    fn guard_and_report_debug_have_no_key_codes() {
+        // No press: no `Instant` inside (its digits would make the check flaky).
+        let g = guard(Hotkey::Keyboard(F13));
+        let r = RawReport::Keyboard {
+            vkey: F13,
+            make_code: 0x64,
+            flags: 0,
+        };
+        let s = format!("{g:?} {r:?} {:?}", RawReport::Mouse { button_flags: 0x40 });
+        for bad in [
+            "124",
+            "7C",
+            "7c",
+            "100",
+            "64",
+            "Keyboard(1",
+            "Mouse(4",
+            "64)",
+        ] {
+            assert!(!s.contains(bad), "{bad} in {s}");
+        }
+    }
+
+    #[test]
+    fn wts_codes_that_lose_input() {
+        for c in [2u32, 4, 6, 7] {
+            assert!(wts_loses_input(c), "{c}");
+        }
+        for c in [0u32, 1, 3, 5, 8, 9, 10, 11] {
+            assert!(!wts_loses_input(c), "{c}");
+        }
     }
 
     #[test]

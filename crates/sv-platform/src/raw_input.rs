@@ -13,6 +13,18 @@
 //! - Raw Input from an **elevated** foreground process does not reach a non-elevated
 //!   application (UIPI). SefaVoice is never elevated; see [`crate::message_window`] for the
 //!   elevated-foreground detection.
+//! - **Registration is per process and per device class (HID usage), not per window.** The
+//!   last `RegisterRawInputDevices` call for a class in this process wins, and `RIDEV_REMOVE`
+//!   removes the class for the whole process. winit (eframe) registers keyboard and mouse for
+//!   its own window when its event loop is created (`DeviceEvents::WhenFocused`). Ordering
+//!   dependency: the platform thread is started from the eframe creation callback, i.e.
+//!   **after** winit registered, so our `RIDEV_INPUTSINK` registration replaces winit's for the
+//!   classes a binding needs (winit then gets no raw device events for them; egui does not
+//!   need them). If winit re-registered later (e.g. a device-event filter change), ours would
+//!   be replaced and no hotkey would arrive — the PTT watchdog
+//!   ([`crate::message_window::InputGuard`]) still closes a held PTT. On rebinding or exit a
+//!   class is removed **only if the current registration targets our window**
+//!   ([`rebind_plan`]): a registration the app did not create is never removed.
 //!
 //! [`KeyFilter`] and the decoders are pure and unit-tested on every OS.
 
@@ -83,6 +95,115 @@ impl KeyBindings {
         SLOTS
             .iter()
             .any(|s| matches!(self.get(*s), Some(Hotkey::Mouse(_))))
+    }
+}
+
+/// Device classes a set of bindings needs Raw Input for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeviceClasses {
+    /// Keyboard (HID generic desktop / keyboard).
+    pub keyboard: bool,
+    /// Mouse (HID generic desktop / mouse).
+    pub mouse: bool,
+}
+
+impl DeviceClasses {
+    /// Neither class.
+    pub const NONE: Self = Self {
+        keyboard: false,
+        mouse: false,
+    };
+
+    /// Any class.
+    pub const fn any(self) -> bool {
+        self.keyboard || self.mouse
+    }
+}
+
+impl KeyBindings {
+    /// Device classes these bindings need.
+    pub fn classes(&self) -> DeviceClasses {
+        DeviceClasses {
+            keyboard: self.needs_keyboard(),
+            mouse: self.needs_mouse(),
+        }
+    }
+}
+
+/// What to (un)register when bindings change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RebindPlan {
+    /// Register (or re-register: overwrites, so no removal is needed) for our window.
+    pub register: DeviceClasses,
+    /// Remove (`RIDEV_REMOVE`, process-wide).
+    pub remove: DeviceClasses,
+}
+
+/// Rebinding decision. `old`/`new`: classes needed before/after; `owned`: classes whose
+/// current process-wide registration targets **our** window. A class is removed only if it is
+/// no longer needed **and** we own its registration (removing someone else's, e.g. winit's,
+/// would silently break it).
+pub const fn rebind_plan(
+    old: DeviceClasses,
+    new: DeviceClasses,
+    owned: DeviceClasses,
+) -> RebindPlan {
+    RebindPlan {
+        register: new,
+        remove: DeviceClasses {
+            keyboard: old.keyboard && !new.keyboard && owned.keyboard,
+            mouse: old.mouse && !new.mouse && owned.mouse,
+        },
+    }
+}
+
+/// Virtual key whose physical state confirms a held binding (`GetAsyncKeyState`; PTT
+/// watchdog). Mouse buttons 1–5 → `VK_LBUTTON`, `VK_RBUTTON`, `VK_MBUTTON`, `VK_XBUTTON1/2`;
+/// keyboard keys → themselves (generic modifiers report either side). `None`: no valid key.
+pub const fn probe_vk(k: Hotkey) -> Option<u16> {
+    match k {
+        Hotkey::Mouse(1) => Some(0x01),
+        Hotkey::Mouse(2) => Some(0x02),
+        Hotkey::Mouse(3) => Some(0x04),
+        Hotkey::Mouse(4) => Some(0x05),
+        Hotkey::Mouse(5) => Some(0x06),
+        Hotkey::Mouse(_) => None,
+        Hotkey::Keyboard(vk) if vk >= 0x07 && vk <= 0xFE => Some(vk),
+        Hotkey::Keyboard(_) => None,
+    }
+}
+
+/// Alt keys (`VK_MENU`, `VK_LMENU`, `VK_RMENU`; normalised reports are side-specific).
+pub const fn is_alt_vk(vk: u16) -> bool {
+    matches!(vk, VK_MENU | VK_LMENU | VK_RMENU)
+}
+
+/// One decoded Raw Input report (stack value, dropped right after filtering). `Debug` prints
+/// no key code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RawReport {
+    /// `RAWKEYBOARD` fields.
+    Keyboard {
+        /// `VKey`.
+        vkey: u16,
+        /// `MakeCode`.
+        make_code: u16,
+        /// `Flags`.
+        flags: u16,
+    },
+    /// `RAWMOUSE.usButtonFlags`.
+    Mouse {
+        /// Button transition flags.
+        button_flags: u16,
+    },
+}
+
+impl core::fmt::Debug for RawReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Keyboard { .. } => "Keyboard(..)",
+            Self::Mouse { .. } => "Mouse(..)",
+        })
     }
 }
 
@@ -189,6 +310,11 @@ impl KeyFilter {
         }
     }
 
+    /// A configured slot is held (as far as this filter saw).
+    pub fn held(&self, s: Slot) -> bool {
+        self.held.get(idx(s)).is_some_and(|h| *h != 0)
+    }
+
     /// A raw keyboard report (`RAWKEYBOARD` fields). Edges of configured slots go to `out`;
     /// auto-repeat produces no edge.
     pub fn keyboard(
@@ -234,24 +360,25 @@ impl KeyFilter {
 }
 
 #[cfg(windows)]
-pub use self::win::{read_input, register, unregister};
+pub use self::win::{owned_classes, read_input, rebind};
 
 #[cfg(windows)]
 mod win {
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-        RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
+        GetRawInputData, GetRegisteredRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+        RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+        RegisterRawInputDevices,
     };
 
-    use super::{KeyBindings, KeyFilter, Slot};
+    use super::{DeviceClasses, KeyBindings, RawReport, rebind_plan};
 
     /// HID usage page "generic desktop" and usages mouse / keyboard.
     const PAGE_GENERIC: u16 = 0x01;
     const USAGE_MOUSE: u16 = 0x02;
     const USAGE_KEYBOARD: u16 = 0x06;
 
-    fn devices(b: &KeyBindings, hwnd: HWND, remove: bool) -> Vec<RAWINPUTDEVICE> {
+    fn devices(c: DeviceClasses, hwnd: HWND, remove: bool) -> Vec<RAWINPUTDEVICE> {
         let mut v = Vec::with_capacity(2);
         let flags = if remove {
             RIDEV_REMOVE
@@ -260,7 +387,7 @@ mod win {
         };
         // With RIDEV_REMOVE the target must be null.
         let target = if remove { HWND::default() } else { hwnd };
-        if b.needs_keyboard() {
+        if c.keyboard {
             v.push(RAWINPUTDEVICE {
                 usUsagePage: PAGE_GENERIC,
                 usUsage: USAGE_KEYBOARD,
@@ -268,7 +395,7 @@ mod win {
                 hwndTarget: target,
             });
         }
-        if b.needs_mouse() {
+        if c.mouse {
             v.push(RAWINPUTDEVICE {
                 usUsagePage: PAGE_GENERIC,
                 usUsage: USAGE_MOUSE,
@@ -290,26 +417,48 @@ mod win {
         unsafe { RegisterRawInputDevices(list, size) }.is_ok()
     }
 
-    /// Registers the device classes the bindings need (none if nothing is bound).
-    pub fn register(b: &KeyBindings, hwnd: HWND) -> bool {
-        call(&devices(b, hwnd, false))
+    /// Classes whose current process-wide registration targets `hwnd`.
+    pub fn owned_classes(hwnd: HWND) -> DeviceClasses {
+        let mut list = [RAWINPUTDEVICE::default(); 16];
+        let mut n = u32::try_from(list.len()).unwrap_or(0);
+        let Ok(size) = u32::try_from(core::mem::size_of::<RAWINPUTDEVICE>()) else {
+            return DeviceClasses::NONE;
+        };
+        // SAFETY: `list` is writable for `n` entries of `size` bytes; on success the call
+        // writes at most `n` entries and returns their count (`u32::MAX` on failure, e.g. more
+        // than 16 registrations: then nothing is treated as ours and nothing is removed).
+        let got = unsafe { GetRegisteredRawInputDevices(Some(list.as_mut_ptr()), &mut n, size) };
+        let mut owned = DeviceClasses::NONE;
+        if got == u32::MAX {
+            return owned;
+        }
+        for d in list.iter().take(got as usize) {
+            if d.usUsagePage == PAGE_GENERIC && d.hwndTarget == hwnd {
+                if d.usUsage == USAGE_KEYBOARD {
+                    owned.keyboard = true;
+                } else if d.usUsage == USAGE_MOUSE {
+                    owned.mouse = true;
+                }
+            }
+        }
+        owned
     }
 
-    /// Removes the registrations made for `b`.
-    pub fn unregister(b: &KeyBindings) -> bool {
-        call(&devices(b, HWND::default(), true))
+    /// Moves the registration from `old` to `new` bindings for `hwnd`: registers what `new`
+    /// needs, removes only what is no longer needed **and** still ours ([`rebind_plan`]).
+    /// Returns whether the registration of `new` succeeded.
+    pub fn rebind(old: &KeyBindings, new: &KeyBindings, hwnd: HWND) -> bool {
+        let plan = rebind_plan(old.classes(), new.classes(), owned_classes(hwnd));
+        let _ = call(&devices(plan.remove, HWND::default(), true));
+        call(&devices(plan.register, hwnd, false))
     }
 
-    /// Reads one `WM_INPUT` (`lparam` = `HRAWINPUT`) into the filter. The report lives in a
-    /// stack buffer and is discarded on return.
-    pub fn read_input(lparam: LPARAM, filter: &mut KeyFilter, out: &mut dyn FnMut(Slot, bool)) {
+    /// Decodes one `WM_INPUT` (`lparam` = `HRAWINPUT`). The report lives in a stack buffer
+    /// and is discarded by the caller after filtering.
+    pub fn read_input(lparam: LPARAM) -> Option<RawReport> {
         let mut raw = RAWINPUT::default();
-        let Ok(mut size) = u32::try_from(core::mem::size_of::<RAWINPUT>()) else {
-            return;
-        };
-        let Ok(header) = u32::try_from(core::mem::size_of::<RAWINPUTHEADER>()) else {
-            return;
-        };
+        let mut size = u32::try_from(core::mem::size_of::<RAWINPUT>()).ok()?;
+        let header = u32::try_from(core::mem::size_of::<RAWINPUTHEADER>()).ok()?;
         // SAFETY: `raw` is a writable RAWINPUT of `size` bytes (keyboard and mouse reports fit;
         // HID reports, which may be larger, are not registered). The call fails rather than
         // overflow if the report does not fit.
@@ -323,21 +472,25 @@ mod win {
             )
         };
         if n == u32::MAX || n == 0 {
-            return;
+            return None;
         }
         match raw.header.dwType {
             t if t == RIM_TYPEKEYBOARD.0 => {
                 // SAFETY: the header says the union holds a keyboard report.
                 let k = unsafe { raw.data.keyboard };
-                filter.keyboard(k.VKey, k.MakeCode, k.Flags, out);
+                Some(RawReport::Keyboard {
+                    vkey: k.VKey,
+                    make_code: k.MakeCode,
+                    flags: k.Flags,
+                })
             }
             t if t == RIM_TYPEMOUSE.0 => {
                 // SAFETY: the header says the union holds a mouse report; the button-flags
                 // view of the inner union is always initialised for mouse reports.
-                let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
-                filter.mouse(flags, out);
+                let button_flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
+                Some(RawReport::Mouse { button_flags })
             }
-            _ => {}
+            _ => None,
         }
     }
 }
@@ -423,6 +576,92 @@ mod tests {
             ],
         );
         assert_eq!(out, [(Slot::Mute, true), (Slot::Mute, false)]);
+    }
+
+    /// L7: with a generic modifier binding, "left up while right still held" keeps the slot
+    /// held; only the last matching key going up releases it (checked step by step).
+    #[test]
+    fn generic_modifier_left_up_while_right_held_keeps_slot() {
+        let mut f = KeyFilter::new(KeyBindings {
+            ptt: Some(Hotkey::Keyboard(VK_MENU)),
+            ..KeyBindings::default()
+        });
+        assert_eq!(run(&mut f, &[(VK_MENU, 0x38, DOWN)]), [(Slot::Ptt, true)]);
+        assert_eq!(run(&mut f, &[(VK_MENU, 0x38, RI_KEY_E0)]), []);
+        assert_eq!(
+            run(&mut f, &[(VK_MENU, 0x38, UP)]),
+            [],
+            "left up, right still held"
+        );
+        assert!(f.held(Slot::Ptt));
+        assert_eq!(
+            run(&mut f, &[(VK_MENU, 0x38, RI_KEY_E0 | UP)]),
+            [(Slot::Ptt, false)]
+        );
+        assert!(!f.held(Slot::Ptt));
+        // Same the other way round (right up first).
+        run(&mut f, &[(VK_MENU, 0x38, DOWN), (VK_MENU, 0x38, RI_KEY_E0)]);
+        assert_eq!(run(&mut f, &[(VK_MENU, 0x38, RI_KEY_E0 | UP)]), []);
+        assert_eq!(run(&mut f, &[(VK_MENU, 0x38, UP)]), [(Slot::Ptt, false)]);
+    }
+
+    /// L4: only classes no longer needed **and** still ours are removed.
+    #[test]
+    fn rebind_never_removes_a_registration_we_do_not_own() {
+        let kb = DeviceClasses {
+            keyboard: true,
+            mouse: false,
+        };
+        let ms = DeviceClasses {
+            keyboard: false,
+            mouse: true,
+        };
+        let both = DeviceClasses {
+            keyboard: true,
+            mouse: true,
+        };
+        let none = DeviceClasses::NONE;
+        // Keyboard → mouse, keyboard registration still ours: removed.
+        let p = rebind_plan(kb, ms, both);
+        assert_eq!(p.register, ms);
+        assert_eq!(p.remove, kb);
+        // Keyboard registration was taken over (e.g. by winit): not removed.
+        let p = rebind_plan(kb, ms, ms);
+        assert_eq!(p.remove, none);
+        // Still needed: re-registered (overwrite), never removed.
+        let p = rebind_plan(both, both, both);
+        assert_eq!(p.register, both);
+        assert_eq!(p.remove, none);
+        // Exit / no bindings: remove only what is ours.
+        let p = rebind_plan(both, none, kb);
+        assert_eq!(p.register, none);
+        assert_eq!(p.remove, kb);
+        assert!(!none.any() && kb.any() && ms.any());
+        assert_eq!(
+            KeyBindings {
+                ptt: Some(Hotkey::Mouse(4)),
+                mute: Some(Hotkey::Keyboard(F13)),
+                deafen: None
+            }
+            .classes(),
+            both
+        );
+    }
+
+    #[test]
+    fn probe_keys_for_the_watchdog() {
+        assert_eq!(probe_vk(Hotkey::Mouse(1)), Some(0x01));
+        assert_eq!(probe_vk(Hotkey::Mouse(3)), Some(0x04), "VK_MBUTTON");
+        assert_eq!(probe_vk(Hotkey::Mouse(4)), Some(0x05), "VK_XBUTTON1");
+        assert_eq!(probe_vk(Hotkey::Mouse(5)), Some(0x06), "VK_XBUTTON2");
+        assert_eq!(probe_vk(Hotkey::Mouse(6)), None);
+        assert_eq!(probe_vk(Hotkey::Keyboard(F13)), Some(F13));
+        assert_eq!(probe_vk(Hotkey::Keyboard(VK_SHIFT)), Some(VK_SHIFT));
+        assert_eq!(probe_vk(Hotkey::Keyboard(0)), None);
+        assert_eq!(probe_vk(Hotkey::Keyboard(0x01)), None);
+        assert_eq!(probe_vk(Hotkey::Keyboard(0xFF)), None);
+        assert!(is_alt_vk(VK_MENU) && is_alt_vk(VK_LMENU) && is_alt_vk(VK_RMENU));
+        assert!(!is_alt_vk(VK_CONTROL) && !is_alt_vk(F13));
     }
 
     #[test]

@@ -10,8 +10,13 @@
 //! - Nothing here runs on the audio path. Nothing logs key codes, device ids/names or
 //!   addresses.
 //! - PTT (optional; default open microphone): bound only when `voice.ptt.enabled` and a PTT
-//!   key are set. Edges come back as [`UiActions::ptt`]; the app sends them with
-//!   `SessionHandle::set_ptt_gate` (→ `Controller::set_ptt_gate`). Mute/deafen always win.
+//!   key are set. Edges come back as [`UiActions::ptt`]; the app sends them through
+//!   `sv_engine::events::PttForwarder` with `SessionHandle::try_set_ptt_gate`
+//!   (→ `Controller::set_ptt_gate`). Mute/deafen always win. Every way of losing input
+//!   (lock, desktop switch, elevated foreground, PTT watchdog, platform thread exit) arrives as
+//!   a release (fail closed).
+//! - The window is hidden only while a tray icon really exists ([`PlatformBridge::tray_active`]:
+//!   the real creation result, false once the platform thread stops).
 
 #[cfg(not(windows))]
 use sv_engine::session::SessionHandle;
@@ -30,6 +35,8 @@ pub struct UiActions {
     pub show: bool,
     /// Quit (tray).
     pub quit: bool,
+    /// Hotkey health changed (registration failed / elevated foreground; UI hint in T012).
+    pub hotkey_status: Option<sv_engine::events::HotkeyStatus>,
 }
 
 /// PTT configuration the session gets: PTT mode only if a PTT key is bound too (PTT without a
@@ -76,7 +83,6 @@ mod win {
     struct HubSink {
         hub: EventHub,
         out: MailboxWriter,
-        elevated: bool,
     }
 
     const fn binding(s: Slot) -> Binding {
@@ -111,13 +117,12 @@ mod win {
                 PlatformEvent::Tray(t) => HubInput::Tray(tray_command(t)),
                 PlatformEvent::ShowRequested => HubInput::ShowRequested,
                 PlatformEvent::ElevatedForeground(e) => {
-                    if e != self.elevated {
-                        self.elevated = e;
-                        // No window title, process name or id.
-                        tracing::debug!(elevated = e, "platform: foreground elevation changed");
-                    }
-                    return;
+                    // No window title, process name or id.
+                    tracing::debug!(elevated = e, "platform: foreground elevation changed");
+                    HubInput::ElevatedForeground(e)
                 }
+                PlatformEvent::HotkeyRegistration { ok } => HubInput::HotkeyRegistration { ok },
+                PlatformEvent::TrayAvailable(a) => HubInput::TrayAvailable(a),
                 _ => return,
             };
             self.hub.input(input, now, &mut self.out);
@@ -140,7 +145,6 @@ mod win {
         reader: MailboxReader,
         retry: EngineEventRetry,
         tray_state: Option<TrayState>,
-        tray: bool,
         // Field order = drop order: the watcher posts through the proxy, stop it first.
         _watcher: Option<DeviceWatcher>,
         handle: PlatformHandle,
@@ -161,7 +165,6 @@ mod win {
             let sink = HubSink {
                 hub: EventHub::new(HotkeyBindings::from_settings(voice), HubConfig::default()),
                 out: writer,
-                elevated: false,
             };
             let cfg = PlatformConfig {
                 bindings: KeyBindings::from_settings(voice),
@@ -195,15 +198,15 @@ mod win {
                 reader,
                 retry: EngineEventRetry::new(),
                 tray_state: None,
-                tray: cfg.tray,
                 _watcher: watcher,
                 handle,
             })
         }
 
-        /// The tray icon exists (hiding the window is safe: it can be brought back).
-        pub const fn tray_active(&self) -> bool {
-            self.tray
+        /// A tray icon was really created and the platform thread still runs (hiding the
+        /// window is safe only then: it can be brought back).
+        pub fn tray_active(&self) -> bool {
+            self.handle.tray_active()
         }
 
         /// Drains the mailbox (UI thread). Engine events go to the session in order; rejected
@@ -227,6 +230,7 @@ mod win {
                 deafen_toggles: batch.deafen_toggles,
                 show: batch.show,
                 quit: batch.quit,
+                hotkey_status: batch.hotkey_status,
             }
         }
 

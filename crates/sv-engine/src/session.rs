@@ -3788,6 +3788,16 @@ impl SessionHandle {
         self.tx.try_send(Ctl::PttGate(pressed)).is_ok()
     }
 
+    /// [`Self::set_ptt_gate`], telling "queue full" (retry a release) from "session thread gone"
+    /// (nothing transmits; do not retry) (T011 L3; used by `events::PttForwarder`).
+    pub fn try_set_ptt_gate(&self, pressed: bool) -> crate::events::GateSend {
+        match self.tx.try_send(Ctl::PttGate(pressed)) {
+            Ok(()) => crate::events::GateSend::Accepted,
+            Err(mpsc::TrySendError::Full(_)) => crate::events::GateSend::Full,
+            Err(mpsc::TrySendError::Disconnected(_)) => crate::events::GateSend::Closed,
+        }
+    }
+
     /// PTT yapılandırması (T011; `Controller::set_ptt_config`). `enabled = false` açık
     /// mikrofondur (varsayılan). `false`: reddedildi (bkz. [`Self::command`]).
     #[must_use = "dolu kuyrukta yapılandırma reddedilir"]

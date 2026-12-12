@@ -144,6 +144,17 @@ impl DeviceCoalescer {
         });
     }
 
+    /// Raw notifications were lost (the bounded queue between the COM callback and the worker
+    /// was full): what changed is unknown, so both directions are treated as "default changed"
+    /// (one stream reopen each, merged with any pending burst). `bluetooth`: per direction
+    /// ([`Direction::Capture`], [`Direction::Render`]), whether the device now in use is a
+    /// Bluetooth hands-free endpoint.
+    pub fn push_resync(&mut self, bluetooth: [bool; 2], now: Instant) {
+        for (d, bt) in DIRECTIONS.into_iter().zip(bluetooth) {
+            self.push(d, RawDeviceKind::DefaultChanged, bt, now);
+        }
+    }
+
     fn due(&self, p: &Pending) -> Option<Instant> {
         let quiet = p.last.checked_add(self.cfg.quiet)?;
         let max = p.first.checked_add(self.cfg.max_delay)?;
@@ -179,6 +190,21 @@ impl DeviceCoalescer {
                 }
             }
         }
+    }
+}
+
+/// Notices new drops in a monotonically increasing "dropped" counter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DropWatch {
+    seen: u64,
+}
+
+impl DropWatch {
+    /// `true` if `total` grew since the last call (a resync is needed).
+    pub fn new_drops(&mut self, total: u64) -> bool {
+        let grew = total > self.seen;
+        self.seen = self.seen.max(total);
+        grew
     }
 }
 
@@ -351,7 +377,7 @@ mod win {
         PropVariantClear, PropVariantToStringAlloc,
     };
 
-    use super::{CoalesceConfig, DeviceCoalescer, DeviceTracker, RawNotification};
+    use super::{CoalesceConfig, DeviceCoalescer, DeviceTracker, DropWatch, RawNotification};
 
     /// Called on the watcher's worker thread with coalesced events. Must not block for long.
     pub type DeviceSink = Box<dyn FnMut(EngineEvent) + Send>;
@@ -585,6 +611,13 @@ mod win {
         let _ = ready.send(Ok(()));
         tracing::info!("device watcher: started");
         let mut coalescer = DeviceCoalescer::new(CoalesceConfig::default());
+        let mut drops = DropWatch::default();
+        let bluetooth = |tracker: &DeviceTracker, d: Direction| {
+            tracker
+                .in_use(d)
+                .and_then(|id| enumerator_name(&query, id))
+                .is_some_and(|e| super::is_bluetooth_handsfree(d, &e))
+        };
         while !stop.load(Ordering::Acquire) {
             let now = Instant::now();
             let wait = coalescer
@@ -594,16 +627,24 @@ mod win {
                 Ok(n) => {
                     let now = Instant::now();
                     for (d, kind) in tracker.resolve(&n) {
-                        let bt = tracker
-                            .in_use(d)
-                            .filter(|_| kind != super::RawDeviceKind::Removed)
-                            .and_then(|id| enumerator_name(&query, id))
-                            .is_some_and(|e| super::is_bluetooth_handsfree(d, &e));
+                        let bt = kind != super::RawDeviceKind::Removed && bluetooth(&tracker, d);
                         coalescer.push(d, kind, bt, now);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+            // Notifications were dropped (queue full): the tracked defaults may be stale and
+            // a change may have been missed. Re-query and reopen both streams (REVIEW T011 L6).
+            if drops.new_drops(dropped.load(Ordering::Acquire)) {
+                for d in [Direction::Capture, Direction::Render] {
+                    tracker.set_default(d, query_default(&query, d));
+                }
+                let bt = [
+                    bluetooth(&tracker, Direction::Capture),
+                    bluetooth(&tracker, Direction::Render),
+                ];
+                coalescer.push_resync(bt, Instant::now());
             }
             coalescer.poll(Instant::now(), &mut |e| sink(e));
         }
@@ -710,6 +751,61 @@ mod tests {
                 EngineEvent::BluetoothEndpoint {
                     direction: Direction::Capture
                 }
+            ]
+        );
+    }
+
+    /// L7: a burst that ends in `Removed` carries no Bluetooth warning (the device is gone),
+    /// even if an earlier notification of the burst was a Bluetooth endpoint.
+    #[test]
+    fn no_bluetooth_warning_on_removed() {
+        let t0 = Instant::now();
+        let mut c = DeviceCoalescer::new(CoalesceConfig::default());
+        c.push(Direction::Capture, RawDeviceKind::DefaultChanged, true, t0);
+        c.push(
+            Direction::Capture,
+            RawDeviceKind::Removed,
+            false,
+            t0 + Duration::from_millis(10),
+        );
+        let out = collect(&mut c, t0 + Duration::from_secs(2));
+        assert_eq!(
+            out,
+            [EngineEvent::AudioDevice {
+                direction: Direction::Capture,
+                change: DeviceChange::Removed
+            }]
+        );
+    }
+
+    /// L6: dropped raw notifications trigger one reopen of both streams.
+    #[test]
+    fn dropped_notifications_trigger_a_resync() {
+        let mut w = DropWatch::default();
+        assert!(!w.new_drops(0));
+        assert!(w.new_drops(3));
+        assert!(!w.new_drops(3), "same count: no second resync");
+        assert!(w.new_drops(4));
+        let t0 = Instant::now();
+        let mut c = DeviceCoalescer::new(CoalesceConfig::default());
+        // A pending FormatChanged is merged with the resync (DefaultChanged ranks higher).
+        c.push(Direction::Render, RawDeviceKind::FormatChanged, false, t0);
+        c.push_resync([false, true], t0);
+        let out = collect(&mut c, t0 + Duration::from_secs(2));
+        assert_eq!(
+            out,
+            [
+                EngineEvent::AudioDevice {
+                    direction: Direction::Capture,
+                    change: DeviceChange::DefaultChanged
+                },
+                EngineEvent::AudioDevice {
+                    direction: Direction::Render,
+                    change: DeviceChange::DefaultChanged
+                },
+                EngineEvent::BluetoothEndpoint {
+                    direction: Direction::Render
+                },
             ]
         );
     }
