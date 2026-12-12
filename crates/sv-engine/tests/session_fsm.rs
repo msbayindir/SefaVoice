@@ -2769,7 +2769,7 @@ fn key_mismatch_drops_that_address_and_continues_until_exhausted() {
     r.cmd(SessionCommand::CallPairedPeer);
     let (g, _) = pinned_dial_addrs(&r).unwrap();
     // Sürücü: ilk adres yanlış anahtar, diğerleri yanıtsız.
-    r.s.dial_addr_mismatch(PeerAddr::new(sock(list[0])));
+    r.s.dial_addr_mismatch(g, PeerAddr::new(sock(list[0])));
     r.s.dial_result(g, Err(NetError::Timeout), r.now);
     r.pump();
     assert_eq!(r.s.state(), SessionState::Connecting);
@@ -2815,7 +2815,7 @@ fn key_mismatch_of_all_addresses_and_rejection_are_fatal() {
     r.s.set_peer_address(PeerAddr::new(sock("198.51.100.4:47000")));
     r.cmd(SessionCommand::CallPairedPeer);
     let (g, _) = pinned_dial_addrs(&r).unwrap();
-    r.s.dial_addr_mismatch(PeerAddr::new(sock("198.51.100.4:47000")));
+    r.s.dial_addr_mismatch(g, PeerAddr::new(sock("198.51.100.4:47000")));
     r.s.dial_result(g, Err(NetError::PeerKeyMismatch), r.now);
     r.pump();
     assert_eq!(r.s.state(), SessionState::Idle);
@@ -2877,4 +2877,119 @@ fn host_pairing_stores_response_address_before_incoming_source() {
     r.tick();
     assert_eq!(r.s.state(), SessionState::Connected);
     assert_eq!(stored(st.as_ref()), vec![joiner_addr, nat_src]);
+}
+
+// ---------------------------------------------------------------------------
+// T010-B bakım turu (DÜŞÜK-C, DÜŞÜK-D, DÜŞÜK-E)
+// ---------------------------------------------------------------------------
+
+const MAX_CANDIDATES: usize = sv_core::net::control::MAX_CANDIDATES;
+
+/// DÜŞÜK-C: davetle katılma aramasında bildirilen adres uyuşmazlığı sabitlenmiş eşin adres
+/// listesine dokunmaz (yalnız `DialPinned` kuşağı eleme yapar).
+#[test]
+fn invite_dial_mismatch_does_not_touch_pinned_peer_addresses() {
+    let list = ["192.168.1.21:47000", "192.168.1.22:47000"];
+    let mut r = Rig::new(store_with_addrs(BIG_PEER, &list));
+    // Başka bir host'un daveti; adayı sabitlenmiş eşin kayıtlı adresiyle aynı.
+    let code = invite_text(
+        key(SMALL_PEER),
+        sock(list[0]),
+        Duration::from_secs(300),
+        unix_now(),
+    );
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    let g = r.last_dial_generation().unwrap();
+    r.s.dial_addr_mismatch(g, PeerAddr::new(sock(list[0])));
+    assert_eq!(r.s.addr_mismatch_count(), 0, "davet kuşağı sayılmadı");
+    r.cmd(SessionCommand::CancelInvite);
+    assert_eq!(r.s.state(), SessionState::Idle);
+    r.take_actions();
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(addrs, vec![sock(list[0]), sock(list[1])]);
+    // Sabit kip kuşağında aynı bildirim elemeyi yapar.
+    r.s.dial_addr_mismatch(g, PeerAddr::new(sock(list[0])));
+    assert_eq!(r.s.addr_mismatch_count(), 1);
+}
+
+/// DÜŞÜK-D: D1 elemesi yalnız süreç belleğindedir. Sonraki başarılı bağlantıda diske yazılan
+/// listede elenen adres **korunur** ve sona düşer; o süreçte aramada atlanmaya devam eder.
+#[test]
+fn eliminated_address_is_kept_on_disk_but_moved_last() {
+    let list = [
+        "192.168.1.21:47000",
+        "192.168.1.22:47000",
+        "192.168.1.23:47000",
+    ];
+    let st = store_with_addrs(BIG_PEER, &list);
+    let mut r = Rig::new(st.clone());
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = pinned_dial_addrs(&r).unwrap();
+    r.s.dial_addr_mismatch(g, PeerAddr::new(sock(list[0])));
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    let (g, a) = next_pinned_dial(&mut r);
+    assert_ne!(a, sock(list[0]));
+    // Eş ikinci adreste bağlanır (bizim aramamız): o adres başa, elenen adres sona.
+    let (l, _p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.at(sock(list[1]))), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![sock(list[1]), sock(list[2]), sock(list[0])]
+    );
+}
+
+/// DÜŞÜK-E: o turda aranan adreslerin hepsi yanlış anahtar verse de halkada aranmamış adres
+/// kaldıysa (kayıtlı + eşin bildirdiği adresler > tur başına [`MAX_CANDIDATES`]) arama
+/// ölümcül değildir; sonraki tur kalan adresleri arar.
+#[test]
+fn key_mismatch_with_addresses_left_is_not_fatal() {
+    let stored_list = [
+        "198.51.100.1:47000",
+        "198.51.100.2:47000",
+        "198.51.100.3:47000",
+        "198.51.100.4:47000",
+    ];
+    let (mut r, p) = connected_decider(&stored_list);
+    let learned = [
+        "203.0.113.31:47000",
+        "203.0.113.32:47000",
+        "203.0.113.33:47000",
+        "203.0.113.34:47000",
+        "203.0.113.35:47000",
+        "203.0.113.36:47000",
+    ];
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&learned),
+    }));
+    r.tick();
+    r.take_actions();
+    p.push(TransportEvent::Closed {
+        code: None,
+        by_peer: false,
+    });
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Reconnecting);
+    let mut found = None;
+    for _ in 0..200 {
+        found = pinned_dial_addrs(&r);
+        if found.is_some() {
+            break;
+        }
+        r.advance(Duration::from_millis(100));
+    }
+    let (g, first_round) = found.expect("yeniden arama yok");
+    r.take_actions();
+    assert_eq!(first_round.len(), MAX_CANDIDATES);
+    r.s.dial_result(g, Err(NetError::PeerKeyMismatch), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Reconnecting, "ölümcül sayıldı");
+    assert!(!r.errors().contains(&text::KEY_MISMATCH));
+    let (_, _) = next_pinned_dial(&mut r);
+    let (_, rest) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(rest.len(), 10 - MAX_CANDIDATES);
+    assert!(rest.iter().all(|a| !first_round.contains(a)), "{rest:?}");
 }
