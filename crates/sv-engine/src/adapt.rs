@@ -27,14 +27,19 @@
 //!   kademe aşağı (hızlı). Kuyruk kaynaklı sonraki adım, kuyruğun önceki adımdakinden de
 //!   yüksek olmasını ister. Yalnız kayıp kaynaklı inişin tabanı 32 kbps'tir (FEC çalışır);
 //!   24 kbps (FEC'siz) yalnız kuyruk/atım kanıtıyla. Temiz
-//!   koşul [`RateConfig::up_hold_ms`] sürünce bir kademe yukarı (yavaş). Yukarı adımdan kısa
-//!   süre sonra yeniden tıkanırsa bekleme ikiye katlanır (2 → 4 → … ≤
-//!   [`RateConfig::up_hold_max_ms`] = 30 s); 60 s aşağı adımsız sakinlikte tabana döner.
-//!   **Ödünleşim (ayar noktası `up_hold_max_ms`):** kısa bozulmada (≤ 1 başarısız deneme)
-//!   toparlanma ≤ 5 s içinde başlar (T009 kabul 3); uzun darboğazda denemeler seyrekleşir
-//!   (salınım yok, ~30 s'de bir deneme) ve darboğaz kalktıktan sonra toparlanma da en çok
-//!   o kadar gecikir. Kalıcı darboğaz ile darboğazın kalkması ağ ölçümünden ayırt edilemez;
-//!   sık deneme kuyruk/gecikme sıçraması (oyun ping'i) demektir.
+//!   koşul [`RateConfig::up_hold_ms`] sürünce bir kademe yukarı (yavaş). Yukarı adımdan
+//!   [`RateConfig::probe_fail_window_ms`] içinde yeniden tıkanırsa deneme başarısızdır; her
+//!   ikinci ardışık başarısızlıkta bekleme ikiye katlanır (2 → 4 → 8 → 16 s =
+//!   [`RateConfig::up_hold_max_ms`]); deneme bu süre boyunca tıkanmadan geçerse (başarılı
+//!   deneme) ve son başarısız denemenin bitrate'ine ulaşmışsa bekleme yarıya iner (tabana
+//!   kadar) ve başarısızlık sayacı sıfırlanır; ayrıca 60 s aşağı adımsız sakinlikte tabana
+//!   döner.
+//!   **Kabul 3 (entegratör kararıyla düzeltilmiş, 2026-12-12):** yaklaşık 30 s'den kısa
+//!   bozulmalardan sonra toparlanma ≤ 5 s içinde başlar; uzun darboğazdan sonra en çok
+//!   `up_hold_max_ms` + 3 s (16 + 3 = 19 s). **Ödünleşim (ayar noktası `up_hold_max_ms`):**
+//!   uzun darboğazda denemeler seyrekleşir (salınım yok, ~16 s'de bir deneme); kalıcı darboğaz
+//!   ile darboğazın kalkması ağ ölçümünden ayırt edilemez; sık deneme kuyruk/gecikme sıçraması
+//!   (oyun ping'i) demektir.
 //! - **Asgari bekleme:** iki parametre değişikliği arasında ≥ [`RateConfig::min_dwell_ms`]
 //!   (1 s; T005-D6). Frame süresi hiç değiştirilmez (alıcı şerit geçişi tetiklenmez).
 //!
@@ -87,7 +92,8 @@ pub struct RateConfig {
     pub up_hold_ms: u32,
     /// Yukarı bekleme süresinin üst sınırı (ms; geri çekilme).
     pub up_hold_max_ms: u32,
-    /// Yukarı adımdan sonra bu süre (ms) içinde tıkanırsa deneme başarısız sayılır.
+    /// Yukarı adımdan sonra bu süre (ms) içinde tıkanırsa deneme başarısız sayılır (bekleme
+    /// her ikinci ardışık başarısızlıkta ikiye katlanır); tıkanmadan geçerse başarılı sayılır.
     pub probe_fail_window_ms: u32,
     /// Bu kadar (ms) aşağı adım olmazsa bekleme süreleri tabana döner.
     pub calm_reset_ms: u32,
@@ -110,7 +116,7 @@ impl Default for RateConfig {
             queue_delay_clear_ms: 30,
             congestion_loss_permille: 150,
             up_hold_ms: 2_000,
-            up_hold_max_ms: 30_000,
+            up_hold_max_ms: 16_000,
             probe_fail_window_ms: 8_000,
             calm_reset_ms: 60_000,
             min_dwell_ms: 1_000,
@@ -241,6 +247,10 @@ pub struct RateStats {
     pub reports_ignored: u64,
     /// Asgari bekleme yüzünden ertelenen karar.
     pub deferred: u64,
+    /// Başarılı yukarı deneme (bekleme yarıya indi).
+    pub probe_successes: u64,
+    /// Başarısız yukarı deneme (her ikincisinde bekleme ikiye katlanır).
+    pub probe_failures: u64,
 }
 
 /// Saf karar makinesi (zaman dışarıdan, ms).
@@ -259,6 +269,15 @@ pub struct RateController {
     clean_since: Option<u64>,
     last_up_at: Option<u64>,
     last_down_at: Option<u64>,
+    /// Sonucu henüz bilinmeyen yukarı denemenin anı (yukarı adım ya da bitrate'i artıran FEC
+    /// kapatma).
+    probe_at: Option<u64>,
+    /// Art arda başarısız deneme sayısı (iki başarısızlıkta bir bekleme ikiye katlanır).
+    probe_fail_streak: u8,
+    /// Son başarısız denemenin hedef bitrate'i: başarılı deneme beklemeyi yalnız bu bitrate'e
+    /// (ya da üstüne) ulaşınca kısaltır — darboğazın altındaki kademeye "başarılı" dönüş
+    /// (24 → 32 kbps) kalıcı darboğazda denemeleri sıklaştırmasın.
+    failed_probe_bps: Option<u32>,
     up_hold_ms: u32,
     last_change_at: Option<u64>,
     sent: EncoderParams,
@@ -289,6 +308,9 @@ impl RateController {
             clean_since: None,
             last_up_at: None,
             last_down_at: None,
+            probe_at: None,
+            probe_fail_streak: 0,
+            failed_probe_bps: None,
             up_hold_ms: cfg.up_hold_ms,
             last_change_at: None,
             sent: profile::quality(),
@@ -323,6 +345,11 @@ impl RateController {
     /// Süzülmüş kayıp (binde).
     pub fn filtered_loss_permille(&self) -> u16 {
         u16::try_from(self.loss_ewma_milli / 1_000).unwrap_or(1000)
+    }
+
+    /// Şu anki yukarı bekleme süresi (ms; geri çekilmeyle `up_hold_ms`..=`up_hold_max_ms`).
+    pub const fn up_hold_ms(&self) -> u32 {
+        self.up_hold_ms
     }
 
     /// Sayaçlar.
@@ -409,6 +436,23 @@ impl RateController {
         {
             self.up_hold_ms = cfg.up_hold_ms;
         }
+        // Yukarı deneme pencere boyunca tıkanmadan geçti: bekleme yarıya iner (uzun darboğazdan
+        // sonra toparlanmanın sonraki adımları 16 s beklemesin).
+        if self
+            .probe_at
+            .is_some_and(|t| now_ms.saturating_sub(t) >= u64::from(cfg.probe_fail_window_ms))
+        {
+            self.probe_at = None;
+            if self
+                .failed_probe_bps
+                .is_none_or(|b| self.sent.bitrate_bps >= b)
+            {
+                self.probe_fail_streak = 0;
+                self.failed_probe_bps = None;
+                self.up_hold_ms = (self.up_hold_ms / 2).max(cfg.up_hold_ms);
+                self.stats.probe_successes = self.stats.probe_successes.saturating_add(1);
+            }
+        }
         if self
             .fec_off_at
             .is_none_or(|t| now_ms.saturating_sub(t) >= u64::from(cfg.calm_reset_ms))
@@ -447,9 +491,17 @@ impl RateController {
                 // FEC kapanınca kademe FEC'li bitrate'in hemen üstüne çekilir: FEC açıkken
                 // kademe "bedavaya" tırmanmış olabilir (Dayanıklı ≤ 40 kbps); doğrulanmamış
                 // 64 kbps'e tek adımda sıçranmaz. Sonraki adım yeni bir temiz süre ister.
-                self.rung = self.rung.max(rung_just_above(self.sent.bitrate_bps));
-                self.clean_since = Some(now_ms);
-                self.last_up_at = Some(now_ms);
+                let before = self.sent.bitrate_bps;
+                self.rung = self.rung.max(rung_just_above(before));
+                // Bitrate artıyorsa (40 `Dayanıklı` → 48 `Kalite`) bu bir yukarı denemedir:
+                // sonraki adım yeni bir temiz süre ister, tıkanırsa deneme başarısızdır. Aynı
+                // bitrate'te FEC kapatmak (32 `Dayanıklı` → 32 `Kalite`) deneme sayılmaz:
+                // birikmiş temiz süre korunur (toparlanma FEC kapatma beklemesi kadar gecikmez).
+                if profile::for_rung(self.rung, false, 0).bitrate_bps > before {
+                    self.clean_since = Some(now_ms);
+                    self.last_up_at = Some(now_ms);
+                    self.probe_at = Some(now_ms);
+                }
             }
         } else {
             self.loss_low_since = None;
@@ -489,13 +541,25 @@ impl RateController {
                 .is_none_or(|q| q <= cfg.queue_delay_clear_ms);
         if congested {
             self.clean_since = None;
+            // Deneme sırasında tıkanıklık: başarılı sayılmaz (adım atılamasa da).
+            self.probe_at = None;
             if self.rung < floor_rung && self.dwell_ok(now_ms) {
                 if self
                     .last_up_at
                     .is_some_and(|t| now_ms.saturating_sub(t) < u64::from(cfg.probe_fail_window_ms))
                 {
-                    self.up_hold_ms = self.up_hold_ms.saturating_mul(2).min(cfg.up_hold_max_ms);
+                    // Başarısız deneme. Bekleme her **ikinci** ardışık başarısızlıkta ikiye
+                    // katlanır: tek başarısız deneme beklemeyi büyütmez, böylece ≈ 30 s'den kısa
+                    // bozulmalarda bekleme ≤ 4 s kalır (kabul 3, ≤ 5 s); kalıcı darboğazda
+                    // ≈ 45 s'de üst sınıra (16 s) ulaşır.
+                    self.probe_fail_streak = self.probe_fail_streak.saturating_add(1);
+                    self.failed_probe_bps = Some(self.sent.bitrate_bps);
+                    if self.probe_fail_streak.is_multiple_of(2) {
+                        self.up_hold_ms = self.up_hold_ms.saturating_mul(2).min(cfg.up_hold_max_ms);
+                    }
+                    self.stats.probe_failures = self.stats.probe_failures.saturating_add(1);
                 }
+                self.probe_at = None;
                 self.rung = self.rung.saturating_add(1);
                 self.last_down_at = Some(now_ms);
                 self.congested_streak = 0;
@@ -513,6 +577,7 @@ impl RateController {
             {
                 self.rung = self.rung.saturating_sub(1);
                 self.last_up_at = Some(now_ms);
+                self.probe_at = Some(now_ms);
                 // Sonraki adım için temiz süre yeniden sayılır.
                 self.clean_since = Some(now_ms);
                 self.stats.steps_up = self.stats.steps_up.saturating_add(1);
@@ -553,6 +618,76 @@ impl RateController {
     }
 }
 
+/// Karşının alıcı raporu için tazelik kapısı: **her rapor karara en çok bir kez girer**
+/// (T009-W bayat rapor kuralı; T009 düzeltme M1).
+///
+/// Pipeline yalnız *son* raporu ve alınan rapor sayacını tutar. Kapı her karar turunda sayacı
+/// görür: sayaç değiştiyse son rapor yenidir ve karara girer; değişmediyse (rapor gelmedi ya da
+/// karşının raporları kesildi) o tur raporsuz verilir (yalnız yerel yol istatistiği; süzülmüş
+/// kayıp yerel örnekle yaşlanır). Bayat rapor hiçbir zaman yeniden sayılmaz.
+///
+/// **Neden yaş penceresi değil (M1 bulgusu):** T009-W'deki 2,5 s pencere, rapor karar turundan
+/// hemen sonra geldiğinde (rapor ve karar aralıkları ikisi de ~1 s; dönüş gecikmesi jitter'i
+/// faz sınırında) önceki raporu ikinci kez saydırıyordu. Bozma matrisinde (aynı kapıyla) bu,
+/// yalnız jitter'li "gecikme 200 ±50" senaryosunda birkaç geç paketi iki kez süzgece sokup
+/// FEC'i (`Dayanıklı`, 40 kbps) açtırdı; tek kullanımda açılmaz. Bedeli: iki rapor aynı tura
+/// düşerse yalnız sonuncusu kullanılır (pipeline yalnız sonuncuyu tutar).
+/// [`EncoderAdapter`] ve bozma matrisi (`tests/adapt_matrix.rs`) **aynı** kapıyı kullanır.
+///
+/// ```
+/// use sv_core::net::datagram::ReceiverReport;
+/// use sv_engine::adapt::ReportFreshness;
+///
+/// let r = ReceiverReport { interval_ms: 1000, expected: 50, received: 40, ..Default::default() };
+/// let mut g = ReportFreshness::default();
+/// assert_eq!(g.select(1, Some(r)), Some(r)); // yeni rapor
+/// assert_eq!(g.select(1, Some(r)), None); // aynı rapor yeniden sayılmaz
+/// assert_eq!(g.stale_evals(), 1);
+/// assert_eq!(g.select(2, Some(r)), Some(r)); // sonraki rapor
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReportFreshness {
+    /// Son turda görülen alınan rapor sayısı.
+    seen: u64,
+    /// Yeni rapor olmadığı için raporsuz verilen tur.
+    stale_evals: u64,
+}
+
+impl ReportFreshness {
+    /// Bir karar turu: `received` pipeline'ın alınan rapor sayacı, `latest` son rapor. Karara
+    /// girecek raporu döndürür (yalnız sayaç değiştiyse).
+    pub fn select(
+        &mut self,
+        received: u64,
+        latest: Option<ReceiverReport>,
+    ) -> Option<ReceiverReport> {
+        if received != self.seen {
+            self.seen = received;
+            latest
+        } else {
+            if latest.is_some() {
+                self.stale_evals = self.stale_evals.saturating_add(1);
+            }
+            None
+        }
+    }
+
+    /// Son turda görülen rapor sayacı.
+    pub const fn seen(&self) -> u64 {
+        self.seen
+    }
+
+    /// Önceki rapor olduğu halde yeni rapor gelmediği için raporsuz verilen tur sayısı.
+    pub const fn stale_evals(&self) -> u64 {
+        self.stale_evals
+    }
+
+    /// Yeni pipeline: sayaç unutulur (tanı sayacı korunur).
+    pub fn reset(&mut self) {
+        self.seen = 0;
+    }
+}
+
 /// Denetleyiciye bağlı encoder uyarlayıcısı (oturum thread'i; RT dışı).
 ///
 /// Oturumun periyodik bakımında (`Session::tick`, ~20–100 ms) çağrılır; kararı en çok
@@ -560,13 +695,16 @@ impl RateController {
 /// alınan rapor sayacı geri gitti) baştan başlar. Oturum her görüşmenin pipeline'ı başlarken
 /// ayrıca [`Self::reset`] çağırır (önceki görüşmenin durumu taşınmaz).
 ///
-/// **Bayat rapor (T009-W):** pipeline yalnız *son* alıcı raporunu tutar; karşının raporları
-/// kesilirse aynı rapor her saniye yeniden okunurdu ve kayıp tahmini (ör. FEC/düşük kademe)
-/// sonsuza dek sabit kalırdı. Uyarlayıcı pipeline'ın alınan rapor sayacını izler ve son
-/// **yeni** raporun geliş anını tutar: rapor en çok [`REPORT_MAX_AGE_MS`] yaşındaysa karara
-/// girer (rapor ve karar aralıkları ikisi de ~1 s; faz kayması yüzünden her karara yeni rapor
-/// düşmez — kısa yaş payı raporlar akarken ağırlığı değiştirmez); daha eskiyse karar yalnız
-/// yerel yol istatistiğiyle verilir ve süzülmüş kayıp yaşlanır.
+/// **Bayat rapor (T009-W, M1):** karşının raporu [`ReportFreshness`] kuralıyla, her rapor en
+/// çok bir kez karara girer.
+///
+/// **Uygulanan parametre denetimi (T009 düzeltme L4):** TX thread'inin bildirdiği etkin bitrate
+/// (`PipelineSnapshot::encoder_bitrate_bps`) denetleyicinin son gönderdiğinden art arda
+/// [`RESEND_AFTER_MISMATCHED_EVALS`] karar turu farklıysa (komut kayboldu/reddedildi) son
+/// parametreler yeniden gönderilir — en çok bu kadar turda bir (sınırlı, meşgul döngü yok).
+///
+/// **Yol istatistiği:** `path` yalnız karar turunda kullanılır; arada gelen değer yok sayılır.
+/// Çağıran [`Self::is_due`] ile `path_stats()` çağrısını karar turlarına indirebilir.
 #[derive(Debug)]
 pub struct EncoderAdapter {
     ctrl: RateController,
@@ -574,21 +712,19 @@ pub struct EncoderAdapter {
     last_eval_ms: Option<u64>,
     pending: Option<EncoderParams>,
     last_tx_frames: u64,
-    /// Son karar turunda görülen alınan rapor sayısı (pipeline sayacı).
-    seen_reports: u64,
-    /// Son yeni raporun görüldüğü karar anı (ms, `epoch`'tan).
-    report_at_ms: Option<u64>,
-    /// Yeni rapor gelmediği için raporsuz verilen karar turu (gözlem/test).
-    stale_report_evals: u64,
+    reports: ReportFreshness,
+    /// Etkin bitrate'in denetleyicininkinden farklı görüldüğü ardışık karar turu.
+    mismatched_evals: u8,
+    param_resends: u64,
     send_failures: u64,
 }
 
 /// Uyarlayıcının karar aralığı (ms): alıcı raporu saniyede bir gelir.
 pub const EVAL_INTERVAL_MS: u64 = 1_000;
 
-/// Karşının son raporunun karara girebileceği en büyük yaş (ms; yeni raporun görüldüğü karar
-/// turundan). Rapor aralığı 1 s: iki rapor kaçarsa (≈ 2,5 s) rapor bayat sayılır.
-pub const REPORT_MAX_AGE_MS: u64 = 2_500;
+/// Etkin bitrate bu kadar ardışık karar turu denetleyicininkinden farklıysa parametreler
+/// yeniden gönderilir (gönderim TX'te bir frame içinde uygulanır; tek turluk fark olağandır).
+pub const RESEND_AFTER_MISMATCHED_EVALS: u8 = 2;
 
 impl EncoderAdapter {
     /// Kurar.
@@ -599,9 +735,9 @@ impl EncoderAdapter {
             last_eval_ms: None,
             pending: None,
             last_tx_frames: 0,
-            seen_reports: 0,
-            report_at_ms: None,
-            stale_report_evals: 0,
+            reports: ReportFreshness::default(),
+            mismatched_evals: 0,
+            param_resends: 0,
             send_failures: 0,
         }
     }
@@ -614,13 +750,18 @@ impl EncoderAdapter {
         self.last_eval_ms = None;
         self.pending = None;
         self.last_tx_frames = 0;
-        self.seen_reports = 0;
-        self.report_at_ms = None;
+        self.reports.reset();
+        self.mismatched_evals = 0;
     }
 
-    /// Rapor [`REPORT_MAX_AGE_MS`]'den eski olduğu için raporsuz verilen karar turu sayısı.
+    /// Yeni rapor gelmediği için raporsuz verilen karar turu sayısı ([`ReportFreshness`]).
     pub const fn stale_report_evals(&self) -> u64 {
-        self.stale_report_evals
+        self.reports.stale_evals()
+    }
+
+    /// Etkin bitrate farklı kaldığı için parametrelerin yeniden gönderilme sayısı (L4).
+    pub const fn param_resends(&self) -> u64 {
+        self.param_resends
     }
 
     /// Karar makinesi (gözlem).
@@ -633,8 +774,21 @@ impl EncoderAdapter {
         self.send_failures
     }
 
+    /// `now` anında [`Self::tick`] bir karar turu yapar mı (yoksa `path` yok sayılır).
+    /// Çağıran bununla `Transport::path_stats` çağrısını karar turlarına indirebilir.
+    pub fn is_due(&self, now: Instant) -> bool {
+        match (self.epoch, self.last_eval_ms) {
+            (Some(epoch), Some(t)) => {
+                let now_ms = u64::try_from(now.saturating_duration_since(epoch).as_millis())
+                    .unwrap_or(u64::MAX);
+                now_ms.saturating_sub(t) >= EVAL_INTERVAL_MS
+            }
+            _ => true,
+        }
+    }
+
     /// Bir bakım turu. `path`: etkin bağlantının [`sv_core::net::transport::Transport::path_stats`]
-    /// değeri (bağlantı yoksa `None`).
+    /// değeri (bağlantı yoksa `None`); yalnız karar turunda kullanılır.
     pub fn tick(&mut self, now: Instant, controller: &mut Controller, path: Option<PathStats>) {
         let Some(p) = controller.pipeline_mut() else {
             self.reset();
@@ -644,7 +798,7 @@ impl EncoderAdapter {
         // rapor kadar yenidir.
         let reports = p.metrics().peer_reports.load(Ordering::Acquire);
         let snap = p.snapshot();
-        if snap.tx_frames < self.last_tx_frames || reports < self.seen_reports {
+        if snap.tx_frames < self.last_tx_frames || reports < self.reports.seen() {
             // Yeni pipeline: encoder varsayılanla başladı.
             self.reset();
         }
@@ -657,25 +811,23 @@ impl EncoderAdapter {
             .is_none_or(|t| now_ms.saturating_sub(t) >= EVAL_INTERVAL_MS);
         if due {
             self.last_eval_ms = Some(now_ms);
-            if reports != self.seen_reports {
-                self.seen_reports = reports;
-                self.report_at_ms = Some(now_ms);
-            }
-            let fresh = self
-                .report_at_ms
-                .is_some_and(|t| now_ms.saturating_sub(t) <= REPORT_MAX_AGE_MS);
-            let report = if fresh {
-                snap.peer_report
+            // L4: önceki turların gönderimi TX'te uygulandı mı? (0: TX henüz bildirmedi.)
+            let applied = snap.encoder_bitrate_bps;
+            if self.pending.is_none() && applied != 0 && applied != self.ctrl.current().bitrate_bps
+            {
+                self.mismatched_evals = self.mismatched_evals.saturating_add(1);
             } else {
-                // Bayat rapor yeniden sayılmaz; kayıp tahmini yerel yolla yaşlanır.
-                if snap.peer_report.is_some() {
-                    self.stale_report_evals = self.stale_report_evals.saturating_add(1);
-                }
-                None
-            };
+                self.mismatched_evals = 0;
+            }
+            let report = self.reports.select(reports, snap.peer_report);
             let input = RateInput { report, path };
             if let Some(params) = self.ctrl.tick(now_ms, &input) {
                 self.pending = Some(params);
+                self.mismatched_evals = 0;
+            } else if self.mismatched_evals >= RESEND_AFTER_MISMATCHED_EVALS {
+                self.pending = Some(self.ctrl.current());
+                self.mismatched_evals = 0;
+                self.param_resends = self.param_resends.saturating_add(1);
             }
         }
         if let Some(params) = self.pending.take()

@@ -5,6 +5,13 @@
 //! jitter buffer en eski frame'leri atarak hedefe döner ("en eski ses atılır, biriktirilmez").
 //! Uyarlamalı hedef T009'dadır.
 //!
+//! **Genişletme (stretch) açık izinlidir (T009 düzeltme M2):** jitter buffer konumu
+//! ilerletmeden PLC ile genişletmeyi yalnız politika [`PlayoutAdjust::Decelerate`] derse yapar.
+//! [`FixedPolicy`] **hiçbir yapılandırmada** `Decelerate` döndürmez; böylece uyarlama kapalıyken
+//! (her hedef/fazlalık değeriyle) tampon T003 davranışındadır. Yalnız [`AdaptivePolicy`]
+//! genişletmeyi ister. (Yetenek `JitterPolicy` sözleşmesine ayrı bir yöntem olarak eklenmedi:
+//! sözleşme `sv-core`'dadır; `Decelerate` zaten "genişlet" önerisinin kendisidir.)
+//!
 //! ```
 //! use sv_core::pipeline::{JitterPolicy, PlayoutAdjust};
 //! use sv_jitter::policy::FixedPolicy;
@@ -64,13 +71,12 @@ impl JitterPolicy for FixedPolicy {
         self.target_ms
     }
 
-    /// `Accelerate`: derinlik > hedef + fazlalık. `Decelerate`: derinlik + fazlalık < hedef
-    /// (yalnız öneri; sabit tampon buna göre davranmaz, T009 kullanır). Diğer: `Normal`.
+    /// `Accelerate`: derinlik > hedef + fazlalık. Diğer her durumda `Normal`: sabit politika
+    /// **asla** `Decelerate` döndürmez (genişletme yalnız uyarlamalı politikada açılır; T003
+    /// davranışı her `FixedPolicy::new(hedef, fazlalık)` için korunur — T009 düzeltme M2).
     fn playout_adjust(&self, depth_ms: u32) -> PlayoutAdjust {
         if depth_ms > self.target_ms.saturating_add(self.max_excess_ms) {
             PlayoutAdjust::Accelerate
-        } else if depth_ms.saturating_add(self.max_excess_ms) < self.target_ms {
-            PlayoutAdjust::Decelerate
         } else {
             PlayoutAdjust::Normal
         }
@@ -100,11 +106,27 @@ pub struct AdaptiveConfig {
     pub hysteresis_ms: u32,
     /// Hedefin üstünde izin verilen fazlalık (ms); aşılınca en eski frame'ler atılır.
     pub max_excess_ms: u32,
+    /// Yakın geçmiş penceresi (ms; [`ADAPTIVE_RECENT_BUCKET_MS`]'lik kovalar, en çok
+    /// [`ADAPTIVE_RECENT_BUCKETS`] kova). İstenen hedef `min(uzun pencere yüzdeliği, bu
+    /// penceredeki en büyük gecikme)`'ten hesaplanır: tıkanıklık bitince uzun pencere (≈ 10 s)
+    /// eski yüksek gecikmeleri taşırken hedef yakın geçmişe göre küçülebilir (T009 düzeltme M4).
+    /// 0: kural kapalı.
+    pub recent_window_ms: u32,
+    /// Hızlı küçültme eşiği (ms): etkin hedef istenenden en az bu kadar büyükse küçültme
+    /// [`Self::fast_shrink_hold_ms`]'de bir, farkın yarısı kadar (5 ms'ye yuvarlı,
+    /// [`Self::fast_shrink_max_step_ms`] ile sınırlı) adımlarla yapılır. Altında yavaş kural.
+    /// 0: hızlı küçültme kapalı.
+    pub fast_shrink_gap_ms: u32,
+    /// Hızlı küçültme bekleme süresi (ms).
+    pub fast_shrink_hold_ms: u32,
+    /// Hızlı küçültmede tek adımın üst sınırı (ms).
+    pub fast_shrink_max_step_ms: u32,
 }
 
 impl Default for AdaptiveConfig {
     /// Alt sınır 40 ms (bugünkü sabit hedef; uyarlama yalnız büyütür), p95 + 20 ms, küçültme
-    /// 2 s'de bir 10 ms (yavaş), histerezis 10 ms, fazlalık 60 ms.
+    /// 2 s'de bir 10 ms (yavaş), histerezis 10 ms, fazlalık 60 ms. Fark ≥ 30 ms ise hızlı
+    /// küçültme (0,5 s'de bir, farkın yarısı, ≤ 50 ms); yakın geçmiş penceresi 4 s.
     fn default() -> Self {
         Self {
             min_target_ms: FixedPolicy::DEFAULT_TARGET_MS,
@@ -115,6 +137,10 @@ impl Default for AdaptiveConfig {
             shrink_step_ms: 10,
             hysteresis_ms: 10,
             max_excess_ms: FixedPolicy::DEFAULT_MAX_EXCESS_MS,
+            recent_window_ms: 4_000,
+            fast_shrink_gap_ms: 30,
+            fast_shrink_hold_ms: 500,
+            fast_shrink_max_step_ms: 50,
         }
     }
 }
@@ -138,6 +164,24 @@ impl AdaptiveConfig {
             max_excess_ms: self
                 .max_excess_ms
                 .clamp(FixedPolicy::MIN_EXCESS_MS, FixedPolicy::MAX_EXCESS_MS),
+            // 0: yakın geçmiş kuralı kapalı (yalnız uzun pencere; T009 ilk sürüm davranışı).
+            recent_window_ms: if self.recent_window_ms == 0 {
+                0
+            } else {
+                self.recent_window_ms.clamp(
+                    ADAPTIVE_RECENT_BUCKET_MS,
+                    ADAPTIVE_RECENT_BUCKET_MS.saturating_mul(ADAPTIVE_RECENT_BUCKETS as u32),
+                )
+            },
+            // 0: hızlı küçültme kapalı (her fark bu eşiğin altında kalır).
+            fast_shrink_gap_ms: if self.fast_shrink_gap_ms == 0 {
+                u32::MAX
+            } else {
+                self.fast_shrink_gap_ms
+                    .max(self.hysteresis_ms.min(MAX_JITTER_TARGET_MS))
+            },
+            fast_shrink_hold_ms: self.fast_shrink_hold_ms.clamp(100, 60_000),
+            fast_shrink_max_step_ms: self.fast_shrink_max_step_ms.clamp(1, MAX_JITTER_TARGET_MS),
         }
     }
 }
@@ -155,15 +199,28 @@ pub const ADAPTIVE_REBASE_US: i64 = 1_000_000;
 /// Yüzdelik penceresi bir adımı ancak %5'i dolunca (≈ 26 paket, 0.5 s) görür; o sürede her
 /// paket geç kalıp atılırdı.
 pub const ADAPTIVE_STEP_PACKETS: u8 = 3;
+/// Yakın geçmiş kovası (ms).
+pub const ADAPTIVE_RECENT_BUCKET_MS: u32 = 500;
+/// Yakın geçmiş kova sayısı (en uzun pencere 8 × 500 ms = 4 s).
+pub const ADAPTIVE_RECENT_BUCKETS: usize = 8;
+/// Yakın geçmiş en büyüğünün kullanılması için penceredeki asgari örnek (≈ 2 s ses): konuşma
+/// arasındaki susmadan sonra birkaç örnekle hedef küçülmesin.
+pub const ADAPTIVE_RECENT_MIN_SAMPLES: u32 = 100;
 
 /// Uyarlamalı jitter hedefi (T009, ADR-006): göreli varış gecikmesinin yüzdeliğinden.
 ///
 /// Her varışta göreli geçiş süresi `d = varış − zaman_damgası` (µs) hesaplanır; son
 /// [`ADAPTIVE_WINDOW_PACKETS`] varışın en küçüğüne göre fark (`d − min`, ms, 0..=255'e
 /// kırpılır) histograma girer. İstenen hedef `yüzdelik + headroom`, `[min, max]` içinde ve
-/// 5 ms'ye yukarı yuvarlanmış. **Büyütme hızlı** (hemen), **küçültme yavaş** (histerezis +
-/// bekleme + adım). Tüm durum sabit boyutlu dizilerdedir; `on_arrival` allocation yapmaz
-/// (O(256) tarama).
+/// 5 ms'ye yukarı yuvarlanmış. **Büyütme hızlı** (hemen), **küçültme** histerezisli ve
+/// beklemeli: fark küçükse yavaş (2 s'de bir 10 ms), fark büyükse
+/// ([`AdaptiveConfig::fast_shrink_gap_ms`]) farkla orantılı ve sınırlı adımlarla hızlı.
+/// Yüzdelik `min(uzun pencere, yakın geçmiş en büyüğü)`'dür ([`AdaptiveConfig::recent_window_ms`]):
+/// tıkanıklık bölümünden sonra hedef ≈ 10 s'lik pencerenin temizlenmesini beklemez. Durağan
+/// jitter'de yakın geçmişin en büyüğü uzun pencerenin p95'inden küçük olmaz (davranış aynı).
+/// **Bedeli:** pencereden seyrek (≥ 4 s arayla) yinelenen gecikme kümeleri arasında hedef
+/// küçülebilir; küme gelince adım algısı (3 paket) ve genişletme hedefi yeniden büyütür.
+/// Tüm durum sabit boyutlu dizilerdedir; `on_arrival` allocation yapmaz (O(256) tarama).
 ///
 /// **Güvenilmeyen girdi:** zaman damgası karşıdandır; uç değerler son kutuya kırpılır ve
 /// hedef hiçbir girdiyle `max_target_ms`'i (≤ 200 ms) aşamaz.
@@ -174,8 +231,8 @@ pub const ADAPTIVE_STEP_PACKETS: u8 = 3;
 ///
 /// [`JitterPolicy::playout_adjust`]: derinlik > hedef + fazlalık → `Accelerate` (tampon en
 /// eskiyi atar); derinlik + 20 ms < hedef → `Decelerate` (tampon boşalınca konumu ilerletmeden
-/// PLC ile **genişletir**; `buffer` modülü). `FixedPolicy` varsayılanlarıyla `Decelerate`
-/// hiç dönmez: sabit davranış değişmez.
+/// PLC ile **genişletir**; `buffer` modülü). Genişletmeyi isteyen tek politika budur:
+/// [`FixedPolicy`] hiçbir yapılandırmada `Decelerate` döndürmez (sabit davranış değişmez).
 ///
 /// ```
 /// use sv_core::pipeline::{ArrivalSample, JitterPolicy};
@@ -224,6 +281,12 @@ pub struct AdaptivePolicy {
     step_streak: u8,
     step_min_ms: u32,
     step_grows: u64,
+    /// Yakın geçmiş: kova başına en büyük göreli gecikme (ms) ve örnek sayısı, halka.
+    recent_max: [u8; ADAPTIVE_RECENT_BUCKETS],
+    recent_count: [u16; ADAPTIVE_RECENT_BUCKETS],
+    /// Son kovanın kimliği (`varış_µs / kova_µs`); `None`: boş.
+    recent_bucket: Option<u64>,
+    fast_shrinks: u64,
 }
 
 impl core::fmt::Debug for AdaptivePolicy {
@@ -268,6 +331,10 @@ impl AdaptivePolicy {
             step_streak: 0,
             step_min_ms: u32::MAX,
             step_grows: 0,
+            recent_max: [0; ADAPTIVE_RECENT_BUCKETS],
+            recent_count: [0; ADAPTIVE_RECENT_BUCKETS],
+            recent_bucket: None,
+            fast_shrinks: 0,
         }
     }
 
@@ -291,6 +358,77 @@ impl AdaptivePolicy {
         self.step_grows
     }
 
+    /// Hızlı (farkla orantılı) küçültme adımı sayısı.
+    pub const fn fast_shrinks(&self) -> u64 {
+        self.fast_shrinks
+    }
+
+    /// Yakın geçmiş penceresindeki en büyük göreli gecikme (ms); örnek
+    /// [`ADAPTIVE_RECENT_MIN_SAMPLES`]'ten azsa `None`.
+    pub fn recent_peak_ms(&self) -> Option<u32> {
+        if self.cfg.recent_window_ms == 0 {
+            return None;
+        }
+        let n = self.recent_buckets_used();
+        let mut count = 0u32;
+        let mut peak = 0u8;
+        for (c, m) in self.recent_count.iter().zip(self.recent_max.iter()).take(n) {
+            count = count.saturating_add(u32::from(*c));
+            peak = peak.max(*m);
+        }
+        (count >= ADAPTIVE_RECENT_MIN_SAMPLES).then_some(u32::from(peak))
+    }
+
+    /// Kullanılan kova sayısı (pencere / kova; 1..=ADAPTIVE_RECENT_BUCKETS).
+    fn recent_buckets_used(&self) -> usize {
+        usize::try_from(self.cfg.recent_window_ms / ADAPTIVE_RECENT_BUCKET_MS)
+            .unwrap_or(1)
+            .clamp(1, ADAPTIVE_RECENT_BUCKETS)
+    }
+
+    /// Yakın geçmiş kovasına örnek ekler (`now_us`: yerel varış zamanı).
+    fn push_recent(&mut self, now_us: u64, rel_ms: u8) {
+        let n = self.recent_buckets_used();
+        let bucket_us = u64::from(ADAPTIVE_RECENT_BUCKET_MS).saturating_mul(1_000);
+        let id = now_us / bucket_us.max(1);
+        let cur = match self.recent_bucket {
+            None => {
+                self.clear_recent();
+                id
+            }
+            Some(cur) if id > cur => {
+                // İlerleyen kovalar (en çok n) temizlenir; aradaki boşluk eski örnekleri düşürür.
+                let advance = (id - cur).min(n as u64);
+                for k in 1..=advance {
+                    let slot = usize::try_from((cur.wrapping_add(k)) % n as u64).unwrap_or(0);
+                    if let Some(m) = self.recent_max.get_mut(slot) {
+                        *m = 0;
+                    }
+                    if let Some(c) = self.recent_count.get_mut(slot) {
+                        *c = 0;
+                    }
+                }
+                id
+            }
+            // Zaman geri gitmez (monoton); gitse bile son kovaya yazılır.
+            Some(cur) => cur,
+        };
+        self.recent_bucket = Some(cur);
+        let slot = usize::try_from(cur % n as u64).unwrap_or(0);
+        if let Some(m) = self.recent_max.get_mut(slot) {
+            *m = (*m).max(rel_ms);
+        }
+        if let Some(c) = self.recent_count.get_mut(slot) {
+            *c = c.saturating_add(1);
+        }
+    }
+
+    fn clear_recent(&mut self) {
+        self.recent_max = [0; ADAPTIVE_RECENT_BUCKETS];
+        self.recent_count = [0; ADAPTIVE_RECENT_BUCKETS];
+        self.recent_bucket = None;
+    }
+
     /// Penceredeki göreli gecikmenin istenen yüzdeliği (ms); örnek yetersizse `None`.
     pub fn quantile_ms(&self) -> Option<u32> {
         let n = u32::try_from(self.len).unwrap_or(u32::MAX);
@@ -312,6 +450,7 @@ impl AdaptivePolicy {
     }
 
     fn clear_window(&mut self) {
+        self.clear_recent();
         self.step_streak = 0;
         self.step_min_ms = u32::MAX;
         self.head = 0;
@@ -450,6 +589,8 @@ impl AdaptivePolicy {
         let Some(q) = self.quantile_ms() else {
             return;
         };
+        // Yakın geçmiş daha sakinse uzun pencerenin bayat yüksek gecikmeleri hedefi tutmaz.
+        let q = self.recent_peak_ms().map_or(q, |p| q.min(p));
         let raw = q.saturating_add(self.cfg.headroom_ms);
         let desired = raw
             .div_ceil(5)
@@ -461,11 +602,30 @@ impl AdaptivePolicy {
             self.below_since_us = None;
         } else if desired.saturating_add(self.cfg.hysteresis_ms) <= self.target_ms {
             let since = *self.below_since_us.get_or_insert(now_us);
-            let hold_us = u64::from(self.cfg.shrink_hold_ms).saturating_mul(1_000);
+            let gap = self.target_ms.saturating_sub(desired);
+            let fast = gap >= self.cfg.fast_shrink_gap_ms;
+            let hold_ms = if fast {
+                self.cfg.fast_shrink_hold_ms
+            } else {
+                self.cfg.shrink_hold_ms
+            };
+            let hold_us = u64::from(hold_ms).saturating_mul(1_000);
             if now_us.saturating_sub(since) >= hold_us {
+                let step = if fast {
+                    (gap / 2)
+                        .div_ceil(5)
+                        .saturating_mul(5)
+                        .min(self.cfg.fast_shrink_max_step_ms)
+                        .max(self.cfg.shrink_step_ms)
+                } else {
+                    self.cfg.shrink_step_ms
+                };
+                if fast {
+                    self.fast_shrinks = self.fast_shrinks.saturating_add(1);
+                }
                 self.target_ms = self
                     .target_ms
-                    .saturating_sub(self.cfg.shrink_step_ms)
+                    .saturating_sub(step)
                     .max(desired)
                     .max(self.cfg.min_target_ms);
                 self.below_since_us = Some(now_us);
@@ -496,6 +656,7 @@ impl JitterPolicy for AdaptivePolicy {
         }
         self.last_transit_us = transit;
         let rel_ms = self.push_transit(transit);
+        self.push_recent(arrival.arrival_us, rel_ms);
         self.update_target(arrival.arrival_us);
         self.detect_step(u32::from(rel_ms));
     }
@@ -548,9 +709,27 @@ mod tests {
         assert_eq!(p.playout_adjust(u32::MAX), PlayoutAdjust::Accelerate);
         assert_eq!(p.playout_adjust(0), PlayoutAdjust::Normal);
         let p = FixedPolicy::new(100, 20);
-        assert_eq!(p.playout_adjust(0), PlayoutAdjust::Decelerate);
+        assert_eq!(p.playout_adjust(0), PlayoutAdjust::Normal);
         assert_eq!(p.playout_adjust(100), PlayoutAdjust::Normal);
         assert_eq!(p.playout_adjust(121), PlayoutAdjust::Accelerate);
+    }
+
+    /// M2: sabit politika hiçbir yapılandırmada ve hiçbir derinlikte `Decelerate` (genişletme
+    /// isteği) döndürmez.
+    #[test]
+    fn fixed_policy_never_requests_deceleration() {
+        for target in [0u32, 20, 40, 60, 80, 100, 150, 200, u32::MAX] {
+            for excess in [0u32, 20, 60, 100, 1_000, u32::MAX] {
+                let p = FixedPolicy::new(target, excess);
+                for depth in (0..=1_400u32).step_by(5).chain([u32::MAX]) {
+                    assert_ne!(
+                        p.playout_adjust(depth),
+                        PlayoutAdjust::Decelerate,
+                        "FixedPolicy({target}, {excess}) depth {depth}"
+                    );
+                }
+            }
+        }
     }
 
     fn feed(p: &mut AdaptivePolicy, from: u32, n: u32, jitter_us: impl Fn(u32) -> u64) {
@@ -598,20 +777,42 @@ mod tests {
         feed(&mut p, 250, 600, |k| lcg(k, 80_000));
         let peak = p.target_delay_ms();
         assert!((95..=105).contains(&peak), "{peak}");
-        // Jitter biter: pencere (512 paket ≈ 10 s) temizlenene kadar hedef korunur, sonra
-        // 2 s'de bir 10 ms iner; 1 s içinde hiç inmez.
+        // Jitter biter: yakın geçmiş penceresi (4 s) jitterli örnekleri taşıdıkça hedef korunur
+        // (1 s ve 3,5 s içinde hiç inmez); sonra fark büyük olduğundan farkla orantılı ve
+        // sınırlı adımlarla (≤ 50 ms, 0,5 s'de bir) hızlı iner (M4).
         feed(&mut p, 850, 50, |_| 0);
         assert_eq!(p.target_delay_ms(), peak);
+        feed(&mut p, 900, 125, |_| 0);
+        assert_eq!(p.target_delay_ms(), peak, "3.5 s");
         let mut seen = vec![peak];
         for chunk in 0..40u32 {
-            feed(&mut p, 900 + chunk * 50, 50, |_| 0);
+            feed(&mut p, 1_025 + chunk * 25, 25, |_| 0);
             seen.push(p.target_delay_ms());
         }
-        assert_eq!(*seen.last().unwrap(), 40, "{seen:?}");
-        // Tekdüze azalış, adım ≤ 10 ms; 1 s'lik dilimde en çok bir adım.
+        // Son değer histerezis bandında (istenen 40 + < 10 ms).
+        assert!(*seen.last().unwrap() <= 45, "{seen:?}");
+        // Tekdüze azalış; 0,5 s'lik dilimde en çok bir adım, adım ≤ 50 ms; banda 6 s içinde.
+        for w in seen.windows(2) {
+            assert!(w[1] <= w[0] && w[0] - w[1] <= 50, "{seen:?}");
+        }
+        let reached = seen.iter().position(|&t| t <= 45).unwrap();
+        assert!(reached <= 12, "{seen:?}");
+        assert!(p.fast_shrinks() >= 1);
+        // Küçük fark (< 30 ms) yavaş kuralla iner: 2 s'de bir 10 ms.
+        let mut r = AdaptivePolicy::default();
+        feed(&mut r, 0, 600, |k| lcg(k, 45_000)); // p95 ≈ 43 → 65 ms
+        let t0 = r.target_delay_ms();
+        assert!((60..=70).contains(&t0), "{t0}");
+        feed(&mut r, 600, 300, |k| lcg(k, 20_000)); // istenen ≈ 40–45 ms
+        let mut seen = vec![t0];
+        for chunk in 0..20u32 {
+            feed(&mut r, 900 + chunk * 50, 50, |k| lcg(k, 20_000));
+            seen.push(r.target_delay_ms());
+        }
         for w in seen.windows(2) {
             assert!(w[1] <= w[0] && w[0] - w[1] <= 10, "{seen:?}");
         }
+        assert_eq!(r.fast_shrinks(), 0, "{seen:?}");
         // Histerezis: istenen hedef etkin hedefin 10 ms altına inmiyorsa küçültme yok.
         let mut q = AdaptivePolicy::default();
         feed(&mut q, 0, 600, |k| lcg(k, 30_000)); // p95 ≈ 28 → 50 ms
@@ -650,12 +851,20 @@ mod tests {
             shrink_step_ms: 0,
             hysteresis_ms: u32::MAX,
             max_excess_ms: u32::MAX,
+            recent_window_ms: u32::MAX,
+            fast_shrink_gap_ms: 0,
+            fast_shrink_hold_ms: 0,
+            fast_shrink_max_step_ms: u32::MAX,
         }
         .clamped();
         assert_eq!(c.min_target_ms, MIN_JITTER_TARGET_MS);
         assert_eq!(c.max_target_ms, MAX_JITTER_TARGET_MS);
         assert_eq!(c.quantile_permille, 500);
         assert!(c.shrink_step_ms >= 1 && c.shrink_hold_ms >= 100);
+        assert_eq!(c.recent_window_ms, 4_000);
+        assert_eq!(c.fast_shrink_gap_ms, u32::MAX);
+        assert!(c.fast_shrink_hold_ms >= 100);
+        assert_eq!(c.fast_shrink_max_step_ms, MAX_JITTER_TARGET_MS);
         let mut huge = AdaptivePolicy::new(AdaptiveConfig {
             headroom_ms: u32::MAX,
             ..AdaptiveConfig::default()

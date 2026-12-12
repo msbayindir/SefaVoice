@@ -5,9 +5,8 @@
 //!   `Quality` 64 kbps and recover once the path is clean; with `AdaptSettings::disabled()` the
 //!   encoder never changes; a second call starts from the default rung even though the first
 //!   call ended while degraded.
-//! - Stale peer report: the adapter uses the peer's last report only while it is recent
-//!   (`REPORT_MAX_AGE_MS`); when reports stop, the loss estimate ages out (FEC turns off, rate
-//!   climbs back).
+//! - Stale peer report: the adapter uses each peer report at most once (`ReportFreshness`);
+//!   when reports stop, the loss estimate ages out (FEC turns off, rate climbs back).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -393,9 +392,8 @@ fn lossy_report(lost_of_50: u16, tag: u16) -> ReceiverReport {
 }
 
 /// A real pipeline (fake device) whose network input is fed by the test. One lossy peer report
-/// switches FEC on; when no further report arrives, the adapter stops re-reading it once it is
-/// older than `REPORT_MAX_AGE_MS`:
-/// the loss estimate ages out on the clean local path and the encoder returns to `Quality`
+/// switches FEC on; when no further report arrives, the adapter does not re-read it (each report
+/// counts once): the loss estimate ages out on the clean local path and the encoder returns to `Quality`
 /// 64 kbps. Fresh lossy reports are still used (FEC on again).
 #[test]
 fn stale_peer_report_ages_out() {

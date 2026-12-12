@@ -523,8 +523,9 @@ fn lossy_delay_spike_keeps_latency_bounded() {
                 }
                 // %80'de atma "bekleyen ≤ hedef" olunca durur; kalan 2 paket arasında büyük
                 // delikler olabilir. İlkesel sınır değil, bu tohumlar için gerileme bekçisi
-                // (dolu-yuva kuralı burada 279–519 ms veriyordu).
-                if loss == 800 && max_ms > 250 {
+                // (dolu-yuva kuralı burada 279–519 ms veriyordu; açıklık kuralıyla ölçülen en
+                // büyük 179 ms — L1: sınır 250 → 200 ms).
+                if loss == 800 && max_ms > 200 {
                     failed = true;
                 }
             }
