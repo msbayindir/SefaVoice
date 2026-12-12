@@ -2,7 +2,19 @@
 //! gerçek Opus encoder/decoder + `sv-jitter` tamponu (uyarlamalı ya da sabit politika) +
 //! `sv-engine::adapt::RateController`. Alıcı raporu saniyede bir gerçek
 //! `controller::build_receiver_report` ile üretilir, tel biçiminden geçer (encode/decode) ve
-//! aynı bozulmuş ağdan geri gider. Duvar saati yok; her koşu tohumla belirlenir.
+//! aynı bozulmuş ağdan geri gider. Gönderici raporu üretimdeki `EncoderAdapter` ile **aynı**
+//! tazelik kuralıyla kullanır (`adapt::ReportFreshness`: her rapor karara en çok bir kez girer;
+//! M1). Duvar saati yok; her koşu tohumla belirlenir.
+//!
+//! **İki çıktı (L2):** (1) zaman damgasına yerleşen çıktı (`SI-SDR dB`): her çözülen frame kendi
+//! zaman damgasının yerine yazılır; genişletme (stretch) PLC frame'i hemen ardından gelen gerçek
+//! paketle aynı konuma yazıldığından **üzerine yazılır** ve bu metrikte duyulmaz. (2) Oynatma
+//! sırası çıktısı (`oynatma SI-SDR dB`, `duyulan PLC %`): dinleyicinin duyduğu sırayla her frame
+//! (genişletme PLC'si dahil) art arda eklenir; başvuru, aynı sırayla her frame'in zaman
+//! damgasındaki özgün sinyaldir (genişletme frame'i yerini aldığı sinyalle karşılaştırılır).
+//! **Sınır:** oynatma sırası SI-SDR'ı ekleme/atlamayı doğrudan cezalandırır, ama dinleyicinin
+//! algıladığı zaman bükülmesini ölçmez; atılan (taşma) frame'ler bu çıktıda yoktur, yalnız
+//! `taşma atılan` sütununda sayılır.
 //!
 //! **Sınır (dürüstlük):** ağ benzetimdir (QUIC/UDP/işletim sistemi yok); sinyal sentetik
 //! "konuşmaya benzer" sestir (gerçek konuşma değil); SI-SDR algısal kalite değildir. Gerçek
@@ -28,7 +40,7 @@ use sv_codec::toc::{ModeHistogram, OpusMode};
 use sv_core::net::datagram::{AudioFlags, AudioPacket, MAX_OPUS_PAYLOAD, ReceiverReport};
 use sv_core::net::transport::PathStats;
 use sv_core::pipeline::{CodecProfile, EncoderControl, EncoderParams, JitterPolicy};
-use sv_engine::adapt::{RateConfig, RateController, RateInput};
+use sv_engine::adapt::{RateConfig, RateController, RateInput, ReportFreshness};
 use sv_engine::controller::build_receiver_report;
 use sv_engine::pipeline::PipelineSnapshot;
 use sv_jitter::buffer::{JitterBuffer, JitterConfig, Playout};
@@ -271,6 +283,10 @@ struct Outcome {
     rebuffers: u64,
     overflow: u64,
     stretched: u64,
+    /// Oynatma sırasında duyulan PLC frame'i (kayıp gizleme + genişletme).
+    audible_plc: u64,
+    /// Oynatma sırası çıktısının SI-SDR'ı (dB).
+    playout_si_sdr_db: f64,
     max_depth_frames: u32,
     target_sum: f64,
     target_max: u32,
@@ -281,11 +297,17 @@ struct Outcome {
     si_sdr_db: f64,
     /// (s, bitrate) değişim geçmişi.
     bitrate_log: Vec<(f64, u32)>,
+    /// (s, jitter hedefi ms), 0.5 s'de bir.
+    target_trace: Vec<(f64, u32)>,
 }
 
 impl Outcome {
     fn plc_pct(&self) -> f64 {
         100.0 * self.concealed as f64 / self.frames.max(1) as f64
+    }
+    /// Oynatma sırasında duyulan PLC (kayıp + genişletme) / oynatılan frame.
+    fn audible_plc_pct(&self) -> f64 {
+        100.0 * self.audible_plc as f64 / self.frames.max(1) as f64
     }
     fn injected_pct(&self) -> f64 {
         100.0 * self.net_lost as f64 / self.sent.max(1) as f64
@@ -305,6 +327,25 @@ fn run(sc: &Scenario, adapt: bool, seed: u64) -> Outcome {
 }
 
 fn run_with(sc: &Scenario, adapt: bool, rate_cfg: RateConfig, seed: u64) -> Outcome {
+    run_full(sc, adapt, rate_cfg, AdaptiveConfig::default(), seed)
+}
+
+/// M4 öncesi jitter politikası (karşılaştırma satırı): yakın geçmiş ve hızlı küçültme kapalı.
+fn pre_m4_jitter() -> AdaptiveConfig {
+    AdaptiveConfig {
+        recent_window_ms: 0,
+        fast_shrink_gap_ms: 0,
+        ..AdaptiveConfig::default()
+    }
+}
+
+fn run_full(
+    sc: &Scenario,
+    adapt: bool,
+    rate_cfg: RateConfig,
+    jitter_cfg: AdaptiveConfig,
+    seed: u64,
+) -> Outcome {
     let seconds = sc.seconds;
     let signal = speech_like(f64::from(seconds) + 1.0, seed ^ 0x5EED);
     let frames_total = (u64::from(seconds) * 1_000_000 / FRAME_US) as usize;
@@ -312,7 +353,7 @@ fn run_with(sc: &Scenario, adapt: bool, rate_cfg: RateConfig, seed: u64) -> Outc
     let lookahead = enc.lookahead_samples() as usize;
     let mut dec = OpusDecoder::new().unwrap();
     let policy: Box<dyn JitterPolicy> = if adapt {
-        Box::new(AdaptivePolicy::new(AdaptiveConfig::default()))
+        Box::new(AdaptivePolicy::new(jitter_cfg))
     } else {
         Box::new(FixedPolicy::default())
     };
@@ -332,7 +373,13 @@ fn run_with(sc: &Scenario, adapt: bool, rate_cfg: RateConfig, seed: u64) -> Outc
     let mut arrivals = Vec::new();
     let mut prev_snap = PipelineSnapshot::default();
     let mut min_rtt_us = u32::MAX;
-    let mut pending_report: Option<ReceiverReport> = None;
+    // Üretimdeki uyarlayıcıyla aynı: son rapor + alınan rapor sayacı + tazelik kapısı.
+    let mut latest_report: Option<ReceiverReport> = None;
+    let mut reports_received = 0u64;
+    let mut freshness = ReportFreshness::default();
+    // Oynatma sırası çıktısı ve başvuru konumları (frame'in zaman damgası).
+    let mut playout_out: Vec<f32> = Vec::with_capacity(signal.len() + 4 * FRAME);
+    let mut playout_ts: Vec<usize> = Vec::with_capacity(frames_total + 64);
     let mut playing_started = false;
     let mut params = profile::quality();
     // Ölçüm penceresinin sonundaki (akış bitmeden) tampon sayaçları: akışın kesilmesi
@@ -386,6 +433,8 @@ fn run_with(sc: &Scenario, adapt: bool, rate_cfg: RateConfig, seed: u64) -> Outc
         if t % FRAME_US == FRAME_US / 2 {
             let res = jb.pop(t);
             let started = !matches!(res, Playout::Idle | Playout::Buffering);
+            // Some(true): PLC (kayıp gizleme ya da genişletme) çalınıyor.
+            let res_kind = started.then_some(matches!(res, Playout::Conceal { .. }));
             let (ts, decoded) = match res {
                 Playout::Packet {
                     timestamp, payload, ..
@@ -407,9 +456,19 @@ fn run_with(sc: &Scenario, adapt: bool, rate_cfg: RateConfig, seed: u64) -> Outc
                 if pos + n <= out.len() {
                     out[pos..pos + n].copy_from_slice(&pcm[..n]);
                 }
+                if t < end_us && n == FRAME {
+                    playout_out.extend_from_slice(&pcm[..n]);
+                    playout_ts.push(pos);
+                    if matches!(res_kind, Some(true)) {
+                        o.audible_plc += 1;
+                    }
+                }
             }
             if started {
                 playing_started = true;
+            }
+            if t % 500_000 == FRAME_US / 2 {
+                o.target_trace.push((t as f64 / 1e6, jb.target_delay_ms()));
             }
             if playing_started && t < end_us {
                 o.frames += 1;
@@ -457,7 +516,8 @@ fn run_with(sc: &Scenario, adapt: bool, rate_cfg: RateConfig, seed: u64) -> Outc
         reports.sort_by_key(|r| r.0);
         let due = reports.iter().take_while(|r| r.0 <= t).count();
         for (_, r) in reports.drain(..due) {
-            pending_report = Some(r);
+            latest_report = Some(r);
+            reports_received += 1;
         }
         // --- gönderici uyarlaması (saniyede bir, RT dışı karşılığı) ---
         if adapt && t % 1_000_000 == 900_000 {
@@ -473,7 +533,7 @@ fn run_with(sc: &Scenario, adapt: bool, rate_cfg: RateConfig, seed: u64) -> Outc
                 ..PathStats::default()
             };
             let input = RateInput {
-                report: pending_report.take(),
+                report: freshness.select(reports_received, latest_report),
                 path: Some(path),
             };
             if let Some(p) = rate.tick(t / 1_000, &input) {
@@ -516,19 +576,34 @@ fn run_with(sc: &Scenario, adapt: bool, rate_cfg: RateConfig, seed: u64) -> Outc
         })
         .unwrap_or(lookahead);
     o.si_sdr_db = si_sdr(&signal[from..to], &out[from + lag..to + lag]);
+    // Oynatma sırası: her frame, zaman damgasındaki özgün sinyalle (codec gecikmesi `lag`)
+    // karşılaştırılır; ısınma (ilk 2 s) dışarıda.
+    let mut reference = Vec::with_capacity(playout_out.len());
+    let mut estimate = Vec::with_capacity(playout_out.len());
+    for (i, &pos) in playout_ts.iter().enumerate() {
+        if pos < from || pos + FRAME > to {
+            continue;
+        }
+        let r0 = pos.saturating_sub(lag);
+        reference.extend_from_slice(&signal[r0..r0 + FRAME]);
+        estimate.extend_from_slice(&playout_out[i * FRAME..(i + 1) * FRAME]);
+    }
+    o.playout_si_sdr_db = si_sdr(&reference, &estimate);
     o
 }
 
 fn row(name: &str, mode: &str, o: &Outcome) -> String {
     let secs = o.frames as f64 * 0.02;
     format!(
-        "| {name} | {mode} | {:.2} | {:.2} | {:.2} | {} | {} | {} | {:.0} / {} | {} | {:.1} | {} | {:.1} | {:.1} |",
+        "| {name} | {mode} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {} | {} | {} | {:.0} / {} | {} | {:.1} | {} | {:.1} | {:.1} | {:.1} |",
         o.injected_pct(),
         o.plc_pct(),
+        o.audible_plc_pct(),
         100.0 * o.fec as f64 / o.frames.max(1) as f64,
         o.late,
         o.rebuffers,
         o.stretched,
+        o.overflow,
         o.target_sum / o.frames.max(1) as f64,
         o.target_max,
         o.max_depth_frames,
@@ -536,10 +611,11 @@ fn row(name: &str, mode: &str, o: &Outcome) -> String {
         o.min_bitrate / 1000,
         o.payload_bytes as f64 * 8.0 / secs.max(1.0) / 1000.0,
         o.si_sdr_db,
+        o.playout_si_sdr_db,
     )
 }
 
-const HEADER: &str = "| senaryo | kip | enjekte kayıp % | PLC % | FEC % | geç | rebuffer | genişletme | ort./en çok hedef ms | en çok derinlik (frame) | Dayanıklı % | en düşük kbps | opus kbps | SI-SDR dB |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|";
+const HEADER: &str = "| senaryo | kip | enjekte kayıp % | PLC % | duyulan PLC % | FEC % | geç | rebuffer | genişletme | taşma atılan | ort./en çok hedef ms | en çok derinlik (frame) | Dayanıklı % | en düşük kbps | opus kbps | SI-SDR dB | oynatma SI-SDR dB |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|";
 
 fn loss_scenarios() -> Vec<Scenario> {
     let mut v = Vec::new();
@@ -664,8 +740,18 @@ fn impairment_matrix_jitter_and_delay_steps() {
         let seed = 0x7177_E000 + i as u64;
         let on = run(sc, true, seed);
         let off = run(sc, false, seed);
+        let pre = run_full(sc, true, RateConfig::default(), pre_m4_jitter(), seed);
         println!("{}", row(sc.name, "uyarlama", &on));
+        println!("{}", row(sc.name, "uyarlama (M4 öncesi)", &pre));
         println!("{}", row(sc.name, "sabit (T003)", &off));
+        // M4 küçültmesi jitter senaryolarında duyulan PLC'yi gürültünün ötesinde artırmaz.
+        assert!(
+            on.audible_plc_pct() <= pre.audible_plc_pct() + 0.25,
+            "{}: duyulan PLC {:.2} > M4 öncesi {:.2}",
+            sc.name,
+            on.audible_plc_pct(),
+            pre.audible_plc_pct()
+        );
         assert_eq!(on.net_lost, 0);
         assert!(
             on.plc_pct() <= 1.0,
@@ -708,9 +794,13 @@ fn rate_limit_steps_down_and_recovers_within_5_s() {
         ..Scenario::base("uplink 64 kbps (10–25 s)")
     };
     let on = run(&sc, true, 0xBEEF);
+    let pre = run_full(&sc, true, RateConfig::default(), pre_m4_jitter(), 0xBEEF);
     println!("{HEADER}");
     println!("{}", row(sc.name, "uyarlama", &on));
+    println!("{}", row(sc.name, "uyarlama (M4 öncesi)", &pre));
+    println!("M4 öncesi hedef izi: {:?}", pre.target_trace);
     println!("bitrate geçmişi: {:?}", on.bitrate_log);
+    println!("hedef izi: {:?}", on.target_trace);
     // Sınır sürerken en az bir aşağı adım.
     assert!(on.min_bitrate < 64_000, "{:?}", on.bitrate_log);
     // Sınır kalktıktan (25 s) sonra ilk yukarı adım ≤ 5 s içinde.
@@ -734,6 +824,26 @@ fn rate_limit_steps_down_and_recovers_within_5_s() {
         on.changes,
         on.bitrate_log
     );
+    // M4: tıkanıklık bölümü (10–25 s) bitince jitter hedefi ≤ 10 s içinde bölüm öncesi değerinin
+    // en çok 20 ms üstüne döner (uzun pencerenin bayat yüksek gecikmeleri hedefi tutmaz).
+    let before = on
+        .target_trace
+        .iter()
+        .rfind(|(ts, _)| *ts < 10.0)
+        .map(|x| x.1)
+        .unwrap();
+    let back = on
+        .target_trace
+        .iter()
+        .find(|(ts, tg)| *ts >= 25.0 && *tg <= before + 20)
+        .map(|x| x.0)
+        .expect("hedef geri dönmedi");
+    println!(
+        "M4: bölüm öncesi hedef {before} ms; bölüm sonundan {:.1} s sonra ≤ {} ms",
+        back - 25.0,
+        before + 20
+    );
+    assert!(back - 25.0 <= 10.0, "{:?}", on.target_trace);
 }
 
 /// Her kademe/profil için tel bitrate'i (BENZETİM: aynı sentetik sinyal, opus yükü + paket başına

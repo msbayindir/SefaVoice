@@ -4,8 +4,9 @@
 //!
 //! Model `drift_sim.rs` ile aynıdır (render talebiyle sürülen RX, analitik resampler); fark:
 //! hedef sabit değil, politikanın o anki hedefi + yarım frame (rx.rs'in kullandığı tanım).
-//! Ölçüt: oturduktan sonra (ilk 60 s hariç) her 10 s'lik ortalama toplam tamponlama hedefin
-//! ±10 ms içinde, tüm sürenin ortalama sapması ≤ 2 ms; PLC/yeniden tamponlama yok. 1 s'lik
+//! Ölçüt (yalnız düşük jitter, 0–15 ms): oturduktan sonra (ilk 60 s hariç) her 10 s'lik
+//! ortalama toplam tamponlama hedefin ±10 ms içinde, tüm sürenin ortalama sapması ≤ 2 ms;
+//! PLC/yeniden tamponlama yok. Yüksek jitter'de (0–60 ms) ±10 ms iddia edilmez. 1 s'lik
 //! ortalamanın en büyük sapması ve anlık ±10 ms oranı raporlanır. Kayma katsayıları tek yerde:
 //! [`DriftConfig::default`].
 #![allow(

@@ -1769,19 +1769,66 @@ mod tests {
         assert_eq!(s.late, 0);
     }
 
-    /// Uyarlama kapalı (sabit politika, T003 varsayılanı): aynı gecikme sıçramasında
-    /// genişletme yok — davranış T003 ile aynı (gizleme + geç paket).
+    /// L1: genişletme → beklenen gerçek paket çalındı (kredi sıfırlanır) → sonra gerçek bir
+    /// delik: delik PLC ile **duyulur** (sessizce emilmez); eski genişletme kredisi sonraki
+    /// kayıpları yutmaz.
     #[test]
-    fn fixed_policy_never_stretches() {
-        let mut b = jb(40);
+    fn stretch_credit_resets_after_real_packet() {
+        let mut b = adaptive_jb(100);
+        // 10'dan itibaren +150 ms (genişletme), 20'den sonra gecikme 10 ms'lik adımlarla
+        // +100 ms'ye iner (tampon 2–3 frame dolar: delik anında arkada paket var, genişletme
+        // değil gerçek kayıp yolu). 25 kayıp.
         let arrival = |s: u16| {
             let base = u64::from(s) * 20_000;
-            Some(if s >= 10 { base + 150_000 } else { base })
+            let extra = match s {
+                0..=9 => 0,
+                10..=19 => 150_000,
+                _ => 150_000 - 10_000 * u64::from((s - 19).min(5)),
+            };
+            (s != 25).then_some(base + extra)
         };
-        let _ = run_stream(&mut b, 40, 900_000, arrival);
+        // Akış sonu (tampon boşalınca yeni genişletme) ölçüme girmesin: 38 çalınınca dur.
+        let got = run_stream(&mut b, 40, 900_000, arrival);
         let ts = b.time_scale_stats();
-        assert_eq!(ts, TimeScaleStats::default());
-        assert!(b.stats().concealed > 0 && b.stats().late > 0);
+        assert_eq!(ts.stretched, 3, "{got:?}");
+        assert_eq!(ts.stretch_absorbed, 0, "{ts:?} {got:?}");
+        assert!(got.contains(&("plc", Some(25))), "{got:?}");
+        assert_eq!(b.stats().concealed, 1, "{:?}", b.stats());
+        // 26, 24'ten iki frame sonra çalınır (25'in yeri PLC ile doldu; gecikme korunur).
+        let i24 = got.iter().position(|g| *g == ("pkt", Some(24))).unwrap();
+        let i26 = got.iter().position(|g| *g == ("pkt", Some(26))).unwrap();
+        assert_eq!(i26 - i24, 2, "{got:?}");
+    }
+
+    /// Uyarlama kapalı (sabit politika, T003): aynı gecikme sıçramasında genişletme yok —
+    /// davranış T003 ile aynı (gizleme + geç paket). M2: hedef/fazlalık ne olursa olsun
+    /// (`Decelerate`'in eskiden tetiklendiği (100, 20) ve (80, 60) dahil) genişletme 0.
+    #[test]
+    fn fixed_policy_never_stretches() {
+        for (target, excess) in [(40u32, 60u32), (100, 60), (80, 60), (100, 20), (200, 20)] {
+            let mut b = JitterBuffer::new(
+                JitterConfig::default(),
+                Box::new(FixedPolicy::new(target, excess)),
+            )
+            .unwrap();
+            let arrival = |s: u16| {
+                let base = u64::from(s) * 20_000;
+                Some(if s >= 10 { base + 150_000 } else { base })
+            };
+            let _ = run_stream(&mut b, 40, 900_000, arrival);
+            // Akış sonunda tampon boşalırken de (gizleme koşusu) genişletme yok.
+            let ts = b.time_scale_stats();
+            assert_eq!(ts.stretched, 0, "FixedPolicy({target}, {excess}): {ts:?}");
+            assert_eq!(
+                ts,
+                TimeScaleStats::default(),
+                "FixedPolicy({target}, {excess})"
+            );
+            if target < 150 {
+                // Hedef sıçramayı karşılamıyor: T003 gibi gizleme (+ geç paket).
+                assert!(b.stats().concealed > 0, "FixedPolicy({target}, {excess})");
+            }
+        }
     }
 
     /// Genişletme sırasında yeni konuşma (zaman damgası sıçramış) reddedilmez, yeniden eşlenir.
