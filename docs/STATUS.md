@@ -18,7 +18,7 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T007 | İnternet görüşmesi — M1 kapısı | BEKLİYOR — kullanıcı kararı 2026-12-12: modeme dokunulmayacak, M1 T010'dan sonra koşulur. Hazırlık kodu (`d82d17c`) bağımsız incelemeden geçti (2026-12-12: elle dış adres KABUL, adres saklama KABUL); bakım turu kapandı (`d1e124c`, CI 48968632611 tam yeşil). İki-PC koşuları ÇALIŞTIRILMADI | — | — | — | T006; ağ türü kontrolü (PLAN §7.2) | — |
 | T008 | DSP zinciri + AI bake-off | PLANNED | — | — | — | T007 | — |
 | T009 | Uyarlamalı jitter/bitrate/FEC, kayma | PLANNED | — | — | — | T007 | — |
-| T010 | NAT geçişi ve yeniden bağlanma | **FIX_REQUIRED** (2026-12-12; uygulama `a49b497`, birleştirme `60a6e8f`; 1. inceleme: KRİTİK 0, YÜKSEK 0, ORTA 3, DÜŞÜK 11; Windows CI 48973393560 yeşil; 1. düzeltme turu sürüyor; UPnP ertelendi; çift yığın soket ve NAT canlı tutma yapılmadı) | — | — | — | T007 | — |
+| T010 | NAT geçişi ve yeniden bağlanma | **FIX_REQUIRED** (2026-12-12; uygulama `a49b497`, birleştirme `60a6e8f`; 1. inceleme: KRİTİK 0, YÜKSEK 0, ORTA 3, DÜŞÜK 11; Windows CI 48973393560 yeşil; 1. düzeltme turu `48f3f8c` (birleştirme `cc4d58d`) → **2. inceleme ve Windows CI sürüyor**; UPnP ertelendi; çift yığın soket ve NAT canlı tutma yapılmadı) | — | — | — | T007 | — |
 | T011 | Windows platformu, PTT, tray | PLANNED | — | — | — | T007 | — |
 | T012 | Tam UI | PLANNED | — | — | — | T008–T011 | — |
 | T013 | Sertleştirme, performans, paketleme | PLANNED | — | — | — | T012 | — |

@@ -120,6 +120,8 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 
 **T010 1. inceleme (2026-12-12): FIX_REQUIRED**, KRİTİK/YÜKSEK yok ([REVIEW](REVIEW.md) "T010"). Windows CI 48973393560 (`60a6e8f`) tam yeşil. 1. düzeltme turu aynı geliştiriciyle sürüyor (karışık sürüm/`KeepLeg` yeteneği; T007H-O3/D1/D4; STUN sonucu süzme; test boşlukları; küçükler). Entegratör belgeleri yazdı: ADR-002 Ek B (çift CGNAT yolu + relay tasarım notu), SECURITY §6 notu. Düzeltme gelince: kaydet/birleştir → push → Windows CI → 2. inceleme (ayrı incelemeci). Elle kriterler T010-GC olarak kalacak (ağ matrisi, paket yakalama).
 
+**T010 1. düzeltme turu geldi (2026-12-12):** `48f3f8c`, birleştirme `cc4d58d` (geliştirici yine commit atmadı; entegratör kaydetti). Beyan (Linux; doğrulama 2. incelemecide): 9 maddenin hepsi düzeltildi; `KEEP_LEG` yetenek biti + `PROTOCOL_MINOR=1`, eski eşle tek bacak kuralına düşülür; kademeli paralel arama (300 ms); anahtar uyuşmazlığında adres eleme (yalnız bellekte); STUN sonucu yalnız genel + 100.64/10; 523 test yüksüz/yük altında geçti. 2. inceleme (ayrı `sv-reviewer`) ve `cc4d58d` Windows CI koşusu sürüyor. Elle teste eklenecekler: eski pakete karşı karışık sürüm görüşmesi; aynı eşle yeniden eşleşme.
+
 **Kararlar (bu oturum):**
 - DFN3/tract workspace'ten çıkarıldı, istisna yok; AI bağımlılıkları T008'de "denetimden istisnasız geçer" ölçütüyle yeniden eklenir ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)).
 - Taşma sözleşmesi: `rtrb` kalır; tüketici en eskiyi (doluluk + yaş) atar, dolu kuyrukta üretici yeniyi düşürür ([ARCHITECTURE §2](ARCHITECTURE.md)).

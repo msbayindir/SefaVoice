@@ -1,6 +1,6 @@
 # T010 — NAT geçişi, iki yönlü davet ve yeniden bağlanma
 
-**Durum:** FIX_REQUIRED (1. inceleme 2026-12-12; düzeltme turu 1 sürüyor; uygulama `a49b497`, birleştirme `60a6e8f`)
+**Durum:** REVIEW (2. inceleme sürüyor; 1. düzeltme turu `48f3f8c`; uygulama `a49b497`, birleştirme `60a6e8f`)
 
 ## Amaç
 Port yönlendirme yapılamayan ağlarda doğrudan bağlantı şansını artırmak (eşzamanlı arama ile hole punching), isteğe bağlı STUN ve onaylı UPnP eklemek, yol kaybında yeniden bağlanmayı tamamlamak.
