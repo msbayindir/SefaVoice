@@ -1939,3 +1939,67 @@ fn v1_record_is_upgraded_on_first_address_write() {
     assert_eq!(rec.peer().unwrap().public_key.as_bytes(), &[BIG_PEER; 32]);
     assert_eq!(stored(st.as_ref()), vec![addr()]);
 }
+
+/// İki ardışık katılma: ilki onaysız biter (yerel SAS reddi, eşin SAS reddi ya da arama
+/// hatası), ikincisi iki onayla eşleşir. Depoya yalnız **ikinci** davetin adayları yazılır;
+/// ilk davetin adayları bellekte kalıp sızmaz.
+#[test]
+fn second_join_stores_only_its_own_invite_candidates() {
+    let first = sock("192.168.1.31:47000");
+    let second = sock("192.168.1.32:47000");
+    let remote = sock("10.1.2.3:47002");
+    for how in ["local_reject", "peer_reject", "dial_error"] {
+        let st = store(None);
+        let before = blob(&st);
+        let mut r = Rig::new(st.clone());
+
+        // 1. katılma: onaysız biter.
+        let code = invite_text(key(BIG_PEER), first, Duration::from_secs(300), unix_now());
+        r.cmd(SessionCommand::JoinWithInvite(code));
+        assert_eq!(r.s.state(), SessionState::Connecting, "{how}");
+        let g = r.last_dial_generation().unwrap();
+        if how == "dial_error" {
+            r.s.dial_result(g, Err(NetError::Timeout), r.now);
+            r.pump();
+        } else {
+            let (l, p) = FakeLink::invited(key(BIG_PEER), true, [1, 2, 3, 4]);
+            r.s.dial_result(g, Ok(l.at(remote)), r.now);
+            r.pump();
+            assert_eq!(r.s.state(), SessionState::ConnectedProvisional, "{how}");
+            if how == "local_reject" {
+                r.cmd(SessionCommand::ConfirmSas(false));
+            } else {
+                p.push(TransportEvent::Control(ControlMessage::Bye {
+                    reason: ByeReason::SasRejected,
+                }));
+                r.tick();
+            }
+        }
+        r.advance(Duration::from_secs(1));
+        assert_eq!(r.s.state(), SessionState::Idle, "{how}");
+        assert_eq!(
+            blob(&st),
+            before,
+            "{how}: onaysız katılma depoyu değiştirdi"
+        );
+
+        // 2. katılma: iki onayla eşleşir.
+        r.take_actions();
+        let code = invite_text(key(BIG_PEER), second, Duration::from_secs(300), unix_now());
+        r.cmd(SessionCommand::JoinWithInvite(code));
+        assert_eq!(r.s.state(), SessionState::Connecting, "{how}");
+        let g = r.last_dial_generation().unwrap();
+        let (l, p) = FakeLink::invited(key(BIG_PEER), true, [5, 6, 7, 8]);
+        r.s.dial_result(g, Ok(l.at(remote)), r.now);
+        r.pump();
+        r.cmd(SessionCommand::ConfirmSas(true));
+        p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+        r.tick();
+        assert_eq!(r.s.state(), SessionState::Connected, "{how}");
+        assert_eq!(
+            stored(st.as_ref()),
+            vec![remote, second],
+            "{how}: ilk davetin adayı depoya sızdı"
+        );
+    }
+}
