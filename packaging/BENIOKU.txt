@@ -1,0 +1,101 @@
+﻿SefaVoice — BENİOKU
+====================
+
+SefaVoice, iki kişinin bilgisayarları arasında doğrudan ve şifreli sesli görüşme
+yapmak için küçük bir Windows programıdır. Kurulum gerektirmez: bu klasörün
+içindeki SefaVoice.exe dosyasını çift tıklayarak açarsınız.
+
+Bu sürüm bir ÖN SÜRÜMDÜR (deneme aşaması). Sorun çıkabilir.
+
+
+1. Klasörde neler var?
+----------------------
+  SefaVoice.exe   Programın kendisi.
+  licenses\       Programın içinde kullanılan açık kaynak parçaların lisans metinleri.
+  SHA256SUMS      Dosyaların "parmak izleri" (aşağıda 5. bölüm).
+  BENİOKU.txt     Bu dosya.
+
+Programın ayarları ve şifreli anahtarı bu klasöre değil, Windows kullanıcınızın
+kendi klasörüne (%APPDATA%\SefaVoice) kaydedilir. Program kayıt (log) dosyalarını da
+orada, "logs" klasöründe tutar; bu dosyalara davet kodu, anahtar veya IP adresi
+yazılmaz.
+
+
+2. İlk açılışta mavi "Windows kişisel bilgisayarınızı korudu" penceresi
+-----------------------------------------------------------------------
+SefaVoice dijital olarak imzalanmamıştır (imza ücretlidir). Bu yüzden Windows
+SmartScreen ilk açılışta mavi bir uyarı gösterebilir. Programı bu klasörü size
+gönderen kişiden aldıysanız ve parmak izini kontrol ettiyseniz (5. bölüm):
+
+  1. Pencerede "Ek bilgi" yazısına tıklayın.
+  2. Altta beliren "Yine de çalıştır" düğmesine basın.
+
+Bu uyarı genellikle yalnız ilk açılışta çıkar.
+
+
+3. Program hiç açılmıyorsa: Akıllı Uygulama Denetimi (Smart App Control)
+------------------------------------------------------------------------
+Windows 11'de "Akıllı Uygulama Denetimi" açıksa imzasız programlar hiç
+çalıştırılmayabilir; bu durumda "Yine de çalıştır" seçeneği de görünmez.
+Durumu kontrol etmek için:
+
+  1. Başlat menüsünde "Windows Güvenliği" uygulamasını açın.
+  2. "Uygulama ve tarayıcı denetimi" bölümüne girin.
+  3. "Akıllı Uygulama Denetimi ayarları"na tıklayın.
+  4. Orada "Açık", "Değerlendirme" veya "Kapalı" seçeneklerinden hangisinin
+     seçili olduğunu görürsünüz.
+
+"Açık" ise SefaVoice büyük olasılıkla engellenir. Bu ayarı değiştirmek bilgisayarın
+genel güvenliğini etkiler; kapatıp kapatmamak sizin kararınızdır. Emin değilseniz
+ayarı değiştirmeden önce programı size gönderen kişiye danışın. Windows 10'da bu
+özellik yoktur.
+
+
+4. Güvenlik duvarı penceresi
+----------------------------
+Görüşme başlatırken SefaVoice bilgisayarınızda bir UDP portu açar. Windows bunun
+için "Windows Güvenlik Duvarı bu uygulamanın bazı özelliklerini engelledi"
+penceresini gösterebilir.
+
+  - Ev ağınızdaysanız "Özel ağlar" işaretliyken "Erişime izin ver"e basın.
+  - "Ortak ağlar"ı işaretlemeniz gerekmez.
+  - İzin vermezseniz karşı taraf size bağlanamayabilir; siz yine de arayabilirsiniz.
+
+SefaVoice kendisi güvenlik duvarı kuralı eklemez, yönetici izni istemez ve modem
+ayarlarına dokunmaz.
+
+
+5. Dosyanın değişmediğini kontrol etmek (SHA-256 parmak izi)
+------------------------------------------------------------
+SHA256SUMS dosyası, bu klasördeki her dosyanın parmak izini içerir. Parmak izi tek
+bir harfi bile farklı olan dosyada tamamen değişir. Kontrol için:
+
+  1. SefaVoice klasöründe boş bir yere Shift tuşuna basılıyken sağ tıklayın.
+  2. "PowerShell penceresini burada açın" (veya "Terminalde aç") seçin.
+  3. Şu komutu yazıp Enter'a basın:
+
+       Get-FileHash .\SefaVoice.exe -Algorithm SHA256
+
+  4. Ekranda çıkan uzun harf-rakam dizisini SHA256SUMS dosyasındaki
+     SefaVoice.exe satırıyla karşılaştırın (büyük/küçük harf fark etmez).
+
+Önemli: SHA256SUMS dosyası klasörle birlikte geldiği için, klasörü değiştiren biri
+onu da değiştirebilir. Gerçek güvence için SefaVoice.exe parmak izini programı
+gönderen kişiden İKİNCİ BİR YOLLA (örneğin telefonda okuyarak veya ayrı bir
+mesajla) alın ve onunla karşılaştırın. Değerler farklıysa programı açmayın.
+
+
+6. Gizlilik
+-----------
+SefaVoice hesap istemez, telemetri göndermez ve ses kaydetmez. Ses yalnız iki
+bilgisayar arasında, şifreli olarak gider. Dış adres bulma (STUN) özelliği
+varsayılan olarak kapalıdır ve yalnız siz onay verirseniz kullanılır.
+
+Eşleşme sırasında iki tarafta dört kelime gösterilir. Bu kelimeleri karşı tarafla
+telefonda veya yüz yüze karşılaştırın; aynı değilse eşleşmeyi onaylamayın.
+
+
+7. Lisans
+---------
+SefaVoice MIT lisanslıdır (licenses\SefaVoice-LICENSE.txt). Kullanılan diğer açık
+kaynak parçaların lisansları licenses\ klasöründedir.

@@ -1,7 +1,9 @@
 //! SefaVoice masaüstü uygulaması.
 //!
-//! T006 asgari arayüzü (eframe + glow), T012 tam arayüz. Paketleme sertleştirmesi
-//! (`SetDefaultDllDirectories`, `/DEPENDENTLOADFLAG`) T013'te yazılır.
+//! T006 asgari arayüzü (eframe + glow), T012 tam arayüz. T013 sertleştirmesi: DLL arama
+//! sırası (`SetDefaultDllDirectories` burada + bağlayıcıda `/DEPENDENTLOADFLAG:0x800`,
+//! `build.rs`), gömülü manifest (`res/sefavoice.manifest`), dosyaya döndürmeli log ve yükü
+//! ayıklayan panik kancası ([`applog`]).
 //!
 //! - Kimlik ve sabitlenmiş eş: `%APPDATA%\SefaVoice\secrets.bin` (DPAPI, ADR-008), **her zaman**
 //!   — taşınabilir kipte de (T011 M3). Taşınabilir kipte (`SefaVoice.portable` işaret dosyası
@@ -19,6 +21,8 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod applog;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
@@ -38,8 +42,31 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    // T013 / ADR-009: ilk iş DLL arama sırasını daraltmak — bundan sonra `LoadLibrary`
+    // (ör. opengl32, dxgi, d3d12, ses sürücüsü yardımcıları) exe klasörüne ve geçerli dizine
+    // bakmaz, yalnız System32'ye. Statik içe aktarımlar için aynı kural bağlayıcıdaki
+    // `/DEPENDENTLOADFLAG:0x800` ile uygulanır (`build.rs`).
+    harden_dll_search();
     win_main::run();
 }
+
+/// `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`. Başarısızlık (çok eski Windows)
+/// uygulamayı durdurmaz; sonuç loglanır (log henüz kurulmadığından `win_main::run` içinde).
+#[cfg(windows)]
+fn harden_dll_search() -> bool {
+    use windows::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    };
+    // SAFETY: argüman yalnız bir bayrak sabitidir; işlev işaretçi almaz, süreç geneli DLL
+    // arama yolunu değiştirir. Henüz başka thread yok (main'in ilk satırı).
+    let ok = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok();
+    DLL_SEARCH_HARDENED.store(ok, std::sync::atomic::Ordering::Relaxed);
+    ok
+}
+
+#[cfg(windows)]
+static DLL_SEARCH_HARDENED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
 mod win_main {
@@ -150,10 +177,12 @@ mod win_main {
     }
 
     pub fn run() {
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_target(true)
-            .try_init();
+        // T013 / ADR-010: dosyaya döndürmeli log (`%APPDATA%\SefaVoice\logs`, yalnız kendi
+        // hedeflerimiz) + yükü ayıklayan panik kancası. Yol loglanmaz.
+        crate::applog::init(settings_store::secrets_dir().as_deref());
+        if !crate::DLL_SEARCH_HARDENED.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!("app: SetDefaultDllDirectories failed; DLL search not narrowed");
+        }
 
         // Tek örnek: ikinci örnek ilk örneğe "göster" iletir ve çıkar (arayüz açılmaz).
         let show_slot = platform::ShowSlot::default();

@@ -1,0 +1,4 @@
+// SefaVoice exe icon (T013). Multi-size ICO (16-256 px) rendered from the geometry of
+// docs/assets/logo.svg. Named resource: CI looks for the UTF-16 name "SEFAVOICE" in the exe.
+// Keep this file ASCII-only (rc.exe reads it in the ANSI code page).
+SEFAVOICE ICON "sefavoice.ico"

@@ -26,6 +26,9 @@ jobs:
     name: build (windows)
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      # T013-A: lisans metni araci (dagitim klasoru); supply-chain'deki araclar gibi sabit surum.
+      CARGO_ABOUT_VERSION: "0.9.3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -177,7 +180,39 @@ jobs:
           "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
           exit 1
 
-      - name: dumpbin /dependents (VC runtime DLL olmamali)
+      # T013-A: cargo-about yalniz lisans metni uretir; workspace bagimliligi degildir. Ayri,
+      # acik, surumu sabit kurulum adimi (supply-chain'deki cargo-deny/cargo-audit gibi);
+      # paketleme betigi hicbir sey indirmez.
+      - name: cargo-about onbellegi
+        if: steps.release.outcome == 'success'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-about.exe
+          key: ci-tools-${{ runner.os }}-about-${{ env.CARGO_ABOUT_VERSION }}
+
+      - name: cargo-about kur (cargo install --locked, sabit surum)
+        if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          $have = (& cargo about --version 2>$null | Out-String).Trim()
+          if ($have -notmatch ([regex]::Escape($env:CARGO_ABOUT_VERSION) + '$')) {
+            cargo install --locked --force --features cli "cargo-about@$env:CARGO_ABOUT_VERSION"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          cargo about --version
+
+      # T013-A: tasinabilir dagitim klasoru. Betik `cargo build --release --locked --offline`
+      # (+ --remap-path-prefix, ayri hedef dizini target/dist), `cargo about generate --frozen`,
+      # SHA256SUMS ve packaging/check-pe.ps1 calistirir: DependentLoadFlags 0x800, gomulu
+      # manifest (asInvoker, PerMonitorV2, Windows 10/11), simge ve exe'de runner'in
+      # profil/calisma alani/CARGO_HOME yolunun OLMADIGI. Herhangi biri kalirsa adim kirmizi.
+      - name: Dagitim klasoru (packaging/build-dist.ps1, ag erisimi yok)
+        id: dist
+        if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: ./packaging/build-dist.ps1 -OutDir dist
+
+      - name: dumpbin /dependents (VC runtime DLL olmamali) + /loadconfig (dagitim exe'si)
         if: steps.release.outcome == 'success'
         shell: pwsh
         run: |
@@ -185,8 +220,11 @@ jobs:
           $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
           if (-not $dumpbin) { throw "dumpbin bulunamadi" }
           $bad = 0
-          $exes = Get-ChildItem target/release -Filter *.exe
+          $exes = @(Get-ChildItem target/release -Filter *.exe)
           if ($exes.Count -eq 0) { throw "release exe yok" }
+          $distExe = 'dist/SefaVoice/SefaVoice.exe'
+          if (Test-Path -LiteralPath $distExe) { $exes += Get-Item -LiteralPath $distExe }
+          else { "NOT: $distExe yok (dagitim adimi basarisiz ya da atlandi)" }
           foreach ($exe in $exes) {
             "=== $($exe.Name) ($($exe.Length) bayt)"
             $out = & $dumpbin /nologo /dependents $exe.FullName
@@ -199,6 +237,14 @@ jobs:
             $hits = $out | Select-String -Pattern '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)'
             if ($hits) { "HATA: $($exe.Name) VC/UCRT calisma zamanina bagli"; $bad++ }
           }
+          # T013-A: dagitim exe'sinin load config ozeti (bilgi amacli; dumpbin metin bicimine
+          # baglanmamak icin asil DependentLoadFlags denetimi check-pe.ps1'de PE'den okunur).
+          if (Test-Path -LiteralPath $distExe) {
+            "=== dumpbin /loadconfig $distExe (Dependent/Guard satirlari)"
+            $lc = & $dumpbin /nologo /loadconfig $distExe
+            if ($LASTEXITCODE -ne 0) { "HATA: dumpbin /loadconfig cikis kodu $LASTEXITCODE"; $bad++ }
+            $lc | Select-String -Pattern '(?i)(depend|guard flags)' | ForEach-Object { "$_" }
+          }
           if ($bad -gt 0) { exit 1 }
 
       # T007 hazirligi: derlenmis programlar indirilebilsin. Yalniz onceki tum adimlar
@@ -210,6 +256,16 @@ jobs:
           path: |
             target/release/sefavoice.exe
             target/release/call.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      # T013-A: kullaniciya verilecek tasinabilir klasor (SefaVoice.exe, licenses/, BENIOKU,
+      # SHA256SUMS). Yalniz tum onceki adimlar basariliysa.
+      - name: Tasinabilir dagitim klasorunu yukle (dist/SefaVoice)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sefavoice-portable-windows-x64
+          path: dist/
           if-no-files-found: error
           retention-days: 30
 
