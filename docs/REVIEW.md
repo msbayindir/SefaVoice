@@ -456,3 +456,27 @@ Kırmızı koşu 49045030738 (`020ad18`) için hüküm: **testteki zamanlama var
 | T009-GC | — | Elle (iki PC, gerçek ağ): 60 dk kayma; `clumsy` ile dinleme; gerçek tel bitrate; Wi-Fi'da `steps_down/steps_up` sayaçları; uzun yüklemeden sonra gecikme; neredeyse dolu çıkışta oyun pingi | Kullanıcı (Windows'a dönünce) |
 
 **Karar (entegratör, 2026-12-13): T009 ACCEPTED (kısmi).** Uygulamada uyarlama varsayılan açık; `settings.toml` `[platform] adaptive_network = false` ile kapatılır. Tüm sayılar benzetimdir.
+
+## T012 — Tam arayüz
+
+**1. inceleme (ayrı `sv-reviewer`, aralık `1419f65..b275844`, 2026-12-13): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 3, DÜŞÜK 8.** Çalıştırdıkları (Linux bulut kabı): fmt/clippy 0; 763 test × 2 (1 yük altında; `sv-app` 37); `sv-app` testleri ve SAS/istatistik testleri 5×; `sv-platform`/`sv-audio-io` msvc hedefi clippy 0 (`sv-app` msvc hedefi **ÇALIŞTIRILMADI** — `ring` için `lib.exe` yok); deny/audit 0; `Cargo.lock` aynı; 43 mutasyon (32 öldü, 11 yaşadı). Windows CI 49051625011 (`b275844`) **yeşil**. Arayüz hiçbir gerçek Windows makinede açılmadı (T012-GC, ÇALIŞTIRILMADI).
+
+Eski SAS onayının yeni bağlantıya gitmesi (T006-D3): denetçi motor durum makinesini izledi — onay yalnız etkin davetli bağlantıda işler; geçici bağlantı düşünce oturum `Idle`'a gider ve yeni yerel komut olmadan yeni bağlantı kurulamaz; komutlar tek FIFO kuyruğunda. **Pencere fiilen sıfır**; ancak değişmez örtük, gelecekteki bir motor değişikliği (otomatik yeniden dinleme vb.) sessizce açabilir.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| O1 | ORTA | Boru hattı yokken (cihaz açılamadı vb.) ölçülmeyen sayaçlar "—" yerine "0" | 1. düzeltme turu |
+| O2 | ORTA | Bağlantı değişiminden sonra tel bitrate'i ilk örnekte yanlış/"0" olabilir | 1. düzeltme turu |
+| O3 | ORTA | "Düşen kritik olay" yuvasının testi yok; dolu kuyrukta `InviteReady`/`ResponseReady` düşerse ekran "Davet hazırlanıyor…"da kalır | 1. düzeltme turu (test; yuva küçükse eklenir, değilse kalıntı olarak kaydedilir) |
+| D1 | DÜŞÜK | Geçici bağlantıda SAS kelimeleri her turda yeniden türetiliyor (≈50/s) | 1. düzeltme turu (önbellek) |
+| D2 | DÜŞÜK | Kimlik yenilenince Güven sayfası eski parmak izini gösteriyor | 1. düzeltme turu |
+| D3 | DÜŞÜK | Tuş atamada Escape testi eksik | 1. düzeltme turu |
+| D4 | DÜŞÜK | Çıkışta son ayar değişikliği sessizce kaybolabilir | 1. düzeltme turu |
+| D5 | DÜŞÜK | SAS ekranı yalnız Görüşme sayfasında | 1. düzeltme turu (sayfaya geç) |
+| D6 | DÜŞÜK | Platform iş parçacığı başarısızken "PTT açık mikrofona düştü" uyarısı yalnız Ayarlar'da | 1. düzeltme turu (üst şerit) |
+| D7 | DÜŞÜK | `SasView::for_tests` hata ayıklama derlemesinde görünür; `cargo test --release -p sv-app` derlenmez | Ertelendi (zararsız; CI debug koşar) |
+| D8 | DÜŞÜK | (Önceden de vardı) `start_session` ve küçük dosya/pano işleri arayüz iş parçacığında bekletiyor | Ertelendi → T013 |
+| T012-D9 | DÜŞÜK | SAS onayı komutunda bağlantı kimliği yok (`ConfirmSas(bool)`); şimdilik motor değişmezi koruyor | Motor regresyon testi 1. düzeltme turunda; `ConfirmSas { ok, epoch }` sv-core sözleşmesi ertelendi (entegratör sırası) |
+| T012-D10 | DÜŞÜK | DOĞRULANMADI: egui/winit Windows'ta sol/sağ Shift/Ctrl/Alt'ı tuş olayı olarak verir mi; CapsLock/NumLock/ScrollLock eşlemeleri ölü kod | T012-GC |
+| T012-E | — | Motorda karşılığı olmadığı için yok/kapalı: seviye çubuğu ve konuşma göstergesi, mikrofon testi ve ham/işlenmiş A/B (kabul kriteri **karşılanmadı**, kapsam kararıyla ertelendi), Windows ile başlat, `NsFallback` uyarısı, çalışırken cihaz/port değiştirme | Ayrı küçük görevler (entegratör sırası), T013'ten önce/sonra karar |
+| T012-GC | — | Elle: iki PC'de SAS (1,5 s, "Kelimeler farklı", gizliyken); tuş atama (yan tuşlar, sol/sağ değiştiriciler, basılıyken yeniden atama); gizli ve simge durumunda 5 dk CPU/GPU; ayarlar (cihaz, port, bozuk dosya, salt-okunur, çıkışta kayıt); istatistiklerin gerçek değerlerle karşılaştırılması; Güven sayfası; %100/%150 DPI; uyarı şeritleri | Kullanıcı (Windows'a dönünce) |
