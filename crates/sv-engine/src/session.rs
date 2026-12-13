@@ -908,6 +908,24 @@ impl<L: PeerLink> Session<L> {
         self.pinned
     }
 
+    /// T012 (T006-D3) gözlem: geçici bağlantının SAS kelimeleri ve eşleşme durumu. Yalnız
+    /// `BağlıGeçici` durumunda ve etkin bağlantının kendi kelimeleri okunabiliyorsa `Some`
+    /// (kelimeler her çağrıda bağlantının kendisinden türetilir: eski bağlantının kelimesi
+    /// kalamaz). Salt okunur; durum değiştirmez.
+    fn sas_parts(&self) -> Option<SasParts> {
+        if self.state != SessionState::ConnectedProvisional {
+            return None;
+        }
+        let a = self.active.as_ref()?;
+        let p = a.pairing?;
+        Some(SasParts {
+            words: a.link.sas_words()?,
+            replaces_pinned: p.replaces_pinned,
+            peer_confirmed: p.peer_confirmed,
+            local: p.local,
+        })
+    }
+
     /// Denetleyici (medya durumu, metrikler).
     pub const fn controller(&self) -> &Controller {
         &self.controller
@@ -2831,6 +2849,12 @@ pub struct SharedStatus {
     adapt_fec: AtomicBool,
     adapt_changes: AtomicU64,
     encoder_bitrate_bps: AtomicU32,
+    /// T012 (T006-D3): SAS isteminin bağlantıya bağlı anlık görüntüsü ([`SasView`]).
+    sas: SasCell,
+    /// T012: görüşme istatistikleri ([`CallStatsView`]; en çok [`STATS_INTERVAL`]'da bir).
+    stats: StatsCell,
+    /// T012: sabitlenmiş eşin açık anahtarı (parmak izi gösterimi; loglanmaz).
+    pinned_key: KeyCell,
 }
 
 /// Encoder uyarlamasının anlık görüntüsü (T009, tanılama/test; UI'da gösterilmez).
@@ -2975,6 +2999,26 @@ impl SharedStatus {
             }),
             Ordering::Release,
         );
+        // T012 gözlem erişimcileri (yalnız okuma; oturum davranışı değişmez).
+        self.sas.publish(s.sas_parts());
+        self.stats.publish(s, Instant::now());
+        self.pinned_key.publish(s.pinned_peer());
+    }
+
+    /// SAS isteminin anlık görüntüsü (T012, T006-D3).
+    pub fn sas_view(&self) -> SasView {
+        self.sas.view()
+    }
+
+    /// Görüşme istatistikleri (T012). `None`: etkin bağlantı yok ya da kilit o an meşgul
+    /// (çağıran son değeri tutar; hiçbir zaman bekleme yok).
+    pub fn call_stats(&self) -> Option<Option<CallStatsView>> {
+        self.stats.view()
+    }
+
+    /// Sabitlenmiş eşin anahtarı (T012). Dış `None`: kilit o an meşgul.
+    pub fn pinned_key(&self) -> Option<Option<PublicKey>> {
+        self.pinned_key.view()
     }
 
     /// Encoder uyarlaması (T009, tanılama).
@@ -3017,6 +3061,311 @@ pub fn media_indicator(
     // Pipeline yokken (görüşme dışı) istenen durum bir sonraki başlangıçta uygulanır;
     // gösterge "uygulandı" der (başlangıç durumu denetleyiciden gelir, T005-N6).
     watch.observe(view.confirmed || !view.media_on, now)
+}
+
+// ---------------------------------------------------------------------------
+// T012 gözlem erişimcileri (yalnız okuma; durum makinesi ve olay akışı değişmez)
+// ---------------------------------------------------------------------------
+
+/// [`Session::sas_parts`] sonucu (oturum thread'i içinde kalır).
+#[derive(Clone, Copy)]
+struct SasParts {
+    words: SasWords,
+    replaces_pinned: bool,
+    peer_confirmed: bool,
+    local: Option<bool>,
+}
+
+const SAS_WORD_BITS: u32 = 11;
+const SAS_WORD_MASK: u64 = (1 << SAS_WORD_BITS) - 1;
+const SAS_REPLACES_BIT: u64 = 1 << 44;
+const SAS_PEER_BIT: u64 = 1 << 45;
+const SAS_LOCAL_SHIFT: u32 = 46;
+const SAS_VALID_BIT: u64 = 1 << 48;
+const SAS_EPOCH_SHIFT: u32 = 49;
+const SAS_EPOCH_MASK: u64 = (1 << 15) - 1;
+/// Kelimeler + "yerini alır" bayrağı: bağlantıyı tanımlayan kısım.
+const SAS_KEY_MASK: u64 = SAS_REPLACES_BIT | ((1 << 44) - 1);
+
+/// SAS isteminin anlık görüntüsü (T012, REVIEW T006-D3). Her oturum turunda **etkin
+/// bağlantının kendisinden** yeniden yayımlanır; olay kuyruğu dolsa da kaybolmaz. `epoch`
+/// kelimeler (ya da "yerini alır" bayrağı) her değiştiğinde ve her yeni geçici bağlantıda
+/// artar: UI onay düğmesini bu sayıya bağlar, eski kelime yeni bağlantıda onaylanamaz.
+/// `Debug` kelime basmaz.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct SasView {
+    /// Geçici bağlantı var ve kelimeler okunabiliyor.
+    pub active: bool,
+    /// Bağlantı nesli (15 bit, sarar). Etkin değilken son değer kalır.
+    pub epoch: u16,
+    words: [u16; SasWords::COUNT],
+    /// Onaylanırsa **başka** bir sabitlenmiş eşin yerini alacak.
+    pub replaces_pinned: bool,
+    /// Eş kelimeleri onayladı.
+    pub peer_confirmed: bool,
+    /// Yerel karar (`None`: bekleniyor).
+    pub local: Option<bool>,
+}
+
+impl core::fmt::Debug for SasView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SasView")
+            .field("active", &self.active)
+            .field("epoch", &self.epoch)
+            .field("words", &"[REDACTED]")
+            .field("replaces_pinned", &self.replaces_pinned)
+            .field("peer_confirmed", &self.peer_confirmed)
+            .field("local", &self.local)
+            .finish()
+    }
+}
+
+impl SasView {
+    /// Gösterilecek kelimeler (etkin değilse `None`). Dönen metin loglanmamalıdır.
+    pub fn words_text(&self) -> Option<[String; SasWords::COUNT]> {
+        if !self.active {
+            return None;
+        }
+        Some(core::array::from_fn(|k| {
+            self.words
+                .get(k)
+                .and_then(|i| sas_word(*i))
+                .unwrap_or_else(|| String::from("?"))
+        }))
+    }
+
+    /// Yalnız testler (ör. `sv-app` görünüm-modeli testleri): elle görüntü. Ürün (release)
+    /// derlemesinde yoktur (`set_invite_extra_candidates_unchecked` ile aynı kural).
+    #[cfg(any(debug_assertions, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn for_tests(
+        active: bool,
+        epoch: u16,
+        words: [u16; SasWords::COUNT],
+        local: Option<bool>,
+    ) -> Self {
+        Self {
+            active,
+            epoch,
+            words: if active { words } else { [0; SasWords::COUNT] },
+            replaces_pinned: false,
+            peer_confirmed: false,
+            local,
+        }
+    }
+
+    fn unpack(v: u64) -> Self {
+        let local = match (v >> SAS_LOCAL_SHIFT) & 3 {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        };
+        Self {
+            active: v & SAS_VALID_BIT != 0,
+            epoch: u16::try_from((v >> SAS_EPOCH_SHIFT) & SAS_EPOCH_MASK).unwrap_or(0),
+            words: core::array::from_fn(|k| {
+                let shift = SAS_WORD_BITS * u32::try_from(k).unwrap_or(0);
+                u16::try_from((v >> shift) & SAS_WORD_MASK).unwrap_or(0)
+            }),
+            replaces_pinned: v & SAS_REPLACES_BIT != 0,
+            peer_confirmed: v & SAS_PEER_BIT != 0,
+            local,
+        }
+    }
+}
+
+/// Yeni paketlenmiş değer: `prev`'in nesli, bağlantıyı tanımlayan kısım değiştiyse ya da
+/// önceden etkin değilse artar.
+fn pack_sas(parts: Option<SasParts>, prev: u64) -> u64 {
+    let prev_epoch = (prev >> SAS_EPOCH_SHIFT) & SAS_EPOCH_MASK;
+    let Some(p) = parts else {
+        return prev_epoch << SAS_EPOCH_SHIFT;
+    };
+    let mut key = 0u64;
+    for (k, w) in p.words.expose().iter().enumerate() {
+        let shift = SAS_WORD_BITS * u32::try_from(k).unwrap_or(0);
+        key |= (u64::from(*w) & SAS_WORD_MASK) << shift;
+    }
+    if p.replaces_pinned {
+        key |= SAS_REPLACES_BIT;
+    }
+    let same = prev & SAS_VALID_BIT != 0 && prev & SAS_KEY_MASK == key;
+    let epoch = if same {
+        prev_epoch
+    } else {
+        (prev_epoch + 1) & SAS_EPOCH_MASK
+    };
+    let local = match p.local {
+        None => 0u64,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    let mut v = key | SAS_VALID_BIT | (local << SAS_LOCAL_SHIFT) | (epoch << SAS_EPOCH_SHIFT);
+    if p.peer_confirmed {
+        v |= SAS_PEER_BIT;
+    }
+    v
+}
+
+/// Tek atomikte SAS görüntüsü (kilitsiz, yırtılmaz). `Debug` içerik basmaz.
+#[derive(Default)]
+struct SasCell(AtomicU64);
+
+impl core::fmt::Debug for SasCell {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SasCell([REDACTED])")
+    }
+}
+
+impl SasCell {
+    fn publish(&self, parts: Option<SasParts>) {
+        // Tek yazıcı (oturum thread'i): yükle–hesapla–yaz yarışsızdır.
+        let prev = self.0.load(Ordering::Acquire);
+        self.0.store(pack_sas(parts, prev), Ordering::Release);
+    }
+
+    fn view(&self) -> SasView {
+        SasView::unpack(self.0.load(Ordering::Acquire))
+    }
+}
+
+/// İstatistiklerin yenilenme aralığı (bitrate penceresi).
+pub const STATS_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Görüşme istatistikleri (T012). **Yalnız motorun gerçekten ölçtüğü değerler**; ölçülemeyen
+/// alan `None`'dır (UI "—" gösterir). Sayaçlar bu görüşmenin pipeline'ına aittir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CallStatsView {
+    /// QUIC'in düzleştirilmiş gidiş-dönüş süresi (µs). Yalnız ağ yolu; ağızdan-kulağa
+    /// gecikme **değildir**.
+    pub rtt_us: Option<u32>,
+    /// Gelen paketlerin varış titreşimi (µs; RX ölçümü). Frame gelmeden `None`.
+    pub jitter_us: Option<u32>,
+    /// Jitter buffer derinliği (ms).
+    pub jitter_depth_ms: Option<u32>,
+    /// Jitter buffer hedefi (ms).
+    pub jitter_target_ms: Option<u32>,
+    /// Oynatılan frame (gerçek + gizlenmiş).
+    pub rx_frames: u64,
+    /// Kayıp sayılan frame (PLC + FEC; `Controller::call_metrics` tanımı).
+    pub rx_lost: u64,
+    /// PLC ile gizlenen frame.
+    pub rx_concealed: u64,
+    /// Geç gelip atılan paket.
+    pub rx_late: u64,
+    /// TX frame deadline aşımı.
+    pub tx_deadline_misses: u64,
+    /// RX frame deadline aşımı.
+    pub rx_deadline_misses: u64,
+    /// Pipeline yeniden başlatma (bu görüşme).
+    pub pipeline_restarts: u32,
+    /// TX'in uyguladığı encoder bitrate'i (bps).
+    pub encoder_bitrate_bps: Option<u32>,
+    /// Ağa giden UDP yükü (bps; QUIC dahil, IP/UDP başlıkları hariç), son aralık.
+    pub wire_tx_bps: Option<u32>,
+    /// Ağdan gelen UDP yükü (bps), son aralık.
+    pub wire_rx_bps: Option<u32>,
+    /// Karşı tarafın son alıcı raporu: (beklenen, alınan) paket (giden yönün kaybı).
+    pub peer_report: Option<(u16, u16)>,
+    /// Dolu gönderim kuyruğunda atılan datagram.
+    pub tx_dropped_queue_full: u64,
+}
+
+#[derive(Debug, Default)]
+struct StatsSlot {
+    view: Option<CallStatsView>,
+    last: Option<Instant>,
+    /// Önceki örnek: (zaman, giden UDP bayt, gelen UDP bayt).
+    prev: Option<(Instant, u64, u64)>,
+}
+
+#[derive(Debug, Default)]
+struct StatsCell(std::sync::Mutex<StatsSlot>);
+
+fn bps(bytes: u64, dt: Duration) -> Option<u32> {
+    let us = u64::try_from(dt.as_micros()).ok().filter(|u| *u > 0)?;
+    let v = u128::from(bytes) * 8 * 1_000_000 / u128::from(us);
+    Some(u32::try_from(v).unwrap_or(u32::MAX))
+}
+
+impl StatsCell {
+    /// Oturum thread'i; kilit meşgulse bu tur atlanır (bekleme yok).
+    fn publish<L: PeerLink>(&self, s: &Session<L>, now: Instant) {
+        let Ok(mut slot) = self.0.try_lock() else {
+            return;
+        };
+        if slot
+            .last
+            .is_some_and(|t| now.duration_since(t) < STATS_INTERVAL)
+        {
+            return;
+        }
+        slot.last = Some(now);
+        let Some(a) = s.active.as_ref() else {
+            slot.view = None;
+            slot.prev = None;
+            return;
+        };
+        let path = a.link.path_stats();
+        let (tx_b, rx_b) = (path.udp_tx_bytes, path.udp_rx_bytes);
+        let (wire_tx_bps, wire_rx_bps) = match slot.prev {
+            Some((t0, tx0, rx0)) if tx_b >= tx0 && rx_b >= rx0 => {
+                let dt = now.duration_since(t0);
+                (bps(tx_b - tx0, dt), bps(rx_b - rx0, dt))
+            }
+            _ => (None, None),
+        };
+        slot.prev = Some((now, tx_b, rx_b));
+        let snap = s
+            .controller
+            .pipeline()
+            .map(crate::pipeline::Pipeline::snapshot);
+        let mut v = CallStatsView {
+            rtt_us: Some(path.rtt_us),
+            wire_tx_bps,
+            wire_rx_bps,
+            ..CallStatsView::default()
+        };
+        if let Some(p) = snap {
+            let got_frames = p.rx_frames > 0;
+            v.jitter_us = got_frames.then_some(p.jitter_us);
+            v.jitter_depth_ms = got_frames.then_some(p.jitter_depth_ms);
+            v.jitter_target_ms = Some(p.jitter_target_ms);
+            v.rx_frames = p.rx_frames;
+            v.rx_lost = p.rx_concealed.saturating_add(p.rx_fec_recovered);
+            v.rx_concealed = p.rx_concealed;
+            v.rx_late = p.rx_late;
+            v.tx_deadline_misses = p.tx_hist.deadline_misses;
+            v.rx_deadline_misses = p.rx_hist.deadline_misses;
+            v.pipeline_restarts = p.tx_restarts.saturating_add(p.rx_restarts);
+            v.encoder_bitrate_bps = (p.encoder_bitrate_bps > 0).then_some(p.encoder_bitrate_bps);
+            v.peer_report = p.peer_report.map(|r| (r.expected, r.received));
+            v.tx_dropped_queue_full = p.tx_dropped_queue_full;
+        }
+        slot.view = Some(v);
+    }
+
+    /// UI thread'i: dış `None` = kilit o an meşgul (bekleme yok).
+    fn view(&self) -> Option<Option<CallStatsView>> {
+        self.0.try_lock().ok().map(|g| g.view)
+    }
+}
+
+/// Sabitlenmiş eşin anahtarı (her turda 32 B kopya). `PublicKey`'in `Debug`'ı redaktedir.
+#[derive(Debug, Default)]
+struct KeyCell(std::sync::Mutex<Option<PublicKey>>);
+
+impl KeyCell {
+    /// Oturum thread'i; kilit meşgulse bu tur atlanır (bekleme yok).
+    fn publish(&self, k: Option<PublicKey>) {
+        if let Ok(mut g) = self.0.try_lock() {
+            *g = k;
+        }
+    }
+
+    fn view(&self) -> Option<Option<PublicKey>> {
+        self.0.try_lock().ok().map(|g| *g)
+    }
 }
 
 /// Ses arka ucu kurucusu (motor thread'inde çağrılır; arka uç `Send` olmak zorunda değil).
@@ -3149,6 +3498,21 @@ pub struct SessionHandle {
     stop: Arc<AtomicBool>,
     dropped_events: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
+    /// T012: yerel kimliğin açık anahtarı (parmak izi gösterimi; oturum boyunca sabit —
+    /// kimlik yenileme yeniden başlatınca geçerli olur). Loglanmaz.
+    local_key: PublicKey,
+    /// T012 (T006-D3): dolu olay kuyruğu yüzünden atılan son kullanıcı iletisi (hata, bitiş,
+    /// bilgi). UI bir kez gösterir.
+    dropped_notice: Arc<std::sync::Mutex<Option<DroppedNotice>>>,
+}
+
+/// Dolu olay kuyruğunda atılan kullanıcı iletisi (T012; sade Türkçe sabit metin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DroppedNotice {
+    /// Metin (adres/anahtar/davet içermez).
+    pub text: &'static str,
+    /// Hata mı (`SessionEvent::Error`).
+    pub is_error: bool,
 }
 
 impl core::fmt::Debug for SessionHandle {
@@ -3620,6 +3984,7 @@ impl SessionHandle {
         let (etx, erx) = mpsc::sync_channel::<SessionEvent>(EVENT_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let dropped_events = Arc::new(AtomicU64::new(0));
+        let dropped_notice = Arc::new(std::sync::Mutex::new(None));
         // Kabul döngüsü: kuyruk doluysa kabul async bekler (fazlasını sv-net sınırlar).
         {
             let ep = ep.clone();
@@ -3636,6 +4001,7 @@ impl SessionHandle {
         let wake = tx.clone();
         let stop_t = stop.clone();
         let dropped_t = dropped_events.clone();
+        let notice_t = dropped_notice.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), SessionError>>();
         let thread = std::thread::Builder::new()
             .name("sv-session".into())
@@ -3675,6 +4041,7 @@ impl SessionHandle {
                     events: etx,
                     stop: stop_t,
                     dropped_events: dropped_t,
+                    dropped_notice: notice_t,
                 };
                 run_loop(
                     &mut session,
@@ -3712,6 +4079,8 @@ impl SessionHandle {
             stop,
             dropped_events,
             thread: Some(thread),
+            local_key,
+            dropped_notice,
         };
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(handle),
@@ -3824,6 +4193,39 @@ impl SessionHandle {
         self.dropped_events.load(Ordering::Acquire)
     }
 
+    /// SAS isteminin bağlantıya bağlı anlık görüntüsü (T012, T006-D3; kilitsiz). Olay
+    /// kuyruğu dolup `SasPrompt` atılsa da kelimeler buradan okunur; bağlantı değişince
+    /// `epoch` artar.
+    pub fn sas_view(&self) -> SasView {
+        self.status.sas_view()
+    }
+
+    /// Görüşme istatistikleri (T012; yalnız ölçülen değerler). Dış `None`: o an okunamadı
+    /// (kilit meşgul; bekleme yok) — çağıran son değeri tutar. İç `None`: etkin bağlantı yok.
+    pub fn call_stats(&self) -> Option<Option<CallStatsView>> {
+        self.status.call_stats()
+    }
+
+    /// Sabitlenmiş eşin açık anahtarı (T012; parmak izi gösterimi). Dış `None`: o an
+    /// okunamadı (bekleme yok).
+    pub fn pinned_peer_key(&self) -> Option<Option<PublicKey>> {
+        self.status.pinned_key()
+    }
+
+    /// Yerel kimliğin açık anahtarı (T012; parmak izi gösterimi).
+    pub const fn local_key(&self) -> PublicKey {
+        self.local_key
+    }
+
+    /// Dolu olay kuyruğu yüzünden atılan son kullanıcı iletisini alır (T012; bloke etmez;
+    /// kilit meşgulse `None`, sonraki çağrıda yeniden denenir).
+    pub fn take_dropped_notice(&self) -> Option<DroppedNotice> {
+        self.dropped_notice
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
     /// Sıradaki UI olayı (bloke etmez).
     pub fn try_event(&self) -> Option<SessionEvent> {
         self.events.try_recv().ok()
@@ -3872,6 +4274,8 @@ struct LoopIo {
     events: mpsc::SyncSender<SessionEvent>,
     stop: Arc<AtomicBool>,
     dropped_events: Arc<AtomicU64>,
+    /// T012: atılan son kullanıcı iletisi ([`SessionHandle::take_dropped_notice`]).
+    dropped_notice: Arc<std::sync::Mutex<Option<DroppedNotice>>>,
 }
 
 fn apply_net(session: &mut Session<QuicTransport>, n: Net, now: Instant) {
@@ -3950,9 +4354,30 @@ fn run_loop(
         while let Some(e) = session.next_event() {
             match io.events.try_send(e) {
                 Ok(()) => any = true,
-                Err(mpsc::TrySendError::Full(_)) => {
+                Err(mpsc::TrySendError::Full(e)) => {
                     // UI boşaltmıyor: en yeni olay atılır (durum atomiklerdedir).
                     io.dropped_events.fetch_add(1, Ordering::AcqRel);
+                    // T012 (T006-D3): kullanıcı iletisi kaybolmasın; son ileti ayrı yuvada
+                    // tutulur (SAS istemi `SharedStatus::sas_view`'dan okunur). Kilit yalnız
+                    // UI'nin kısa okumasıyla paylaşılır; meşgulse ileti yine sayılmıştır.
+                    let notice = match e {
+                        SessionEvent::Error(text) => Some(DroppedNotice {
+                            text,
+                            is_error: true,
+                        }),
+                        SessionEvent::Ended(text) | SessionEvent::Notice(text) => {
+                            Some(DroppedNotice {
+                                text,
+                                is_error: false,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = notice
+                        && let Ok(mut slot) = io.dropped_notice.try_lock()
+                    {
+                        *slot = Some(n);
+                    }
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => return,
             }
@@ -4269,5 +4694,189 @@ mod tests {
         let l =
             invite_candidates(&CandidateSource::Fixed(vec![sa("192.168.1.20:9")]), &[], 1).unwrap();
         assert_eq!(l.as_slice().len(), 1);
+    }
+
+    // --- T012 gözlem erişimcileri -----------------------------------------------
+
+    fn parts(words: [u16; 4], replaces: bool) -> SasParts {
+        SasParts {
+            words: SasWords::new(words).unwrap(),
+            replaces_pinned: replaces,
+            peer_confirmed: false,
+            local: None,
+        }
+    }
+
+    /// T006-D3: aynı bağlantı aynı nesli korur; kelime (ya da "yerini alır") değişince ve
+    /// her yeni geçici bağlantıda (arada etkin değilken) nesil artar; etkin değilken
+    /// kelimeler sıfırlanır ve `words_text` `None` döner.
+    #[test]
+    fn sas_epoch_follows_the_connection_not_the_event_queue() {
+        let a = parts([1, 2, 3, 2047], false);
+        let v0 = 0u64;
+        let v1 = pack_sas(Some(a), v0);
+        let s1 = SasView::unpack(v1);
+        assert!(s1.active);
+        assert_eq!(s1.epoch, 1);
+        assert_eq!(s1.words, [1, 2, 3, 2047]);
+        assert_eq!(s1.local, None);
+        // Aynı bağlantı, onay ilerledi: nesil aynı.
+        let mut a2 = a;
+        a2.peer_confirmed = true;
+        a2.local = Some(true);
+        let s2 = SasView::unpack(pack_sas(Some(a2), v1));
+        assert_eq!(s2.epoch, 1);
+        assert!(s2.peer_confirmed);
+        assert_eq!(s2.local, Some(true));
+        // Başka kelimeler (yeni bağlantı, arada yayın kaçmış olsa da): yeni nesil.
+        let v3 = pack_sas(Some(parts([1, 2, 3, 4], false)), v1);
+        assert_eq!(SasView::unpack(v3).epoch, 2);
+        // Yalnız "yerini alır" değişti: yeni nesil.
+        let v4 = pack_sas(Some(parts([1, 2, 3, 4], true)), v3);
+        assert_eq!(SasView::unpack(v4).epoch, 3);
+        // Etkin değil: kelime yok, nesil kalır.
+        let v5 = pack_sas(None, v4);
+        let s5 = SasView::unpack(v5);
+        assert!(!s5.active);
+        assert_eq!(s5.epoch, 3);
+        assert_eq!(s5.words, [0; 4]);
+        assert!(s5.words_text().is_none());
+        // Aynı kelimeler yeniden (yeni bağlantı): yine yeni nesil.
+        let v6 = pack_sas(Some(parts([1, 2, 3, 4], true)), v5);
+        assert_eq!(SasView::unpack(v6).epoch, 4);
+        // Ret kararı ayrı kodlanır.
+        let mut r = parts([5, 6, 7, 8], false);
+        r.local = Some(false);
+        assert_eq!(SasView::unpack(pack_sas(Some(r), v6)).local, Some(false));
+        // Nesil 15 bitte sarar, diğer alanlara taşmaz.
+        let top = SAS_EPOCH_MASK << SAS_EPOCH_SHIFT;
+        let w = SasView::unpack(pack_sas(Some(parts([9, 9, 9, 9], false)), top));
+        assert_eq!(w.epoch, 0);
+        assert_eq!(w.words, [9; 4]);
+    }
+
+    /// Kelimeler `Debug`'da görünmez; metin `sas_word` ile aynıdır.
+    #[test]
+    fn sas_view_debug_is_redacted_and_text_matches_wordlist() {
+        let v = SasView::unpack(pack_sas(Some(parts([0, 100, 1000, 2047], false)), 0));
+        let words = v.words_text().unwrap();
+        for (i, w) in [0u16, 100, 1000, 2047].iter().zip(words.iter()) {
+            assert_eq!(sas_word(*i).as_deref(), Some(w.as_str()));
+        }
+        let dbg = format!("{v:?} {:?}", SasCell::default());
+        for w in &words {
+            assert!(!dbg.contains(w.as_str()), "{dbg}");
+        }
+        assert!(dbg.contains("REDACTED"), "{dbg}");
+    }
+
+    #[test]
+    fn stats_bitrate_helper() {
+        assert_eq!(bps(1_000, Duration::from_secs(1)), Some(8_000));
+        assert_eq!(bps(500, Duration::from_millis(500)), Some(8_000));
+        assert_eq!(bps(1, Duration::ZERO), None);
+        assert_eq!(bps(u64::MAX, Duration::from_micros(1)), Some(u32::MAX));
+    }
+
+    fn t012_cfg() -> RuntimeConfig {
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        RuntimeConfig {
+            bind: lo,
+            session: SessionConfig {
+                allow_loopback_candidates: true,
+                ..SessionConfig::default()
+            },
+            candidates: CandidateSource::Fixed(vec![lo]),
+            tick: Duration::from_millis(10),
+        }
+    }
+
+    fn t012_wait(what: &str, mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("beklenmedi: {what}");
+    }
+
+    /// Uçtan uca (yalnız loopback): geçici bağlantıda iki tarafın `sas_view`'ı etkin ve
+    /// `SasPrompt` kelimeleriyle aynı; yerel onay görüntüye yansır; eşleşince etkinlik biter
+    /// ve sabitlenmiş anahtar yayımlanır; görüşmede istatistik RTT ölçer (adres yok).
+    #[test]
+    fn sas_view_stats_and_keys_end_to_end_over_loopback() {
+        use sv_secrets::memory::MemoryStore;
+        let sa: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+        let sb: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+        let a = SessionHandle::start(t012_cfg(), sa, None, None).unwrap();
+        let b = SessionHandle::start(t012_cfg(), sb, None, None).unwrap();
+        assert!(!a.sas_view().active);
+        t012_wait("eşleşme yok", || {
+            matches!(a.pinned_peer_key(), Some(None))
+        });
+        assert!(a.command(SessionCommand::CreateRoom));
+        let mut code = None;
+        t012_wait("davet", || {
+            while let Some(e) = a.try_event() {
+                if let SessionEvent::InviteReady(c) = e {
+                    code = Some(c);
+                }
+            }
+            code.is_some()
+        });
+        assert!(b.command(SessionCommand::JoinWithInvite(code.take().unwrap())));
+        let mut words_b = None;
+        t012_wait("SAS istemi", || {
+            while let Some(e) = b.try_event() {
+                if let SessionEvent::SasPrompt { words, .. } = e {
+                    words_b = Some(words);
+                }
+            }
+            words_b.is_some() && a.sas_view().active && b.sas_view().active
+        });
+        let (va, vb) = (a.sas_view(), b.sas_view());
+        assert_eq!(vb.words_text(), words_b);
+        assert_eq!(
+            va.words_text(),
+            vb.words_text(),
+            "iki uç aynı kelimeleri görür"
+        );
+        assert_eq!(va.local, None);
+        let epoch = va.epoch;
+        // Görüşme sürerken istatistik: RTT ölçülür (yalnız loopback, birkaç ms).
+        t012_wait("istatistik", || {
+            matches!(
+                a.call_stats(),
+                Some(Some(CallStatsView {
+                    rtt_us: Some(_),
+                    ..
+                }))
+            )
+        });
+        assert!(a.command(SessionCommand::ConfirmSas(true)));
+        t012_wait("yerel onay görüntüde", || {
+            a.sas_view().local == Some(true)
+        });
+        assert_eq!(a.sas_view().epoch, epoch, "aynı bağlantı, aynı nesil");
+        t012_wait("eş onayı görüntüde", || b.sas_view().peer_confirmed);
+        assert!(b.command(SessionCommand::ConfirmSas(true)));
+        t012_wait("eşleşme", || {
+            a.status().paired && b.status().paired && !a.sas_view().active
+        });
+        t012_wait("sabit anahtar", || {
+            matches!(a.pinned_peer_key(), Some(Some(_)))
+                && matches!(b.pinned_peer_key(), Some(Some(_)))
+        });
+        let ka = a.pinned_peer_key().flatten().unwrap();
+        assert_eq!(ka.as_bytes(), b.local_key().as_bytes());
+        assert!(a.take_dropped_notice().is_none());
+        assert!(a.command(SessionCommand::HangUp));
+        t012_wait("istatistik kalktı", || {
+            matches!(a.call_stats(), Some(None))
+        });
+        a.shutdown();
+        b.shutdown();
     }
 }

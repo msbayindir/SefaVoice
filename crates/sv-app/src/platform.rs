@@ -17,9 +17,14 @@
 //!   a release (fail closed).
 //! - The window is hidden only while a tray icon really exists ([`PlatformBridge::tray_active`]:
 //!   the real creation result, false once the platform thread stops).
+//! - T012: hotkeys are re-bound at runtime ([`PlatformBridge::set_bindings`]): the Raw Input
+//!   registration through `PlatformProxy::set_bindings` (held keys are released), the hub's
+//!   router through a lock-free cell the sink reads before routing the next input. The
+//!   forced-release counters (T011-D8) and Bluetooth/audio-loss hints are exposed for the
+//!   diagnostics view and warnings.
+//!
+//! Windows only (the window is Windows only).
 
-#[cfg(not(windows))]
-use sv_engine::session::SessionHandle;
 use sv_platform::settings_store::SettingsFile;
 
 /// What the UI must do after a drain.
@@ -37,6 +42,8 @@ pub struct UiActions {
     pub quit: bool,
     /// Hotkey health changed (registration failed / elevated foreground; UI hint in T012).
     pub hotkey_status: Option<sv_engine::events::HotkeyStatus>,
+    /// A Bluetooth capture endpoint was reported (hands-free quality warning, T012).
+    pub bluetooth_capture: bool,
 }
 
 /// PTT configuration the session gets: PTT mode only if a PTT key is bound too (PTT without a
@@ -57,23 +64,24 @@ pub fn effective_adapt(file: &SettingsFile) -> sv_engine::adapt::AdaptSettings {
     sv_engine::events::adapt_settings(file.platform.adaptive_network)
 }
 
-#[cfg(windows)]
 pub use self::win::{PlatformBridge, ShowSlot};
 
-#[cfg(windows)]
 mod win {
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::time::Instant;
 
     use sv_audio_io::events::DeviceWatcher;
+    use sv_core::audio::Direction;
     use sv_core::engine::EngineEvent;
+    use sv_core::settings::VoiceSettings;
     use sv_engine::events::{
         Binding, EngineEventRetry, EventHub, HotkeyBindings, HubConfig, HubInput, MailboxReader,
         MailboxWake, MailboxWriter, TrayCommand, mailbox,
     };
     use sv_engine::session::{SessionHandle, StatusView};
     use sv_platform::message_window::{
-        PlatformConfig, PlatformEvent, PlatformHandle, PlatformProxy, PlatformSink,
+        PlatformConfig, PlatformEvent, PlatformHandle, PlatformProxy, PlatformSink, ReleaseCounts,
     };
     use sv_platform::power::PowerEvent;
     use sv_platform::raw_input::{KeyBindings, Slot};
@@ -86,10 +94,40 @@ mod win {
     /// it (requests before that are dropped: the window is being created and shown anyway).
     pub type ShowSlot = Arc<OnceLock<PlatformProxy>>;
 
+    /// Pending hub bindings (T012 runtime rebinding): bit 3 = pending, bits 0..2 = PTT, mute,
+    /// deafen. Written by the UI thread, taken by the platform thread before it routes the
+    /// next input (lock-free; no key code inside).
+    type PendingHubBindings = Arc<AtomicU8>;
+
+    const PENDING: u8 = 1 << 3;
+
+    const fn pack_hub(b: HotkeyBindings) -> u8 {
+        PENDING | (b.ptt as u8) | ((b.mute as u8) << 1) | ((b.deafen as u8) << 2)
+    }
+
+    const fn unpack_hub(v: u8) -> HotkeyBindings {
+        HotkeyBindings {
+            ptt: v & 1 != 0,
+            mute: v & 2 != 0,
+            deafen: v & 4 != 0,
+        }
+    }
+
     /// Runs on the platform thread: decode → hub → mailbox (never blocks).
     struct HubSink {
         hub: EventHub,
         out: MailboxWriter,
+        pending: PendingHubBindings,
+    }
+
+    impl HubSink {
+        /// New bindings from the UI apply before the next input is routed.
+        fn take_bindings(&mut self) {
+            let v = self.pending.swap(0, Ordering::AcqRel);
+            if v & PENDING != 0 {
+                self.hub.set_bindings(unpack_hub(v), &mut self.out);
+            }
+        }
     }
 
     const fn binding(s: Slot) -> Binding {
@@ -111,6 +149,7 @@ mod win {
 
     impl PlatformSink for HubSink {
         fn event(&mut self, ev: PlatformEvent, now: Instant) {
+            self.take_bindings();
             let input = match ev {
                 PlatformEvent::Hotkey { slot, pressed } => HubInput::Hotkey {
                     binding: binding(slot),
@@ -137,6 +176,7 @@ mod win {
         }
 
         fn timer(&mut self, now: Instant) {
+            self.take_bindings();
             self.hub.tick(now, &mut self.out);
             self.out.flush();
         }
@@ -152,6 +192,7 @@ mod win {
         reader: MailboxReader,
         retry: EngineEventRetry,
         tray_state: Option<TrayState>,
+        pending: PendingHubBindings,
         // Field order = drop order: the watcher posts through the proxy, stop it first.
         _watcher: Option<DeviceWatcher>,
         handle: PlatformHandle,
@@ -169,9 +210,11 @@ mod win {
         pub fn start(file: &SettingsFile, wake: MailboxWake, show: &ShowSlot) -> Option<Self> {
             let voice = &file.settings.voice;
             let (writer, reader) = mailbox(Some(wake));
+            let pending: PendingHubBindings = Arc::new(AtomicU8::new(0));
             let sink = HubSink {
                 hub: EventHub::new(HotkeyBindings::from_settings(voice), HubConfig::default()),
                 out: writer,
+                pending: pending.clone(),
             };
             let cfg = PlatformConfig {
                 bindings: KeyBindings::from_settings(voice),
@@ -187,10 +230,12 @@ mod win {
             };
             let proxy = handle.proxy();
             let _ = show.set(proxy.clone());
-            // `None`/`None`: the WASAPI backend follows the Windows default endpoints.
+            // `None`: the WASAPI backend follows the Windows default endpoint; a device chosen in
+            // the settings (T012) is watched by id (never logged).
+            let audio = &file.settings.audio;
             let watcher = match DeviceWatcher::start(
-                None,
-                None,
+                audio.input_device.as_ref().map(|d| d.expose().to_owned()),
+                audio.output_device.as_ref().map(|d| d.expose().to_owned()),
                 Box::new(move |ev: EngineEvent| {
                     let _ = proxy.device(ev);
                 }),
@@ -205,6 +250,7 @@ mod win {
                 reader,
                 retry: EngineEventRetry::new(),
                 tray_state: None,
+                pending,
                 _watcher: watcher,
                 handle,
             })
@@ -221,6 +267,14 @@ mod win {
         /// reopen; a new session reads the current devices and addresses itself).
         pub fn poll(&mut self, session: Option<&SessionHandle>) -> UiActions {
             let batch = self.reader.drain();
+            let bluetooth_capture = batch.events.iter().any(|e| {
+                matches!(
+                    e,
+                    EngineEvent::BluetoothEndpoint {
+                        direction: Direction::Capture
+                    }
+                )
+            });
             match session {
                 Some(h) => {
                     let mut send = |e: EngineEvent| h.engine_event(e);
@@ -238,7 +292,26 @@ mod win {
                 show: batch.show,
                 quit: batch.quit,
                 hotkey_status: batch.hotkey_status,
+                bluetooth_capture,
             }
+        }
+
+        /// T012: new hotkey bindings at runtime (PTT only if PTT mode is on and a key is
+        /// set). Re-registers Raw Input (held keys are released, counted as `Rebind`) and
+        /// updates the hub's router. `false`: the platform thread is gone.
+        pub fn set_bindings(&mut self, voice: &VoiceSettings) -> bool {
+            self.pending.store(
+                pack_hub(HotkeyBindings::from_settings(voice)),
+                Ordering::Release,
+            );
+            self.handle
+                .proxy()
+                .set_bindings(KeyBindings::from_settings(voice))
+        }
+
+        /// Forced PTT releases per reason (T011-D8; plain counts).
+        pub fn release_counts(&self) -> ReleaseCounts {
+            self.handle.release_counts()
         }
 
         /// Rejected engine events wait for another `poll` (the caller schedules one).
@@ -257,27 +330,4 @@ mod win {
             }
         }
     }
-}
-
-/// Non-Windows development stub.
-#[cfg(not(windows))]
-pub type ShowSlot = std::sync::Arc<()>;
-
-/// Non-Windows development stub: no platform thread.
-#[cfg(not(windows))]
-#[derive(Debug, Default)]
-pub struct PlatformBridge;
-
-#[cfg(not(windows))]
-impl PlatformBridge {
-    pub const fn tray_active(&self) -> bool {
-        false
-    }
-    pub fn poll(&mut self, _session: Option<&SessionHandle>) -> UiActions {
-        UiActions::default()
-    }
-    pub const fn retry_pending(&self) -> bool {
-        false
-    }
-    pub fn sync_tray(&mut self, _status: &sv_engine::session::StatusView) {}
 }

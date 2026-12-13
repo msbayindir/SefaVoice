@@ -1,0 +1,118 @@
+//! Warnings shown at the top of the window (from real state only) and the fixed help texts.
+
+use sv_engine::events::HotkeyStatus;
+
+/// Bluetooth hands-free.
+pub const BLUETOOTH: &str = "Bluetooth mikrofon algılandı. Bluetooth kulaklıklar mikrofon \
+açıkken \"eller serbest\" kipine geçer ve ses kalitesi belirgin düşer. Mümkünse kablolu \
+mikrofon kullanın.";
+/// Hotkey registration failed.
+pub const HOTKEYS_FAILED: &str =
+    "Kısayol tuşları Windows'a kaydedilemedi; bas-konuş ve kısayollar şu an çalışmıyor.";
+/// PTT with an elevated foreground program.
+pub const ELEVATED_PTT: &str = "Öndeki program yönetici olarak çalışıyor: bas-konuş tuşunuz \
+SefaVoice'a ulaşmayabilir. SefaVoice'u yönetici olarak çalıştırmayın; oyunu yönetici \
+olmadan açmayı deneyin.";
+/// The audio device could not be opened (from `SessionEvent::Error(text::AUDIO_FAILED)`).
+pub const AUDIO_STREAM_LOST: &str =
+    "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağlayın; SefaVoice yeniden açmayı dener.";
+/// Settings could not be saved.
+pub const SAVE_FAILED: &str =
+    "Ayarlar kaydedilemedi. Değişiklikler yalnız bu çalıştırmada geçerli.";
+
+/// Help: firewall (fixed text; the app never changes firewall rules).
+pub const HELP_FIREWALL: &str = "Windows Güvenlik Duvarı ilk görüşmede SefaVoice için izin \
+isteyebilir. Ev ağındaysanız \"Özel ağlar\" işaretliyken izin verin. SefaVoice güvenlik \
+duvarı kuralı eklemez ve modem ayarlarına dokunmaz.";
+/// Help: Smart App Control (text only).
+pub const HELP_SMART_APP_CONTROL: &str = "Windows 11'de \"Akıllı Uygulama Denetimi\" açıksa \
+imzasız programları engelleyebilir. SefaVoice açılmıyorsa Windows Güvenliği → Uygulama ve \
+tarayıcı denetimi bölümüne bakın. Bu ayarı kapatmak sizin kararınızdır; SefaVoice bu ayarı \
+değiştirmez.";
+/// Help: PTT in elevated games.
+pub const HELP_ELEVATED_GAME: &str = "Bazı oyunlar yönetici olarak çalışır. O oyun öndeyken \
+Windows, tuş basışlarını yönetici olmayan programlara iletmeyebilir; bas-konuş çalışmazsa \
+açık mikrofon kipine dönün. SefaVoice güvenlik için hiçbir zaman yönetici olarak çalışmaz.";
+
+/// Inputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct WarnInput {
+    /// The platform reported a Bluetooth capture endpoint this run.
+    pub bluetooth_capture: bool,
+    /// Hotkey health.
+    pub hotkey: HotkeyStatus,
+    /// A hotkey is bound.
+    pub any_hotkey: bool,
+    /// PTT mode effective.
+    pub ptt_mode: bool,
+    /// An audio stream was lost and not yet reported as working again.
+    pub audio_lost: bool,
+    /// Last settings save failed.
+    pub save_failed: bool,
+}
+
+/// Active warnings, most important first.
+pub fn active(i: &WarnInput) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if i.audio_lost {
+        out.push(AUDIO_STREAM_LOST);
+    }
+    if i.any_hotkey && i.hotkey.registration_failed {
+        out.push(HOTKEYS_FAILED);
+    }
+    if i.ptt_mode && i.hotkey.elevated_foreground {
+        out.push(ELEVATED_PTT);
+    }
+    if i.bluetooth_capture {
+        out.push(BLUETOOTH);
+    }
+    if i.save_failed {
+        out.push(SAVE_FAILED);
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warnings_follow_state_only() {
+        assert!(active(&WarnInput::default()).is_empty());
+        let mut i = WarnInput {
+            hotkey: HotkeyStatus {
+                registration_failed: true,
+                elevated_foreground: true,
+            },
+            ..WarnInput::default()
+        };
+        // No hotkey bound / no PTT: nothing to warn about.
+        assert!(active(&i).is_empty());
+        i.any_hotkey = true;
+        assert_eq!(active(&i), [HOTKEYS_FAILED]);
+        i.ptt_mode = true;
+        assert_eq!(active(&i), [HOTKEYS_FAILED, ELEVATED_PTT]);
+        i.bluetooth_capture = true;
+        i.audio_lost = true;
+        i.save_failed = true;
+        assert_eq!(
+            active(&i),
+            [
+                AUDIO_STREAM_LOST,
+                HOTKEYS_FAILED,
+                ELEVATED_PTT,
+                BLUETOOTH,
+                SAVE_FAILED
+            ]
+        );
+    }
+
+    #[test]
+    fn help_texts_promise_no_system_change() {
+        assert!(HELP_FIREWALL.contains("kuralı eklemez"));
+        assert!(HELP_SMART_APP_CONTROL.contains("değiştirmez"));
+        assert!(HELP_ELEVATED_GAME.contains("yönetici olarak çalışmaz"));
+    }
+}
