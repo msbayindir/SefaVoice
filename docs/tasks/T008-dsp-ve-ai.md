@@ -24,6 +24,9 @@ Kullanıcı Windows PC'sinden uzakta; M1 (T007) koşulamıyor. Beklemek yerine T
 - **Ek yetkili dosyalar (kademe A):** `crates/sv-app/src/**` (yalnız zincir fabrikalarının bağlanması ve "Gürültü azaltma" aç/kapa kutusu), `crates/sv-engine/tests/**` (gizlilik/gecikme testleri), `crates/sv-tools/src/bin/call.rs` (yalnız `--ns ham|hafif` bayrağı; varsayılan davranışı CI için değişmeyecekse). `pipeline*` ve `sv-core` **yasak**; sözleşme yetmiyorsa dur ve bildir.
 - Kademe A kabulü: kod + CI; gerçek cihazda dinleme ve süre ölçümü **T008-GC** olarak kullanıcıya kalır.
 
+### Kademe B sıra kararı (entegratör, 2026-12-13 — bağlayıcı)
+Ön araştırma ([RESEARCH](../RESEARCH.md) "T008 kademe B ön araştırması"): bugün hiçbir AI adayı sert ölçütlerin tümünü açıkça geçmiyor (40 ms gecikme; en umut verici çalıştırıcı tek günlük, testsiz bir crate; tam bant korunumu doğrulanmadı). Bake-off'un geçme kuralı iki dinleyici ve iki PC ister; AEC gerçek cihaz (saat kayması) olmadan doğrulanamaz. **Karar: kademe B, T012 ve T013'ten sonra, kullanıcı Windows'a dönünce yürür.** Ürün `Hafif` varsayılanıyla tamamlanır; arayüzde `Yüksek (AI)` ve AEC "henüz yok". Kullanıcı isterse yalnız çevrim dışı değerlendirme spike'ı (aday × sadakat/süre/allocation, sentetik) daha önce yapılabilir; ürüne bağımlılık eklemez.
+
 ## İlgili ADR
 [005](../adr/ADR-005-dsp-ve-ai.md), [009](../adr/ADR-009-paketleme.md)
 
