@@ -1,6 +1,6 @@
 # T013 — Güvenlik sertleştirme, performans ölçümü ve paketleme
 
-**Durum:** PLANNED
+**Durum:** T013-A ACCEPTED (kısmi) — 2026-12-13; T013-GC (ölçüm ve gerçek cihaz) açık, ÇALIŞTIRILMADI (ayrıntı: REVIEW.md)
 
 ## Amaç
 Tüm güvenlik testlerini son kez tam koşmak, oyun üzerindeki etkiyi ölçmek ve temiz bir Windows'ta çalışan taşınabilir dağıtım klasörünü üretmek.

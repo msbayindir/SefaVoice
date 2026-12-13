@@ -517,3 +517,16 @@ Birleştirme `c101c3a`. Entegratör onayı: `cargo-about` 0.9.3 (MIT OR Apache-2
 | D1 | DÜŞÜK | Deneme, asıl derlemeden farklı (eski) bir `cl.exe` seçebiliyor | 2. düzeltme turu |
 
 Y1b, O1, D1 (`about.toml`), D5, D6 kodda düzeltildi ama Windows'ta **doğrulanmadı** (adıma ulaşılamadı); D2, D3 doğrulandı. Bu, T013-A'nın **ikinci** başarısız incelemesidir; üçüncüsü blocker + çözüm planı demektir. Kök neden her iki turda da aynı: PowerShell/MSVC adımları bulutta koşturulamıyor, her deneme bir Windows CI turu.
+
+**T013-A — 2. düzeltme turu:** birleştirme `0c523ec` (yalnız `packaging/build-dist.ps1`). **3. inceleme (ayrı `sv-reviewer`, aralık `a9789b3..0c523ec`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 5.** **Windows CI 49065145927 (`0c523ec`) yeşil** — paketleme yolu ilk kez uçtan uca koştu (pwsh 7.6.10, MSVC 14.52.37025, opusic-sys Ninja ile). Log'dan: `/d1trimfile` gerçek derlemeye ulaştı (ring 16/16, CMakeCache'te var; deneme ile aynı `cl.exe`); `check-pe` tüm denetimler geçti — DependentLoadFlags 0x0800, manifest `asInvoker`/`uiAccess=false`/PerMonitorV2 (öğe sayısı XML=1, regex=1), simge, 8 yasak yolun hiçbiri exe'de yok; `cargo about` + 4 yazı tipi bildirimi; dağıtım exe'sinde VC/UCRT çalışma zamanı DLL'i yok; artifact `sefavoice-portable-windows-x64` (12 dosya, `SefaVoice.exe` 20 123 136 bayt). Yerelde yalnız fmt koşuldu (bu turda Rust değişmedi); diğer kapılar **yalnız CI'da** doğrulandı. Y1a, Y1b, O1, D5, D6, CACHEDIR ve `cl.exe` seçimi Windows CI'da kapandı.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T013-D9 | DÜŞÜK | Betiğin "ikinci koşu / temizle / etiketsiz dizini kaldır" dalları Windows'ta hiç koşmadı (CI hep taze dizin) | T013-GC: betiği art arda iki kez çalıştır |
+| T013-D10 | DÜŞÜK | Etiketsiz hedef dizini kaldırmada dar köşe durumları (ad denetimi, junction, dosya) — yalnız kasıtlı tuhaf `-TargetDir` ile | Ertelendi → küçük betik turu |
+| T013-D11 | DÜŞÜK | Depo/kullanıcı profili dışındaki özel `-TargetDir` kırpılmıyor ve yasak listede değil | Ertelendi → aynı tur |
+| T013-D12 | DÜŞÜK | `-TargetDir` deneme dizinini içerirse kafa karıştıran "ic hata" | Ertelendi → aynı tur |
+| T013-D13 | DÜŞÜK | `check-pe` BILGI etiketi yanıltıcı (Rust panik konumlarını sayıyor) | Ertelendi → aynı tur |
+| T013-GC | — | Elle: taşınabilir klasörü indir, `SHA256SUMS` doğrula, iki PC'de aç (O2: pencere her ekran kartında açılıyor mu); temiz Windows 10/11 ilk çalıştırma, SmartScreen/güvenlik duvarı kaydı, **Smart App Control (kullanıcı kararı)**; Process Monitor DLL denemesi; oyun etkisi (PresentMon, K/S/T, A/A) ve 60 dk oyun yükü; ≥1 saat fuzz | Kullanıcı (Windows'a dönünce) |
+
+**Karar (entegratör, 2026-12-13): T013-A ACCEPTED (kısmi).** T013'ün ölçüm ve gerçek cihaz kriterleri (oyun etkisi, 60 dk yük, temiz Windows, DLL ele geçirme kanıtı) **ÇALIŞTIRILMADI**; T013-GC kapanmadan "geçti" yazılmaz. Açık: O2, T013-D4, D7…D13.
