@@ -552,3 +552,12 @@ Bilinen sınır: **NS geri düşüş uyarısı bugünkü derlemede hiç tetiklen
 | T012-GC (ek) | — | Gerçek mikrofonla çubuk ve kendini duyma; Bluetooth; hoparlörde ötme; test sürerken gelen arama; Windows ile başlat (yeniden açılış, boşluklu/Unicode yol, taşınmış klasör); çubuğun oyun sırasında CPU/GPU etkisi; "konuşuyor" eşiği (−40/−46 dBFS, DOĞRULANMADI) | Kullanıcı (Windows'a dönünce) |
 
 **Karar (entegratör, 2026-12-13): T012-E ACCEPTED (kısmi).**
+
+**Küçük düzeltme turu (T012-E ve T013 düşük bulguları):** birleştirme `a6101cc`. **Dar inceleme (ayrı `sv-reviewer`, aralık `54f0607..a6101cc`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 3.** T012E-D1, D3, D4, D5, D6, D7, D8 (belge) ve T013-D10…D13 kodda kapandı. Çalıştırdıkları (Linux): fmt/clippy 0; 818 test × 2 (1 yük altında); 10 mutasyon (7 öldü, 3 yaşadı — hepsi `app.rs` bağlama satırları). Yerelde **ÇALIŞTIRILMADI:** deny/audit (CI'da yeşil). **Windows CI 49075154255 (`a6101cc`) yeşil** (834 test; kayıt testi geçti; `check-pe` tüm denetimler geçti, yeni hedef dizini girdisi dahil; libopus `__FILE__` kalıntıları kırpılmış biçimde 61 adet, kullanıcı yolu yok). Pencere odağı, testin durması ve çubuğun oyundaki etkisi gerçek Windows'ta **denenmedi**.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T013-D14 | DÜŞÜK | Kullanıcı profilinin **üst** dizini `-TargetDir` verilirse yeniden eşleme sırası yüzünden kullanıcı adı denetimden kaçabilir (yalnız kasıtlı tuhaf argümanla; varsayılan ve CI etkilenmez) | Ertelendi → sonraki betik turu (hedef eşlemesini başa al) |
+| T012E-D9 | DÜŞÜK | Mikrofon testini durdurma çağrılarının (`app.rs`/`ui.rs` bağlama) birim testi yok | Ertelendi |
+| T012E-D10 | DÜŞÜK | `command_starts_call` `matches!` kullanıyor; yeni komut türü sessizce "arama başlatmaz" sayılır | Ertelendi (durum olayı yedek) |
+| T012-GC (ek) | — | Simge durumuna küçültülmüş pencere "gizli" sayılmıyor: yavaş hızda çizer, süren test devam eder | Elle bakılacak |
