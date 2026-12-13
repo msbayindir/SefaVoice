@@ -9,6 +9,10 @@ mikrofon kullanın.";
 /// Hotkey registration failed.
 pub const HOTKEYS_FAILED: &str =
     "Kısayol tuşları Windows'a kaydedilemedi; bas-konuş ve kısayollar şu an çalışmıyor.";
+/// PTT is on in the settings but the hotkey thread did not start: the controller runs in
+/// open-mic mode, so the microphone is always open (T012 LOW-6).
+pub const PTT_UNAVAILABLE: &str = "Bas-konuş çalışmıyor; mikrofonunuz sürekli açık. \
+Uygulamayı yeniden başlatmayı deneyin; olmazsa \"Sustur\" düğmesini kullanın.";
 /// PTT with an elevated foreground program.
 pub const ELEVATED_PTT: &str = "Öndeki program yönetici olarak çalışıyor: bas-konuş tuşunuz \
 SefaVoice'a ulaşmayabilir. SefaVoice'u yönetici olarak çalıştırmayın; oyunu yönetici \
@@ -50,6 +54,10 @@ pub struct WarnInput {
     pub audio_lost: bool,
     /// Last settings save failed.
     pub save_failed: bool,
+    /// The settings ask for push-to-talk (enabled and a key bound).
+    pub ptt_configured: bool,
+    /// The hotkey/platform thread is running (push-to-talk can work at all).
+    pub hotkeys_running: bool,
 }
 
 /// Active warnings, most important first.
@@ -57,6 +65,11 @@ pub fn active(i: &WarnInput) -> Vec<&'static str> {
     let mut out = Vec::new();
     if i.audio_lost {
         out.push(AUDIO_STREAM_LOST);
+    }
+    // The microphone is open although the user chose push-to-talk: as important as a lost
+    // device (privacy), so right after it.
+    if i.ptt_configured && !i.hotkeys_running {
+        out.push(PTT_UNAVAILABLE);
     }
     if i.any_hotkey && i.hotkey.registration_failed {
         out.push(HOTKEYS_FAILED);
@@ -107,6 +120,31 @@ mod tests {
                 SAVE_FAILED
             ]
         );
+    }
+
+    /// T012 LOW-6: push-to-talk chosen but no hotkey thread → a top banner (the mic is open).
+    #[test]
+    fn ptt_without_hotkey_thread_is_a_top_banner() {
+        let mut i = WarnInput {
+            ptt_configured: true,
+            hotkeys_running: true,
+            ..WarnInput::default()
+        };
+        assert!(active(&i).is_empty(), "PTT works");
+        i.hotkeys_running = false;
+        assert_eq!(active(&i), [PTT_UNAVAILABLE]);
+        // Open-mic mode chosen: nothing to warn about even without the thread.
+        i.ptt_configured = false;
+        assert!(active(&i).is_empty());
+        // Ordered right after a lost device, before the other warnings.
+        let i = WarnInput {
+            ptt_configured: true,
+            audio_lost: true,
+            bluetooth_capture: true,
+            ..WarnInput::default()
+        };
+        assert_eq!(active(&i), [AUDIO_STREAM_LOST, PTT_UNAVAILABLE, BLUETOOTH]);
+        assert!(PTT_UNAVAILABLE.contains("sürekli açık"));
     }
 
     #[test]

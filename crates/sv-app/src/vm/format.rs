@@ -115,42 +115,49 @@ fn adapt_text(i: &StatsInput) -> String {
 }
 
 /// Builds the statistics rows.
+///
+/// Network-path values (RTT, UDP rates) come from the QUIC connection and are shown whenever a
+/// link is up. Everything sourced from the audio pipeline is shown only when the engine says
+/// the pipeline was actually measured (`CallStatsView::pipeline_measured`); otherwise its
+/// zero counters are not measurements and every such row is [`DASH`] (T012 MEDIUM-1).
 pub fn stats_rows(i: &StatsInput) -> Vec<Row> {
     let s = if i.in_call { i.stats } else { None };
+    // Pipeline-sourced rows read only from this.
+    let p = s.filter(|v| v.pipeline_measured);
     let count =
-        |f: fn(&CallStatsView) -> u64| s.map_or_else(|| DASH.to_owned(), |v| f(&v).to_string());
+        |f: fn(&CallStatsView) -> u64| p.map_or_else(|| DASH.to_owned(), |v| f(&v).to_string());
     let mode = if i.in_call { mode_text(i.mode) } else { DASH };
     vec![
         ("Bağlantı türü", mode.to_owned()),
         (RTT_LABEL, ms_from_us(s.and_then(|v| v.rtt_us))),
         (
             "Gelen ses titreşimi (jitter)",
-            ms_from_us(s.and_then(|v| v.jitter_us)),
+            ms_from_us(p.and_then(|v| v.jitter_us)),
         ),
         (
             "Gelen kayıp (bu görüşme)",
-            s.map_or_else(|| DASH.to_owned(), |v| percent(v.rx_lost, v.rx_frames)),
+            p.map_or_else(|| DASH.to_owned(), |v| percent(v.rx_lost, v.rx_frames)),
         ),
         (
             "Giden kayıp (karşı tarafın son raporu)",
-            peer_loss(s.and_then(|v| v.peer_report)),
+            peer_loss(p.and_then(|v| v.peer_report)),
         ),
         ("Ağa giden (UDP)", kbps(s.and_then(|v| v.wire_tx_bps))),
         ("Ağdan gelen (UDP)", kbps(s.and_then(|v| v.wire_rx_bps))),
         (
             "Ses kodlayıcı bit hızı",
-            kbps(s.and_then(|v| v.encoder_bitrate_bps)),
+            kbps(p.and_then(|v| v.encoder_bitrate_bps)),
         ),
         (
             "Jitter tamponu (derinlik / hedef)",
-            match s {
+            match p {
                 Some(v) => format!("{} / {}", ms(v.jitter_depth_ms), ms(v.jitter_target_ms)),
                 None => DASH.to_owned(),
             },
         ),
         (
             "Gizlenen ses (PLC) oranı",
-            s.map_or_else(|| DASH.to_owned(), |v| percent(v.rx_concealed, v.rx_frames)),
+            p.map_or_else(|| DASH.to_owned(), |v| percent(v.rx_concealed, v.rx_frames)),
         ),
         ("Geç gelen paket", count(|v| v.rx_late)),
         (
@@ -249,6 +256,7 @@ mod tests {
             wire_rx_bps: None,
             peer_report: Some((50, 49)),
             tx_dropped_queue_full: 0,
+            pipeline_measured: true,
         };
         let rows = stats_rows(&StatsInput {
             in_call: true,
@@ -287,6 +295,54 @@ mod tests {
             "açık — hedef 24,0 kbit/s, kayıp koruması (FEC) açık, 3 değişiklik"
         );
         assert_eq!(value(&rows, "Gösterilemeyen bildirim"), "0");
+    }
+
+    /// T012 MEDIUM-1: a link is up (RTT and UDP rates measured) but the audio pipeline is not
+    /// (no snapshot): its counters are the type's zeros, not measurements, so every
+    /// pipeline-sourced row is the dash — never "0" — while the network-path rows are shown.
+    #[test]
+    fn unmeasured_pipeline_counters_are_dashes_not_zero() {
+        let stats = CallStatsView {
+            rtt_us: Some(12_000),
+            wire_tx_bps: Some(40_000),
+            pipeline_measured: false,
+            ..CallStatsView::default()
+        };
+        let rows = stats_rows(&StatsInput {
+            in_call: true,
+            mode: ConnectionMode::Lan,
+            stats: Some(stats),
+            adapt: AdaptView::default(),
+            dropped_events: Some(0),
+        });
+        assert_eq!(value(&rows, RTT_LABEL), "12,0 ms", "RTT still shown");
+        assert_eq!(value(&rows, "Ağa giden (UDP)"), "40,0 kbit/s");
+        for label in [
+            "Gelen ses titreşimi (jitter)",
+            "Gelen kayıp (bu görüşme)",
+            "Giden kayıp (karşı tarafın son raporu)",
+            "Ses kodlayıcı bit hızı",
+            "Jitter tamponu (derinlik / hedef)",
+            "Gizlenen ses (PLC) oranı",
+            "Geç gelen paket",
+            "Zamanında işlenemeyen ses dilimi (gönderme)",
+            "Zamanında işlenemeyen ses dilimi (alma)",
+            "Gönderim kuyruğunda atılan paket",
+            "Ses motoru yeniden başlatma",
+        ] {
+            assert_eq!(value(&rows, label), DASH, "{label}");
+        }
+        // The same zeros, once the engine says the pipeline was measured, are real zeros.
+        let rows = stats_rows(&StatsInput {
+            in_call: true,
+            stats: Some(CallStatsView {
+                pipeline_measured: true,
+                ..stats
+            }),
+            ..StatsInput::default()
+        });
+        assert_eq!(value(&rows, "Geç gelen paket"), "0");
+        assert_eq!(value(&rows, "Ses motoru yeniden başlatma"), "0");
     }
 
     #[test]

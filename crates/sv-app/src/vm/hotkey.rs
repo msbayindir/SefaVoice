@@ -358,6 +358,7 @@ mod tests {
             a.input(AssignInput::Key("Escape")),
             AssignOutcome::Cancelled
         );
+        assert_eq!(a.waiting(), None, "Escape ends the wait");
         a.start(KeySlot::Deafen, t0);
         assert_eq!(a.tick(t0 + ASSIGN_TIMEOUT / 2), AssignOutcome::Idle);
         assert_eq!(a.tick(t0 + ASSIGN_TIMEOUT), AssignOutcome::TimedOut);

@@ -678,6 +678,9 @@ struct Pairing {
     peer_confirmed: bool,
     /// Onaylanırsa başka bir sabitlenmiş eşin yerini alır.
     replaces_pinned: bool,
+    /// Bu bağlantının SAS kelimeleri (T012 DÜŞÜK-1): `invited_up`'ta bir kez türetilir,
+    /// bağlantıyla (`Active`) birlikte düşer; `Debug`'ı redaktedir.
+    words: SasWords,
 }
 
 struct Active<L> {
@@ -763,6 +766,9 @@ pub struct Session<L: PeerLink> {
     legs: Vec<PendingLeg<L>>,
     /// Son bacak kararı (karar veren tarafta geç gelen bacağı çift saymak için).
     decided_at: Option<Instant>,
+    /// Etkin bağlantı kimliği (T012 ORTA-2): `active` her yeni bağlantıyla dolduğunda artar.
+    /// Yalnız gözlem (istatistik penceresi bağlantı değişince sıfırlanır); davranışı etkilemez.
+    link_seq: u64,
     /// Katılımcı: süren davet (yeniden arama için) ve bekleme sonu.
     join_invite: Option<Arc<InviteCode>>,
     join_deadline: Option<Instant>,
@@ -866,6 +872,7 @@ impl<L: PeerLink> Session<L> {
             dial_pending: None,
             legs: Vec::new(),
             decided_at: None,
+            link_seq: 0,
             join_invite: None,
             join_deadline: None,
             join_redial_at: None,
@@ -909,9 +916,10 @@ impl<L: PeerLink> Session<L> {
     }
 
     /// T012 (T006-D3) gözlem: geçici bağlantının SAS kelimeleri ve eşleşme durumu. Yalnız
-    /// `BağlıGeçici` durumunda ve etkin bağlantının kendi kelimeleri okunabiliyorsa `Some`
-    /// (kelimeler her çağrıda bağlantının kendisinden türetilir: eski bağlantının kelimesi
-    /// kalamaz). Salt okunur; durum değiştirmez.
+    /// `BağlıGeçici` durumunda ve etkin bağlantı eşleşme aşamasındaysa `Some`. Kelimeler
+    /// etkin bağlantının `Pairing` kaydındadır (bağlantı kurulurken bir kez türetilir, her
+    /// turda TLS exporter çağrılmaz — T012 DÜŞÜK-1); bağlantı düşünce onunla birlikte düşer,
+    /// eski bağlantının kelimesi kalamaz. Salt okunur; durum değiştirmez.
     fn sas_parts(&self) -> Option<SasParts> {
         if self.state != SessionState::ConnectedProvisional {
             return None;
@@ -919,7 +927,7 @@ impl<L: PeerLink> Session<L> {
         let a = self.active.as_ref()?;
         let p = a.pairing?;
         Some(SasParts {
-            words: a.link.sas_words()?,
+            words: p.words,
             replaces_pinned: p.replaces_pinned,
             peer_confirmed: p.peer_confirmed,
             local: p.local,
@@ -2052,6 +2060,7 @@ impl<L: PeerLink> Session<L> {
         }
         self.go(SessionState::Authenticating);
         let replaces_pinned = self.pinned.is_some_and(|k| !keys_equal(&k, &peer));
+        self.link_seq = self.link_seq.wrapping_add(1);
         self.active = Some(Active {
             link,
             peer,
@@ -2059,6 +2068,7 @@ impl<L: PeerLink> Session<L> {
                 local: None,
                 peer_confirmed: false,
                 replaces_pinned,
+                words,
             }),
         });
         self.provisional_deadline = Some(now + self.cfg.provisional_timeout);
@@ -2133,6 +2143,7 @@ impl<L: PeerLink> Session<L> {
                 self.addr_manual = false;
             }
         }
+        self.link_seq = self.link_seq.wrapping_add(1);
         self.active = Some(Active {
             link,
             peer,
@@ -3269,14 +3280,37 @@ pub struct CallStatsView {
     pub peer_report: Option<(u16, u16)>,
     /// Dolu gönderim kuyruğunda atılan datagram.
     pub tx_dropped_queue_full: u64,
+    /// Pipeline sayaçları ölçüldü (T012 ORTA-1): `false` iken pipeline'dan gelen bütün alanlar
+    /// (`rx_*`, `tx_deadline_misses`, `rx_deadline_misses`, `pipeline_restarts`,
+    /// `tx_dropped_queue_full`, jitter, encoder, karşı rapor) **ölçülmemiştir** — sıfırları
+    /// gerçek değer değildir, UI "—" gösterir. Yalnız pipeline anlık görüntüsü varken `true`.
+    pub pipeline_measured: bool,
 }
 
 #[derive(Debug, Default)]
 struct StatsSlot {
     view: Option<CallStatsView>,
     last: Option<Instant>,
-    /// Önceki örnek: (zaman, giden UDP bayt, gelen UDP bayt).
-    prev: Option<(Instant, u64, u64)>,
+    /// Önceki örnek: (bağlantı kimliği, zaman, giden UDP bayt, gelen UDP bayt).
+    prev: Option<WireSample>,
+}
+
+/// Tel bitrate'i için bir örnek: (bağlantı kimliği [`Session::link_seq`], zaman, giden UDP
+/// bayt, gelen UDP bayt).
+type WireSample = (u64, Instant, u64, u64);
+
+/// Son aralığın tel bitrate'i. Önceki örnek **aynı bağlantıya** ait değilse (ilk örnek ya da
+/// bağlantı değişti — yeni sayaçlar eskilerden büyük olsa bile) ya da sayaç geri gittiyse
+/// ölçüm yok (`None`; T012 ORTA-2).
+fn wire_rates(prev: Option<WireSample>, cur: WireSample) -> (Option<u32>, Option<u32>) {
+    let (link, now, tx_b, rx_b) = cur;
+    match prev {
+        Some((l0, t0, tx0, rx0)) if l0 == link && tx_b >= tx0 && rx_b >= rx0 => {
+            let dt = now.duration_since(t0);
+            (bps(tx_b - tx0, dt), bps(rx_b - rx0, dt))
+        }
+        _ => (None, None),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -3307,15 +3341,9 @@ impl StatsCell {
             return;
         };
         let path = a.link.path_stats();
-        let (tx_b, rx_b) = (path.udp_tx_bytes, path.udp_rx_bytes);
-        let (wire_tx_bps, wire_rx_bps) = match slot.prev {
-            Some((t0, tx0, rx0)) if tx_b >= tx0 && rx_b >= rx0 => {
-                let dt = now.duration_since(t0);
-                (bps(tx_b - tx0, dt), bps(rx_b - rx0, dt))
-            }
-            _ => (None, None),
-        };
-        slot.prev = Some((now, tx_b, rx_b));
+        let cur = (s.link_seq, now, path.udp_tx_bytes, path.udp_rx_bytes);
+        let (wire_tx_bps, wire_rx_bps) = wire_rates(slot.prev, cur);
+        slot.prev = Some(cur);
         let snap = s
             .controller
             .pipeline()
@@ -3341,6 +3369,7 @@ impl StatsCell {
             v.encoder_bitrate_bps = (p.encoder_bitrate_bps > 0).then_some(p.encoder_bitrate_bps);
             v.peer_report = p.peer_report.map(|r| (r.expected, r.received));
             v.tx_dropped_queue_full = p.tx_dropped_queue_full;
+            v.pipeline_measured = true;
         }
         slot.view = Some(v);
     }
@@ -3504,6 +3533,28 @@ pub struct SessionHandle {
     /// T012 (T006-D3): dolu olay kuyruğu yüzünden atılan son kullanıcı iletisi (hata, bitiş,
     /// bilgi). UI bir kez gösterir.
     dropped_notice: Arc<std::sync::Mutex<Option<DroppedNotice>>>,
+    /// T012 (ORTA-3): dolu olay kuyruğu yüzünden atılan son davet/yanıt kodu.
+    dropped_code: Arc<std::sync::Mutex<Option<DroppedCode>>>,
+}
+
+/// Dolu olay kuyruğunda atılan davet ya da yanıt kodu (T012 ORTA-3). Kod [`SecretString`]
+/// olarak kalır: `Debug` içerik basmaz, düşünce sıfırlanır (normal yoldaki gibi). Yuvada en çok
+/// bir kod durur; yenisi gelince ya da aynı türden kod kuyruktan normal yolla geçince eskisi
+/// düşer.
+pub enum DroppedCode {
+    /// `SessionEvent::InviteReady`'nin kodu.
+    Invite(SecretString),
+    /// `SessionEvent::ResponseReady`'nin kodu.
+    Response(SecretString),
+}
+
+impl core::fmt::Debug for DroppedCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Invite(_) => "DroppedCode::Invite([REDACTED])",
+            Self::Response(_) => "DroppedCode::Response([REDACTED])",
+        })
+    }
 }
 
 /// Dolu olay kuyruğunda atılan kullanıcı iletisi (T012; sade Türkçe sabit metin).
@@ -3985,6 +4036,7 @@ impl SessionHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let dropped_events = Arc::new(AtomicU64::new(0));
         let dropped_notice = Arc::new(std::sync::Mutex::new(None));
+        let dropped_code = Arc::new(std::sync::Mutex::new(None));
         // Kabul döngüsü: kuyruk doluysa kabul async bekler (fazlasını sv-net sınırlar).
         {
             let ep = ep.clone();
@@ -4002,6 +4054,7 @@ impl SessionHandle {
         let stop_t = stop.clone();
         let dropped_t = dropped_events.clone();
         let notice_t = dropped_notice.clone();
+        let code_t = dropped_code.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), SessionError>>();
         let thread = std::thread::Builder::new()
             .name("sv-session".into())
@@ -4042,6 +4095,7 @@ impl SessionHandle {
                     stop: stop_t,
                     dropped_events: dropped_t,
                     dropped_notice: notice_t,
+                    dropped_code: code_t,
                 };
                 run_loop(
                     &mut session,
@@ -4081,6 +4135,7 @@ impl SessionHandle {
             thread: Some(thread),
             local_key,
             dropped_notice,
+            dropped_code,
         };
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(handle),
@@ -4226,6 +4281,13 @@ impl SessionHandle {
             .and_then(|mut g| g.take())
     }
 
+    /// Dolu olay kuyruğu yüzünden atılan son davet/yanıt kodunu alır (T012 ORTA-3; bloke
+    /// etmez; kilit meşgulse `None`). Çağıran kodu yalnız durum hâlâ uygunsa göstermelidir
+    /// (davet: oda açık; yanıt: bağlanıyor) — yuva durumu bilmez.
+    pub fn take_dropped_code(&self) -> Option<DroppedCode> {
+        self.dropped_code.try_lock().ok().and_then(|mut g| g.take())
+    }
+
     /// Sıradaki UI olayı (bloke etmez).
     pub fn try_event(&self) -> Option<SessionEvent> {
         self.events.try_recv().ok()
@@ -4276,6 +4338,8 @@ struct LoopIo {
     dropped_events: Arc<AtomicU64>,
     /// T012: atılan son kullanıcı iletisi ([`SessionHandle::take_dropped_notice`]).
     dropped_notice: Arc<std::sync::Mutex<Option<DroppedNotice>>>,
+    /// T012 (ORTA-3): atılan son davet/yanıt kodu ([`SessionHandle::take_dropped_code`]).
+    dropped_code: Arc<std::sync::Mutex<Option<DroppedCode>>>,
 }
 
 fn apply_net(session: &mut Session<QuicTransport>, n: Net, now: Instant) {
@@ -4352,6 +4416,18 @@ fn run_loop(
         status.publish(session);
         let mut any = false;
         while let Some(e) = session.next_event() {
+            // T012 ORTA-3: atılmış bir kod yalnız üretildiği durum sürerken geçerlidir. Her
+            // durum geçişi ve her yeni kod (gitsin ya da atılsın) yuvadaki eski kodu düşürür
+            // (sıfırlanır). Kilit meşgulse UI o an yuvayı alıyordur; UI ayrıca durumu denetler.
+            if matches!(
+                e,
+                SessionEvent::State(_)
+                    | SessionEvent::InviteReady(_)
+                    | SessionEvent::ResponseReady(_)
+            ) && let Ok(mut slot) = io.dropped_code.try_lock()
+            {
+                *slot = None;
+            }
             match io.events.try_send(e) {
                 Ok(()) => any = true,
                 Err(mpsc::TrySendError::Full(e)) => {
@@ -4377,6 +4453,19 @@ fn run_loop(
                         && let Ok(mut slot) = io.dropped_notice.try_lock()
                     {
                         *slot = Some(n);
+                    }
+                    // T012 ORTA-3: atılan davet/yanıt kodu da kaybolmasın (UI "Davet
+                    // hazırlanıyor…"da takılmasın). Kod `SecretString` kalır; kilit meşgulse
+                    // burada düşer (sıfırlanır), sayılmıştır.
+                    let code = match e {
+                        SessionEvent::InviteReady(c) => Some(DroppedCode::Invite(c)),
+                        SessionEvent::ResponseReady(c) => Some(DroppedCode::Response(c)),
+                        _ => None,
+                    };
+                    if let Some(c) = code
+                        && let Ok(mut slot) = io.dropped_code.try_lock()
+                    {
+                        *slot = Some(c);
                     }
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => return,
@@ -4770,6 +4859,43 @@ mod tests {
         assert!(dbg.contains("REDACTED"), "{dbg}");
     }
 
+    /// T012 ORTA-2: tel bitrate'i yalnız aynı bağlantının iki örneğinden hesaplanır. İlk örnek
+    /// ve bağlantı değişiminden sonraki ilk örnek — yeni sayaçlar eskilerden büyük olsa bile —
+    /// ölçüm değildir (`None`); sayaç geri giderse de `None`.
+    #[test]
+    fn wire_rate_needs_two_samples_of_the_same_link() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t1 + Duration::from_secs(1);
+        // İlk örnek.
+        assert_eq!(wire_rates(None, (1, t0, 1_000, 2_000)), (None, None));
+        // Aynı bağlantı: ölçülür.
+        assert_eq!(
+            wire_rates(Some((1, t0, 1_000, 2_000)), (1, t1, 2_000, 4_000)),
+            (Some(8_000), Some(16_000))
+        );
+        // Bağlantı değişti, yeni sayaçlar eskilerden büyük: yine ilk örnek sayılır.
+        assert_eq!(
+            wire_rates(Some((1, t1, 2_000, 4_000)), (2, t2, 9_000, 9_000)),
+            (None, None)
+        );
+        // Bağlantı değişti, sayaçlar küçük: `None` (eski davranış korunur).
+        assert_eq!(
+            wire_rates(Some((1, t1, 2_000, 4_000)), (2, t2, 10, 10)),
+            (None, None)
+        );
+        // Aynı bağlantıda sayaç geri gitti: `None`.
+        assert_eq!(
+            wire_rates(Some((2, t1, 500, 500)), (2, t2, 400, 600)),
+            (None, None)
+        );
+        // Yeni bağlantının ikinci örneği ölçülür.
+        assert_eq!(
+            wire_rates(Some((2, t1, 9_000, 9_000)), (2, t2, 10_000, 9_500)),
+            (Some(8_000), Some(4_000))
+        );
+    }
+
     #[test]
     fn stats_bitrate_helper() {
         assert_eq!(bps(1_000, Duration::from_secs(1)), Some(8_000));
@@ -4878,5 +5004,100 @@ mod tests {
         });
         a.shutdown();
         b.shutdown();
+    }
+
+    /// T012 ORTA-3 (T006-D3): olay kuyruğu ([`EVENT_QUEUE`]) dolu ve UI hiç boşaltmıyor.
+    /// Atılan `Error` olayının iletisi `take_dropped_notice` ile alınır (bir kez), atılan olay
+    /// sayacı artar; atılan `InviteReady`'nin kodu `take_dropped_code` ile alınır, `Debug`'ı
+    /// redaktedir. Kuyruk gerçek `run_loop` üzerinden doldurulur (yalnız loopback).
+    #[test]
+    fn full_event_queue_keeps_error_notice_and_invite_code() {
+        use sv_secrets::memory::MemoryStore;
+        let st: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+        let a = SessionHandle::start(t012_cfg(), st, None, None).unwrap();
+        let send = |c: fn() -> SessionCommand| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !a.command(c()) {
+                assert!(Instant::now() < end, "komut kuyruğu boşalmadı");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // Eşleşme yok: her `CallPairedPeer` bir `Error(NOT_PAIRED)` üretir. Kuyruk dolup ilk
+        // olay atılana dek (UI hiç okumuyor).
+        let mut sent = 0usize;
+        while a.dropped_events() == 0 {
+            send(|| SessionCommand::CallPairedPeer);
+            sent += 1;
+            assert!(sent < EVENT_QUEUE * 4, "kuyruk dolmadı");
+            if sent >= EVENT_QUEUE {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(sent > EVENT_QUEUE - 8, "{sent}");
+        // Kuyruk dolu kalır. Ayırt edici bir hata: bozuk davet.
+        let want = join_error_text(&InviteCode::decode("bozuk").unwrap_err());
+        assert_ne!(want, text::NOT_PAIRED);
+        let before = a.dropped_events();
+        send(|| SessionCommand::JoinWithInvite(SecretString::new("bozuk".into())));
+        // Yuva son atılan iletiyi tutar; önce gelen dolgu iletileri (NOT_PAIRED) de hatadır.
+        let mut got = None;
+        t012_wait("atılan hata iletisi", || {
+            match a.take_dropped_notice() {
+                Some(n) if n.text == want => got = Some(n),
+                Some(n) => assert_eq!(
+                    n,
+                    DroppedNotice {
+                        text: text::NOT_PAIRED,
+                        is_error: true
+                    }
+                ),
+                None => {}
+            }
+            got.is_some()
+        });
+        assert_eq!(
+            got,
+            Some(DroppedNotice {
+                text: want,
+                is_error: true
+            })
+        );
+        assert!(a.dropped_events() > before, "atılan olay sayılmadı");
+        assert!(a.take_dropped_notice().is_none(), "ileti bir kez alınır");
+        // Kuyruk hâlâ dolu: oda açılır, `State` ve `InviteReady` atılır. Oda kapanınca
+        // (`State(Idle)` de atılır) yuvadaki eski kod düşer.
+        assert!(a.take_dropped_code().is_none());
+        let before = a.dropped_events();
+        send(|| SessionCommand::CreateRoom);
+        t012_wait("oda açık, davet atıldı", || {
+            a.status().state == SessionState::Listening && a.dropped_events() >= before + 2
+        });
+        send(|| SessionCommand::CancelInvite);
+        t012_wait("oda kapandı", || a.status().state == SessionState::Idle);
+        assert!(
+            a.take_dropped_code().is_none(),
+            "kapanan odanın kodu yuvada kalmadı"
+        );
+        // Yeni oda: kod yuvadan alınır.
+        let before = a.dropped_events();
+        send(|| SessionCommand::CreateRoom);
+        let mut code = None;
+        t012_wait("atılan davet kodu", || {
+            code = a.take_dropped_code();
+            code.is_some()
+        });
+        assert_eq!(a.status().state, SessionState::Listening);
+        assert!(
+            a.dropped_events() >= before + 2,
+            "State + InviteReady atıldı"
+        );
+        let Some(DroppedCode::Invite(c)) = code else {
+            panic!("davet kodu beklenirdi");
+        };
+        assert!(InviteCode::decode(c.expose()).is_ok(), "geçerli davet kodu");
+        let dbg = format!("{:?}", DroppedCode::Invite(c));
+        assert_eq!(dbg, "DroppedCode::Invite([REDACTED])");
+        assert!(a.take_dropped_code().is_none(), "kod bir kez alınır");
+        a.shutdown();
     }
 }

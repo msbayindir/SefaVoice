@@ -168,6 +168,8 @@ fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
         ptt_mode: app.ptt_mode(),
         audio_lost: app.audio_lost,
         save_failed: app.saver.failed(),
+        ptt_configured: crate::platform::effective_ptt(&app.settings).enabled,
+        hotkeys_running: app.platform.is_some(),
     };
     for w in vm::warnings::active(&input) {
         ui.colored_label(WARN, w);
@@ -722,6 +724,7 @@ fn trust_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     let st = app.status;
     let acts = vm::connection::actions(st.state, st.paired, app.handle.is_some());
     let (mine, peer) = app.fingerprints();
+    let view = vm::confirm::trust_view(mine.as_deref(), app.identity_renewed, acts.trust_changes);
     ui.label(RichText::new("Parmak izleri").strong());
     ui.label(
         "Parmak izi, kimlik anahtarının kısa özetidir. Kardeşinizle karşılaştırmak \
@@ -729,7 +732,7 @@ fn trust_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     );
     egui::Grid::new("sv-fp").num_columns(2).show(ui, |ui| {
         ui.label("Bu bilgisayar");
-        ui.monospace(mine.as_deref().unwrap_or(vm::format::DASH));
+        ui.monospace(view.mine.as_str());
         ui.end_row();
         ui.label("Eşleşmiş kardeş");
         ui.monospace(peer.as_deref().unwrap_or(if st.paired {
@@ -743,13 +746,15 @@ fn trust_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         ui.label("Parmak izleri ilk ağ işleminden (oda oluştur / katıl / ara) sonra görünür.");
     }
     ui.add_space(8.0);
-    if !acts.trust_changes && app.handle.is_some() {
+    if let Some(n) = view.note {
+        ui.colored_label(WARN, n);
+    } else if !acts.trust_changes && app.handle.is_some() {
         ui.label("Bu işlemler yalnız görüşme dışında yapılabilir.");
     }
     ui.horizontal(|ui| {
         if ui
             .add_enabled(
-                acts.trust_changes && st.paired,
+                view.actions_enabled && st.paired,
                 egui::Button::new(Destructive::ForgetPeer.title()),
             )
             .clicked()
@@ -758,7 +763,7 @@ fn trust_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         }
         if ui
             .add_enabled(
-                acts.trust_changes,
+                view.actions_enabled,
                 egui::Button::new(Destructive::RenewIdentity.title()),
             )
             .clicked()
