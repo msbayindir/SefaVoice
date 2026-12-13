@@ -7,24 +7,26 @@
 //!   yeni olay bildirince (`request_repaint`) çalışır ve olay kuyruğunu boşaltır.
 //! - Varsayılan kip açık mikrofondur (denetleyici susturulmamış başlar). T011: platform
 //!   köprüsü ([`PlatformBridge`]) tray, susturma/sağırlaştırma kısayolları, cihaz/güç/ağ olayları
-//!   ve ikinci örnekten "göster" isteğini getirir. PTT (isteğe bağlı, ayar dosyasında tuş ve
-//!   kip açıksa) `SessionHandle::set_ptt_gate` ile denetleyiciye gider; susturma her zaman
-//!   önceliklidir. Reddedilen bırakma yeniden gönderilir, basma gönderilmez (kapalı-güvenli).
+//!   ve ikinci örnekten "göster" isteğini getirir. PTT (isteğe bağlı, tuş atanmışsa)
+//!   `SessionHandle::set_ptt_gate` ile denetleyiciye gider; susturma her zaman önceliklidir.
 //! - Gizli pencere (tray'e kapatma, ADR-007 Ek A): gizliyken `ui` çizim yapmaz ve yeniden
 //!   çizim istemez; uyandırma yalnız platform posta kutusundan tek `request_repaint`'tir.
-//! - Davet metni, SAS kelimeleri ve IP loglanmaz.
-//! - Gürültü azaltma (T008): giden zincir `sv-dsp` ile kurulur (varsayılan `Hafif`); "Gürültü
-//!   azaltma" kutusu kipi [`DspControl`] üzerinden atomik olarak değiştirir (zincir yeniden
-//!   kurulmaz, ses yolunda kilit/allocation yok). Seçim kalıcı değildir (ayar dosyası T011).
+//! - Davet metni, SAS kelimeleri, anahtar, cihaz adı/kimliği, tuş kodu ve IP loglanmaz.
+//! - T012: bütün kararlar [`crate::vm`] görünüm-modellerinde. Ayarlar tek kaynaktır
+//!   (`SettingsFile`): giden kip (`voice.ns_mode` → [`DspControl`], T008A-F10), bas-konuş,
+//!   kısayollar, cihazlar, port, uyarlama, tepsi davranışı; değişiklik UI thread'i dışında
+//!   kaydedilir ([`SettingsSaver`]). SAS onayı bağlantı nesline bağlıdır (T006-D3).
 
 use std::sync::Arc;
-
-use eframe::egui;
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
-use sv_core::engine::{EngineEvent, SessionCommand, SessionState};
+use eframe::egui;
+
+use sv_core::audio::{AudioBackend, DeviceId, DeviceInfo, Direction};
+use sv_core::engine::{AudioDeviceState, EngineEvent, SessionCommand, SessionState};
 use sv_core::pipeline::{NsMode, PttConfig};
-use sv_core::redact::SecretString;
+use sv_core::redact::{PublicKey, SecretString};
 use sv_dsp::chain::{DspConfig, DspControl, build_rx_chain, build_tx_chain};
 use sv_engine::adapt::AdaptSettings;
 use sv_engine::controller::MediaConfirmWatch;
@@ -32,25 +34,27 @@ use sv_engine::events::{
     HotkeyStatus, MediaToggle, PttForwarder, may_hide_window, must_reveal_window,
 };
 use sv_engine::session::{
-    BackendFactory, ChainFactories, ChainFactoryMaker, InternetAddress, RuntimeConfig,
-    SessionError, SessionEvent, SessionHandle, StatusView, address_input_error_text,
+    BackendFactory, CallStatsView, ChainFactories, ChainFactoryMaker, InternetAddress,
+    RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView, address_input_error_text,
     parse_internet_address,
 };
+use sv_platform::settings_store::{LoadNote, SettingsFile};
 use sv_secrets::store::SecretStore;
 
 use crate::clipboard::Clipboard;
 use crate::platform::{PlatformBridge, UiActions};
+use crate::settings_saver::{SettingsSaver, Submit};
 use crate::ui;
+use crate::vm;
+use crate::vm::confirm::{ConfirmFlow, Destructive};
+use crate::vm::hotkey::{AssignInput, AssignOutcome, KeyAssign, KeySlot};
+use crate::vm::sas::SasGate;
 
 /// Komut kuyruğu doluyken gösterilir.
 const BUSY_TEXT: &str = "Uygulama şu an meşgul; işlem alınamadı. Lütfen tekrar deneyin.";
 
 /// Uygulamanın başlangıç girdileri.
 pub struct Startup {
-    /// Oturum yapılandırması.
-    pub runtime: RuntimeConfig,
-    /// Yedek: sabit port kullanılamazsa sistem seçer.
-    pub runtime_fallback: RuntimeConfig,
     /// Sır deposu.
     pub store: Arc<dyn SecretStore>,
     /// Ses arka ucu kurucusu.
@@ -59,23 +63,20 @@ pub struct Startup {
     pub firewall_note_seen: bool,
     /// Ön açıklama onaylanınca çağrılır (işaret dosyası).
     pub mark_firewall_note_seen: fn(),
-    /// Tray'e küçültülmüş başla (ayar dosyası `ui.start_hidden`; yalnız tray varsa).
-    pub start_hidden: bool,
-    /// Kapatınca tray'de sür (ayar dosyası `ui.close_to_tray`; yalnız tray varsa).
-    pub close_to_tray: bool,
-    /// PTT yapılandırması (yalnız PTT tuşu atanmışsa etkin; yoksa açık mikrofon).
-    pub ptt: PttConfig,
-    /// Uyarlama (T009) açık/kapalı: ayar dosyası `[platform] adaptive_network` (varsayılan
-    /// açık; REVIEW T009 O1). Başlangıçta bir kez okunur; UI denetimi T012.
-    pub adapt: AdaptSettings,
+    /// Yüklenen ayarlar (tek doğruluk kaynağı; T012).
+    pub settings: SettingsFile,
+    /// Ayar dosyası nasıl yüklendi (T011-D6 uyarısı).
+    pub load_note: LoadNote,
+    /// Bu çalıştırmada ayarlar kaydedilmez.
+    pub read_only: bool,
+    /// Ayar yazıcısı (UI thread'i dışında).
+    pub saver: SettingsSaver,
 }
 
 /// DSP zinciri kurucuları (oturum thread'inde, RT dışında çağrılır). Kip `control`'dan
 /// okunur; denetleyicinin `TxChainContext::ns_mode`'u kullanılmaz (kip yalnız atomikle
 /// değişir, `SetNsMode` gönderilmez — zincir yeniden kurulursa NS yeniden uyarlanırdı).
-/// T009: uyarlamalı jitter politikası ve encoder uyarlayıcısı da buradan kurulur; `adapt`
-/// ayar dosyasından gelir (`AdaptSettings::default()` açık ya da `AdaptSettings::disabled()`;
-/// UI anahtarı yok, T012).
+/// Kipin tek kaynağı ayar dosyasının `voice.ns_mode` alanıdır (T008A-F10).
 fn chain_maker(control: DspControl, adapt: AdaptSettings) -> ChainFactoryMaker {
     Arc::new(move || {
         let ctl = control.clone();
@@ -90,21 +91,29 @@ fn chain_maker(control: DspControl, adapt: AdaptSettings) -> ChainFactoryMaker {
                 }
             })),
             rx: Some(Box::new(|_after_restart| Some(build_rx_chain()))),
-            // T009: uyarlamalı jitter + encoder uyarlaması (varsayılan açık; kapalıysa sabit
-            // jitter hedefi, encoder uyarlayıcısı yok).
             jitter: Some(adapt.jitter_policy_factory()),
             adapt: adapt.encoder_adapter(),
         }
     })
 }
 
-/// SAS istemi.
-pub struct SasPrompt {
-    pub words: [String; 4],
-    pub replaces_pinned: bool,
-    pub local_confirmed: bool,
-    pub peer_confirmed: bool,
+/// Sayfalar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// Bağlantı ve görüşme (T006 akışı).
+    Call,
+    /// Ses, bas-konuş, kalite, ağ, pencere.
+    Settings,
+    /// Güven: parmak izleri, eşi unut, kimlik yenile.
+    Trust,
+    /// İstatistik.
+    Stats,
+    /// Tanılama ve yardım.
+    Diag,
 }
+
+/// Cihaz listesi (çalışan bir yardımcı thread'den gelir).
+type DeviceList = Result<Vec<DeviceInfo>, ()>;
 
 /// UI durumu (motor durumu `StatusView`'dadır).
 pub struct SefaApp {
@@ -122,7 +131,7 @@ pub struct SefaApp {
     pub response_copied: bool,
     /// Host: yapıştırılan yanıt kodu.
     pub response_input: String,
-    /// "Dış adresimi otomatik bul" (STUN). Kalıcı değil: her açılışta kapalı.
+    /// "Dış adresimi otomatik bul" (STUN). Kalıcı değil: her açılışta kapalı (T010 kararı).
     pub stun_enabled: bool,
     /// STUN sunucusu (boş = önerilen varsayılan).
     pub stun_server: String,
@@ -131,17 +140,13 @@ pub struct SefaApp {
     pub internet_addr_input: String,
     /// Ayrıştırılmış elle adaylar (oturum başlayınca motora verilir).
     pub invite_extra: Vec<InternetAddress>,
-    pub sas: Option<SasPrompt>,
     pub message: Option<(&'static str, bool)>,
     pub watch: MediaConfirmWatch,
     pub status: StatusView,
-    /// Birincil LAN adresi (önbellek; her karede soket açılmaz). Oturum başlarken ve ağ
-    /// değişiminde yenilenir. Loglanmaz.
+    /// Birincil LAN adresi (önbellek; her karede soket açılmaz). Loglanmaz.
     pub lan_ip: Option<std::net::IpAddr>,
-    /// Gürültü azaltma kipi (UI ↔ ses thread'i, atomik). Varsayılan `Hafif`.
+    /// Gürültü azaltma kipi (UI ↔ ses thread'i, atomik); değeri `settings.voice.ns_mode`'dan.
     pub dsp: DspControl,
-    /// "Gürültü azaltma" kutusu (açık = `Hafif`, kapalı = `Ham`).
-    pub noise_reduction: bool,
     pub ctx: egui::Context,
     /// Platform köprüsü (T011; yoksa tray/kısayol yok).
     pub platform: Option<PlatformBridge>,
@@ -149,41 +154,70 @@ pub struct SefaApp {
     pub hidden: bool,
     /// Kapatma isteği tray'e gizlemek yerine uygulamayı kapatsın (tray "Çıkış").
     pub quitting: bool,
-    /// Kısayol/tray/düğme ile susturma geçişi (iki hızlı basış iki geçiştir).
     pub mute_toggle: MediaToggle,
-    /// Sağırlaştırma geçişi.
     pub deafen_toggle: MediaToggle,
-    /// Oturuma verilecek PTT yapılandırması (platform thread'i yoksa açık mikrofon).
+    /// Oturuma verilen PTT yapılandırması (platform thread'i yoksa açık mikrofon).
     pub ptt: PttConfig,
     /// PTT yapılandırması dolu kuyruk yüzünden henüz verilemedi.
     pub ptt_config_pending: bool,
-    /// PTT kenarlarını oturuma iletir: dolu kuyrukta bırakma yeniden denenir (mikrofon açık
-    /// kalmasın), oturum kapandıysa denenmez (sonsuz yeniden çizim yok; kapı kapalı sayılır).
     pub ptt_fwd: PttForwarder,
-    /// Kısayol sağlığı (kayıt başarısız / yükseltilmiş ön plan; ipucu T012).
+    /// Kısayol sağlığı (kayıt başarısız / yükseltilmiş ön plan).
     pub hotkey_status: HotkeyStatus,
+    // --- T012 ---
+    pub page: Page,
+    /// Ayarlar (tek kaynak) ve kaydedilmemiş değişiklik.
+    pub settings: SettingsFile,
+    pub settings_dirty: bool,
+    pub saver: SettingsSaver,
+    pub load_note: LoadNote,
+    pub read_only: bool,
+    /// Oturumun başladığı andaki ayarlar (yeniden başlatma notu için).
+    pub session_settings: Option<SettingsFile>,
+    pub sas_gate: SasGate,
+    pub confirm: ConfirmFlow,
+    pub key_assign: KeyAssign,
+    pub key_note: Option<&'static str>,
+    /// Son okunan istatistik ve sabitlenmiş anahtar (kilit meşgulse eski değer kalır).
+    pub stats: Option<CallStatsView>,
+    pub pinned_key: Option<PublicKey>,
+    pub dropped_events: Option<u64>,
+    /// Cihaz listesi (yardımcı thread) ve süren listeleme.
+    pub devices: Option<Vec<DeviceInfo>>,
+    pub device_rx: Option<Receiver<DeviceList>>,
+    pub device_error: bool,
+    pub port_input: String,
+    pub port_error: Option<&'static str>,
+    /// Bu çalıştırmada Bluetooth mikrofon bildirildi.
+    pub bluetooth_capture: bool,
+    /// Bir ses akışı kayboldu ve henüz "çalışıyor" bildirilmedi.
+    pub audio_lost: bool,
 }
 
 impl SefaApp {
     pub fn new(ctx: &egui::Context, startup: Startup, platform: Option<PlatformBridge>) -> Self {
-        // Gizli başlangıç yalnız tray simgesi gerçekten oluşturulduysa (yoksa pencere geri
-        // getirilemez).
+        let mut startup = startup;
+        let settings = startup.settings.clone();
+        // Gizli başlangıç yalnız tray simgesi gerçekten oluşturulduysa.
         let hidden = may_hide_window(
             platform.as_ref().is_some_and(PlatformBridge::tray_active),
-            startup.start_hidden,
+            settings.settings.ui.start_hidden,
         );
         // Kısayol yoksa (platform thread'i başlamadı) PTT kipi mikrofonu kalıcı kapatırdı.
         let ptt = if platform.is_some() {
-            startup.ptt
+            crate::platform::effective_ptt(&settings)
         } else {
             PttConfig::default()
         };
         if hidden {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        let saver = std::mem::replace(
+            &mut startup.saver,
+            SettingsSaver::start(None, LoadNote::Ok, true),
+        );
+        let mode = vm::settings::effective_mode(settings.settings.voice.ns_mode);
         Self {
             show_firewall_note: false,
-            startup: Some(startup),
             handle: None,
             start_error: None,
             pending: None,
@@ -198,13 +232,11 @@ impl SefaApp {
             peer_addr_input: String::new(),
             internet_addr_input: String::new(),
             invite_extra: Vec::new(),
-            sas: None,
             message: None,
             watch: MediaConfirmWatch::default(),
             status: StatusView::default(),
             lan_ip: None,
-            dsp: DspControl::new(NsMode::Light),
-            noise_reduction: true,
+            dsp: DspControl::new(mode),
             ctx: ctx.clone(),
             platform,
             hidden,
@@ -215,14 +247,46 @@ impl SefaApp {
             ptt_config_pending: false,
             ptt_fwd: PttForwarder::default(),
             hotkey_status: HotkeyStatus::default(),
+            page: Page::Call,
+            port_input: settings
+                .settings
+                .network
+                .listen_port
+                .map(|p| p.to_string())
+                .unwrap_or_default(),
+            load_note: startup.load_note,
+            read_only: startup.read_only,
+            settings,
+            settings_dirty: false,
+            saver,
+            session_settings: None,
+            sas_gate: SasGate::default(),
+            confirm: ConfirmFlow::default(),
+            key_assign: KeyAssign::default(),
+            key_note: None,
+            stats: None,
+            pinned_key: None,
+            dropped_events: None,
+            devices: None,
+            device_rx: None,
+            device_error: false,
+            port_error: None,
+            bluetooth_capture: false,
+            audio_lost: false,
+            startup: Some(startup),
         }
     }
 
-    /// PTT yapılandırmasını oturuma verir (yalnız PTT kipi açıksa; varsayılan açık mikrofon
-    /// denetleyicinin kendi varsayılanıdır). Reddedilirse sonraki `logic`'te yeniden denenir.
-    fn apply_ptt_config(&mut self) {
+    /// PTT modu gerçekten açık (tuş + anahtar + platform thread'i).
+    pub fn ptt_mode(&self) -> bool {
+        self.ptt.enabled
+    }
+
+    /// PTT yapılandırmasını oturuma verir. `force`: kapalı yapılandırma da gönderilir (çalışma
+    /// zamanında kapatma); başlangıçta kapalı kip denetleyicinin varsayılanıdır.
+    fn apply_ptt_config(&mut self, force: bool) {
         self.ptt_config_pending = false;
-        if !self.ptt.enabled {
+        if !self.ptt.enabled && !force {
             return;
         }
         if let Some(h) = self.handle.as_ref()
@@ -232,9 +296,7 @@ impl SefaApp {
         }
     }
 
-    /// PTT kenarı (platform posta kutusu). Basma reddedilirse gönderilmez (geç açılan mikrofon
-    /// kapalı-güvenli değil); bırakma dolu kuyrukta yeniden denenir; oturum kapandıysa
-    /// denenmez (`PttForwarder`).
+    /// PTT kenarı (platform posta kutusu).
     fn ptt_edge(&mut self, pressed: Option<bool>) {
         let Some(h) = self.handle.as_ref() else {
             self.ptt_fwd.reset();
@@ -243,8 +305,7 @@ impl SefaApp {
         self.ptt_fwd.edge(pressed, &mut |p| h.try_set_ptt_gate(p));
     }
 
-    /// Susturmayı `n` kez değiştirir (düğme `n = 1`; kısayol/tray birikmiş sayı). Çift sayı
-    /// değişiklik değildir. Komut reddedilirse son istek unutulur (yayınlanan duruma dönülür).
+    /// Susturmayı `n` kez değiştirir. Komut reddedilirse son istek unutulur.
     pub fn toggle_mute(&mut self, n: u32) {
         let Some(v) = self
             .mute_toggle
@@ -270,7 +331,6 @@ impl SefaApp {
         }
     }
 
-    /// Pencereyi gösterir ve öne getirir (tray "Göster", ikinci örnek).
     fn show_window(&mut self, ctx: &egui::Context) {
         self.hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -279,7 +339,20 @@ impl SefaApp {
         ctx.request_repaint();
     }
 
-    /// Platform posta kutusunu boşaltır ve istenenleri uygular (UI thread'i, `logic`).
+    /// Pencereyi tray'e gizler (yalnız tray simgesi varsa).
+    pub fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if self.tray_active() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+        }
+    }
+
+    pub fn tray_active(&self) -> bool {
+        self.platform
+            .as_ref()
+            .is_some_and(PlatformBridge::tray_active)
+    }
+
     fn platform_logic(&mut self, ctx: &egui::Context) {
         let Some(p) = self.platform.as_mut() else {
             return;
@@ -289,7 +362,7 @@ impl SefaApp {
         p.sync_tray(&self.status);
         self.ptt_edge(a.ptt);
         if self.ptt_config_pending {
-            self.apply_ptt_config();
+            self.apply_ptt_config(true);
         }
         if a.mute_toggles > 0 {
             self.toggle_mute(a.mute_toggles);
@@ -307,44 +380,32 @@ impl SefaApp {
         if let Some(s) = a.hotkey_status {
             self.hotkey_status = s;
         }
-        // Tray simgesi yoksa (platform thread'i durdu) gizli pencere geri gelir.
-        let tray = self
-            .platform
-            .as_ref()
-            .is_some_and(PlatformBridge::tray_active);
-        if must_reveal_window(self.hidden, tray) {
+        if a.bluetooth_capture {
+            self.bluetooth_capture = true;
+        }
+        if must_reveal_window(self.hidden, self.tray_active()) {
             self.show_window(ctx);
         }
-        // Oturum kuyruğu doluydu: cihaz/ağ olayı atılmaz, kısa süre sonra yeniden denenir
-        // (gizliyken de; yalnız bekleyen olay varken, sınırlı).
         if retry {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        // Reddedilen PTT bırakması mikrofonu açık bırakmasın: kısa aralıkla yeniden dene.
         if self.ptt_fwd.release_pending() || self.ptt_config_pending {
             ctx.request_repaint_after(Duration::from_millis(10));
         }
     }
 
-    /// Kapatma isteği: ayar açıksa ve tray varsa pencere gizlenir, uygulama sürer.
     fn close_to_tray(&mut self, ctx: &egui::Context) {
         if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        let tray = self
-            .platform
-            .as_ref()
-            .is_some_and(PlatformBridge::tray_active);
-        let wanted = self.startup.as_ref().is_some_and(|s| s.close_to_tray);
-        if may_hide_window(tray, wanted) {
+        if may_hide_window(self.tray_active(), self.settings.settings.ui.close_to_tray) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
         }
     }
 
-    /// Ağ gerektiren komut: oturum henüz başlamadıysa (ilk dinleme) önce güvenlik duvarı
-    /// ön açıklaması gösterilir; onaydan sonra oturum başlar ve komut gönderilir.
+    /// Ağ gerektiren komut: oturum henüz başlamadıysa önce güvenlik duvarı ön açıklaması.
     pub fn network_command(&mut self, cmd: SessionCommand) {
         if self.handle.is_some() {
             self.send(cmd);
@@ -359,7 +420,6 @@ impl SefaApp {
         }
     }
 
-    /// Ön açıklama onaylandı.
     pub fn firewall_note_accepted(&mut self) {
         self.show_firewall_note = false;
         if let Some(s) = self.startup.as_mut() {
@@ -369,14 +429,13 @@ impl SefaApp {
         self.start_session();
     }
 
-    /// Ön açıklama reddedildi: ağ işlemi yapılmaz.
     pub fn firewall_note_declined(&mut self) {
         self.show_firewall_note = false;
         self.pending = None;
     }
 
-    /// Oturumu başlatır (uç nokta burada bağlanır: Windows'un güvenlik duvarı istemi bu anda
-    /// çıkabilir). Kayıtlı eşleşme varsa oturum hemen başlar (`ensure_started`).
+    /// Oturumu başlatır (uç nokta burada bağlanır). Cihaz ve port seçimi, uyarlama anahtarı
+    /// ayarların bu anki değeriyle (sonraki değişiklikler yeniden açılınca geçerli).
     pub fn start_session(&mut self) {
         if self.handle.is_some() {
             return;
@@ -386,9 +445,13 @@ impl SefaApp {
         };
         let ctx = self.ctx.clone();
         let notify: sv_engine::session::Notifier = Arc::new(move || ctx.request_repaint());
-        let chains = chain_maker(self.dsp.clone(), s.adapt);
+        let adapt = crate::platform::effective_adapt(&self.settings);
+        let chains = chain_maker(self.dsp.clone(), adapt);
+        let port = vm::settings::effective_port(self.settings.settings.network.listen_port);
+        let runtime: RuntimeConfig = crate::win_main::runtime(port, &self.settings);
+        let fallback = crate::win_main::runtime(0, &self.settings);
         let started = SessionHandle::start_with_chains(
-            s.runtime.clone(),
+            runtime,
             s.store.clone(),
             s.backend.map(|f| f()),
             Some(notify.clone()),
@@ -397,7 +460,7 @@ impl SefaApp {
         .or_else(|e| match e {
             // Sabit port doluysa sistem seçsin (eşleşmiş aramada adresi karşı taraf girer).
             SessionError::Net(_) => SessionHandle::start_with_chains(
-                s.runtime_fallback.clone(),
+                fallback,
                 s.store.clone(),
                 s.backend.map(|f| f()),
                 Some(notify),
@@ -408,22 +471,20 @@ impl SefaApp {
         match started {
             Ok(h) => {
                 self.handle = Some(h);
+                self.session_settings = Some(self.settings.clone());
                 self.refresh_lan_ip();
                 self.start_error = None;
                 // PTT kipi ilk komuttan (ve pipeline'dan) önce.
-                self.apply_ptt_config();
-                // Ön açıklamadan önce girilmiş internet adresi (davet adayı).
+                self.apply_ptt_config(false);
                 if !self.invite_extra.is_empty()
                     && let Some(h) = self.handle.as_ref()
                     && !h.set_invite_extra_candidates(&self.invite_extra)
                 {
                     self.message = Some((BUSY_TEXT, true));
                 }
-                // Ön açıklamadan önce açılmış STUN anahtarı.
                 if self.stun_enabled {
                     self.apply_stun();
                 }
-                // Ön açıklamadan önce girilmiş eş adresi (eşleşmiş arama) komuttan önce verilir.
                 let _ = self.apply_peer_address();
                 if let Some(cmd) = self.pending.take() {
                     self.send(cmd);
@@ -441,16 +502,201 @@ impl SefaApp {
         }
     }
 
-    /// "Gürültü azaltma" kutusu: açık = `Hafif`, kapalı = `Ham`. Görüşme sürerken de anında
-    /// uygulanır (20 ms yumuşak geçiş).
-    pub fn set_noise_reduction(&mut self, on: bool) {
-        self.noise_reduction = on;
-        self.dsp
-            .set_mode(if on { NsMode::Light } else { NsMode::Raw });
+    // --- Ayarlar (T012) ---------------------------------------------------
+
+    fn settings_changed(&mut self) {
+        self.settings_dirty = true;
     }
 
-    /// Komutu oturuma verir. `false`: oturum yok ya da sınırlı kuyruk dolu (komut atıldı;
-    /// meşgul iletisi gösterilir, UI bloke olmaz).
+    /// Kaydedilmemiş değişikliği yazıcıya verir (bloke etmez; meşgulse sonraki karede).
+    fn flush_settings(&mut self, ctx: &egui::Context) {
+        if !self.settings_dirty {
+            return;
+        }
+        match self.saver.submit(&self.settings) {
+            Submit::Accepted | Submit::Disabled => self.settings_dirty = false,
+            Submit::Busy => ctx.request_repaint_after(Duration::from_millis(100)),
+        }
+    }
+
+    /// Giden kip (tek kaynak: `voice.ns_mode`). Görüşme sürerken de anında uygulanır.
+    pub fn set_ns_mode(&mut self, mode: NsMode) {
+        let mode = vm::settings::effective_mode(mode);
+        self.settings.settings.voice.ns_mode = mode;
+        self.dsp.set_mode(mode);
+        self.settings_changed();
+    }
+
+    /// Uyarlama anahtarı (sonraki oturum başlangıcında geçerli).
+    pub fn set_adaptive(&mut self, on: bool) {
+        self.settings.platform.adaptive_network = on;
+        self.settings_changed();
+    }
+
+    pub fn set_close_to_tray(&mut self, on: bool) {
+        self.settings.settings.ui.close_to_tray = on;
+        self.settings_changed();
+    }
+
+    pub fn set_start_hidden(&mut self, on: bool) {
+        self.settings.settings.ui.start_hidden = on;
+        self.settings_changed();
+    }
+
+    /// Port alanı (boş = 47820). Sonraki açılışta geçerli.
+    pub fn apply_port_input(&mut self) {
+        match vm::settings::parse_port(&self.port_input) {
+            Ok(p) => {
+                self.port_error = None;
+                if self.settings.settings.network.listen_port != p {
+                    self.settings.settings.network.listen_port = p;
+                    self.settings_changed();
+                }
+            }
+            Err(e) => self.port_error = Some(e),
+        }
+    }
+
+    pub fn set_device(&mut self, dir: Direction, id: Option<DeviceId>) {
+        let a = &mut self.settings.settings.audio;
+        match dir {
+            Direction::Capture => a.input_device = id,
+            Direction::Render => a.output_device = id,
+        }
+        self.settings_changed();
+    }
+
+    /// Cihazları kısa ömürlü bir thread'de listeler (WASAPI; UI thread'i beklemez).
+    pub fn list_devices(&mut self) {
+        if self.device_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = sync_channel::<DeviceList>(1);
+        let ctx = self.ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sv-devices".into())
+            .spawn(move || {
+                let b = sv_audio_io::wasapi_backend::WasapiBackend::default();
+                let r = match (
+                    b.list_devices(Direction::Capture),
+                    b.list_devices(Direction::Render),
+                ) {
+                    (Ok(mut c), Ok(r)) => {
+                        c.extend(r);
+                        Ok(c)
+                    }
+                    _ => Err(()),
+                };
+                let _ = tx.try_send(r);
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => self.device_rx = Some(rx),
+            Err(_) => self.device_error = true,
+        }
+    }
+
+    fn poll_devices(&mut self) {
+        let Some(rx) = self.device_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(list)) => {
+                self.devices = Some(list);
+                self.device_error = false;
+                self.device_rx = None;
+            }
+            Ok(Err(())) | Err(TryRecvError::Disconnected) => {
+                self.device_error = true;
+                self.device_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Bas-konuş açık/kapalı (tuş gerekir).
+    pub fn set_ptt_enabled(&mut self, on: bool) {
+        match vm::hotkey::set_ptt_enabled(&mut self.settings.settings.voice, on) {
+            Ok(()) => {
+                self.key_note = None;
+                self.settings_changed();
+                self.rebind();
+            }
+            Err(t) => self.key_note = Some(t),
+        }
+    }
+
+    /// Kısayol ata (pencere içinde bir tuş/fare düğmesi beklenir).
+    pub fn start_key_assign(&mut self, slot: KeySlot) {
+        self.key_note = None;
+        self.key_assign.start(slot, Instant::now());
+    }
+
+    pub fn clear_key(&mut self, slot: KeySlot) {
+        vm::hotkey::clear(&mut self.settings.settings.voice, slot);
+        self.key_note = None;
+        self.settings_changed();
+        self.rebind();
+    }
+
+    /// Bekleyen atamaya girdi (ui.rs egui olaylarını çevirir).
+    pub fn key_assign_input(&mut self, i: AssignInput<'_>) {
+        match self.key_assign.input(i) {
+            AssignOutcome::Assigned { slot, key } => {
+                self.key_note = vm::hotkey::apply(&mut self.settings.settings.voice, slot, key);
+                self.settings_changed();
+                self.rebind();
+            }
+            AssignOutcome::Refused(t) => self.key_note = Some(t),
+            AssignOutcome::Cancelled | AssignOutcome::TimedOut | AssignOutcome::Idle => {}
+        }
+    }
+
+    /// Ayarlardaki kısayolları platforma ve PTT yapılandırmasını oturuma uygular. Açarken önce
+    /// yapılandırma (mikrofon kapanır, sonra tuş çalışır), kapatırken önce kısayollar (basılı
+    /// tuş bırakılır, sonra açık mikrofon).
+    fn rebind(&mut self) {
+        if self.platform.is_none() {
+            // Kısayol altyapısı yok: PTT mikrofonu kalıcı kapatırdı (açık mikrofon kalır).
+            self.ptt = PttConfig::default();
+            return;
+        }
+        let next = crate::platform::effective_ptt(&self.settings);
+        let enabling = next.enabled && !self.ptt.enabled;
+        self.ptt = next;
+        if enabling {
+            self.apply_ptt_config(true);
+        }
+        let voice = &self.settings.settings.voice;
+        let bound = self
+            .platform
+            .as_mut()
+            .is_some_and(|p| p.set_bindings(voice));
+        if !bound {
+            self.message = Some((
+                "Kısayollar uygulanamadı; uygulamayı yeniden başlatın.",
+                true,
+            ));
+        }
+        if !enabling {
+            self.apply_ptt_config(true);
+        }
+    }
+
+    // --- Güven (T012) -----------------------------------------------------
+
+    pub fn request_destructive(&mut self, a: Destructive) {
+        self.confirm.request(a);
+    }
+
+    pub fn confirm_destructive(&mut self, a: Destructive) {
+        if let Some(cmd) = self.confirm.confirm(a) {
+            self.send(cmd);
+        }
+    }
+
+    // --- Mevcut akış (T006/T010) ------------------------------------------
+
     pub fn send(&mut self, cmd: SessionCommand) -> bool {
         let Some(h) = self.handle.as_ref() else {
             return false;
@@ -462,8 +708,6 @@ impl SefaApp {
         false
     }
 
-    /// "Oda oluştur": isteğe bağlı internet adresi ayrıştırılır (yalnız IP; alan adı
-    /// çözümlenmez); geçersizse oda açılmaz. Geçerliyse davette LAN adresinden önce yer alır.
     pub fn create_room(&mut self) {
         let extra = match parse_internet_address(&self.internet_addr_input) {
             Ok(a) => a.into_iter().collect::<Vec<_>>(),
@@ -483,9 +727,6 @@ impl SefaApp {
         self.network_command(SessionCommand::CreateRoom);
     }
 
-    /// Eş adresi girdisini çözer ve oturuma verir. Boşsa oturum depodaki (kayıtlı) adresi
-    /// kullanır; girilen adres önceliklidir. Girilen metin diske yazılmaz; yalnız bu adresle
-    /// eşleşmiş eşe bağlanılırsa bağlantının uzak adresi DPAPI kaydına girer (T006-O3).
     pub fn apply_peer_address(&mut self) -> bool {
         let text = self.peer_addr_input.trim();
         if text.is_empty() {
@@ -517,9 +758,6 @@ impl SefaApp {
                     self.response = None;
                     self.response_copied = false;
                 }
-                if !matches!(s, SessionState::ConnectedProvisional) {
-                    self.sas = None;
-                }
             }
             SessionEvent::InviteReady(code) => {
                 self.invite = Some(code);
@@ -529,22 +767,9 @@ impl SefaApp {
                 self.response = Some(code);
                 self.response_copied = false;
             }
-            SessionEvent::SasPrompt {
-                words,
-                replaces_pinned,
-            } => {
-                self.sas = Some(SasPrompt {
-                    words,
-                    replaces_pinned,
-                    local_confirmed: false,
-                    peer_confirmed: false,
-                });
-            }
-            SessionEvent::PeerConfirmedSas => {
-                if let Some(s) = self.sas.as_mut() {
-                    s.peer_confirmed = true;
-                }
-            }
+            // T012 (T006-D3): kelimeler ve onaylar `SessionHandle::sas_view()`'dan okunur
+            // (bağlantıya bağlı, kuyruk dolsa da kaybolmaz); olaylar yalnız uyandırır.
+            SessionEvent::SasPrompt { .. } | SessionEvent::PeerConfirmedSas => {}
             SessionEvent::Paired => {
                 self.message = Some(("Eşleşme tamamlandı. Artık davetsiz arayabilirsiniz.", false));
             }
@@ -553,18 +778,21 @@ impl SefaApp {
             SessionEvent::Engine(EngineEvent::NetworkChanged | EngineEvent::ResumedFromSleep) => {
                 self.refresh_lan_ip();
             }
-            SessionEvent::Engine(EngineEvent::AudioDeviceStateChanged { .. }) => {}
+            SessionEvent::Engine(EngineEvent::AudioStreamLost { .. }) => self.audio_lost = true,
+            SessionEvent::Engine(EngineEvent::AudioDeviceStateChanged { state, .. }) => {
+                self.audio_lost = state != AudioDeviceState::Ok;
+            }
+            SessionEvent::Engine(EngineEvent::BluetoothEndpoint {
+                direction: Direction::Capture,
+            }) => self.bluetooth_capture = true,
             SessionEvent::Engine(_) => {}
         }
     }
 
-    /// LAN adresini yeniden belirler (yalnız oturum başında ve ağ değişiminde; UDP soketi
-    /// açar, paket göndermez).
     fn refresh_lan_ip(&mut self) {
         self.lan_ip = sv_engine::session::primary_lan_ip();
     }
 
-    /// Oda kapanınca davet bellekten atılır. Pano temizlenmez (ADR-002 / REVIEW S-08).
     fn drop_invite(&mut self) {
         self.invite = None;
         self.invite_copied = false;
@@ -582,7 +810,6 @@ impl SefaApp {
         }
     }
 
-    /// "Dış adresimi otomatik bul" anahtarını oturuma uygular (yalnız bellekte).
     pub fn apply_stun(&mut self) {
         let Some(h) = self.handle.as_ref() else {
             return;
@@ -619,7 +846,6 @@ impl SefaApp {
         }
     }
 
-    /// Host: katılımcının yanıt kodunu oturuma verir.
     pub fn accept_response(&mut self) {
         let text = std::mem::take(&mut self.response_input);
         if text.trim().is_empty() {
@@ -647,18 +873,68 @@ impl SefaApp {
         self.network_command(SessionCommand::JoinWithInvite(SecretString::new(text)));
     }
 
-    pub fn confirm_sas(&mut self, ok: bool) {
-        // Yalnız komut kabul edildiyse işaretlenir; reddedilirse düğmeler kalır (DÜŞÜK-A).
-        if self.send(SessionCommand::ConfirmSas(ok))
-            && let Some(s) = self.sas.as_mut()
+    /// SAS kararı: yalnız çizilen nesil tıklama anında hâlâ geçerliyse gönderilir (T006-D3).
+    pub fn decide_sas(&mut self, drawn_epoch: u16, ok: bool) {
+        let Some(h) = self.handle.as_ref() else {
+            return;
+        };
+        let now_view = h.sas_view();
+        let state = h.status().state;
+        if !self
+            .sas_gate
+            .decide(drawn_epoch, state, &now_view, Instant::now())
         {
-            s.local_confirmed = ok;
+            return;
+        }
+        if self.send(SessionCommand::ConfirmSas(ok)) {
+            self.sas_gate.sent(drawn_epoch);
         }
     }
 
     /// Medya göstergesi (T005-D4: `confirmed` olmadan "uygulandı" denmez).
     pub fn media_indicator(&mut self, now: Instant) -> sv_engine::controller::MediaIndicator {
         sv_engine::session::media_indicator(&self.status, &mut self.watch, now)
+    }
+
+    /// Statü satırları için sabitlenmiş eşin ve kendi parmak izim (yalnız pencerede).
+    pub fn fingerprints(&self) -> (Option<String>, Option<String>) {
+        let mine = self
+            .handle
+            .as_ref()
+            .map(|h| sv_net::identity::fingerprint(&h.local_key()));
+        let peer = self.pinned_key.as_ref().map(sv_net::identity::fingerprint);
+        (mine, peer)
+    }
+
+    /// Ayarlar oturum başladığından beri değişti mi (yeniden açılınca geçerli olanlar).
+    pub fn restart_pending(&self) -> bool {
+        self.session_settings.as_ref().is_some_and(|s| {
+            s.settings.audio != self.settings.settings.audio
+                || s.settings.network.listen_port != self.settings.settings.network.listen_port
+                || s.platform.adaptive_network != self.settings.platform.adaptive_network
+        })
+    }
+
+    fn repaint_input(&self, now: Instant) -> vm::repaint::RepaintInput {
+        let st = self.status;
+        vm::repaint::RepaintInput {
+            hidden: self.hidden,
+            live_page: matches!(self.page, Page::Stats | Page::Diag),
+            in_call: matches!(
+                st.state,
+                SessionState::Connected | SessionState::ConnectedProvisional
+            ),
+            connecting: matches!(
+                st.state,
+                SessionState::Connecting
+                    | SessionState::Authenticating
+                    | SessionState::Reconnecting
+            ),
+            media_unconfirmed: st.media_on && !st.confirmed,
+            sas_settling: self.sas_gate.settling(now),
+            assigning_key: self.key_assign.waiting().is_some(),
+            ptt_mode: self.ptt_mode(),
+        }
     }
 }
 
@@ -671,17 +947,28 @@ impl eframe::App for SefaApp {
                 events.push(e);
             }
             self.status = h.status();
+            if let Some(s) = h.call_stats() {
+                self.stats = s;
+            }
+            if let Some(k) = h.pinned_peer_key() {
+                self.pinned_key = k;
+            }
+            self.dropped_events = Some(h.dropped_events());
+            if let Some(n) = h.take_dropped_notice() {
+                self.message = Some((n.text, n.is_error));
+            }
         }
         for e in events {
             self.on_event(e);
         }
-        // Atılmış bir `State` olayı eski SAS kelimelerini yeni bağlantıda bırakamaz: yoklanan
-        // durum `BağlıGeçici` değilse istem (yerel onay bayrağıyla birlikte) silinir (DÜŞÜK-B).
-        if self.status.state != SessionState::ConnectedProvisional {
-            self.sas = None;
+        let now = Instant::now();
+        if self.key_assign.tick(now) == AssignOutcome::TimedOut {
+            self.key_note = Some("Tuş beklenirken süre doldu; yeniden deneyin.");
         }
+        self.poll_devices();
         self.platform_logic(ctx);
         self.close_to_tray(ctx);
+        self.flush_settings(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -691,13 +978,9 @@ impl eframe::App for SefaApp {
             return;
         }
         ui::draw(self, ui);
-        // Onay bekleyen medya durumu ya da süren bağlantı kurulumu: görünürken yavaş yenile.
-        let busy = matches!(
-            self.status.state,
-            SessionState::Connecting | SessionState::Authenticating | SessionState::Reconnecting
-        ) || (self.status.media_on && !self.status.confirmed);
-        if busy {
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        let now = Instant::now();
+        if let Some(d) = vm::repaint::repaint_after(&self.repaint_input(now)) {
+            ui.ctx().request_repaint_after(d);
         }
     }
 
@@ -706,7 +989,17 @@ impl eframe::App for SefaApp {
         if let Some(h) = self.handle.take() {
             h.shutdown();
         }
-        // Tray simgesi ve kayıtlar uygulama kapanırken kaldırılır.
+        // Son değişiklik yazılır (yazıcı kapanırken kuyruktakini bitirir). Çıkış yolunda kısa,
+        // sınırlı bekleme kabul edilir (en çok ≈0,5 s).
+        if self.settings_dirty {
+            for _ in 0..50 {
+                if self.saver.submit(&self.settings) != Submit::Busy {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        self.saver = SettingsSaver::start(None, LoadNote::Ok, true);
         self.platform = None;
     }
 }
