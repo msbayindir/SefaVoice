@@ -191,6 +191,9 @@ pub struct SefaApp {
     pub bluetooth_capture: bool,
     /// Bir ses akışı kayboldu ve henüz "çalışıyor" bildirilmedi.
     pub audio_lost: bool,
+    /// Bu çalıştırmada kimlik yenilendi (motor iletisi): yeniden başlatılana dek eski parmak
+    /// izi "güncel" gösterilmez, güven işlemleri kapalı (T012 DÜŞÜK-2).
+    pub identity_renewed: bool,
 }
 
 impl SefaApp {
@@ -273,6 +276,7 @@ impl SefaApp {
             port_error: None,
             bluetooth_capture: false,
             audio_lost: false,
+            identity_renewed: false,
             startup: Some(startup),
         }
     }
@@ -773,8 +777,8 @@ impl SefaApp {
             SessionEvent::Paired => {
                 self.message = Some(("Eşleşme tamamlandı. Artık davetsiz arayabilirsiniz.", false));
             }
-            SessionEvent::Ended(m) | SessionEvent::Notice(m) => self.message = Some((m, false)),
-            SessionEvent::Error(m) => self.message = Some((m, true)),
+            SessionEvent::Ended(m) | SessionEvent::Notice(m) => self.show_engine_text(m, false),
+            SessionEvent::Error(m) => self.show_engine_text(m, true),
             SessionEvent::Engine(EngineEvent::NetworkChanged | EngineEvent::ResumedFromSleep) => {
                 self.refresh_lan_ip();
             }
@@ -787,6 +791,14 @@ impl SefaApp {
             }) => self.bluetooth_capture = true,
             SessionEvent::Engine(_) => {}
         }
+    }
+
+    /// Motorun sabit iletisi (olaydan ya da dolu kuyrukta atılan ileti yuvasından).
+    fn show_engine_text(&mut self, m: &'static str, is_error: bool) {
+        if vm::confirm::renews_identity(m) {
+            self.identity_renewed = true;
+        }
+        self.message = Some((m, is_error));
     }
 
     fn refresh_lan_ip(&mut self) {
@@ -942,10 +954,14 @@ impl eframe::App for SefaApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Gizliyken de çağrılır (motor bildirince): olay kuyruğu boşaltılır, çizim yapılmaz.
         let mut events = Vec::new();
+        let mut recovered = None;
+        let prev_state = self.status.state;
         if let Some(h) = self.handle.as_ref() {
             while let Some(e) = h.try_event() {
                 events.push(e);
             }
+            // Kuyrukta yer kalmadığı için atılan kod, kuyruktakilerden yenidir: onlardan sonra.
+            recovered = h.take_dropped_code();
             self.status = h.status();
             if let Some(s) = h.call_stats() {
                 self.stats = s;
@@ -955,11 +971,23 @@ impl eframe::App for SefaApp {
             }
             self.dropped_events = Some(h.dropped_events());
             if let Some(n) = h.take_dropped_notice() {
-                self.message = Some((n.text, n.is_error));
+                self.show_engine_text(n.text, n.is_error);
             }
         }
         for e in events {
             self.on_event(e);
+        }
+        // T012 ORTA-3: atılan davet/yanıt kodu yalnız durum hâlâ uygunsa gösterilir.
+        if let Some(e) =
+            recovered.and_then(|c| vm::connection::recovered_code_event(c, self.status.state))
+        {
+            self.on_event(e);
+        }
+        // T012 DÜŞÜK-5: geçici bağlantıya girişte bir kez Görüşme sayfası (SAS ekranı görünsün;
+        // açık onay sorusu kapanır — kelimeleri örtmesin).
+        if vm::connection::focus_call_page(prev_state, self.status.state) {
+            self.page = Page::Call;
+            self.confirm.cancel();
         }
         let now = Instant::now();
         if self.key_assign.tick(now) == AssignOutcome::TimedOut {
@@ -992,11 +1020,18 @@ impl eframe::App for SefaApp {
         // Son değişiklik yazılır (yazıcı kapanırken kuyruktakini bitirir). Çıkış yolunda kısa,
         // sınırlı bekleme kabul edilir (en çok ≈0,5 s).
         if self.settings_dirty {
+            let mut busy = true;
             for _ in 0..50 {
                 if self.saver.submit(&self.settings) != Submit::Busy {
+                    busy = false;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            if busy {
+                // T012 DÜŞÜK-4: son değişiklik sessizce kaybolmasın. Tek satır; yol ve ayar
+                // değeri yazılmaz.
+                tracing::warn!("app: last settings change not saved on exit (writer busy)");
             }
         }
         self.saver = SettingsSaver::start(None, LoadNote::Ok, true);

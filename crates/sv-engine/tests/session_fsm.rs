@@ -544,6 +544,53 @@ fn local_sas_rejection_sends_bye_and_leaves_no_trace() {
     assert_eq!(blob(&st), before);
 }
 
+/// T012 (inceleme değişmezi): geçici bağlantı düştükten sonra — eş onaylamış olsa bile — yeni
+/// oda/katılım komutu gönderilmeden gelen geç `ConfirmSas(true)` (ör. UI'da eski ekrana
+/// tıklama) hiçbir şey yapmaz: sabitleme yok, `SasConfirmed` gönderilmez, durum `Boşta`
+/// kalır. `SessionCommand` nesil taşımadığı için UI'nın SAS nesil kapısı bu değişmeze dayanır.
+#[test]
+fn late_sas_confirmation_after_provisional_link_dropped_is_a_no_op() {
+    for by_peer in [false, true] {
+        let st = store(None);
+        let before = blob(&st);
+        let mut r = Rig::new(st.clone());
+        let p = host_to_provisional(&mut r, BIG_PEER);
+        // Eş onayladı; yerel karar henüz yok.
+        p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
+        r.tick();
+        assert!(r.has_event(|e| matches!(e, SessionEvent::PeerConfirmedSas)));
+        assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
+        // Bağlantı düşer (yol öldü ya da eş kapattı).
+        p.push(TransportEvent::Closed {
+            code: by_peer.then_some(CloseCode::Normal),
+            by_peer,
+        });
+        r.tick();
+        assert_eq!(r.s.state(), SessionState::Idle);
+        r.take_actions();
+        r.take_events();
+        // Geç onay: yeni oda/katılım yok.
+        r.cmd(SessionCommand::ConfirmSas(true));
+        for _ in 0..10 {
+            r.tick();
+        }
+        assert_eq!(r.s.state(), SessionState::Idle, "by_peer={by_peer}");
+        assert!(!r.s.is_paired());
+        assert_eq!(blob(&st), before, "depo değişmedi");
+        assert!(!p.sent_sas(), "eski bağlantıya onay gitmedi");
+        assert!(
+            !r.actions
+                .iter()
+                .any(|a| matches!(a, NetAction::SetPinnedPeer(Some(_)))),
+            "sabitleme eylemi yok"
+        );
+        assert!(
+            !r.has_event(|e| matches!(e, SessionEvent::Paired | SessionEvent::State(_))),
+            "olay yok"
+        );
+    }
+}
+
 #[test]
 fn peer_sas_rejection_ends_without_trace() {
     let st = store(None);
