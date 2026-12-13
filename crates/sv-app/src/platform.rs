@@ -50,6 +50,13 @@ pub fn effective_ptt(file: &SettingsFile) -> sv_core::pipeline::PttConfig {
     }
 }
 
+/// Adaptation settings the session's chain factories get (`[platform] adaptive_network`,
+/// default on; REVIEW T009 O1). The mapping itself is `sv_engine::events::adapt_settings`
+/// (unit-tested on every OS).
+pub fn effective_adapt(file: &SettingsFile) -> sv_engine::adapt::AdaptSettings {
+    sv_engine::events::adapt_settings(file.platform.adaptive_network)
+}
+
 #[cfg(windows)]
 pub use self::win::{PlatformBridge, ShowSlot};
 

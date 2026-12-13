@@ -65,17 +65,20 @@ pub struct Startup {
     pub close_to_tray: bool,
     /// PTT yapılandırması (yalnız PTT tuşu atanmışsa etkin; yoksa açık mikrofon).
     pub ptt: PttConfig,
+    /// Uyarlama (T009) açık/kapalı: ayar dosyası `[platform] adaptive_network` (varsayılan
+    /// açık; REVIEW T009 O1). Başlangıçta bir kez okunur; UI denetimi T012.
+    pub adapt: AdaptSettings,
 }
 
 /// DSP zinciri kurucuları (oturum thread'inde, RT dışında çağrılır). Kip `control`'dan
 /// okunur; denetleyicinin `TxChainContext::ns_mode`'u kullanılmaz (kip yalnız atomikle
 /// değişir, `SetNsMode` gönderilmez — zincir yeniden kurulursa NS yeniden uyarlanırdı).
-/// T009: uyarlamalı jitter politikası ve encoder uyarlayıcısı da buradan kurulur
-/// (`AdaptSettings::default()`, açık; UI anahtarı yok).
-fn chain_maker(control: DspControl) -> ChainFactoryMaker {
+/// T009: uyarlamalı jitter politikası ve encoder uyarlayıcısı da buradan kurulur; `adapt`
+/// ayar dosyasından gelir (`AdaptSettings::default()` açık ya da `AdaptSettings::disabled()`;
+/// UI anahtarı yok, T012).
+fn chain_maker(control: DspControl, adapt: AdaptSettings) -> ChainFactoryMaker {
     Arc::new(move || {
         let ctl = control.clone();
-        let adapt = AdaptSettings::default();
         ChainFactories {
             tx: Some(Box::new(move |_ctx| {
                 match build_tx_chain(&DspConfig::default(), &ctl) {
@@ -87,7 +90,8 @@ fn chain_maker(control: DspControl) -> ChainFactoryMaker {
                 }
             })),
             rx: Some(Box::new(|_after_restart| Some(build_rx_chain()))),
-            // T009: uyarlamalı jitter + encoder uyarlaması (varsayılan açık).
+            // T009: uyarlamalı jitter + encoder uyarlaması (varsayılan açık; kapalıysa sabit
+            // jitter hedefi, encoder uyarlayıcısı yok).
             jitter: Some(adapt.jitter_policy_factory()),
             adapt: adapt.encoder_adapter(),
         }
@@ -382,7 +386,7 @@ impl SefaApp {
         };
         let ctx = self.ctx.clone();
         let notify: sv_engine::session::Notifier = Arc::new(move || ctx.request_repaint());
-        let chains = chain_maker(self.dsp.clone());
+        let chains = chain_maker(self.dsp.clone(), s.adapt);
         let started = SessionHandle::start_with_chains(
             s.runtime.clone(),
             s.store.clone(),

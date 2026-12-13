@@ -913,6 +913,22 @@ pub const fn must_reveal_window(hidden: bool, tray_active: bool) -> bool {
     hidden && !tray_active
 }
 
+// ---------------------------------------------------------------------------------------------
+// Settings → engine (app start)
+// ---------------------------------------------------------------------------------------------
+
+/// Adaptation settings for the session's chain factories from the settings-file switch
+/// (`[platform] adaptive_network`, default on; REVIEW T009 O1): `true` →
+/// [`AdaptSettings::default`] (adaptive jitter + encoder adaptation), `false` →
+/// [`AdaptSettings::disabled`] (T003 fixed behaviour). Read once at app start.
+pub fn adapt_settings(adaptive_network: bool) -> crate::adapt::AdaptSettings {
+    if adaptive_network {
+        crate::adapt::AdaptSettings::default()
+    } else {
+        crate::adapt::AdaptSettings::disabled()
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1498,6 +1514,24 @@ mod tests {
         // 1.5 s after the first toggle (beyond TOGGLE_TRUST from it) but 600 ms after the
         // even pair: the base is still the last request (muted) → unmute.
         assert!(!m.toggle(false, t0 + Duration::from_millis(1_500)));
+    }
+
+    /// T009 O1: the settings switch maps to adaptation on (default settings) / off (the T003
+    /// fixed behaviour: fixed jitter target, no encoder adapter).
+    #[test]
+    fn adapt_settings_follow_the_switch() {
+        use crate::adapt::AdaptSettings;
+        let on = adapt_settings(true);
+        assert_eq!(on, AdaptSettings::default());
+        assert!(on.enabled);
+        assert!(on.encoder_adapter().is_some());
+        let off = adapt_settings(false);
+        assert_eq!(off, AdaptSettings::disabled());
+        assert!(!off.enabled);
+        assert!(
+            off.encoder_adapter().is_none(),
+            "off: encoder parameters fixed"
+        );
     }
 
     #[test]
