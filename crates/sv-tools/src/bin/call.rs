@@ -32,10 +32,11 @@ use sv_audio_io::fake::{FakeBackend, FakeConfig, FakePacing, FakeSignal};
 use sv_core::audio::{AudioFrame, AudioStreamCounters, Direction};
 use sv_core::net::CloseCode;
 use sv_core::net::control::{Candidate, CandidateList};
+use sv_core::net::datagram::ReceiverReport;
 use sv_core::net::transport::{PathStats, Transport};
 use sv_core::pipeline::{NsMode, PipelineCommand, StageStatus, TxChain, TxContext, TxStage};
 use sv_dsp::chain::{DspConfig, DspControl, populate_tx_chain};
-use sv_engine::adapt::{AdaptSettings, EncoderAdapter};
+use sv_engine::adapt::{AdaptSettings, EncoderAdapter, sanitize_report};
 use sv_engine::controller::{
     Controller, build_receiver_report, busy_retry_delay, describe_net_error,
 };
@@ -701,6 +702,10 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
     // B'nin alıcı raporu (yalnız `--adapt`): B'nin denetleyicisi yok; rapor buradan kurulur.
     let mut b_report: Option<(Instant, PipelineSnapshot)> = None;
     let mut b_report_seq = 0u16;
+    // A'nın uyarlayıcısının karar turlarında gördüğü kayıplı (≥ %10) rapor sayısı (yalnız araç
+    // ölçümü; `summary.a.adapt lossy_reports=`). Sayım karar turundan hemen önce, A'nın son
+    // aldığı rapora bakılarak yapılır: değişmeyen rapor yeniden sayılmaz.
+    let mut lossy = LossyReportCounter::default();
     eprintln!(
         "call: yerel gorusme basladi ({} s); mikrofon -> A -> QUIC -> B -> kulaklik",
         a.secs
@@ -732,6 +737,9 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
                 }
                 Some(_) => {}
                 None => b_report = Some((now, snap)),
+            }
+            if ad.is_due(now) {
+                lossy.observe(ctl_a.pipeline().and_then(|p| p.snapshot().peer_report));
             }
             ad.tick(now, &mut ctl_a, Some(ta.path_stats()));
         }
@@ -771,7 +779,7 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
         totals.clean = false;
     }
     if let Some(ad) = adapter.as_ref() {
-        totals.lines.push(adapt_line("a", ad));
+        totals.lines.push(adapt_line("a", ad, Some(lossy.count)));
     }
     if a.latency {
         latency_lines(&log, &mut totals);
@@ -931,22 +939,50 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
         &mut totals,
     );
     if let Some(ad) = adapter.as_ref() {
-        totals.lines.push(adapt_line("self", ad));
+        totals.lines.push(adapt_line("self", ad, None));
     }
     ctl.stop_pipeline();
     transport.close(CloseCode::Normal);
     Ok(totals)
 }
 
-/// `--adapt` özeti: uyarlayıcının karar sayaçları ve son parametreleri.
-fn adapt_line(tag: &str, ad: &EncoderAdapter) -> String {
+/// Kayıplı rapor eşiği (binde): A'nın FEC'i tek örnekle açtığı değer (`RateConfig` varsayılanı
+/// `fec_on_instant_permille`).
+const LOSSY_REPORT_PERMILLE: u16 = 100;
+
+/// `--local --adapt`: A'nın uyarlayıcısına karar turunda sunulan, kaybı ≥ %10 gösteren alıcı
+/// raporlarını sayar (araç ölçümü; ürün sayacı değil). Aynı rapor iki kez sayılmaz.
+#[derive(Debug, Default)]
+struct LossyReportCounter {
+    last: Option<ReceiverReport>,
+    count: u64,
+}
+
+impl LossyReportCounter {
+    /// Karar turundan hemen önce A'nın son aldığı rapor (`PipelineSnapshot::peer_report`).
+    fn observe(&mut self, latest: Option<ReceiverReport>) {
+        let Some(r) = latest else { return };
+        if self.last == Some(r) {
+            return;
+        }
+        self.last = Some(r);
+        if sanitize_report(&r).is_some_and(|l| l >= LOSSY_REPORT_PERMILLE) {
+            self.count = self.count.saturating_add(1);
+        }
+    }
+}
+
+/// `--adapt` özeti: uyarlayıcının karar sayaçları ve son parametreleri. `lossy_reports`
+/// (yalnız `--local`): uyarlayıcıya ulaşan kayıplı rapor sayısı ([`LossyReportCounter`]).
+fn adapt_line(tag: &str, ad: &EncoderAdapter, lossy_reports: Option<u64>) -> String {
     let c = ad.controller();
     let st = c.stats();
     let p = c.current();
+    let lossy = lossy_reports.map_or(String::new(), |n| format!(" lossy_reports={n}"));
     format!(
         "summary.{tag}.adapt changes={} steps_down={} steps_up={} fec_on={} fec_off={} \
          reports_ignored={} stale_report_evals={} send_failures={} final_bitrate_bps={} \
-         final_fec={} final_plp={}",
+         final_fec={} final_plp={}{lossy}",
         st.changes,
         st.steps_down,
         st.steps_up,
@@ -1337,15 +1373,61 @@ mod tests {
             "{:?}",
             t.lines
         );
-        // `--adapt --loss 0.2`: B'nin raporu kaybı gösterir, A FEC'e geçer.
-        let t = run_local_blocking(&fake_args(&["--secs", "6", "--adapt", "--loss", "0.2"]));
-        let line = t
-            .lines
-            .iter()
-            .find(|l| l.starts_with("summary.a.adapt "))
-            .unwrap_or_else(|| panic!("adapt satırı yok: {:?}", t.lines));
-        assert!(line.contains("final_fec=true"), "{line}");
-        assert!(!line.contains("fec_on=0 "), "{line}");
+        // `--adapt --loss 0.2`: B'nin raporu kaybı gösterir, A FEC'e geçer. Kayıp B'nin alımında
+        // enjekte edilir; A kaybı yalnız B'nin saniyede bir kurulan raporundan öğrenir. Yavaş
+        // (yük altındaki) koşucuda çok az rapor A'ya ulaşabilir (Windows CI 49045030738). Bu
+        // yüzden iddia, A'nın uyarlayıcısına gerçekten ulaşan kayıplı rapor sayısına bağlıdır:
+        // ≥ 2 ulaştıysa FEC açılmış olmalı; daha azsa deneme tekrarlanır (en çok 3).
+        let mut attempts = Vec::new();
+        for _ in 0..3 {
+            let t = run_local_blocking(&fake_args(&["--secs", "12", "--adapt", "--loss", "0.2"]));
+            let line = t
+                .lines
+                .iter()
+                .find(|l| l.starts_with("summary.a.adapt "))
+                .unwrap_or_else(|| panic!("adapt satırı yok: {:?}", t.lines))
+                .clone();
+            let lossy = field_u64(&line, "lossy_reports");
+            if lossy >= 2 {
+                assert!(
+                    field_u64(&line, "fec_on") >= 1,
+                    "rapor ulaştı, FEC açılmadı: {line}"
+                );
+                if field_u64(&line, "fec_off") == 0 {
+                    assert!(line.contains("final_fec=true"), "{line}");
+                }
+                return;
+            }
+            eprintln!("yetersiz kayıplı rapor ({lossy}), yeniden deneniyor: {line}");
+            attempts.push(line);
+        }
+        panic!("hiçbir denemede ≥ 2 kayıplı rapor A'ya ulaşmadı: {attempts:#?}");
+    }
+
+    /// `key=N` alanını okur (yoksa test başarısız).
+    fn field_u64(line: &str, key: &str) -> u64 {
+        line.split_whitespace()
+            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{key} yok: {line}"))
+    }
+
+    #[test]
+    fn lossy_report_counter_counts_each_lossy_report_once() {
+        let r = |expected, received| ReceiverReport {
+            interval_ms: 1000,
+            expected,
+            received,
+            ..ReceiverReport::default()
+        };
+        let mut c = LossyReportCounter::default();
+        c.observe(None);
+        c.observe(Some(r(100, 80))); // %20
+        c.observe(Some(r(100, 80))); // aynı rapor: sayılmaz
+        c.observe(Some(r(100, 95))); // %5: kayıplı değil
+        c.observe(Some(r(100, 90))); // %10: sınırda, sayılır
+        c.observe(Some(r(0, 0))); // bilgi taşımıyor
+        assert_eq!(c.count, 2);
     }
 
     #[test]
