@@ -1,0 +1,32 @@
+# cargo-about yapılandırması (T013-A, ADR-009): dağıtım klasöründeki `licenses/` için
+# üçüncü taraf lisans metinleri. Araç sürümü: cargo-about 0.9.3 (CI'da `cargo install
+# --locked --features cli` ile sabit; workspace bağımlılığı değildir).
+#
+# Çalıştırma (packaging/build-dist.ps1 bunu yapar; ağ erişimi yok):
+#   cargo about generate --frozen --fail -m crates/sv-app/Cargo.toml \
+#     -c about.toml packaging/about.hbs -o <çıktı>.html
+#
+# Kabul listesi deny.toml [licenses] ile aynıdır (+ yalnız belirli crate'lere verilen
+# istisnalar: epaint_default_fonts yazı tipleri, assert_no_alloc). Liste dışı bir lisans
+# `--fail` ile paketlemeyi durdurur.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "BSD-1-Clause",
+]
+
+# Yalnız ürün hedefi; derleme ve geliştirme bağımlılıkları ikiliye girmez.
+targets = ["x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Workspace crate'lerimiz (MIT) ayrıca `licenses/SefaVoice-LICENSE.txt` olarak eklenir.
+private = { ignore = true }
