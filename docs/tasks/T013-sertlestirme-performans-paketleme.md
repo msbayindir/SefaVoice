@@ -5,6 +5,14 @@
 ## Amaç
 Tüm güvenlik testlerini son kez tam koşmak, oyun üzerindeki etkiyi ölçmek ve temiz bir Windows'ta çalışan taşınabilir dağıtım klasörünü üretmek.
 
+## Kapsam kararı (entegratör, 2026-12-13 — bağlayıcı)
+Kullanıcı kararı (2026-12-12): Windows PC'ye uzun süre erişim yok; uygulama önce tamamlanır, elle testler sonra topluca yapılır. Buna göre T013 iki parçaya ayrılır:
+
+- **T013-A (şimdi, bulut + Windows CI ile):** dağıtım klasörünü üreten paketleme (`packaging/**`, `BENİOKU.txt`, `licenses/` — `cargo about`), manifest (PerMonitorV2, `asInvoker`) ve simge, statik CRT doğrulaması (`dumpbin /dependents` CI'da), DLL arama sertleştirmesi (`/DEPENDENTLOADFLAG:0x800` + `SetDefaultDllDirectories`), `--remap-path-prefix` (T001-D12), sürüm SHA-256 dosyası, panik kancası/log döndürme son hali, log kanarya taraması (otomatik test), pano sıfırlama (T006-D4), kararsız test taraması (T006-D5), CI'da dağıtım klasörünün artifact olarak üretilmesi. Otomatik koşabilen güvenlik testleri ([TEST_PLAN §7](../TEST_PLAN.md)) son derlemede koşulur; koşulamayanlar açıkça listelenir.
+- **T013-GC (kullanıcı Windows'a dönünce; ÇALIŞTIRILMADI olarak kalır):** oyun etkisi ölçümü (PresentMon, K/S/T, A/A), 60 dk oyun yükü, temiz Windows 10/11'de ilk çalıştırma, Smart App Control sonucu (**kullanıcı kararı gerekir**), SmartScreen/güvenlik duvarı kaydı, Process Monitor ile DLL ele geçirme denemesi, ≥1 saatlik fuzz (T004-FZ; bulutta kısa koşu yapılabilir, süre raporlanır).
+
+Kurallar: paketleme betiği ağdan bir şey indirmez; yeni bağımlılık/araç (ör. `cargo-about`, kaynak derleyici) entegratör onayı ve lisans listesiyle; kod imzalama yok (ücret = kullanıcı kararı). `models/` klasörü şu an boştur (T008 kademe B ertelendi) — dağıtıma model girmez. T013-A kabulü "ACCEPTED (kısmi)" olur; ölçüm kriterleri T013-GC kapanmadan "geçti" yazılmaz.
+
 ## Kapsam dışı
 Yeni özellik. Kod imzalama satın alımı. Yükleyici (installer).
 
