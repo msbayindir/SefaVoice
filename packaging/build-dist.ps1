@@ -3,7 +3,7 @@
 # Ne yapar (sirayla; herhangi bir adim basarisizsa durur, cikis kodu != 0):
 #   1. `cargo build --release --locked --offline -p sv-app` -- yerel yollar ikiliye girmesin
 #      diye --remap-path-prefix (kullanici profili, CARGO_HOME, RUSTUP_HOME, depo koku); C kodu
-#      (libopus `__FILE__`, celt_fatal) icin MSVC /pathmap + /d1trimfile (CARGO_HOME, depo koku,
+#      (libopus `__FILE__`, celt_fatal) icin MSVC /d1trimfile (CARGO_HOME, depo koku,
 #      kullanici profili). Once kucuk bir cl.exe sinamasi (C-PROBE) bayraklarin `__FILE__`'i
 #      gercekten kirpip kirpmadigini loga yazar; derlemeden sonra opusic-sys'in CMake
 #      onbellegindeki C bayraklari ve ring'in cl komut satiri loga basilir. Ayri hedef dizini
@@ -68,14 +68,38 @@ foreach ($p in @($userHome, $cargoHome, $rustupHome, $rootTrim)) {
 }
 
 # --- C derleyici sinamasi (yalniz tanilama; kapi check-pe.ps1'dir) -------------------------
+# cc-rs (find-msvc-tools) ile ayni secim: VS kurulumu (vswhere -latest, VC araclari olan),
+# arac takimi surumu $env:VCToolsVersion, yoksa VC\Auxiliary\Build\
+# Microsoft.VCToolsVersion.default.txt, yoksa en yuksek VC\Tools\MSVC\<surum>. Secim loglanir;
+# derlemenin gercekte kullandigi cl.exe derleme sonrasi tanilamada ayrica yazilir.
 function Find-ClExe {
     $pf86 = ${env:ProgramFiles(x86)}
     if (-not $pf86) { return $null }
     $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path -LiteralPath $vswhere)) { return $null }
-    $found = @(& $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\cl.exe')
-    if ($found.Count -eq 0 -or -not $found[0]) { return $null }
-    return [string]$found[0]
+    $inst = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) |
+        Where-Object { $_ } | Select-Object -First 1
+    if (-not $inst) { Write-Host "C-PROBE: vswhere VC araclari olan kurulum bulamadi"; return $null }
+    $msvc = Join-Path $inst 'VC\Tools\MSVC'
+    $ver = $null
+    $how = ''
+    if ($env:VCToolsVersion) { $ver = $env:VCToolsVersion.Trim().TrimEnd('\'); $how = 'VCToolsVersion ortam degiskeni' }
+    else {
+        $def = Join-Path $inst 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt'
+        if (Test-Path -LiteralPath $def) { $ver = ([System.IO.File]::ReadAllText($def)).Trim(); $how = 'Microsoft.VCToolsVersion.default.txt' }
+    }
+    if (-not $ver -or -not (Test-Path -LiteralPath (Join-Path $msvc $ver))) {
+        $dirs = @(Get-ChildItem -LiteralPath $msvc -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+(\.\d+)*$' } |
+            Sort-Object -Property @{ Expression = { [version]$_.Name } } -Descending)
+        if ($dirs.Count -eq 0) { return $null }
+        $ver = $dirs[0].Name
+        $how = 'en yuksek surum dizini'
+    }
+    $cl = Join-Path $msvc (Join-Path $ver 'bin\Hostx64\x64\cl.exe')
+    if (-not (Test-Path -LiteralPath $cl)) { Write-Host "C-PROBE: $cl yok"; return $null }
+    Write-Host "C-PROBE: VS kurulumu $inst; arac takimi $ver ($how)"
+    return $cl
 }
 
 # Kucuk bir C dosyasini her bayrak kumesiyle derler ve nesne dosyasindaki `__FILE__` degerini
@@ -140,12 +164,10 @@ if (-not $SkipBuild) {
     $configArg = "target.$Triple.rustflags=[$toml]"
 
     # C/C++ kodu (cc ve cmake-rs uzerinden cl.exe; libopus celt_fatal `__FILE__`):
-    #  - /pathmap:<CARGO_HOME>=/cargo -- belgeli; onceki CI turunda (run 49058680138) yalniz
-    #    bununla libopus `__FILE__` yolu exe'de KALDI (nedeni DOGRULANMADI; C-PROBE gosterir).
-    #  - /d1trimfile:<onek>\ ve /d1trimfile:<onek> -- belgelenmemis ama yaygin; `__FILE__`
-    #    onekini siler; birden cok verilebilir. Onekler ozelden genele: CARGO_HOME, depo koku,
-    #    kullanici profili. Sondaki '\' tirnaklama sorunlarina karsi iki bicim de denenir; dizge
-    #    (CARGO_HOME bosluksuzsa) her zaman /pathmap ile biter, '\' ile bitmez.
+    #  - /pathmap:<CARGO_HOME>=/cargo -- belgeli; CI'da (run 49058680138, 49062795312 C-PROBE)
+    #    `__FILE__`'i KIRPMADI; artik verilmez (sinamada yalniz bilgi olarak denenir).
+    #  - /d1trimfile:<onek> -- belgelenmemis ama yaygin; `__FILE__` onekini siler; birden cok
+    #    verilebilir. Onekler ozelden genele: CARGO_HOME, depo koku, kullanici profili.
     # cc, *FLAGS degiskenini bosluklardan boler: bosluk iceren onek atlanir (check-pe yine yakalar).
     # Ikinci savunma hatti: check-pe.ps1 (yasak yol ikilide kalirsa paketleme KIRMIZI). Belgeli
     # tek alternatif (clang-cl -fmacro-prefix-map) derleyici degisikligi gerektirir; secilmedi.
@@ -154,22 +176,17 @@ if (-not $SkipBuild) {
         if ($p.Contains(' ')) { Write-Output "UYARI: '$p' bosluk iceriyor; C kodu icin kirpma atlandi" }
         else { $usable += $p }
     }
-    function New-CFlags([bool]$slash, [bool]$bare, [bool]$pathmap) {
-        $list = @()
-        foreach ($p in $usable) {
-            if ($slash) { $list += "/d1trimfile:$p\" }
-            if ($bare) { $list += "/d1trimfile:$p" }
-        }
-        if ($pathmap -and -not $cargoHome.Contains(' ')) { $list += "/pathmap:$cargoHome=/cargo" }
-        return , $list
-    }
+    # Derlemede YALNIZ sonda '\' OLMAYAN bicim kullanilir (karar, T013-A duzeltme 2):
+    # '/d1trimfile:C:\...\.cargo\ ' gibi '\'+bosluk, CMake'in VS uretecinde/MSBuild'de bir
+    # sonraki bayragi yutabilir (tirnaklama kurallari; Windows'ta sinanamadi). '\'siz bicim CI'da
+    # (run 49062795312, cl 14.29) `__FILE__`'i '\src\...' yapti: bastaki '\' kalir, yerel onek
+    # kalmaz; check-pe icin yeterli. /pathmap `__FILE__`'i kirpmadigi (ayni run) icin cikarildi.
+    $bareFlags = @($usable | ForEach-Object { "/d1trimfile:$_" })
     # Aday bayrak kumeleri (tercih sirasiyla). Sinama varsa: derlenen VE kirpan ilk aday; yoksa
     # derlenen ilk aday; sinama yapilamazsa birincisi.
     $candidates = [ordered]@{
-        'aday1: d1trimfile X\ + X + pathmap' = (New-CFlags $true $true $true)
-        'aday2: d1trimfile X\ + pathmap'     = (New-CFlags $true $false $true)
-        'aday3: d1trimfile X + pathmap'      = (New-CFlags $false $true $true)
-        'aday4: yalniz pathmap'              = (New-CFlags $false $false $true)
+        'aday1: d1trimfile (sonda \ yok)' = $bareFlags
+        'aday2: C bayragi yok'            = @()
     }
     $firstKey = @($candidates.Keys)[0]
     $chosenKey = $firstKey
@@ -178,7 +195,22 @@ if (-not $SkipBuild) {
     # etkisi ve her adayin sonucu loga yazilir. Yalniz tanilama + aday secimi; kapi check-pe'dir.
     $cl = $null
     try { $cl = Find-ClExe } catch { Write-Output "C-PROBE: vswhere hatasi: $($_.Exception.Message)" }
-    $probeRoot = Join-Path $TargetDir 'sv-c-probe'
+    # Sinama dizini cargo'nun hedef dizininin ICINDE OLMAMALI: cargo, CACHEDIR.TAG'siz var olan
+    # bir dizini temizlemeyi reddeder ve sonradan olusturdugu dizine etiket koymaz. Tercih:
+    # zaten var olan <depo>\target altinda (depo koku kirpilan onekler arasinda, sonuc
+    # anlamli); o yoksa gecici dizin (kullanici profili altindaysa yine anlamli).
+    $repoTarget = Join-Path $rootTrim 'target'
+    if (Test-Path -LiteralPath $repoTarget -PathType Container) { $probeRoot = Join-Path $repoTarget 'sv-c-probe' }
+    else { $probeRoot = Join-Path ([System.IO.Path]::GetTempPath().TrimEnd('\', '/')) 'sv-c-probe' }
+    if ($probeRoot.StartsWith($TargetDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "ic hata: sinama dizini hedef dizini icinde ($probeRoot)"
+    }
+    Write-Output "C-PROBE: sinama dizini $probeRoot"
+    # Aday sinamasi yalniz sinama dosyasi kirpilan oneklerden birinin altindaysa anlamlidir
+    # (ornegin gecici dizin 8.3 kisa adla 'C:\Users\RUNNER~1\...' gelebilir).
+    $probeUnderTrim = @($usable | Where-Object {
+            $probeRoot.StartsWith($_ + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $probeRoot.StartsWith($_ + '/', [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
     if (-not $cl) {
         Write-Output "C-PROBE: ATLANDI (cl.exe vswhere ile bulunamadi); '$firstKey' kullanilacak"
     } elseif ($probeRoot.Contains(' ')) {
@@ -199,6 +231,8 @@ if (-not $SkipBuild) {
             $ctl = $o1[-1]['kontrol: bayraksiz']
             if (-not $ctl.Ok -or $ctl.Trimmed) {
                 Write-Output "C-PROBE: kontrol beklenmedik (derlenmedi ya da onek zaten yok); sinama guvenilmez, '$firstKey' kullanilacak"
+            } elseif (-not $probeUnderTrim) {
+                Write-Output "C-PROBE: sinama dizini kirpilan oneklerin altinda degil; aday sinamasi atlandi, '$firstKey' kullanilacak"
             } else {
                 $o2 = @(Invoke-ClProbe $cl $probeRoot $candidates @($probeRoot, $rootTrim, $userHome, $cargoHome))
                 $o2 | Select-Object -SkipLast 1 | ForEach-Object { Write-Output $_ }
@@ -222,8 +256,10 @@ if (-not $SkipBuild) {
     Write-Output "=== C bayrak kumesi: $chosenKey"
 
     $tripleEnv = $Triple.Replace('-', '_')
-    Set-Item -Path ("Env:CFLAGS_" + $tripleEnv) -Value $cFlags
-    Set-Item -Path ("Env:CXXFLAGS_" + $tripleEnv) -Value $cFlags
+    foreach ($v in @("CFLAGS_$tripleEnv", "CXXFLAGS_$tripleEnv")) {
+        if ($cFlags) { Set-Item -Path "Env:$v" -Value $cFlags }
+        else { Remove-Item -Path "Env:$v" -ErrorAction SilentlyContinue }
+    }
     # cc, cl komut satirlarini build betigi ciktisina ("running: ...") yazsin (tanilama).
     $env:CC_ENABLE_DEBUG_OUTPUT = '1'
     Write-Output "=== CFLAGS_$tripleEnv / CXXFLAGS_$tripleEnv = $cFlags"
@@ -236,10 +272,31 @@ if (-not $SkipBuild) {
     $stamp = "cflags=$cFlags"
     $oldStamp = ''
     if (Test-Path -LiteralPath $stampFile) { $oldStamp = [System.IO.File]::ReadAllText($stampFile) }
-    if ($oldStamp -cne $stamp) {
-        Write-Output "=== C bayraklari onceki dagitim derlemesinden farkli (ya da damga yok): opusic-sys ve ring temizleniyor"
-        Invoke-Checked 'cargo' @('clean', '--release', '--offline', '--locked', '-p', 'opusic-sys', '-p', 'ring',
-            '--manifest-path', (Join-Path $root 'Cargo.toml'), '--target-dir', $TargetDir)
+    # cargo 1.100: CACHEDIR.TAG'siz bir dizini `cargo clean` reddeder (cikis 101) ve var olan
+    # bir dizine etiketi sonradan koymaz. Etiket asla elle yazilmaz/silinmez.
+    $cacheTag = Join-Path $TargetDir 'CACHEDIR.TAG'
+    if (Test-Path -LiteralPath $cacheTag) {
+        if ($oldStamp -cne $stamp) {
+            Write-Output "=== C bayraklari onceki dagitim derlemesinden farkli (ya da damga yok): opusic-sys ve ring temizleniyor"
+            Invoke-Checked 'cargo' @('clean', '--release', '--offline', '--locked', '-p', 'opusic-sys', '-p', 'ring',
+                '--manifest-path', (Join-Path $root 'Cargo.toml'), '--target-dir', $TargetDir)
+        } else {
+            Write-Output "=== C bayraklari onceki dagitim derlemesiyle ayni; temizlik gerekmez"
+        }
+    } elseif (-not (Test-Path -LiteralPath $TargetDir)) {
+        Write-Output "=== hedef dizini yok ($TargetDir): ilk derleme, temizlik gerekmez"
+    } else {
+        # Var ama cargo dizini degil. Yalniz onceki surumun birakabilecegi kendi sinama dizini
+        # (sv-c-probe) varsa ya da bossa kaldirilir; cargo onu etiketiyle yeniden olusturur.
+        $items = @(Get-ChildItem -LiteralPath $TargetDir -Force)
+        $foreign = @($items | Where-Object { $_.Name -ne 'sv-c-probe' })
+        if ($foreign.Count -gt 0) {
+            throw ("hedef dizini var ama cargo dizini degil (CACHEDIR.TAG yok): $TargetDir " +
+                "(icerik: $(($foreign | ForEach-Object { $_.Name }) -join ', ')). C crate'leri temizlenemez; " +
+                "dizini silin ya da baska bir -TargetDir verin")
+        }
+        Write-Output "=== hedef dizini CACHEDIR.TAG'siz; bos ya da yalniz eski sinama dizinini iceriyor: kaldiriliyor ($TargetDir)"
+        Remove-Item -LiteralPath $TargetDir -Recurse -Force
     }
 
     Write-Output "=== cargo build --release --locked --offline -p sv-app (remap: profil, CARGO_HOME, RUSTUP_HOME, depo)"
@@ -259,6 +316,9 @@ if (-not $SkipBuild) {
         return , @($dirs | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -ErrorAction SilentlyContinue } |
             Where-Object { $names -contains $_.Name } | ForEach-Object { $_.FullName })
     }
+    # Derlemede kullanilan cl.exe yollari (cc 'running:' satirlarinin ilk tirnakli ogesi ve
+    # CMAKE_C_COMPILER) toplanir; sinamadaki cl.exe ile karsilastirilir (yalniz tanilama).
+    $usedCompilers = New-Object 'System.Collections.Generic.List[string]'
     $caches = Get-CrateBuildFiles 'opusic-sys' @('CMakeCache.txt')
     if ($caches.Count -eq 0) { Write-Output "UYARI: opusic-sys CMakeCache.txt bulunamadi ($buildRoot)" }
     foreach ($c in $caches) {
@@ -266,6 +326,9 @@ if (-not $SkipBuild) {
         $lines = @(Select-String -LiteralPath $c -Pattern '^(CMAKE_GENERATOR|CMAKE_C_COMPILER|CMAKE_C_FLAGS|CMAKE_C_FLAGS_RELEASE|CMAKE_CXX_FLAGS|CMAKE_CXX_FLAGS_RELEASE|CMAKE_BUILD_TYPE)(:[A-Z]+)?=' |
             ForEach-Object { $_.Line })
         $lines | ForEach-Object { Write-Output "  $_" }
+        foreach ($l in $lines) {
+            if ($l -match '^CMAKE_C_COMPILER(:[A-Z]+)?=(.+)$') { $usedCompilers.Add($Matches[2].Trim()) }
+        }
         $cf = @($lines | Where-Object { $_ -like 'CMAKE_C_FLAGS:*' -or $_ -like 'CMAKE_C_FLAGS=*' })
         if ($cf.Count -gt 0 -and $cf[0].Contains('/d1trimfile:')) { Write-Output "  TAMAM: CMAKE_C_FLAGS /d1trimfile iceriyor" }
         else { Write-Output "  UYARI: CMAKE_C_FLAGS /d1trimfile ICERMIYOR" }
@@ -280,6 +343,9 @@ if (-not $SkipBuild) {
             $runLines = @($all | Where-Object { $_.StartsWith('running: ') })
             $compileLines = @($runLines | Where-Object { $_ -match '"[-/]c"' })
             $compileTrim = @($compileLines | Where-Object { $_.Contains('d1trimfile:') })
+            foreach ($r in $compileLines) {
+                if ($r -match '^running: "([^"]+)"') { $usedCompilers.Add($Matches[1]) }
+            }
             Write-Output ("--- {0}: {1} satir; derleme komutu {2} (/d1trimfile iceren {3}); /d1trimfile iceren tum satirlar {4}" -f
                 $o, $all.Count, $compileLines.Count, $compileTrim.Count, $withTrim.Count)
             $sample = @($compileTrim + $withTrim + $compileLines + $runLines) | Select-Object -First 1
@@ -288,6 +354,22 @@ if (-not $SkipBuild) {
                 Write-Output "  ornek: $sample"
             }
         }
+    }
+    # Yollar bicim farkini gidermek icin normalize edilir: cc 'running:' satiri Rust {:?}
+    # bicimindedir ('\' -> '\\'), CMake '/' kullanir; buyuk/kucuk harf yok sayilir.
+    $norm = { param([string]$p) $p.Trim().Trim('"').Replace('\\', '\').Replace('/', '\').ToLowerInvariant() }
+    $distinct = @($usedCompilers | ForEach-Object { & $norm $_ } | Sort-Object -Unique)
+    Write-Output "=== derlemede kullanilan C derleyicileri: $($distinct.Count)"
+    $distinct | ForEach-Object { Write-Output "  derleyici: $_" }
+    if (-not $cl) {
+        Write-Output "  BILGI: sinama cl.exe'si yok; karsilastirma yapilmadi"
+    } elseif ($distinct.Count -eq 0) {
+        Write-Output "  UYARI: derleme komutlarindan derleyici yolu okunamadi; karsilastirma yapilmadi"
+    } else {
+        $probeNorm = & $norm $cl
+        $other = @($distinct | Where-Object { $_ -ne $probeNorm })
+        if ($other.Count -eq 0) { Write-Output "  TAMAM: sinama ile ayni cl.exe ($cl)" }
+        else { Write-Output "  UYARI: sinama cl.exe'si ($cl) derlemede kullanilanlardan farkli: $($other -join '; ')" }
     }
 }
 $builtExe = Join-Path $TargetDir (Join-Path 'release' 'sefavoice.exe')
