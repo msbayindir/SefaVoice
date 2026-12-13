@@ -2498,7 +2498,11 @@ impl<L: PeerLink> Session<L> {
         if let Some(adapter) = self.adapter.as_mut() {
             // T009: RT dışı karar; pipeline'a yalnız `Copy` bir komut gider. Bağlantı yoksa
             // (görüşme dışı) yol istatistiği yok ve uyarlayıcı kendini sıfırlar.
-            let path = self.active.as_ref().map(|a| a.link.path_stats());
+            let path = if adapter.is_due(now) {
+                self.active.as_ref().map(|a| a.link.path_stats())
+            } else {
+                None
+            };
             adapter.tick(now, &mut self.controller, path);
         }
         if let Some(a) = self.active.as_mut()

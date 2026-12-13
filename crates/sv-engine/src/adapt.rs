@@ -28,12 +28,16 @@
 //!   yüksek olmasını ister. Yalnız kayıp kaynaklı inişin tabanı 32 kbps'tir (FEC çalışır);
 //!   24 kbps (FEC'siz) yalnız kuyruk/atım kanıtıyla. Temiz
 //!   koşul [`RateConfig::up_hold_ms`] sürünce bir kademe yukarı (yavaş). Yukarı adımdan
-//!   [`RateConfig::probe_fail_window_ms`] içinde yeniden tıkanırsa deneme başarısızdır; her
-//!   ikinci ardışık başarısızlıkta bekleme ikiye katlanır (2 → 4 → 8 → 16 s =
-//!   [`RateConfig::up_hold_max_ms`]); deneme bu süre boyunca tıkanmadan geçerse (başarılı
-//!   deneme) ve son başarısız denemenin bitrate'ine ulaşmışsa bekleme yarıya iner (tabana
-//!   kadar) ve başarısızlık sayacı sıfırlanır; ayrıca 60 s aşağı adımsız sakinlikte tabana
-//!   döner.
+//!   [`RateConfig::probe_fail_window_ms`] içinde yeniden tıkanırsa deneme başarısızdır.
+//!   Deneme sürerken kuyruk, denemeden önceki düzeyin [`RateConfig::probe_abort_queue_ms`]
+//!   üstüne çıkarsa deneme **ilk örnekte** kesilir (yoklama bedeli kısalır). Ardışık
+//!   başarısızlıkların ilkinden geçen sürenin her [`RateConfig::probe_backoff_period_ms`]'sinde
+//!   (15 s) bekleme ikiye katlanır (2 → 4 → 8 → 16 s = [`RateConfig::up_hold_max_ms`]); deneme
+//!   bu süre boyunca tıkanmadan geçerse (başarılı deneme) ve son başarısız denemenin
+//!   bitrate'ine ulaşmışsa bekleme yarıya iner (tabana kadar) ve başarısızlık dizisi sıfırlanır;
+//!   ayrıca 60 s aşağı adımsız sakinlikte tabana döner. Bozulmadan sonraki ilk temiz örnek,
+//!   önceki karar turundan beri temiz aralığı kanıtlar: bekleme üst sınırda değilse temiz süre
+//!   o turdan sayılır (ilk yukarı adım bir tur erken; M3).
 //!   **Kabul 3 (entegratör kararıyla düzeltilmiş, 2026-12-12):** yaklaşık 30 s'den kısa
 //!   bozulmalardan sonra toparlanma ≤ 5 s içinde başlar; uzun darboğazdan sonra en çok
 //!   `up_hold_max_ms` + 3 s (16 + 3 = 19 s). **Ödünleşim (ayar noktası `up_hold_max_ms`):**
@@ -92,15 +96,23 @@ pub struct RateConfig {
     pub up_hold_ms: u32,
     /// Yukarı bekleme süresinin üst sınırı (ms; geri çekilme).
     pub up_hold_max_ms: u32,
-    /// Yukarı adımdan sonra bu süre (ms) içinde tıkanırsa deneme başarısız sayılır (bekleme
-    /// her ikinci ardışık başarısızlıkta ikiye katlanır); tıkanmadan geçerse başarılı sayılır.
+    /// Yukarı adımdan sonra bu süre (ms) içinde tıkanırsa deneme başarısız sayılır; tıkanmadan
+    /// geçerse başarılı sayılır.
     pub probe_fail_window_ms: u32,
+    /// Ardışık başarısız denemelerin ilkinden bu kadar (ms) süre geçtikçe yukarı bekleme ikiye
+    /// katlanır (en çok [`Self::up_hold_max_ms`]).
+    pub probe_backoff_period_ms: u32,
     /// Bu kadar (ms) aşağı adım olmazsa bekleme süreleri tabana döner.
     pub calm_reset_ms: u32,
     /// İki parametre değişikliği arası asgari süre (ms; T005-D6: ≥ 1000).
     pub min_dwell_ms: u32,
     /// FEC açıkken `packet_loss_perc` en az bu kadar (puan) değişirse güncellenir.
     pub plp_step_percent: u8,
+    /// Yukarı deneme sürerken (sonucu bilinmiyorken) kuyruk gecikmesi denemeden hemen önceki
+    /// değerin bu kadar (ms) üstüne çıkarsa deneme **ilk örnekte** kesilir (tıkanıklık sayılır,
+    /// iki ardışık örnek beklenmez): kalıcı darboğazda her denemenin kuyruk sıçraması kısalır
+    /// (T009 2. düzeltme turu, yoklama bedeli).
+    pub probe_abort_queue_ms: u32,
 }
 
 impl Default for RateConfig {
@@ -118,9 +130,11 @@ impl Default for RateConfig {
             up_hold_ms: 2_000,
             up_hold_max_ms: 16_000,
             probe_fail_window_ms: 8_000,
+            probe_backoff_period_ms: 15_000,
             calm_reset_ms: 60_000,
             min_dwell_ms: 1_000,
             plp_step_percent: 5,
+            probe_abort_queue_ms: 40,
         }
     }
 }
@@ -147,9 +161,11 @@ impl RateConfig {
             up_hold_ms,
             up_hold_max_ms: self.up_hold_max_ms.clamp(up_hold_ms, 300_000),
             probe_fail_window_ms: self.probe_fail_window_ms.min(300_000),
+            probe_backoff_period_ms: self.probe_backoff_period_ms.clamp(1_000, 600_000),
             calm_reset_ms: self.calm_reset_ms.clamp(1_000, 3_600_000),
             min_dwell_ms: self.min_dwell_ms.clamp(1_000, 60_000),
             plp_step_percent: self.plp_step_percent.clamp(1, 100),
+            probe_abort_queue_ms: self.probe_abort_queue_ms.clamp(5, 10_000),
         }
     }
 }
@@ -222,6 +238,10 @@ pub const RTT_WINDOW_SAMPLES: usize = 30;
 /// kuyruk/atım kanıtıyla seçilir; kayba karşı FEC'i kapatmak PLC'yi artırırdı.
 pub const LOSS_ONLY_FLOOR_RUNG: usize = 2;
 
+/// İlk temiz örnekte temiz sürenin geriye sayılabileceği en uzun aralık (ms; karar aralığı
+/// 1 s + oturum turu payı). Örnekler arasında uzun boşluk varsa gözlenmemiş süre temiz sayılmaz.
+pub const MAX_CLEAN_BACKDATE_MS: u64 = 1_500;
+
 /// Merdivende `bitrate_bps`'ten büyük en küçük bitrate'in kademesi (yoksa 0 = en üst).
 fn rung_just_above(bitrate_bps: u32) -> usize {
     profile::BITRATE_LADDER_BPS
@@ -272,8 +292,13 @@ pub struct RateController {
     /// Sonucu henüz bilinmeyen yukarı denemenin anı (yukarı adım ya da bitrate'i artıran FEC
     /// kapatma).
     probe_at: Option<u64>,
-    /// Art arda başarısız deneme sayısı (iki başarısızlıkta bir bekleme ikiye katlanır).
-    probe_fail_streak: u8,
+    /// Denemenin başladığı turdaki kuyruk gecikmesi (ms; yoksa 0): deneme kesme eşiğinin tabanı.
+    probe_base_queue_ms: u32,
+    /// Önceki karar turunun anı (ms): ilk temiz örnek, önceki turdan beri temiz aralığı kanıtlar.
+    last_decide_ms: Option<u64>,
+    /// Ardışık başarısız denemelerin ilkinin anı (ms): bekleme bu andan geçen süreyle büyür
+    /// ([`RateConfig::probe_backoff_period_ms`]); başarılı deneme sıfırlar.
+    fail_streak_since: Option<u64>,
     /// Son başarısız denemenin hedef bitrate'i: başarılı deneme beklemeyi yalnız bu bitrate'e
     /// (ya da üstüne) ulaşınca kısaltır — darboğazın altındaki kademeye "başarılı" dönüş
     /// (24 → 32 kbps) kalıcı darboğazda denemeleri sıklaştırmasın.
@@ -309,7 +334,9 @@ impl RateController {
             last_up_at: None,
             last_down_at: None,
             probe_at: None,
-            probe_fail_streak: 0,
+            probe_base_queue_ms: 0,
+            last_decide_ms: None,
+            fail_streak_since: None,
             failed_probe_bps: None,
             up_hold_ms: cfg.up_hold_ms,
             last_change_at: None,
@@ -447,7 +474,7 @@ impl RateController {
                 .failed_probe_bps
                 .is_none_or(|b| self.sent.bitrate_bps >= b)
             {
-                self.probe_fail_streak = 0;
+                self.fail_streak_since = None;
                 self.failed_probe_bps = None;
                 self.up_hold_ms = (self.up_hold_ms / 2).max(cfg.up_hold_ms);
                 self.stats.probe_successes = self.stats.probe_successes.saturating_add(1);
@@ -501,6 +528,7 @@ impl RateController {
                     self.clean_since = Some(now_ms);
                     self.last_up_at = Some(now_ms);
                     self.probe_at = Some(now_ms);
+                    self.probe_base_queue_ms = s.queue_delay_ms.unwrap_or(0);
                 }
             }
         } else {
@@ -527,7 +555,15 @@ impl RateController {
         } else {
             0
         };
-        let queue_congested = self.congested_streak >= 2;
+        // Yoklama bedeli: deneme sürerken kuyruk denemeden önceki düzeyin belirgin üstüne
+        // çıktıysa deneme ilk örnekte kesilir (iki ardışık yüksek örnek beklenmez).
+        let probe_abort = self.probe_at.is_some()
+            && s.queue_delay_ms.is_some_and(|q| {
+                q >= self
+                    .probe_base_queue_ms
+                    .saturating_add(cfg.probe_abort_queue_ms)
+            });
+        let queue_congested = self.congested_streak >= 2 || probe_abort;
         let loss_congested = filtered >= cfg.congestion_loss_permille;
         let congested = queue_congested || s.drops || loss_congested;
         let floor_rung = if queue_congested || s.drops {
@@ -548,15 +584,23 @@ impl RateController {
                     .last_up_at
                     .is_some_and(|t| now_ms.saturating_sub(t) < u64::from(cfg.probe_fail_window_ms))
                 {
-                    // Başarısız deneme. Bekleme her **ikinci** ardışık başarısızlıkta ikiye
-                    // katlanır: tek başarısız deneme beklemeyi büyütmez, böylece ≈ 30 s'den kısa
+                    // Başarısız deneme. Bekleme, ardışık başarısızlıkların ilkinden geçen sürenin
+                    // her [`RateConfig::probe_backoff_period_ms`]'sinde (15 s) ikiye katlanır
+                    // (2 → 4 → 8 → 16 s): deneme sayısına değil darboğazın yaşına bağlıdır, böylece
+                    // denemeler ucuzlayıp (ilk örnekte kesme) sıklaşsa da ≈ 30 s'den kısa
                     // bozulmalarda bekleme ≤ 4 s kalır (kabul 3, ≤ 5 s); kalıcı darboğazda
-                    // ≈ 45 s'de üst sınıra (16 s) ulaşır.
-                    self.probe_fail_streak = self.probe_fail_streak.saturating_add(1);
+                    // ≈ 45 s'de üst sınıra (16 s) ulaşır. Tek başarısız deneme beklemeyi büyütmez.
+                    let first = *self.fail_streak_since.get_or_insert(now_ms);
+                    let period = u64::from(cfg.probe_backoff_period_ms).max(1);
+                    let doublings = u32::try_from(now_ms.saturating_sub(first) / period)
+                        .unwrap_or(u32::MAX)
+                        .min(16);
+                    let hold = cfg
+                        .up_hold_ms
+                        .saturating_mul(1u32 << doublings)
+                        .min(cfg.up_hold_max_ms);
+                    self.up_hold_ms = self.up_hold_ms.max(hold);
                     self.failed_probe_bps = Some(self.sent.bitrate_bps);
-                    if self.probe_fail_streak.is_multiple_of(2) {
-                        self.up_hold_ms = self.up_hold_ms.saturating_mul(2).min(cfg.up_hold_max_ms);
-                    }
                     self.stats.probe_failures = self.stats.probe_failures.saturating_add(1);
                 }
                 self.probe_at = None;
@@ -570,7 +614,19 @@ impl RateController {
             }
         } else if clear {
             self.down_queue_ms = None;
-            let since = *self.clean_since.get_or_insert(now_ms);
+            // M3: temiz örnek, önceki turdan bu yana geçen aralığın temiz olduğunu gösterir (rapor
+            // ve kayıp o aralığı kapsar). Bekleme üst sınırın altındayken (≈ 30 s'den kısa
+            // bozulma: 2 ya da 4 s) temiz süre önceki turdan (en çok [`MAX_CLEAN_BACKDATE_MS`]
+            // geriden) sayılır: ilk yukarı adım bir tur erken (karar aralığı 1,0–1,1 s oynasa da
+            // ≤ 5 s payla). Bekleme üst sınırdayken (uzun darboğaz, 16 s) uygulanmaz: orada deneme
+            // sıklığı değişmez.
+            let backdated = match self.last_decide_ms {
+                Some(prev) if self.up_hold_ms < cfg.up_hold_max_ms => {
+                    prev.max(now_ms.saturating_sub(MAX_CLEAN_BACKDATE_MS))
+                }
+                _ => now_ms,
+            };
+            let since = *self.clean_since.get_or_insert(backdated);
             if self.rung > 0
                 && now_ms.saturating_sub(since) >= u64::from(self.up_hold_ms)
                 && self.dwell_ok(now_ms)
@@ -578,6 +634,7 @@ impl RateController {
                 self.rung = self.rung.saturating_sub(1);
                 self.last_up_at = Some(now_ms);
                 self.probe_at = Some(now_ms);
+                self.probe_base_queue_ms = s.queue_delay_ms.unwrap_or(0);
                 // Sonraki adım için temiz süre yeniden sayılır.
                 self.clean_since = Some(now_ms);
                 self.stats.steps_up = self.stats.steps_up.saturating_add(1);
@@ -585,6 +642,7 @@ impl RateController {
         } else {
             self.clean_since = None;
         }
+        self.last_decide_ms = Some(now_ms);
     }
 
     fn dwell_ok(&self, now_ms: u64) -> bool {
@@ -698,10 +756,12 @@ impl ReportFreshness {
 /// **Bayat rapor (T009-W, M1):** karşının raporu [`ReportFreshness`] kuralıyla, her rapor en
 /// çok bir kez karara girer.
 ///
-/// **Uygulanan parametre denetimi (T009 düzeltme L4):** TX thread'inin bildirdiği etkin bitrate
-/// (`PipelineSnapshot::encoder_bitrate_bps`) denetleyicinin son gönderdiğinden art arda
-/// [`RESEND_AFTER_MISMATCHED_EVALS`] karar turu farklıysa (komut kayboldu/reddedildi) son
-/// parametreler yeniden gönderilir — en çok bu kadar turda bir (sınırlı, meşgul döngü yok).
+/// **Uygulanan parametre denetimi (T009 düzeltme L4, 2. tur L3):** [`ResendGate`]. TX
+/// thread'inin bildirdiği etkin bitrate (`PipelineSnapshot::encoder_bitrate_bps`) ya da FEC
+/// kanıtı (FEC kapalı istenirken LBRR'lı frame, `tx_fec_frames`) denetleyicinin son
+/// gönderdiğinden art arda farklıysa (komut kayboldu/reddedildi) son parametreler yeniden
+/// gönderilir: ilki [`RESEND_AFTER_MISMATCHED_EVALS`] turda, sonrakiler ikiye katlanan
+/// aralıklarla, en çok [`MAX_PARAM_RESENDS`] kez; sonra vazgeçilir ve sayılır.
 ///
 /// **Yol istatistiği:** `path` yalnız karar turunda kullanılır; arada gelen değer yok sayılır.
 /// Çağıran [`Self::is_due`] ile `path_stats()` çağrısını karar turlarına indirebilir.
@@ -713,9 +773,10 @@ pub struct EncoderAdapter {
     pending: Option<EncoderParams>,
     last_tx_frames: u64,
     reports: ReportFreshness,
-    /// Etkin bitrate'in denetleyicininkinden farklı görüldüğü ardışık karar turu.
-    mismatched_evals: u8,
-    param_resends: u64,
+    /// Uygulanan parametre denetimi (yeniden gönderim kapısı).
+    gate: ResendGate,
+    /// Son karar turunda görülen LBRR'lı (FEC) TX frame sayacı.
+    last_tx_fec_frames: u64,
     send_failures: u64,
 }
 
@@ -724,7 +785,100 @@ pub const EVAL_INTERVAL_MS: u64 = 1_000;
 
 /// Etkin bitrate bu kadar ardışık karar turu denetleyicininkinden farklıysa parametreler
 /// yeniden gönderilir (gönderim TX'te bir frame içinde uygulanır; tek turluk fark olağandır).
+/// Sonraki yeniden gönderimler için gereken ardışık tur sayısı her denemede ikiye katlanır.
 pub const RESEND_AFTER_MISMATCHED_EVALS: u8 = 2;
+
+/// Aynı uyuşmazlık için en çok bu kadar yeniden gönderim; sonra vazgeçilir
+/// ([`ResendGate::abandoned`]) — uyuşmazlık kalkana ya da yeni parametre gönderilene dek.
+pub const MAX_PARAM_RESENDS: u8 = 3;
+
+/// Bir karar turunda TX'in uyguladığı parametrelerin gözlemi ([`ResendGate::observe`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppliedObservation {
+    /// Gönderilmeyi bekleyen (kuyruk dolu) komut var: TX henüz uygulayamaz, karşılaştırılmaz.
+    pub pending: bool,
+    /// TX'in bildirdiği etkin bitrate (bps; 0: henüz bildirilmedi).
+    pub bitrate_bps: u32,
+    /// Son karar turundan beri LBRR (FEC) taşıyan TX frame'i.
+    pub lbrr_frames: u64,
+}
+
+/// Uygulanan parametre denetimi ve sınırlı yeniden gönderim (RT dışı, saf; sahte saatle test
+/// edilir).
+///
+/// **Uyuşmazlık:** etkin bitrate (biliniyorsa) istenenden farklı **ya da** FEC kapalı
+/// istenirken aralıkta LBRR'lı frame var. **Algılanmayanlar (belgelenen sınır):** "FEC açık
+/// istendi ama uygulanmadı" (LBRR yokluğu kanıt değildir: susma/CELT/ses etkinliği) aynı
+/// bitrate'te (32 kbps `Dayanıklı` ↔ 32 kbps `Kalite`) ve yalnız `packet_loss_perc` farkı
+/// (TX bu değeri bildirmez) görülmez.
+///
+/// **Sınırlar:** ilk yeniden gönderim [`RESEND_AFTER_MISMATCHED_EVALS`] ardışık uyuşmaz turda;
+/// her denemeden sonra gereken tur ikiye katlanır (2, 4, 8); en çok [`MAX_PARAM_RESENDS`]
+/// deneme, sonra vazgeçilir (bir kez sayılır). Uyuşma görülünce ya da denetleyici yeni
+/// parametre gönderince sıfırlanır. Bekleyen komut varken tur sayılmaz.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResendGate {
+    mismatched: u8,
+    attempts: u8,
+    gave_up: bool,
+    resends: u64,
+    abandoned: u64,
+}
+
+impl ResendGate {
+    /// Bir karar turu: `want` denetleyicinin son gönderdiği parametreler. `true`: yeniden
+    /// gönder.
+    pub fn observe(&mut self, obs: &AppliedObservation, want: &EncoderParams) -> bool {
+        if obs.pending {
+            // Komut henüz TX'e ulaşmadı: fark beklenir, sayılmaz.
+            self.mismatched = 0;
+            return false;
+        }
+        let bitrate_differs = obs.bitrate_bps != 0 && obs.bitrate_bps != want.bitrate_bps;
+        let fec_differs = !want.fec && obs.lbrr_frames > 0;
+        if !(bitrate_differs || fec_differs) {
+            self.mismatched = 0;
+            self.attempts = 0;
+            self.gave_up = false;
+            return false;
+        }
+        self.mismatched = self.mismatched.saturating_add(1);
+        let needed = RESEND_AFTER_MISMATCHED_EVALS
+            .checked_shl(u32::from(self.attempts))
+            .unwrap_or(u8::MAX);
+        if self.mismatched < needed {
+            return false;
+        }
+        self.mismatched = 0;
+        if self.attempts >= MAX_PARAM_RESENDS {
+            if !self.gave_up {
+                self.gave_up = true;
+                self.abandoned = self.abandoned.saturating_add(1);
+            }
+            return false;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        self.resends = self.resends.saturating_add(1);
+        true
+    }
+
+    /// Denetleyici yeni parametre gönderdi: sayaçlar sıfırlanır.
+    pub fn on_new_params(&mut self) {
+        self.mismatched = 0;
+        self.attempts = 0;
+        self.gave_up = false;
+    }
+
+    /// Yeniden gönderim sayısı (birikimli).
+    pub const fn resends(&self) -> u64 {
+        self.resends
+    }
+
+    /// [`MAX_PARAM_RESENDS`] denemeden sonra vazgeçilen uyuşmazlık sayısı (birikimli).
+    pub const fn abandoned(&self) -> u64 {
+        self.abandoned
+    }
+}
 
 impl EncoderAdapter {
     /// Kurar.
@@ -736,8 +890,8 @@ impl EncoderAdapter {
             pending: None,
             last_tx_frames: 0,
             reports: ReportFreshness::default(),
-            mismatched_evals: 0,
-            param_resends: 0,
+            gate: ResendGate::default(),
+            last_tx_fec_frames: 0,
             send_failures: 0,
         }
     }
@@ -751,7 +905,8 @@ impl EncoderAdapter {
         self.pending = None;
         self.last_tx_frames = 0;
         self.reports.reset();
-        self.mismatched_evals = 0;
+        self.gate.on_new_params();
+        self.last_tx_fec_frames = 0;
     }
 
     /// Yeni rapor gelmediği için raporsuz verilen karar turu sayısı ([`ReportFreshness`]).
@@ -759,9 +914,14 @@ impl EncoderAdapter {
         self.reports.stale_evals()
     }
 
-    /// Etkin bitrate farklı kaldığı için parametrelerin yeniden gönderilme sayısı (L4).
+    /// Etkin parametreler farklı kaldığı için yeniden gönderim sayısı (L4).
     pub const fn param_resends(&self) -> u64 {
-        self.param_resends
+        self.gate.resends()
+    }
+
+    /// [`MAX_PARAM_RESENDS`] denemeden sonra vazgeçilen uyuşmazlık sayısı (L3).
+    pub const fn param_resends_abandoned(&self) -> u64 {
+        self.gate.abandoned()
     }
 
     /// Karar makinesi (gözlem).
@@ -811,23 +971,22 @@ impl EncoderAdapter {
             .is_none_or(|t| now_ms.saturating_sub(t) >= EVAL_INTERVAL_MS);
         if due {
             self.last_eval_ms = Some(now_ms);
-            // L4: önceki turların gönderimi TX'te uygulandı mı? (0: TX henüz bildirmedi.)
-            let applied = snap.encoder_bitrate_bps;
-            if self.pending.is_none() && applied != 0 && applied != self.ctrl.current().bitrate_bps
-            {
-                self.mismatched_evals = self.mismatched_evals.saturating_add(1);
-            } else {
-                self.mismatched_evals = 0;
-            }
+            // L4/L3: önceki turların gönderimi TX'te uygulandı mı? (bitrate 0: TX henüz
+            // bildirmedi.) Karşılaştırma bu turdaki karardan önceki parametrelerle yapılır.
+            let obs = AppliedObservation {
+                pending: self.pending.is_some(),
+                bitrate_bps: snap.encoder_bitrate_bps,
+                lbrr_frames: snap.tx_fec_frames.saturating_sub(self.last_tx_fec_frames),
+            };
+            self.last_tx_fec_frames = snap.tx_fec_frames;
+            let before = self.ctrl.current();
             let report = self.reports.select(reports, snap.peer_report);
             let input = RateInput { report, path };
             if let Some(params) = self.ctrl.tick(now_ms, &input) {
                 self.pending = Some(params);
-                self.mismatched_evals = 0;
-            } else if self.mismatched_evals >= RESEND_AFTER_MISMATCHED_EVALS {
-                self.pending = Some(self.ctrl.current());
-                self.mismatched_evals = 0;
-                self.param_resends = self.param_resends.saturating_add(1);
+                self.gate.on_new_params();
+            } else if self.gate.observe(&obs, &before) {
+                self.pending = Some(before);
             }
         }
         if let Some(params) = self.pending.take()

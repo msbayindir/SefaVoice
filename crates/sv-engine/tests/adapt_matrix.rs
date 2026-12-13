@@ -795,8 +795,23 @@ fn rate_limit_steps_down_and_recovers_within_5_s() {
     };
     let on = run(&sc, true, 0xBEEF);
     let pre = run_full(&sc, true, RateConfig::default(), pre_m4_jitter(), 0xBEEF);
+    // 1. düzeltme turu jitter politikası (hızlı küçültme geri çekilmesi yok): karşılaştırma.
+    let round1 = run_full(
+        &sc,
+        true,
+        RateConfig::default(),
+        AdaptiveConfig {
+            shrink_backoff_ms: 0,
+            ..AdaptiveConfig::default()
+        },
+        0xBEEF,
+    );
     println!("{HEADER}");
     println!("{}", row(sc.name, "uyarlama", &on));
+    println!(
+        "{}",
+        row(sc.name, "uyarlama (1. tur, geri çekilme yok)", &round1)
+    );
     println!("{}", row(sc.name, "uyarlama (M4 öncesi)", &pre));
     println!("M4 öncesi hedef izi: {:?}", pre.target_trace);
     println!("bitrate geçmişi: {:?}", on.bitrate_log);
@@ -825,25 +840,32 @@ fn rate_limit_steps_down_and_recovers_within_5_s() {
         on.bitrate_log
     );
     // M4: tıkanıklık bölümü (10–25 s) bitince jitter hedefi ≤ 10 s içinde bölüm öncesi değerinin
-    // en çok 20 ms üstüne döner (uzun pencerenin bayat yüksek gecikmeleri hedefi tutmaz).
-    let before = on
-        .target_trace
-        .iter()
-        .rfind(|(ts, _)| *ts < 10.0)
-        .map(|x| x.1)
-        .unwrap();
-    let back = on
-        .target_trace
-        .iter()
-        .find(|(ts, tg)| *ts >= 25.0 && *tg <= before + 20)
-        .map(|x| x.0)
-        .expect("hedef geri dönmedi");
+    // en çok 20 ms üstüne döner (uzun pencerenin bayat yüksek gecikmeleri hedefi tutmaz). H1
+    // geri çekilmesi (yinelenen patlamada hızlı küçültme öncesi kural) tek bir tıkanıklık
+    // bölümünde devreye girmez: bölüm içindeki tek yoklama patlaması tek yeniden büyümedir.
+    let back_after = |o: &Outcome| {
+        let before = o
+            .target_trace
+            .iter()
+            .rfind(|(ts, _)| *ts < 10.0)
+            .map(|x| x.1)
+            .unwrap();
+        let back = o
+            .target_trace
+            .iter()
+            .find(|(ts, tg)| *ts >= 25.0 && *tg <= before + 20)
+            .map(|x| x.0);
+        (before, back.map(|b| b - 25.0))
+    };
+    let (before, back) = back_after(&on);
+    let back = back.expect("hedef geri dönmedi");
     println!(
-        "M4: bölüm öncesi hedef {before} ms; bölüm sonundan {:.1} s sonra ≤ {} ms",
-        back - 25.0,
-        before + 20
+        "M4: bölüm öncesi hedef {before} ms; bölüm sonundan {back:.1} s sonra ≤ {} ms (1. tur: {:?} s, M4 öncesi: {:?} s)",
+        before + 20,
+        back_after(&round1).1,
+        back_after(&pre).1
     );
-    assert!(back - 25.0 <= 10.0, "{:?}", on.target_trace);
+    assert!(back <= 10.0, "{:?}", on.target_trace);
 }
 
 /// Her kademe/profil için tel bitrate'i (BENZETİM: aynı sentetik sinyal, opus yükü + paket başına
