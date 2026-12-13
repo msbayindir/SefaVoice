@@ -20,10 +20,12 @@
 //!   and `true` first releases every held key (fail closed),
 //! - the **PTT watchdog** ([`InputGuard`]): while PTT is held, every ~250 ms the physical key
 //!   state is confirmed with `GetAsyncKeyState`; if it reads "up" on
-//!   [`WATCHDOG_MISSES`] consecutive probes (it also reads 0 across UIPI/desktop boundaries)
-//!   the key is released, at most ≈500 ms after the key-up was lost. One stale "up" read does
-//!   not cut speech in a game; a state that **cannot be read** releases at once. It runs only
-//!   while PTT is held and never stores or logs the key code.
+//!   [`WATCHDOG_MISSES`] consecutive probes the key is released, at most ≈500 ms after the
+//!   key-up was lost. One stale "up" read does not cut speech in a game. `GetAsyncKeyState`
+//!   has no failure signal: across UIPI/desktop boundaries it simply reads "not down", so such
+//!   reads count as ordinary misses (two in a row → release, ≈500 ms). The immediate-release
+//!   path (`None` probe) is reached only when the binding has no probe key. It runs only while
+//!   PTT is held and never stores or logs the key code.
 //!
 //! **Fail closed:** every way of losing input (lock, desktop switch, elevated foreground,
 //! watchdog, rebinding, failed registration, platform thread exit) ends with
@@ -127,13 +129,16 @@ pub const fn wts_loses_input(code: u32) -> bool {
 /// Consecutive watchdog probes that must read "not down" before PTT is released (integrator
 /// decision, T011 small round): a single stale `GetAsyncKeyState` read must not cut speech in a
 /// game. With the default 250 ms period the release comes at most ≈500 ms after a lost key-up.
-/// An unreadable state (`None`) and every other input-loss event still release immediately.
+/// Cross-desktop/UIPI reads also return "not down" and count as misses (`GetAsyncKeyState` has
+/// no failure signal). Only a probe without a probe key (`None`) and every other input-loss
+/// event release immediately.
 pub const WATCHDOG_MISSES: u8 = 2;
 
 /// Why a held PTT key was released by force (or why hotkeys stopped). No key code, no time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseReason {
-    /// The PTT watchdog read "not down" [`WATCHDOG_MISSES`] times or could not read the key.
+    /// The PTT watchdog read "not down" [`WATCHDOG_MISSES`] times in a row, or PTT was held
+    /// with no probe key to read.
     Watchdog,
     /// Desktop switch (UAC prompt, secure desktop).
     DesktopSwitch,
@@ -483,11 +488,14 @@ impl InputGuard {
     }
 
     /// Watchdog timer. `key_down`: the physical state of [`Self::probe_key`]
-    /// (`GetAsyncKeyState`; `None` if it could not be read).
+    /// (`GetAsyncKeyState`), or `None` when there is no probe key (the binding has none).
+    /// `GetAsyncKeyState` has no failure signal: a read across UIPI/desktop boundaries returns
+    /// "not down" and is handled as an ordinary miss.
     /// - "still down": stays open, the miss count is cleared;
-    /// - "not down": stays open until [`WATCHDOG_MISSES`] consecutive probes agree, then
-    ///   releases (one stale read does not cut speech);
-    /// - unreadable (`None`): releases at once (fail closed).
+    /// - "not down" (including cross-desktop/UIPI reads): stays open until
+    ///   [`WATCHDOG_MISSES`] consecutive probes agree, then releases (≈500 ms with the
+    ///   default period; one stale read does not cut speech);
+    /// - no probe key (`None`): releases at once (fail closed).
     ///
     /// Returns whether input was declared lost.
     pub fn probe(
@@ -890,8 +898,9 @@ mod win {
     }
 
     /// Physical state of a key (`GetAsyncKeyState`, most significant bit). Reads "up" across
-    /// UIPI/desktop boundaries, which releases PTT (fail closed). The key code is not stored
-    /// or logged.
+    /// UIPI/desktop boundaries (there is no failure signal); the watchdog counts that as a miss
+    /// and releases PTT after [`WATCHDOG_MISSES`] such reads (fail closed). The key code is not
+    /// stored or logged.
     fn key_down(vk: u16) -> bool {
         // SAFETY: plain query without pointers.
         let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
