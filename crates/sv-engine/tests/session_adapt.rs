@@ -34,6 +34,10 @@ use sv_secrets::store::SecretStore;
 
 const T10: Duration = Duration::from_secs(10);
 const QUALITY_BPS: u32 = 64_000;
+/// Deadline for conditions that depend on the adapter's 1 s decisions and the loopback QUIC
+/// path. Generous on purpose (T009 fix round 2): under heavy CPU load elsewhere the reviewer
+/// saw recovery take 5–29 s; the conditions are polled, so a fast machine still finishes fast.
+const LOAD_DEADLINE: Duration = Duration::from_secs(60);
 
 fn lo(last: u8) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)), 0)
@@ -270,8 +274,10 @@ fn adaptation_reacts_to_impairment_recovers_and_resets_per_call() {
     // --- call 1: change and recover ---
     let (va, vb) = call(&a, &b);
     assert!(va.enabled && vb.enabled, "{va:?} {vb:?}");
+    // Polled (not a fixed window): a loaded machine may lose packets at call start, so the
+    // adapter may leave and come back to 64 kbps before the test starts the black-out.
     assert!(
-        wait_for(Duration::from_secs(5), || at_default(&a.adapt_view())
+        wait_for(LOAD_DEADLINE, || at_default(&a.adapt_view())
             && at_default(&b.adapt_view())),
         "clean start not at 64 kbps: {:?} {:?}",
         a.adapt_view(),
@@ -279,19 +285,22 @@ fn adaptation_reacts_to_impairment_recovers_and_resets_per_call() {
     );
     std::thread::sleep(Duration::from_millis(1500));
     px.black_out(Duration::from_millis(1500));
+    // Each side must be seen degraded at least once; both are polled together so a side that
+    // degrades and recovers while the test waits for the other one is not missed.
+    let (mut seen_a, mut seen_b) = (false, false);
     assert!(
-        wait_for(Duration::from_secs(15), || degraded(&a.adapt_view())),
-        "A did not adapt: {:?}",
-        a.adapt_view()
-    );
-    assert!(
-        wait_for(Duration::from_secs(15), || degraded(&b.adapt_view())),
-        "B did not adapt: {:?}",
+        wait_for(LOAD_DEADLINE, || {
+            seen_a |= degraded(&a.adapt_view());
+            seen_b |= degraded(&b.adapt_view());
+            seen_a && seen_b
+        }),
+        "did not adapt: A seen={seen_a} {:?}, B seen={seen_b} {:?}",
+        a.adapt_view(),
         b.adapt_view()
     );
     let t_clean = Instant::now();
     assert!(
-        wait_for(Duration::from_secs(90), || at_default(&a.adapt_view())
+        wait_for(Duration::from_secs(120), || at_default(&a.adapt_view())
             && at_default(&b.adapt_view())),
         "no recovery to 64 kbps: {:?} {:?}",
         a.adapt_view(),
@@ -312,7 +321,7 @@ fn adaptation_reacts_to_impairment_recovers_and_resets_per_call() {
     // --- call 1 ends while degraded ---
     px.black_out(Duration::from_millis(1500));
     assert!(
-        wait_for(Duration::from_secs(15), || degraded(&a.adapt_view())),
+        wait_for(LOAD_DEADLINE, || degraded(&a.adapt_view())),
         "A did not adapt the second time: {:?}",
         a.adapt_view()
     );
@@ -327,7 +336,7 @@ fn adaptation_reacts_to_impairment_recovers_and_resets_per_call() {
         assert_eq!(v.changes, 0, "{who}: decision state carried over: {v:?}");
     }
     assert!(
-        wait_for(Duration::from_secs(5), || at_default(&a.adapt_view())),
+        wait_for(LOAD_DEADLINE, || at_default(&a.adapt_view())),
         "{:?}",
         a.adapt_view()
     );
@@ -364,7 +373,8 @@ fn adaptation_disabled_keeps_encoder_parameters() {
     check("before");
     std::thread::sleep(Duration::from_millis(1500));
     px.black_out(Duration::from_millis(1500));
-    // As long as the enabled test needs to see a change (≤ 15 s); sample throughout.
+    // The enabled adapter reacts within a few seconds of the black-out on an unloaded machine;
+    // sample for 10 s throughout.
     let end = Instant::now() + Duration::from_secs(10);
     while Instant::now() < end {
         check("after black-out");

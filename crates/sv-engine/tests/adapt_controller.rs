@@ -21,8 +21,8 @@ use sv_core::net::datagram::{AudioFlags, AudioPacket, ReceiverReport};
 use sv_core::net::transport::PathStats;
 use sv_core::pipeline::{CodecProfile, EncoderParams, FrameDuration};
 use sv_engine::adapt::{
-    AdaptSettings, RESEND_AFTER_MISMATCHED_EVALS, RateConfig, RateController, RateInput,
-    ReportFreshness,
+    AdaptSettings, AppliedObservation, MAX_PARAM_RESENDS, RESEND_AFTER_MISMATCHED_EVALS,
+    RateConfig, RateController, RateInput, ReportFreshness, ResendGate,
 };
 use sv_engine::controller::Controller;
 use sv_engine::pipeline::PipelineConfig;
@@ -129,95 +129,203 @@ fn loss_between_thresholds_does_not_oscillate() {
     assert!(log.is_empty(), "{log:?}");
 }
 
-/// Basit darboğaz modeli: tel hızı (opus + 25.6 kbps başlık) kapasiteyi aşarsa kuyruk büyür,
-/// 250 ms'yi aşınca atar (kayıp). Kapasite `cap(now)`. Darboğaz 5. saniyede başlar (bağlantı
-/// kurulurken RTT temiz: QUIC el sıkışması gibi).
-/// Dönüş: denetleyici, değişiklik geçmişi ve 60. saniyeden sonraki (kayıp %, kuyruk ≥ 100 ms
-/// olan saniye %).
+/// Basit darboğaz modeli (100 ms'lik adımlarla): tel hızı (opus + 25.6 kbps başlık) kapasiteyi
+/// aşarsa kuyruk büyür, 250 ms'yi aşınca atar (kayıp). Kapasite `cap(now)`. Darboğaz 5.
+/// saniyede başlar (bağlantı kurulurken RTT temiz: QUIC el sıkışması gibi). Denetleyici
+/// `next_tick()` aralıklarla (ms; 100'ün katına yuvarlanır) örneklenir.
+struct Bottleneck {
+    c: RateController,
+    log: Vec<(u64, EncoderParams)>,
+    /// 60. saniyeden sonra kayıp (%).
+    tail_loss_pct: f64,
+    /// 60. saniyeden sonra kuyruğun ≥ 100 ms olduğu süre (%).
+    tail_queued_pct: f64,
+}
+
+fn bottleneck_sim(
+    end_ms: u64,
+    cap_kbps: impl Fn(u64) -> f64,
+    mut next_tick: impl FnMut() -> u64,
+) -> Bottleneck {
+    const STEP_MS: u64 = 100;
+    let mut c = RateController::new(RateConfig::default());
+    let mut queue_ms = 0.0f64;
+    let (mut sent, mut lost) = (0u64, 0u64);
+    let mut lost_frac = 0.0f64;
+    let (mut tick_sent, mut tick_lost) = (0u64, 0u64);
+    let (mut tail_sent, mut tail_lost, mut tail_queued, mut tail_steps) = (0u64, 0u64, 0u64, 0u64);
+    let mut log = Vec::new();
+    let mut tick_at = next_tick().div_ceil(STEP_MS) * STEP_MS;
+    let mut now = 0u64;
+    while now < end_ms {
+        now += STEP_MS;
+        let wire = f64::from(c.current().bitrate_bps) / 1000.0 + 25.6;
+        let cap = if now <= 5_000 { 1_000.0 } else { cap_kbps(now) };
+        queue_ms = (queue_ms + (wire - cap) / cap * STEP_MS as f64).max(0.0);
+        // 100 ms'de 5 paket; 250 ms'yi aşan kuyruk paket olarak atılır (paket iletim süresi
+        // 20 ms · tel / kapasite).
+        let mut lost_now = 0u64;
+        if queue_ms > 250.0 {
+            lost_frac += (queue_ms - 250.0) * cap / (wire * 20.0);
+            queue_ms = 250.0;
+            lost_now = (lost_frac.floor() as u64).min(5);
+            lost_frac -= lost_frac.floor();
+        }
+        sent += 5;
+        lost += lost_now;
+        tick_sent += 5;
+        tick_lost += lost_now;
+        if now > 60_000 {
+            tail_steps += 1;
+            tail_sent += 5;
+            tail_lost += lost_now;
+            if queue_ms >= 100.0 {
+                tail_queued += 1;
+            }
+        }
+        if now < tick_at {
+            continue;
+        }
+        tick_at = now + next_tick().div_ceil(STEP_MS) * STEP_MS;
+        let loss_permille = (tick_lost * 1000 / tick_sent.max(1)) as u32;
+        let input = RateInput {
+            report: Some(report(loss_permille)),
+            path: Some(PathStats {
+                rtt_us: 40_000 + (queue_ms * 1000.0) as u32,
+                min_rtt_us: 40_000,
+                sent_packets: sent,
+                lost_packets: lost,
+                ..PathStats::default()
+            }),
+        };
+        tick_sent = 0;
+        tick_lost = 0;
+        if let Some(p) = c.tick(now, &input) {
+            assert_on_ladder(&p);
+            if let Some((t, _)) = log.last() {
+                assert!(now - t >= 1_000);
+            }
+            log.push((now, p));
+        }
+    }
+    Bottleneck {
+        c,
+        log,
+        tail_loss_pct: 100.0 * tail_lost as f64 / tail_sent.max(1) as f64,
+        tail_queued_pct: 100.0 * tail_queued as f64 / tail_steps.max(1) as f64,
+    }
+}
+
+/// 1 s'lik karar turlarıyla darboğaz. Dönüş: denetleyici, değişiklik geçmişi ve 60. saniyeden
+/// sonraki (kayıp %, kuyruk ≥ 100 ms olan süre %).
 fn bottleneck_run(
     seconds: u64,
     cap_kbps: impl Fn(u64) -> f64,
 ) -> (RateController, Vec<(u64, EncoderParams)>, (f64, f64)) {
-    let mut c = RateController::new(RateConfig::default());
-    let mut queue_ms = 0.0f64;
-    let (mut sent, mut lost) = (0u64, 0u64);
-    let (mut tail_sent, mut tail_lost, mut tail_queued, mut tail_s) = (0u64, 0u64, 0u64, 0u64);
-    let log = {
-        let mut log = Vec::new();
-        for s in 1..=seconds {
-            let now = s * 1_000;
-            let wire = f64::from(c.current().bitrate_bps) / 1000.0 + 25.6;
-            let cap = if now <= 5_000 { 1_000.0 } else { cap_kbps(now) };
-            queue_ms = (queue_ms + (wire - cap) / cap * 1000.0).max(0.0);
-            let mut lost_now = 0;
-            if queue_ms > 250.0 {
-                // Fazla kısım atılır.
-                lost_now = (((queue_ms - 250.0) / 1000.0 * cap / wire) * 50.0).ceil() as u64;
-                queue_ms = 250.0;
-            }
-            sent += 50;
-            lost += lost_now.min(50);
-            if now > 60_000 {
-                tail_s += 1;
-                tail_sent += 50;
-                tail_lost += lost_now.min(50);
-                if queue_ms >= 100.0 {
-                    tail_queued += 1;
-                }
-            }
-            let input = RateInput {
-                report: Some(report((lost_now.min(50) * 20) as u32)),
-                path: Some(PathStats {
-                    rtt_us: 40_000 + (queue_ms * 1000.0) as u32,
-                    min_rtt_us: 40_000,
-                    sent_packets: sent,
-                    lost_packets: lost,
-                    ..PathStats::default()
-                }),
-            };
-            if let Some(p) = c.tick(now, &input) {
-                assert_on_ladder(&p);
-                if let Some((t, _)) = log.last() {
-                    assert!(now - t >= 1_000);
-                }
-                log.push((now, p));
-            }
-        }
-        log
-    };
-    let tail = (
-        100.0 * tail_lost as f64 / tail_sent.max(1) as f64,
-        100.0 * tail_queued as f64 / tail_s.max(1) as f64,
-    );
-    (c, log, tail)
+    let b = bottleneck_sim(seconds * 1_000, cap_kbps, || 1_000);
+    (b.c, b.log, (b.tail_loss_pct, b.tail_queued_pct))
 }
 
-/// Kalıcı darboğaz 5 dk (modelde tel = nominal bitrate + 25.6 kbps): 70 kbps'te 40 kbps
-/// `Dayanıklı` (65.6) sığar, 48 kbps `Kalite` (73.6) sığmaz; 60 kbps'te yalnız 32 kbps
-/// `Dayanıklı` (57.6) sığar. Denetleyici sığan kademeye iner, yukarıyı sınırlı sıklıkta dener
-/// (bedel raporlanır) ve kayıp-yalnız durumda 24 kbps'e (FEC'siz) inmez.
+/// Kalıcı darboğaz 5 dk (modelde tel = nominal bitrate + 25.6 kbps): 75 kbps'te 48 kbps
+/// `Kalite` (73.6) sığar; 70 kbps'te 40 kbps `Dayanıklı` (65.6) sığar, 48 kbps `Kalite` (73.6)
+/// sığmaz; 60 kbps'te 32 kbps (57.6) sığar; 55 ve 50 kbps'te yalnız 24 kbps (49.6) sığar.
+/// Denetleyici sığan kademeye iner, yukarıyı sınırlı sıklıkta dener (bedel raporlanır: T013
+/// girdisi) ve kayıp-yalnız durumda 24 kbps'e (FEC'siz) inmez.
 #[test]
 fn persistent_bottleneck_probe_rate_is_bounded() {
-    for cap in [70.0, 60.0] {
+    println!(
+        "| darboğaz kbps | değişiklik/dk | yukarı deneme | 60 s sonrası kayıp % | kuyruk ≥ 100 ms süre % | son |\n|---|---|---|---|---|---|"
+    );
+    for cap in [75.0, 70.0, 60.0, 55.0, 50.0] {
         let (c, log, (tail_loss, tail_queued)) = bottleneck_run(300, |_| cap);
         let changes_per_min = log.len() as f64 / 5.0;
-        let probes = c.stats().steps_up;
         println!(
-            "kalıcı {cap} kbps darboğaz, 5 dk: {} değişiklik (dakikada {changes_per_min:.1}), {} yukarı deneme, {} aşağı adım; \
-         60 s sonrası kayıp %{tail_loss:.2}, kuyruk ≥ 100 ms olan süre %{tail_queued:.1}; son {:?}",
-            log.len(),
-            probes,
-            c.stats().steps_down,
-            c.current()
+            "| {cap} | {changes_per_min:.1} | {} | {tail_loss:.2} | {tail_queued:.1} | {:?} {} kbps |",
+            c.stats().steps_up,
+            c.current().profile,
+            c.current().bitrate_bps / 1000
         );
-        assert!(log.iter().all(|(_, p)| p.bitrate_bps >= 32_000), "{log:?}");
+        if cap >= 60.0 {
+            // Kayıp-yalnız durumda 24 kbps'e inilmez (60 kbps'te 32 kbps sığar).
+            assert!(log.iter().all(|(_, p)| p.bitrate_bps >= 32_000), "{log:?}");
+        }
         // M3 (up_hold_max 30 → 16 s) denemeleri sıklaştırdı; bedel raporlanır (T013 girdisi).
-        // Önceki sınırlar: dakikada ≤ 10 değişiklik, kuyruk ≥ 100 ms süre < %20.
-        assert!(changes_per_min <= 13.0, "{log:?}");
+        assert!(changes_per_min <= 13.0, "{cap}: {log:?}");
         // Kalıcı taşma yok: oturduktan sonra kayıp ve kuyruklu süre sınırlı (yalnız denemeler).
+        // 50 kbps'te 24 kbps (49.6) kapasitenin %99'u: deneme kuyruğu çok yavaş boşalır (model
+        // sınırı; 2. düzeltme turu öncesi %54.9) — yalnız gevşek sınır.
         assert!(tail_loss < 2.0, "{cap}: kayıp {tail_loss}");
-        assert!(tail_queued < 25.0, "{cap}: kuyruk {tail_queued}");
+        let queue_bound = if cap <= 50.0 { 35.0 } else { 25.0 };
+        assert!(tail_queued < queue_bound, "{cap}: kuyruk {tail_queued}");
     }
+}
+
+/// Kabul 3 matrisi: (darboğaz kbps, süre s, sınır ms). ≈ 30 s'den kısa bozulmalardan sonra
+/// toparlanma ≤ 5 s içinde başlar; uzun darboğazdan sonra ≤ `up_hold_max_ms` + 3 s.
+fn recovery_cases() -> Vec<(f64, u64, u64)> {
+    let long_bound = u64::from(RateConfig::default().up_hold_max_ms) + 3_000;
+    assert_eq!(long_bound, 19_000);
+    let mut v = Vec::new();
+    for cap in [70.0, 60.0, 45.0] {
+        for (dur_s, bound_ms) in [
+            (5u64, 5_000u64),
+            (10, 5_000),
+            (15, 5_000),
+            (20, 5_000),
+            (25, 5_000),
+            (60, long_bound),
+            (120, long_bound),
+            (300, long_bound),
+        ] {
+            v.push((cap, dur_s, bound_ms));
+        }
+    }
+    v
+}
+
+/// Darboğaz `end` ms'de kalkar; ilk yukarı adımın gecikmesi (ms). Hiç inmediyse `None`.
+fn first_up_after(log: &[(u64, EncoderParams)], end: u64) -> Option<u64> {
+    log.iter()
+        .zip(log.iter().skip(1))
+        .find(|(a, b)| b.0 > end && b.1.bitrate_bps > a.1.bitrate_bps)
+        .map(|(_, b)| b.0 - end)
+}
+
+/// Kabul 3 matrisini verilen karar aralığı üreteciyle koşar; en büyük kısa-bozulma gecikmesini
+/// döndürür.
+fn run_recovery_matrix(label: &str, mut tick: impl FnMut() -> u64) -> u64 {
+    let mut worst_short = 0;
+    for (cap, dur_s, bound_ms) in recovery_cases() {
+        let end = (5 + dur_s) * 1_000;
+        let b = bottleneck_sim(
+            (5 + dur_s + 60) * 1_000,
+            |now| if now <= end { cap } else { 1_000.0 },
+            &mut tick,
+        );
+        let Some(delay) = first_up_after(&b.log, end) else {
+            // Hiç inmediyse (kısa bozulma, tek adım) toparlanacak bir şey yok.
+            assert!(
+                b.log
+                    .last()
+                    .is_none_or(|l| l.1.bitrate_bps == 64_000 && !l.1.fec),
+                "{label} {cap} kbps {dur_s} s: toparlanma yok {:?}",
+                b.log
+            );
+            continue;
+        };
+        println!(
+            "{label}: {cap} kbps darboğaz {dur_s} s: toparlanma {delay} ms sonra (sınır {bound_ms} ms)"
+        );
+        assert!(
+            delay <= bound_ms,
+            "{label} {cap} kbps {dur_s} s: {:?}",
+            b.log
+        );
+        if bound_ms == 5_000 {
+            worst_short = worst_short.max(delay);
+        }
+    }
+    worst_short
 }
 
 /// Bozulma kalkınca toparlanma ≤ 5 s içinde başlar (kabul 3): kayıp ve darboğaz için.
@@ -243,57 +351,57 @@ fn recovery_starts_within_5_s_after_impairment_ends() {
 
     // 40 kbps tel darboğazı 60 s (birkaç başarısız deneme dahil), sonra kalkar.
     let (_, log, _) = bottleneck_run(120, |now| if now <= 60_000 { 45.0 } else { 1_000.0 });
-    let first_up = log
-        .iter()
-        .zip(log.iter().skip(1))
-        .find(|(a, b)| b.0 > 60_000 && b.1.bitrate_bps > a.1.bitrate_bps)
-        .map(|(_, b)| b.0)
-        .unwrap();
-    println!(
-        "darboğaz: toparlanma {} ms sonra; {log:?}",
-        first_up - 60_000
-    );
-    assert!(first_up - 60_000 <= 5_000, "{log:?}");
+    let first_up = first_up_after(&log, 60_000).unwrap();
+    println!("darboğaz: toparlanma {first_up} ms sonra; {log:?}");
+    assert!(first_up <= 5_000, "{log:?}");
 
-    // Kabul 3 (entegratör kararıyla düzeltilmiş): ≈ 30 s'den kısa bozulmalardan sonra
-    // toparlanma ≤ 5 s içinde başlar; uzun darboğazdan sonra ≤ `up_hold_max_ms` + 3 s.
-    let long_bound = u64::from(RateConfig::default().up_hold_max_ms) + 3_000;
-    assert_eq!(long_bound, 19_000);
-    for cap in [70.0, 60.0, 45.0] {
-        for (dur_s, bound_ms) in [
-            (5u64, 5_000u64),
-            (10, 5_000),
-            (15, 5_000),
-            (20, 5_000),
-            (25, 5_000),
-            (60, long_bound),
-            (120, long_bound),
-            (300, long_bound),
-        ] {
-            let end = (5 + dur_s) * 1_000;
-            let (_, log, _) =
-                bottleneck_run(5 + dur_s + 60, |now| if now <= end { cap } else { 1_000.0 });
-            let first_up = log
-                .iter()
-                .zip(log.iter().skip(1))
-                .find(|(a, b)| b.0 > end && b.1.bitrate_bps > a.1.bitrate_bps)
-                .map(|(_, b)| b.0);
-            // Hiç inmediyse (kısa bozulma, tek adım) toparlanacak bir şey yok.
-            let Some(first_up) = first_up else {
-                assert!(
-                    log.last()
-                        .is_none_or(|l| l.1.bitrate_bps == 64_000 && !l.1.fec),
-                    "{cap} kbps {dur_s} s: toparlanma yok {log:?}"
-                );
-                continue;
-            };
-            println!(
-                "{cap} kbps darboğaz {dur_s} s: toparlanma {} ms sonra (sınır {bound_ms} ms)",
-                first_up - end
-            );
-            assert!(first_up - end <= bound_ms, "{cap} kbps {dur_s} s: {log:?}");
+    let worst = run_recovery_matrix("1 s turlar", || 1_000);
+    // M3: kısa bozulmalarda pay (en kötü ≤ 4 s; 5 s sınırına en az bir tur pay).
+    assert!(
+        worst <= 4_000,
+        "kısa bozulmada en kötü toparlanma {worst} ms"
+    );
+}
+
+/// M3: karar aralığı oynak (1000–1100 ms, tohumlu; oturum turu ve rapor zamanlaması) iken de
+/// kabul 3 sınırları tutar — kayıp ve darboğaz için.
+#[test]
+fn recovery_within_bounds_with_jittered_evaluation_interval() {
+    let mut worst = 0;
+    for seed in 1..=6u64 {
+        let mut rng = Rng(seed);
+        let mut tick = move || 1_000 + rng.next() % 101;
+        // Kayıp: %10, 60 s, sonra temiz.
+        let mut c = RateController::new(RateConfig::default());
+        let mut now = 0u64;
+        let mut log: Vec<(u64, EncoderParams)> = Vec::new();
+        while now < 120_000 {
+            now += tick();
+            let loss = if now <= 60_000 { 100 } else { 0 };
+            if let Some(p) = c.tick(
+                now,
+                &RateInput {
+                    report: Some(report(loss)),
+                    path: None,
+                },
+            ) {
+                assert_on_ladder(&p);
+                log.push((now, p));
+            }
         }
+        let up = log
+            .iter()
+            .find(|(t, p)| *t > 60_000 && p.bitrate_bps > 40_000)
+            .map(|l| l.0 - 60_000)
+            .unwrap();
+        println!("tohum {seed}: kayıp sonrası toparlanma {up} ms");
+        assert!(up <= 5_000, "tohum {seed}: {log:?}");
+        worst = worst.max(run_recovery_matrix(&format!("tohum {seed}"), &mut tick));
     }
+    println!("oynak aralıkta kısa bozulmalarda en kötü toparlanma: {worst} ms");
+    // 5 s hedefine gerçek pay: oynak aralıkta bile en kötü kısa bozulma ≤ 4 s
+    // (geri tarihleme olmadan 4,1 s ölçüldü; bu sınır onu yakalar).
+    assert!(worst <= 4_000, "en kötü {worst} ms");
 }
 
 /// M3: başarılı yukarı deneme (pencere boyunca tıkanıklık yok) yukarı beklemeyi yarıya indirir;
@@ -657,6 +765,25 @@ fn adapter_drives_real_pipeline_encoder() {
     // (Yukarıdaki turlar duvar saatinde beklemeden verildi: TX'in uygulaması bir sonraki
     // sahte saniyeye yetişmemiş olabilir; o yeniden gönderimler zararsızdır, sayılmaz.)
     let resends_before = adapter.param_resends();
+    let mut s = 13u64;
+    let mut clean = || {
+        sent += 100;
+        Some(PathStats {
+            rtt_us: 20_000,
+            min_rtt_us: 20_000,
+            sent_packets: sent,
+            lost_packets: lost,
+            ..PathStats::default()
+        })
+    };
+    // TX 64 kbps'i uyguladı: iki karar turu uyuşmayı görür (kapı sıfırlanır; üretimde karar
+    // turları saniyede birdir). İlk tur, hızlı verilen önceki turlardan bu yana `Dayanıklı`
+    // dönemin LBRR'lı frame'lerini de görebilir; ikincisi 100 ms'lik temiz aralığı görür.
+    for _ in 0..2 {
+        s += 1;
+        adapter.tick(t0 + Duration::from_secs(s), &mut ctl, clean());
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // L4: encoder'ın etkin bitrate'i uyarlayıcının bilmediği bir yolla değişirse (komut
     // kayboldu/reddedildi benzetimi) uyarlayıcı en çok iki karar turu sonra son parametreleri
@@ -673,17 +800,6 @@ fn adapter_drives_real_pipeline_encoder() {
         .snapshot()
         .encoder_bitrate_bps
         == 24_000));
-    let mut s = 14u64;
-    let mut clean = || {
-        sent += 100;
-        Some(PathStats {
-            rtt_us: 20_000,
-            min_rtt_us: 20_000,
-            sent_packets: sent,
-            lost_packets: lost,
-            ..PathStats::default()
-        })
-    };
     for _ in 0..u64::from(RESEND_AFTER_MISMATCHED_EVALS) {
         // Tur arası çağrılar (100 ms) hiçbir şey göndermez.
         for k in 1..10u64 {
@@ -725,4 +841,246 @@ fn adapter_drives_real_pipeline_encoder() {
         .jitter_target_ms
         == 40));
     ctl.stop_pipeline();
+}
+
+// ---------------------------------------------------------------------------------------
+// T009 2. düzeltme turu M2: mutasyon sabitleme testleri (sahte saat, senaryolu girdi)
+// ---------------------------------------------------------------------------------------
+
+/// Senaryolu yol girdisi: her çağrı bir karar turu; `queue_ms` kuyruk gecikmesi, `drops`
+/// gönderim atımı (tek örnekte tıkanıklık). Rapor yok (yalnız yerel yol).
+struct Script {
+    c: RateController,
+    sent: u64,
+    dropped: u64,
+}
+
+/// Temiz değil, tıkalı değil, deneme kesmez (30 < 35 < 40 ms).
+const NEUTRAL_Q: u32 = 35;
+
+impl Script {
+    fn new() -> Self {
+        let mut s = Self {
+            c: RateController::new(RateConfig::default()),
+            sent: 0,
+            dropped: 0,
+        };
+        // İlk tur yalnız yol tabanını kurar (örnek yok).
+        assert_eq!(s.at(1_000, 0, false), None);
+        s
+    }
+
+    fn at(&mut self, now: u64, queue_ms: u32, drops: bool) -> Option<EncoderParams> {
+        self.sent += 50;
+        if drops {
+            self.dropped += 1;
+        }
+        let p = self.c.tick(
+            now,
+            &RateInput {
+                report: None,
+                path: Some(PathStats {
+                    rtt_us: 40_000 + queue_ms * 1_000,
+                    min_rtt_us: 40_000,
+                    sent_packets: self.sent,
+                    datagrams_dropped_send_buffer: self.dropped,
+                    ..PathStats::default()
+                }),
+            },
+        );
+        if let Some(p) = p.as_ref() {
+            assert_on_ladder(p);
+        }
+        p
+    }
+
+    fn bitrate(&self) -> u32 {
+        self.c.current().bitrate_bps
+    }
+
+    /// `from..=to` (ms, 1 s adımlı) boyunca aynı kuyruk, atım yok.
+    fn hold(&mut self, from: u64, to: u64, queue_ms: u32) {
+        let mut t = from;
+        while t <= to {
+            let _ = self.at(t, queue_ms, false);
+            t += 1_000;
+        }
+    }
+}
+
+/// M3: kısa bozulmadan sonra ilk temiz örnek önceki turdan beri temiz aralığı kanıtlar; ilk
+/// yukarı adım ikinci temiz örnekte (bir tur erken). Bekleme üst sınırdayken uygulanmaz.
+#[test]
+fn first_up_step_after_short_impairment_is_one_eval_earlier() {
+    let mut s = Script::new();
+    assert!(s.at(2_000, 0, true).is_some()); // 64 → 48
+    assert_eq!(s.bitrate(), 48_000);
+    assert_eq!(s.at(3_000, 0, false), None);
+    let up = s
+        .at(4_000, 0, false)
+        .expect("ikinci temiz örnekte yukarı adım yok");
+    assert_eq!(up.bitrate_bps, 64_000);
+}
+
+/// Yoklama bedeli: deneme sürerken kuyruk denemeden önceki düzeyin 40 ms üstüne çıkınca deneme
+/// ilk örnekte kesilir (eski kural iki ardışık ≥ 80 ms örnek bekliyordu); deneme öncesi düzeyin
+/// altında kalan artış kesmez.
+#[test]
+fn probe_is_aborted_on_first_clearly_higher_queue_sample() {
+    let mut s = Script::new();
+    assert!(s.at(2_000, 0, true).is_some()); // 64 → 48
+    assert!(s.at(4_000 - 1_000, 0, false).is_none());
+    assert_eq!(s.at(4_000, 0, false).map(|p| p.bitrate_bps), Some(64_000)); // deneme
+    // 39 ms: kesmez (temiz değil, tıkalı değil).
+    assert_eq!(s.at(5_000, 39, false), None);
+    // 45 ms (< 80 ms eşik, ama deneme öncesinin 40 ms üstünde): ilk örnekte kesilir.
+    let down = s.at(6_000, 45, false).expect("deneme kesilmedi");
+    assert_eq!(down.bitrate_bps, 48_000);
+    assert_eq!(s.c.stats().probe_failures, 1);
+}
+
+/// M2 (mutasyon: `failed_probe_bps` koşulu kaldırıldı): darboğazın altındaki kademeye "başarılı"
+/// dönüş (48 kbps, son başarısız deneme 64 kbps) beklemeyi kısaltmaz ve başarı sayılmaz.
+#[test]
+fn success_below_failed_bitrate_does_not_shorten_up_hold() {
+    let mut s = Script::new();
+    assert!(s.at(2_000, 0, true).is_some()); // 64 → 48
+    s.hold(3_000, 3_000, 0);
+    assert_eq!(s.at(4_000, 0, false).map(|p| p.bitrate_bps), Some(64_000)); // deneme 1
+    assert!(s.at(5_000, 0, true).is_some()); // başarısız (dizi 5 s'de başlar)
+    assert_eq!(s.bitrate(), 48_000);
+    s.hold(6_000, 19_000, NEUTRAL_Q);
+    s.hold(20_000, 20_000, 0);
+    assert_eq!(s.at(21_000, 0, false).map(|p| p.bitrate_bps), Some(64_000)); // deneme 2
+    assert!(s.at(22_000, 0, true).is_some()); // başarısız; dizi yaşı 17 s → bekleme 4 s
+    assert_eq!(s.c.up_hold_ms(), 4_000);
+    assert_eq!(s.c.stats().probe_failures, 2);
+    // Deneme penceresi (8 s) dışında bir kademe daha (deneme başarısızlığı değil): 48 → 32.
+    s.hold(23_000, 29_000, NEUTRAL_Q);
+    assert!(s.at(30_000, 0, true).is_some());
+    assert_eq!(s.bitrate(), 32_000);
+    assert_eq!(s.c.stats().probe_failures, 2);
+    // Temiz: 32 → 48 (4 s bekleme) — darboğazın altındaki kademeye deneme.
+    s.hold(31_000, 33_000, 0);
+    assert_eq!(s.at(34_000, 0, false).map(|p| p.bitrate_bps), Some(48_000));
+    // Deneme penceresi tıkanmadan geçer (nötr kuyruk: yukarı adım da yok).
+    s.hold(35_000, 43_000, NEUTRAL_Q);
+    assert_eq!(s.bitrate(), 48_000);
+    assert_eq!(s.c.stats().probe_successes, 0, "{:?}", s.c.stats());
+    assert_eq!(s.c.up_hold_ms(), 4_000, "{:?}", s.c.stats());
+}
+
+/// M2 (mutasyon: tıkanıklıkta `probe_at` temizlenmiyor): deneme sırasında tıkanıklık olur ama
+/// asgari bekleme yüzünden aşağı adım atılamazsa deneme yine de başarılı sayılmaz.
+#[test]
+fn congestion_during_probe_without_step_down_is_not_a_success() {
+    let mut s = Script::new();
+    assert!(s.at(2_000, 0, true).is_some()); // 64 → 48
+    s.hold(3_000, 3_000, 0);
+    assert_eq!(s.at(4_000, 0, false).map(|p| p.bitrate_bps), Some(64_000)); // deneme
+    // 0,5 s sonra atım: tıkanıklık, ama asgari bekleme (1 s) dolmadı → adım yok.
+    assert_eq!(s.at(4_500, 0, true), None);
+    assert_eq!(s.bitrate(), 64_000);
+    // Deneme penceresi (8 s) nötr kuyrukla geçer.
+    s.hold(5_000, 14_000, NEUTRAL_Q);
+    assert_eq!(s.c.stats().probe_successes, 0, "{:?}", s.c.stats());
+}
+
+/// M2 (mutasyon: başarılı denemede başarısızlık dizisi sıfırlanmıyor): başarısızlık, başarılı
+/// deneme, 18 s sonra yeni başarısızlık → yeni dizi, bekleme tabanda (2 s) kalır.
+#[test]
+fn successful_probe_resets_the_failure_streak() {
+    let mut s = Script::new();
+    assert!(s.at(2_000, 0, true).is_some()); // 64 → 48
+    s.hold(3_000, 3_000, 0);
+    assert_eq!(s.at(4_000, 0, false).map(|p| p.bitrate_bps), Some(64_000));
+    assert!(s.at(5_000, 0, true).is_some()); // başarısız (dizi 5 s'de)
+    s.hold(6_000, 6_000, 0);
+    assert_eq!(s.at(7_000, 0, false).map(|p| p.bitrate_bps), Some(64_000));
+    // 8 s temiz: deneme başarılı.
+    s.hold(8_000, 15_000, 0);
+    assert_eq!(s.c.stats().probe_successes, 1, "{:?}", s.c.stats());
+    // Yeni bozulma (deneme değil), yeni deneme ve başarısızlık: dizi 23 s'de yeniden başlar.
+    assert!(s.at(20_000, 0, true).is_some()); // 64 → 48
+    s.hold(21_000, 21_000, 0);
+    assert_eq!(s.at(22_000, 0, false).map(|p| p.bitrate_bps), Some(64_000));
+    assert!(s.at(23_000, 0, true).is_some());
+    assert_eq!(s.c.stats().probe_failures, 2);
+    assert_eq!(s.c.up_hold_ms(), 2_000, "dizi başarıyla sıfırlanmadı");
+}
+
+// --- Yeniden gönderim kapısı (L4 / 2. tur L3) ---
+
+fn obs(bitrate_bps: u32) -> AppliedObservation {
+    AppliedObservation {
+        pending: false,
+        bitrate_bps,
+        lbrr_frames: 0,
+    }
+}
+
+/// Kalıcı uyuşmazlık: ilk yeniden gönderim en geç 3. turda; sonraki iki turda ikincisi yok;
+/// toplam en çok `MAX_PARAM_RESENDS` (3); sonra vazgeçilir ve bir kez sayılır.
+#[test]
+fn resend_gate_is_bounded_and_backs_off() {
+    let want = profile::quality();
+    let mut g = ResendGate::default();
+    let fired: Vec<usize> = (1..=100)
+        .filter(|_| g.observe(&obs(24_000), &want))
+        .collect();
+    println!("yeniden gönderim turları: {fired:?}");
+    assert!(fired[0] <= 3, "{fired:?}");
+    assert!(fired.len() >= 2 && fired[1] > fired[0] + 2, "{fired:?}");
+    assert_eq!(fired.len(), usize::from(MAX_PARAM_RESENDS), "{fired:?}");
+    assert!(fired.len() <= 3);
+    assert_eq!(g.resends(), 3);
+    assert_eq!(g.abandoned(), 1);
+    // Uyuşma görülünce sıfırlanır; yeni uyuşmazlık yine en geç 3. turda gönderilir.
+    assert!(!g.observe(&obs(64_000), &want));
+    let again: Vec<usize> = (1..=3).filter(|_| g.observe(&obs(24_000), &want)).collect();
+    assert_eq!(again.len(), 1, "{again:?}");
+    // Yeni parametre de sıfırlar.
+    g.on_new_params();
+    assert!(!g.observe(&obs(24_000), &want));
+    assert!(g.observe(&obs(24_000), &want));
+}
+
+/// M2 (mutasyon: uyuşmazlık denetimi bekleyen komutu yok sayıyor): komut gönderilmeyi
+/// beklerken fark sayılmaz; bekleme bitince sayım baştan başlar.
+#[test]
+fn resend_gate_ignores_mismatch_while_command_pending() {
+    let want = profile::quality();
+    let mut g = ResendGate::default();
+    let pending = AppliedObservation {
+        pending: true,
+        ..obs(24_000)
+    };
+    for _ in 0..20 {
+        assert!(!g.observe(&pending, &want));
+    }
+    assert_eq!(g.resends(), 0);
+    assert!(!g.observe(&obs(24_000), &want), "bekleyen turlar sayılmış");
+    assert!(g.observe(&obs(24_000), &want));
+}
+
+/// L3 (2. tur): FEC kapalı istenirken LBRR'lı frame (bitrate aynı) uyuşmazlıktır; FEC açık
+/// istenip LBRR görülmemesi kanıt sayılmaz (belgelenen sınır); bitrate bilinmiyorsa (0)
+/// karşılaştırılmaz.
+#[test]
+fn resend_gate_detects_fec_only_mismatch() {
+    let off = profile::quality();
+    let mut g = ResendGate::default();
+    let lbrr = AppliedObservation {
+        lbrr_frames: 12,
+        ..obs(64_000)
+    };
+    assert!(!g.observe(&lbrr, &off));
+    assert!(g.observe(&lbrr, &off));
+    let on = profile::for_rung(2, true, 10);
+    let mut h = ResendGate::default();
+    for _ in 0..20 {
+        assert!(!h.observe(&obs(on.bitrate_bps), &on));
+        assert!(!h.observe(&obs(0), &off));
+    }
+    assert_eq!(h.resends(), 0);
 }
