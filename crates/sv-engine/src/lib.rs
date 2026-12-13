@@ -7,5 +7,7 @@ pub mod adapt;
 pub mod controller;
 pub mod events;
 pub mod logging;
+pub mod meter;
+pub mod mic_test;
 pub mod pipeline;
 pub mod session;

@@ -10,6 +10,7 @@
 //!   microphone**. The window says so.
 
 use sv_core::pipeline::NsMode;
+use sv_platform::autostart::AutostartState;
 use sv_platform::settings_store::LoadNote;
 
 /// Fixed UDP port used when the settings do not name one (T006 behaviour).
@@ -117,9 +118,28 @@ pub const fn restart_note(session_started: bool) -> Option<&'static str> {
     }
 }
 
-/// "Start with Windows" is not offered: it needs a registry write (`HKCU\...\Run`) the app
-/// has no reviewed code for yet. Shown disabled with this text.
-pub const AUTOSTART_NOT_YET: &str = "Windows ile başlat — henüz yok (varsayılan: kapalı)";
+/// "Start with Windows" checkbox label (T012-E). Off by default; written only when the user
+/// ticks it (`HKCU\...\Run`, no administrator rights), removed when unticked.
+pub const AUTOSTART_LABEL: &str = "Windows açılınca SefaVoice'u başlat";
+/// Shown when the registry entry starts a SefaVoice in another folder (moved portable copy).
+pub const AUTOSTART_OTHER: &str = "Windows başka bir klasördeki SefaVoice'u başlatıyor. Bu \
+kopyanın başlaması için kutuyu kaldırıp yeniden işaretleyin.";
+/// The registry could not be read or written.
+pub const AUTOSTART_FAILED: &str = "Windows ile başlatma ayarı okunamadı ya da değiştirilemedi.";
+/// Explains what the checkbox does (no system-wide change).
+pub const AUTOSTART_HINT: &str = "Yalnız sizin Windows hesabınız için geçerlidir; yönetici \
+izni gerekmez. Kutuyu kaldırınca kayıt silinir.";
+
+/// Checkbox state: (checked, enabled, note). The registry is the single source: unknown
+/// (`None`, could not be read) shows unchecked and disabled with a note.
+pub const fn autostart_view(state: Option<AutostartState>) -> (bool, bool, Option<&'static str>) {
+    match state {
+        None => (false, false, Some(AUTOSTART_FAILED)),
+        Some(AutostartState::Off) => (false, true, None),
+        Some(AutostartState::On) => (true, true, None),
+        Some(AutostartState::OtherProgram) => (true, true, Some(AUTOSTART_OTHER)),
+    }
+}
 
 /// STUN consent text (T010: off by default, enabled per run, never saved).
 pub const STUN_CONSENT: &str = "Açarsanız oda açarken ya da davete katılırken bu sunucuya tek \
@@ -194,7 +214,24 @@ mod tests {
         assert!(!f.settings.network.stun_enabled);
         assert!(!f.settings.voice.ptt.enabled);
         assert!(!f.settings.ui.start_hidden);
-        assert!(AUTOSTART_NOT_YET.contains("henüz yok"));
         assert!(STUN_CONSENT.contains("kaydedilmez"));
+    }
+
+    /// T012-E: the checkbox mirrors the registry (single source); default off; unknown state
+    /// cannot be toggled; a moved portable copy is explained.
+    #[test]
+    fn autostart_checkbox_follows_registry() {
+        assert_eq!(
+            autostart_view(Some(AutostartState::Off)),
+            (false, true, None)
+        );
+        assert_eq!(autostart_view(Some(AutostartState::On)), (true, true, None));
+        assert_eq!(
+            autostart_view(Some(AutostartState::OtherProgram)),
+            (true, true, Some(AUTOSTART_OTHER))
+        );
+        assert_eq!(autostart_view(None), (false, false, Some(AUTOSTART_FAILED)));
+        assert!(AUTOSTART_HINT.contains("yönetici"));
+        assert!(!AUTOSTART_LABEL.contains("henüz yok"));
     }
 }

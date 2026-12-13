@@ -4,12 +4,16 @@
 //! ([`SLOW`]) is requested only when something on screen changes without an event: live
 //! statistics/diagnostics, a connection attempt, an unconfirmed media change, the SAS
 //! button delay, a key assignment wait, or the PTT "sending" indicator during a call.
-//! There is no unconditional repaint.
+//! A level bar (T012-E) repaints faster ([`METER`]) but only while it is on the visible page
+//! and measuring. There is no unconditional repaint.
 
 use std::time::Duration;
 
 /// Repaint interval while something changes without an event.
 pub const SLOW: Duration = Duration::from_millis(250);
+/// Repaint interval while a level bar is on screen (T012-E): ≈ 15 frames per second, only
+/// while visible and a call or a microphone test is on.
+pub const METER: Duration = Duration::from_millis(66);
 
 /// Inputs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -31,12 +35,18 @@ pub struct RepaintInput {
     pub assigning_key: bool,
     /// PTT mode is on.
     pub ptt_mode: bool,
+    /// A level bar is on the visible page and its source runs (call page during a call with
+    /// audio, or the settings page during a microphone test).
+    pub meter_on_screen: bool,
 }
 
 /// `Some(interval)`: request a repaint after it; `None`: request nothing.
 pub const fn repaint_after(i: &RepaintInput) -> Option<Duration> {
     if i.hidden {
         return None;
+    }
+    if i.meter_on_screen {
+        return Some(METER);
     }
     let live = (i.live_page && i.in_call)
         || i.connecting
@@ -63,6 +73,7 @@ mod tests {
             sas_settling: true,
             assigning_key: true,
             ptt_mode: true,
+            meter_on_screen: true,
         };
         assert_eq!(repaint_after(&all), None);
     }
@@ -121,5 +132,18 @@ mod tests {
             assert_eq!(repaint_after(&i), Some(SLOW), "{i:?}");
         }
         assert_eq!(SLOW, Duration::from_millis(250));
+    }
+
+    /// T012-E: the meter repaints at a bounded rate, only while on screen and visible.
+    #[test]
+    fn meter_repaints_bounded_and_only_when_visible() {
+        let on = RepaintInput {
+            meter_on_screen: true,
+            ..RepaintInput::default()
+        };
+        assert_eq!(repaint_after(&on), Some(METER));
+        assert!(METER >= Duration::from_millis(50), "bounded rate");
+        assert_eq!(repaint_after(&RepaintInput { hidden: true, ..on }), None);
+        assert_eq!(repaint_after(&RepaintInput::default()), None);
     }
 }

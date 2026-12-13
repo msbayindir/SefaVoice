@@ -18,6 +18,8 @@ pub mod devices;
 pub mod diag;
 pub mod format;
 pub mod hotkey;
+pub mod meter;
+pub mod mic_test;
 pub mod repaint;
 pub mod sas;
 pub mod settings;
