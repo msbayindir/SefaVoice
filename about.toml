@@ -6,9 +6,9 @@
 #   cargo about generate --frozen --fail -m crates/sv-app/Cargo.toml \
 #     -c about.toml packaging/about.hbs -o <çıktı>.html
 #
-# Kabul listesi deny.toml [licenses] ile aynıdır (+ yalnız belirli crate'lere verilen
-# istisnalar: epaint_default_fonts yazı tipleri, assert_no_alloc). Liste dışı bir lisans
-# `--fail` ile paketlemeyi durdurur.
+# Genel kabul listesi deny.toml [licenses].allow ile aynıdır. deny.toml'daki crate'e özel
+# istisnalar burada da YALNIZ o crate'e verilir (dosya sonundaki [crate] tabloları); liste dışı bir
+# lisans `--fail` ile paketlemeyi durdurur.
 accepted = [
     "MIT",
     "Apache-2.0",
@@ -18,9 +18,6 @@ accepted = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
-    "OFL-1.1",
-    "Ubuntu-font-1.0",
-    "BSD-1-Clause",
 ]
 
 # Yalnız ürün hedefi; derleme ve geliştirme bağımlılıkları ikiliye girmez.
@@ -30,3 +27,14 @@ ignore-dev-dependencies = true
 
 # Workspace crate'lerimiz (MIT) ayrıca `licenses/SefaVoice-LICENSE.txt` olarak eklenir.
 private = { ignore = true }
+
+# egui'nin gömülü yazı tipleri (deny.toml exceptions ile aynı). Yazı tiplerinin kendi telif
+# bildirimleri (Hack/Bitstream Vera, emoji-icon-font) cargo-about çıktısında yoktur;
+# packaging/build-dist.ps1 onları crate'in fonts/*.txt dosyalarından licenses/'e kopyalar.
+[epaint_default_fonts]
+accepted = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+# Debug derlemede RT allocation denetimi (deny.toml exceptions ile aynı; crate bağımlılık
+# grafiğinde olduğundan cargo-about onu da listeler).
+[assert_no_alloc]
+accepted = ["BSD-1-Clause"]
