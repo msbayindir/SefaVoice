@@ -1,6 +1,6 @@
 # T012 — Tam arayüz
 
-**Durum:** IN_PROGRESS (2026-12-13)
+**Durum:** ACCEPTED (kısmi) — 2026-12-13 (ayrıntı: REVIEW.md "T012 — Tam arayüz"; elle kontrol listesi ve T012-E açık)
 
 ## Amaç
 Günlük kullanım için eksiksiz, sade ve oyun sırasında kaynak tüketmeyen arayüz.

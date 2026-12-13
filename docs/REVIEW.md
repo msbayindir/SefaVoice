@@ -480,3 +480,14 @@ Eski SAS onayının yeni bağlantıya gitmesi (T006-D3): denetçi motor durum ma
 | T012-D10 | DÜŞÜK | DOĞRULANMADI: egui/winit Windows'ta sol/sağ Shift/Ctrl/Alt'ı tuş olayı olarak verir mi; CapsLock/NumLock/ScrollLock eşlemeleri ölü kod | T012-GC |
 | T012-E | — | Motorda karşılığı olmadığı için yok/kapalı: seviye çubuğu ve konuşma göstergesi, mikrofon testi ve ham/işlenmiş A/B (kabul kriteri **karşılanmadı**, kapsam kararıyla ertelendi), Windows ile başlat, `NsFallback` uyarısı, çalışırken cihaz/port değiştirme | Ayrı küçük görevler (entegratör sırası), T013'ten önce/sonra karar |
 | T012-GC | — | Elle: iki PC'de SAS (1,5 s, "Kelimeler farklı", gizliyken); tuş atama (yan tuşlar, sol/sağ değiştiriciler, basılıyken yeniden atama); gizli ve simge durumunda 5 dk CPU/GPU; ayarlar (cihaz, port, bozuk dosya, salt-okunur, çıkışta kayıt); istatistiklerin gerçek değerlerle karşılaştırılması; Güven sayfası; %100/%150 DPI; uyarı şeritleri | Kullanıcı (Windows'a dönünce) |
+
+**T012 — 1. düzeltme turu:** birleştirme `07764c4`. **2. inceleme (ayrı `sv-reviewer`, aralık `ac88880..07764c4`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 4.** O1–O3 ve D1–D6 kapandı; T012-D9 için motor regresyon testi eklendi. Çalıştırdıkları (Linux bulut kabı): fmt/clippy 0; 771 test × 2 (1 yük altında); dolu-kuyruk testi yük altında 12/12; 10 mutasyon (7 öldü, 3 yaşadı); `Cargo.lock` aynı. Yerelde **ÇALIŞTIRILMADI:** deny/audit (CI'da yeşil), `sv-app` msvc hedefi clippy. Windows CI 49055818855 (`07764c4`) **yeşil**.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T012-D11 | DÜŞÜK | `link_seq` artışının ve `pipeline_measured = true` atamasının motor tarafında testi yok (3 mutant yaşadı; kod doğru) | Ertelendi → T013 sonrası küçük test turu |
+| T012-D12 | DÜŞÜK | Kilit çekişmesi + aynı turda İptal/Yeni oda olursa kurtarılan eski oda kodu bir kare görünebilir (eski davet iptal edildiği için kabul edilemez; okuma ile bulundu, yeniden üretilmedi) | Ertelendi; öneri: yuvaya kuşak sayacı |
+| T012-D13 | DÜŞÜK | Çıkışta yazıcı ≈0,5 s meşgulse son ayar değişikliği kaybolur (artık tek satır uyarıyla) | Ertelendi; asıl düzeltme `settings_saver.rs` ister |
+| T012-D9 | DÜŞÜK | Geç onay testi yalnız "bağlantı düştükten sonra" durumunu sabitler; `ConfirmSas { ok, epoch }` açık kalır | Ertelendi (sv-core, entegratör sırası) |
+
+**Karar (entegratör, 2026-12-13): T012 ACCEPTED (kısmi).** Açık kalanlar: T012-D7…D13, T012-E (mikrofon testi/seviye çubuğu vb. — "mikrofon testi ağ olmadan çalışır" kabul kriteri **karşılanmadı**, ertelendi), T012-GC (tüm elle kontrol listesi — arayüz gerçek Windows'ta hiç açılmadı).
