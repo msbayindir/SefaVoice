@@ -1,6 +1,6 @@
 # T012 — Tam arayüz
 
-**Durum:** PLANNED
+**Durum:** IN_PROGRESS (2026-12-13)
 
 ## Amaç
 Günlük kullanım için eksiksiz, sade ve oyun sırasında kaynak tüketmeyen arayüz.
@@ -16,6 +16,13 @@ T008–T011. T013 bunu bekler.
 
 ## Yetkili dosyalar/modüller
 `crates/sv-app/**`.
+
+### Kapsam ve sıra kararı (entegratör, 2026-12-13 — bağlayıcı)
+Kullanıcı kararı (2026-12-12): Windows PC'ye uzun süre erişim yok; uygulama önce tamamlanır. "T008 kabul edilmiş" önkoşulu **kademe A ile yeterli sayıldı** (plan sapması); T008 kademe B (AI, AEC) T012 ile paralel/sonra yürür.
+- **Henüz var olmayan özellikler uydurulmaz:** `Yüksek (AI)` kipi ve AEC anahtarı arayüzde **gösterilmez** (ya da "henüz yok" olarak devre dışı); gelen işlem anahtarı yok; UPnP yok (T010-U). Opus profili: "otomatik" = uyarlama açık/kapalı anahtarı (`adaptive_network`).
+- Kabul: kod + Windows CI. Elle kontrol listesi, DPI, gizliyken CPU/GPU ölçümü **T012-GC** olarak kullanıcıya kalır; `ÇALIŞTIRILMADI` yazılır.
+- Ek yetkili dosyalar: `crates/sv-app/Cargo.toml` (yalnız `eframe`/Windows'a özgü bağımlılıkların `cfg(windows)` altına alınması; yeni crate yok, `Cargo.lock` değişmemeli) — amaç görünüm-modeli modüllerinin Linux'ta derlenip test edilmesi; `crates/sv-platform/src/settings_store.rs` (yalnız yeni ayar alanları); `crates/sv-engine/src/session.rs` **yalnız eklemeli**: salt-okunur gözlem erişimcileri ya da var olan `Controller` API'lerine komut geçişi (her biri raporda listelenir; durum makinesi, var olan imzalar ve davranış değişmez). `pipeline*`, `sv-core`, `sv-net`, `adapt.rs`, `sv-jitter`, `sv-dsp` **yasak**; sözleşme yetmiyorsa o işlev "—"/devre dışı bırakılır ve raporda istenir.
+- Bu göreve devredilen açık kalemler ([REVIEW](../REVIEW.md)): T008A-F10 (kip için tek doğruluk kaynağı + kalıcılık), T006-D3, T011-D6 (geçersiz ayar dosyası uyarısı), T011-D8 (bırakma nedeni sayaçları için tanılama görünümü), T011 `hotkey_status` ipucu, yükseltilmiş ön plan ipucu, PTT tuşu atama (çalışma zamanında yeniden bağlama), bekçi/PTT ayarları.
 
 ## İlgili ADR
 [007](../adr/ADR-007-gui-ve-girdi.md), [008](../adr/ADR-008-guvenlik-ve-kimlik.md), [005](../adr/ADR-005-dsp-ve-ai.md)
