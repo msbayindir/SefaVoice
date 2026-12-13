@@ -491,3 +491,20 @@ Eski SAS onayının yeni bağlantıya gitmesi (T006-D3): denetçi motor durum ma
 | T012-D9 | DÜŞÜK | Geç onay testi yalnız "bağlantı düştükten sonra" durumunu sabitler; `ConfirmSas { ok, epoch }` açık kalır | Ertelendi (sv-core, entegratör sırası) |
 
 **Karar (entegratör, 2026-12-13): T012 ACCEPTED (kısmi).** Açık kalanlar: T012-D7…D13, T012-E (mikrofon testi/seviye çubuğu vb. — "mikrofon testi ağ olmadan çalışır" kabul kriteri **karşılanmadı**, ertelendi), T012-GC (tüm elle kontrol listesi — arayüz gerçek Windows'ta hiç açılmadı).
+
+## T013-A — Sertleştirme ve paketleme (bulutta yapılabilen kısım)
+
+Birleştirme `c101c3a`. Entegratör onayı: `cargo-about` 0.9.3 (MIT OR Apache-2.0) yalnız CI aracı, sürümü sabit, workspace bağımlılığı değil. Uygulayıcının kapattığı açık: `sefavoice.exe` panik kancası kurmuyordu ve üçüncü taraf log hedeflerini (IP içeren `quinn_udp` uyarıları) süzmüyordu → `applog.rs` (süzgeç, dönen dosya, yük okumayan panik kancası).
+
+**1. inceleme (ayrı `sv-reviewer`, aralık `3a8fdce..c101c3a`, 2026-12-13): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, ORTA 2, DÜŞÜK 7.** Çalıştırdıkları (Linux): fmt/clippy 0; 775 test × 2 (1 yük altında); T006-D5 testi yük altında 5/5 (uygulayıcı: 40/40 ve 30/30); deny (çevrim dışı)/audit 0; 9 mutasyon (7 öldü, 1 eşdeğer, 1 yaşadı). PowerShell betikleri ve MSVC bağlama yerelde **ÇALIŞTIRILMADI**. **Windows CI 49058680138 (`c101c3a`) KIRMIZI:** fmt/check/clippy/test/release derleme/`call --local` ve yeni `applog`/pano testleri yeşil; `cargo-about` kurulumu ve lisans üretimi yeşil; "Dagitim klasoru" adımı `check-pe` ile kaldı; dumpbin (dağıtım exe'si) ve artifact adımları atlandı.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| Y1a | YÜKSEK | Dağıtım exe'sinde libopus `__FILE__` yolu (CI kullanıcısının `.cargo` yolu) kalıyor; `/pathmap` işe yaramadı | 1. düzeltme turu (`/d1trimfile` + tanılama çıktısı); denetim kuralı gevşetilmez |
+| Y1b | YÜKSEK | Manifestte `requestedExecutionLevel` sayımı 2 — büyük olasılıkla sayım hatası (DOĞRULANMADI) | 1. düzeltme turu (öğe sayımı + manifest metnini yazdır) |
+| O1 | ORTA | Gömülü yazı tiplerinin (Hack, emoji-icon-font) telif bildirimleri `licenses/` içinde olmayabilir (artifact üretilmediği için DOĞRULANMADI) | 1. düzeltme turu |
+| O2 | ORTA | `SetDefaultDllDirectories(SYSTEM32)` bazı ekran kartı sürücülerinde pencerenin açılmasını engelleyebilir — DOĞRULANMADI | T013-GC (iki PC'de ilk açılış); açılmazsa yedek: `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` |
+| D1–D3, D5, D6 | DÜŞÜK | `about.toml` kabul listesi genel; log dosyası yeniden açılamayınca kalıcı kapanma; panik yolunda `try_lock` testi yok; betikte göreli yol; eski artifact yeniden eşlenmemiş exe yayımlıyor | 1. düzeltme turu |
+| T013-D4 | DÜŞÜK | Dağıtım dışı derlemelerde panik satırındaki dosya yolu derleyenin `.cargo` yolunu içerebilir | Ertelendi (belge notu); dağıtım exe'sinde yeniden eşleniyor |
+| T013-D7 | DÜŞÜK | (Önceden de vardı, şimdi daha pahalı) WASAPI ses iş parçacıkları akış başı/sonunda doğrudan log yazıyor; artık dosya kilidi + eşzamanlı yazma (dönüş sırasında bekleyebilir). Kare başına değil | Ertelendi → küçük ayrı tur (ADR-010: kilitsiz kuyruk) |
+| T013-D8 | DÜŞÜK | `clipboard::paste_text` düz `String` döndürüyor (`app.rs` ister) | Ertelendi |
