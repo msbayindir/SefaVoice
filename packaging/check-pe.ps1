@@ -3,11 +3,13 @@
 # PE basliklarini dogrudan okur (dumpbin metninin bicimine bagli degil):
 #   1. Load config: DependentLoadFlags == 0x0800 (LOAD_LIBRARY_SEARCH_SYSTEM32;
 #      /DEPENDENTLOADFLAG:0x800).
-#   2. RT_MANIFEST (tur 24) kaynagi, kimlik 1: asInvoker, PerMonitorV2 ve Windows 10/11
-#      supportedOS kimligi iceriyor; requireAdministrator/highestAvailable yok.
+#   2. RT_MANIFEST (tur 24) kaynagi, kimlik 1: metni loga basilir; XML olarak ayristirilir;
+#      TEK requestedExecutionLevel ELEMANI (level="asInvoker", uiAccess false), PerMonitorV2
+#      ve Windows 10/11 supportedOS kimligi; requireAdministrator/highestAvailable hic yok.
 #   3. RT_GROUP_ICON (tur 14) kaynaginda "SEFAVOICE" adli simge (build.rs + rc.exe).
 #   4. -Forbidden ile verilen her metin (ornegin kullanici profili, calisma alani, CARGO_HOME)
 #      ikilide YOK: ASCII (buyuk/kucuk harf duyarsiz, '\' ve '/' bicimleri) ve UTF-16LE.
+#      Kalirsa butun farkli bulunuslar (metin basina en cok 20) baglamiyla yazilir.
 #
 # Kullanim: pwsh -File packaging/check-pe.ps1 -Exe <yol> [-Forbidden <metin1>,<metin2>] [-NoIcon]
 # Cikis kodu: 0 = hepsi gecti; 1 = en az bir denetim kaldi (her biri HATA: satiriyla).
@@ -125,19 +127,63 @@ if (-not $types.ContainsKey('24')) {
     $mRva = U32 $dataEntry
     $mSize = U32 ($dataEntry + 4)
     $text = [System.Text.Encoding]::UTF8.GetString($bytes, [int](RvaToOffset $mRva), [int]$mSize)
+    # BOM ve dolgu (NUL/bosluk) XML ayristirmadan once atilir.
+    $text = $text.Trim([char[]]@([char]0xFEFF, [char]0, [char]32, [char]13, [char]10, [char]9))
+    # Tanilama: linker'in gomdugu manifest metni (sir icermez) loga basilir.
+    Write-Output "--- gomulu manifest ($mSize bayt) ---"
+    foreach ($line in ($text -split "`r?`n")) { Write-Output ("  | " + ($line -replace '[^\x20-\x7E\t]', '?')) }
+    Write-Output "--- manifest sonu ---"
     $need = @(
-        @('asInvoker', 'level="asInvoker"'),
         @('PerMonitorV2', 'PerMonitorV2'),
         @('Windows 10/11 supportedOS', '8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a')
     )
     foreach ($n in $need) {
         if ($text.Contains($n[1])) { Ok "manifest: $($n[0])" } else { Fail "manifest: $($n[0]) yok" }
     }
+    # Metin olarak HIC gecmemeli (yorum dahil; en kati bicim).
     foreach ($bad in @('requireAdministrator', 'highestAvailable')) {
-        if ($text.Contains($bad)) { Fail "manifest: $bad var" }
+        if ($text.IndexOf($bad, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { Fail "manifest: $bad var" }
     }
-    $trust = ([regex]::Matches($text, 'requestedExecutionLevel')).Count
-    if ($trust -ne 1) { Fail "manifest: requestedExecutionLevel sayisi $trust, beklenen 1" }
+    # requestedExecutionLevel ELEMANLARI sayilir (link.exe manifesti yeniden yazarken acik
+    # kapanis etiketi `</requestedExecutionLevel>` ekleyebilir; alt dize sayimi yanlis pozitif
+    # verir). (a) XML ayristirma, ad alanindan bagimsiz (local-name); (b) capraz denetim:
+    # yorumlar atildiktan sonra acilis etiketi regex'i (ad alani oneki olabilir).
+    $xmlCount = -1
+    $level = $null
+    $uiAccess = $null
+    try {
+        $settings = New-Object System.Xml.XmlReaderSettings
+        $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+        $settings.XmlResolver = $null
+        $reader = [System.Xml.XmlReader]::Create((New-Object System.IO.StringReader($text)), $settings)
+        try {
+            $doc = New-Object System.Xml.XmlDocument
+            $doc.Load($reader)
+        } finally {
+            $reader.Close()
+        }
+        $nodes = $doc.SelectNodes("//*[local-name()='requestedExecutionLevel']")
+        $xmlCount = $nodes.Count
+        if ($xmlCount -ge 1) {
+            $level = $nodes.Item(0).GetAttribute('level')
+            $uiAccess = $nodes.Item(0).GetAttribute('uiAccess')
+        }
+    } catch {
+        Fail "manifest: XML olarak ayristirilamadi: $($_.Exception.Message)"
+    }
+    $noComments = [regex]::Replace($text, '(?s)<!--.*?-->', '')
+    $reCount = ([regex]::Matches($noComments, '<(?:[A-Za-z_][\w.-]*:)?requestedExecutionLevel(?=[\s/>])')).Count
+    Write-Output "manifest: requestedExecutionLevel eleman sayisi: XML=$xmlCount, regex=$reCount"
+    if ($xmlCount -ne 1 -or $reCount -ne 1) {
+        Fail "manifest: requestedExecutionLevel eleman sayisi XML=$xmlCount regex=$reCount, beklenen 1"
+    } elseif ($level -ceq 'asInvoker') {
+        Ok "manifest: asInvoker (tek requestedExecutionLevel elemani)"
+    } else {
+        Fail "manifest: requestedExecutionLevel level='$level', beklenen 'asInvoker'"
+    }
+    if ($xmlCount -ge 1 -and $uiAccess -and $uiAccess -ne 'false') {
+        Fail "manifest: uiAccess='$uiAccess', beklenen 'false'"
+    }
 }
 
 # --- 3. Simge -------------------------------------------------------------------------------
@@ -151,26 +197,105 @@ if ($NoIcon) {
 }
 
 # --- 4. Yasak metinler (yerel yollar) -------------------------------------------------------
+# Her yasak metin icin BUTUN farkli bulunuslar raporlanir (bir kayit/metin en cok
+# $MaxShow farkli baglam; her biri en cok ~40 bayt oncesi + ~120 bayt sonrasi).
+$MaxShow = 20
 $latin1 = [System.Text.Encoding]::GetEncoding(28591)
 $hay = $latin1.GetString($bytes)
-foreach ($f in $Forbidden) {
-    if ([string]::IsNullOrWhiteSpace($f)) { continue }
-    $variants = @($f, $f.Replace('\', '/'), $f.Replace('/', '\')) | Select-Object -Unique
-    $hit = $false
-    foreach ($v in $variants) {
-        $utf16 = $latin1.GetString([System.Text.Encoding]::Unicode.GetBytes($v))
-        $utf8 = $latin1.GetString([System.Text.Encoding]::UTF8.GetBytes($v))
-        foreach ($needle in @($utf8, $utf16)) {
-            $idx = $hay.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase)
-            if ($idx -ge 0) {
-                $hit = $true
-                $ctx = $hay.Substring($idx, [math]::Min(120, $hay.Length - $idx)) -replace '[^\x20-\x7E]', '.'
-                Fail ("yerel yol ikilide (ofset 0x{0:X}): {1}" -f $idx, $ctx)
-            }
+
+# $idx'teki bulunusun cevresindeki yazdirilabilir dizgi (ASCII ya da UTF-16LE). Ic ice islev
+# cagrisi yok (binlerce bulunusta yavaslamasin).
+function Get-Context([long]$idx, [bool]$wide, [int]$minLen, [int]$back, [int]$fwd) {
+    $step = 1
+    if ($wide) { $step = 2 }
+    $len = $bytes.Length
+    $s = $idx
+    for ($n = 0; $n -lt $back; $n++) {
+        $i = $s - $step
+        if ($i -lt 0) { break }
+        $b = $bytes[[int]$i]
+        if ($b -lt 0x20 -or $b -gt 0x7E -or ($wide -and $bytes[[int]($i + 1)] -ne 0)) { break }
+        $s = $i
+    }
+    $e = $idx
+    for ($n = 0; $n -lt $fwd; $n++) {
+        if (($e + $step) -gt $len) { break }
+        $b = $bytes[[int]$e]
+        if ($b -lt 0x20 -or $b -gt 0x7E -or ($wide -and $bytes[[int]($e + 1)] -ne 0)) { break }
+        $e += $step
+    }
+    $e = [math]::Min([long]$len, [math]::Max($e, $idx + $minLen))
+    if ($wide) { $t = [System.Text.Encoding]::Unicode.GetString($bytes, [int]$s, [int]($e - $s)) }
+    else { $t = $latin1.GetString($bytes, [int]$s, [int]($e - $s)) }
+    return ($t -replace '[^\x20-\x7E]', '.')
+}
+
+# Metnin (buyuk/kucuk harf duyarsiz) ASCII/UTF-8 ve UTF-16LE bulunuslari: ofset, genislik, uzunluk.
+function Find-All([string]$text) {
+    $found = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($wide in @($false, $true)) {
+        if ($wide) { $nb = [System.Text.Encoding]::Unicode.GetBytes($text) }
+        else { $nb = [System.Text.Encoding]::UTF8.GetBytes($text) }
+        $needle = $latin1.GetString($nb)
+        $idx = $hay.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase)
+        while ($idx -ge 0) {
+            $found.Add([pscustomobject]@{ Off = [long]$idx; Wide = $wide; Len = $nb.Length })
+            $idx = $hay.IndexOf($needle, $idx + 1, [System.StringComparison]::OrdinalIgnoreCase)
         }
     }
-    if (-not $hit) { Ok "yerel yol yok: $f" }
+    return , $found.ToArray()
 }
+
+# Bulunuslari farkli baglamlara indirger ve yazdirir (en cok $max). Cikti dogrudan akisa
+# gider: cagiran sonucu bir degiskene ATAMAMALI (atanirsa satirlar loga dusmez).
+function Write-Hits($hits, [int]$max, [string]$prefix) {
+    $ctx = [ordered]@{}
+    $sorted = @($hits | Sort-Object -Property Off)
+    $scan = [math]::Min($sorted.Count, 2000)
+    if ($scan -lt $sorted.Count) { Write-Output "$prefix(ilk $scan bulunus incelendi; toplam $($sorted.Count))" }
+    foreach ($h in ($sorted | Select-Object -First $scan)) {
+        $enc = 'ascii'
+        if ($h.Wide) { $enc = 'utf16' }
+        $c = "[$enc] " + (Get-Context $h.Off $h.Wide $h.Len 40 120)
+        if ($ctx.Contains($c)) { $ctx[$c].N++ }
+        else { $ctx[$c] = [pscustomobject]@{ Off = $h.Off; N = 1 } }
+    }
+    $shown = 0
+    foreach ($k in $ctx.Keys) {
+        if ($shown -ge $max) { break }
+        $v = $ctx[$k]
+        Write-Output ("{0}0x{1:X8} (x{2}) {3}" -f $prefix, $v.Off, $v.N, $k)
+        $shown++
+    }
+    Write-Output "$prefix$($ctx.Count) farkli baglam ($shown gosterildi)"
+}
+
+foreach ($f in $Forbidden) {
+    if ([string]::IsNullOrWhiteSpace($f)) { continue }
+    $variants = @(@($f, $f.Replace('\', '/'), $f.Replace('/', '\')) | Select-Object -Unique)
+    $hits = New-Object 'System.Collections.Generic.List[object]'
+    $seen = @{}
+    foreach ($v in $variants) {
+        foreach ($h in (Find-All $v)) {
+            $key = "$($h.Off)/$($h.Wide)"
+            if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $hits.Add($h) }
+        }
+    }
+    if ($hits.Count -eq 0) { Ok "yerel yol yok: $f"; continue }
+    Fail ("yerel yol ikilide: '{0}' {1} kez (ayrinti asagida)" -f $f, $hits.Count)
+    Write-Hits $hits.ToArray() $MaxShow '    '
+}
+
+# Bilgi (kapi DEGIL): crate kaynak yollarinin kalan bicimleri; kullanici/makine bilgisi
+# icermemeli. (a) '\'li bicim: C `__FILE__` (MSVC; /d1trimfile ya da /pathmap sonrasi
+# 'registry\src\index.crates.io-...\x.c'); (b) Rust panik konumlari (--remap-path-prefix
+# sonrasi '/cargo/registry/src/...'), yalniz sayi + ornek.
+$infoC = Find-All '\src\index.crates.io-'
+Write-Output "BILGI: '\src\index.crates.io-' (C __FILE__ bicimi) ikilide $($infoC.Count) kez (kapi degil):"
+if ($infoC.Count -gt 0) { Write-Hits $infoC 15 '    BILGI: ' }
+$infoR = Find-All '/registry/src/index.crates.io-'
+Write-Output "BILGI: '/registry/src/index.crates.io-' (Rust yeniden eslenmis) ikilide $($infoR.Count) kez (kapi degil):"
+if ($infoR.Count -gt 0) { Write-Hits $infoR 3 '    BILGI: ' }
 
 if ($script:fail -gt 0) {
     Write-Output "SONUC: $($script:fail) denetim KALDI ($Exe)"

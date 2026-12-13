@@ -5,7 +5,9 @@
 //!   adı içerir).
 //! - **Döndürme ve sınır:** dosya [`MAX_FILE_BYTES`]'ı aşacaksa `sefavoice.1.log`,
 //!   `sefavoice.2.log`… diye kaydırılır; en çok [`KEEP_ROTATED`] eski dosya tutulur. Toplam
-//!   disk kullanımı ≈ `(KEEP_ROTATED + 1) × MAX_FILE_BYTES` (+ son satır).
+//!   disk kullanımı ≈ `(KEEP_ROTATED + 1) × MAX_FILE_BYTES` (+ son satır). Döndürmeden sonra
+//!   dosya açılamazsa log kapanıp kalmaz: sonraki kayıtlarda, aralarında en çok
+//!   [`MAX_REOPEN_BACKOFF`] kayıt atlanarak sessizce yeniden denenir.
 //! - **Süzgeç:** [`sv_engine::logging::targets`] — yalnız kendi crate'lerimiz; üçüncü taraf
 //!   hedefler (ör. `quinn_udp`'nin IP içeren WARN'ı) her düzeyde kapalı. Kendi kodumuz sır,
 //!   anahtar, davet ve IP'yi yalnız redakte eden tiplerle taşır ([`sv_core::redact`]).
@@ -44,15 +46,75 @@ pub fn log_path(dir: &Path, index: usize) -> PathBuf {
     }
 }
 
+/// Etkin dosya açılamazsa (ör. döndürmeden sonra), yeniden açma denemeleri arasında atlanan
+/// en çok kayıt sayısı. Her başarısız denemede bekleme ikiye katlanır (1, 2, 4 … bu sınır);
+/// bu aradaki kayıtlar sessizce kaybolur. Böylece dosya kalıcı olarak kapanmaz, denemeler de
+/// sınırlı kalır (RT dışı thread'de, kayıt başına en çok bir `open`).
+pub const MAX_REOPEN_BACKOFF: u32 = 64;
+
 struct State {
     dir: PathBuf,
     file: Option<File>,
     written: u64,
     max: u64,
     keep: usize,
+    /// Sonraki yeniden açma denemesine kadar atlanacak kayıt sayısı.
+    reopen_skip: u32,
+    /// Son başarısız denemedeki bekleme (0 = dosya açık / hata yok).
+    reopen_backoff: u32,
+    /// Test: sonraki `n` açma denemesi başarısız sayılır.
+    #[cfg(test)]
+    fail_next_opens: u32,
 }
 
 impl State {
+    /// Etkin dosyayı açar (`truncate`: döndürme sonrası boş dosya; değilse ekleme kipi).
+    /// Başarısızlık sessizdir: dosya kapalı kalır ve yeniden deneme geri sayımı kurulur.
+    fn open_active(&mut self, truncate: bool) {
+        let mut opts = OpenOptions::new();
+        opts.create(true);
+        if truncate {
+            opts.write(true).truncate(true);
+        } else {
+            opts.append(true);
+        }
+        #[cfg(test)]
+        let injected = if self.fail_next_opens > 0 {
+            self.fail_next_opens -= 1;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(test))]
+        let injected = false;
+        let opened = if injected {
+            None
+        } else {
+            opts.open(log_path(&self.dir, 0)).ok()
+        };
+        match opened {
+            Some(f) => {
+                self.written = if truncate {
+                    0
+                } else {
+                    f.metadata().map(|m| m.len()).unwrap_or(0)
+                };
+                self.file = Some(f);
+                self.reopen_backoff = 0;
+                self.reopen_skip = 0;
+            }
+            None => {
+                self.file = None;
+                self.written = 0;
+                self.reopen_backoff = self
+                    .reopen_backoff
+                    .saturating_mul(2)
+                    .clamp(1, MAX_REOPEN_BACKOFF);
+                self.reopen_skip = self.reopen_backoff;
+            }
+        }
+    }
+
     fn rotate(&mut self) {
         // Açık tanıtıcı kapatılır (Windows'ta açık dosya yeniden adlandırılamaz).
         self.file = None;
@@ -64,16 +126,21 @@ impl State {
                 let _ = std::fs::rename(log_path(&self.dir, i), log_path(&self.dir, i + 1));
             }
         }
-        self.file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(log_path(&self.dir, 0))
-            .ok();
-        self.written = 0;
+        self.open_active(true);
     }
 
     fn write_record(&mut self, buf: &[u8]) {
+        if self.file.is_none() {
+            // Dosya kapalı (açma başarısız oldu): geri sayım bitince yeniden denenir.
+            if self.reopen_skip > 0 {
+                self.reopen_skip -= 1;
+                return;
+            }
+            self.open_active(false);
+            if self.file.is_none() {
+                return;
+            }
+        }
         let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
         if self.written > 0 && self.written.saturating_add(len) > self.max {
             self.rotate();
@@ -109,6 +176,10 @@ impl RotatingFile {
                 written,
                 max: max.max(1),
                 keep,
+                reopen_skip: 0,
+                reopen_backoff: 0,
+                #[cfg(test)]
+                fail_next_opens: 0,
             }),
         })
     }
@@ -501,6 +572,139 @@ mod tests {
         }
         drop(f);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Döndürmeden sonra etkin dosya açılamazsa log yeniden başlatılana kadar kapalı kalmaz:
+    /// sınırlı geri sayımla (1, 2, 4 … [`MAX_REOPEN_BACKOFF`] kayıt) yeniden denenir.
+    #[test]
+    fn reopen_after_failed_rotation_is_retried_with_bounded_backoff() {
+        let dir = temp_dir("reopen");
+        let f = RotatingFile::open(&dir, 128, 1).unwrap();
+        let rec = |i: usize| format!("rec-{i:05} ................................\n");
+        assert_eq!(rec(0).len(), 43);
+        // Döndürmedeki açma + sonraki iki yeniden deneme başarısız olur.
+        f.state.lock().unwrap().fail_next_opens = 3;
+        for i in 0..=12 {
+            (&f).write_all(rec(i).as_bytes()).unwrap();
+        }
+        (&f).flush().unwrap();
+        {
+            let st = f.state.lock().unwrap();
+            assert!(st.file.is_some(), "dosya yeniden açılmadı");
+            assert_eq!(st.reopen_backoff, 0);
+            assert_eq!(st.fail_next_opens, 0);
+        }
+        // 0, 1 yazıldı; 2 döndürmeyi tetikledi (açma başarısız, bekleme 1); 3 atlandı; 4'te
+        // deneme başarısız (bekleme 2); 5-6 atlandı; 7'de başarısız (bekleme 4); 8-11
+        // atlandı; 12'de dosya (ekleme kipinde) açıldı.
+        let old = std::fs::read_to_string(log_path(&dir, 1)).unwrap();
+        assert!(
+            old.contains("rec-00000") && old.contains("rec-00001"),
+            "{old}"
+        );
+        let all = read_all_logs(&dir);
+        for lost in 2..12 {
+            assert!(
+                !all.contains(&format!("rec-{lost:05}")),
+                "{lost} yazılmamalıydı:\n{all}"
+            );
+        }
+        let active = std::fs::read_to_string(log_path(&dir, 0)).unwrap();
+        assert_eq!(active, rec(12), "yeniden açılınca ilk kayıt yok");
+        // Sonra olağan yazma ve döndürme sürer.
+        for i in 13..40 {
+            (&f).write_all(rec(i).as_bytes()).unwrap();
+        }
+        assert!(
+            std::fs::read_to_string(log_path(&dir, 0))
+                .unwrap()
+                .contains("rec-00039")
+        );
+
+        // Kalıcı hata: deneme sayısı sınırlı (kayıt başına en çok bir), geri sayım sınırı aşmaz.
+        {
+            let mut st = f.state.lock().unwrap();
+            st.file = None;
+            st.fail_next_opens = u32::MAX;
+        }
+        let records = 1000u32;
+        for i in 0..records {
+            (&f).write_all(rec(100 + i as usize).as_bytes()).unwrap();
+            assert!(f.state.lock().unwrap().reopen_skip <= MAX_REOPEN_BACKOFF);
+        }
+        let attempts = u32::MAX - f.state.lock().unwrap().fail_next_opens;
+        assert!(
+            attempts >= records / (MAX_REOPEN_BACKOFF + 1) && attempts <= 30,
+            "deneme sayısı {attempts}"
+        );
+        // Hata geçince en çok MAX_REOPEN_BACKOFF + 1 kayıt içinde yeniden açılır.
+        f.state.lock().unwrap().fail_next_opens = 0;
+        let mut reopened_at = None;
+        for i in 0..=MAX_REOPEN_BACKOFF as usize {
+            (&f).write_all(rec(5000 + i).as_bytes()).unwrap();
+            if f.state.lock().unwrap().file.is_some() {
+                reopened_at = Some(i);
+                break;
+            }
+        }
+        assert!(reopened_at.is_some(), "sınır içinde yeniden açılmadı");
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Panik yolu (`try_write_record`, `panic_sink`) yazıcı kilidi başka bir thread'deyken
+    /// BLOKLAMAZ: satır atlanır ve hemen döner; kilit bırakılınca yine yazar.
+    #[test]
+    fn panic_path_does_not_block_while_writer_lock_is_held() {
+        use std::sync::mpsc;
+        let dir = temp_dir("trylock");
+        let f = Arc::new(RotatingFile::open(&dir, MAX_FILE_BYTES, KEEP_ROTATED).unwrap());
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                let _guard = f.state.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            })
+        };
+        locked_rx.recv().unwrap();
+
+        // Ürün panik kancasının yazdığı yer (süreç geneli; bu test ikilisinde yalnız bu test
+        // kurar — panik kanarya testi alt süreçte koşar).
+        assert!(
+            PANIC_LOG.set(f.clone()).is_ok(),
+            "PANIC_LOG başka bir test tarafından kurulmuş"
+        );
+        let (done_tx, done_rx) = mpsc::channel();
+        let f2 = f.clone();
+        let worker = std::thread::spawn(move || {
+            let direct = f2.try_write_record(b"panic-line-while-locked\n");
+            panic_sink(&PanicReport {
+                file: "src/locked.rs".to_owned(),
+                line: 1,
+                column: 1,
+                thread: Some("sv-locked".to_owned()),
+            });
+            done_tx.send(direct).unwrap();
+        });
+        let got = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            got,
+            Ok(false),
+            "panik yolu kilit tutulurken blokladı ya da yazdı"
+        );
+
+        assert!(f.try_write_record(b"panic-line-after-release\n"));
+        let log = read_all_logs(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!log.contains("panic-line-while-locked"), "{log}");
+        assert!(!log.contains("src/locked.rs"), "{log}");
+        assert!(log.contains("panic-line-after-release"), "{log}");
     }
 
     #[test]

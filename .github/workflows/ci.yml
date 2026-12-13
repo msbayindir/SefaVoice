@@ -180,6 +180,32 @@ jobs:
           "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
           exit 1
 
+      # Statik CRT dogrulamasi (gelistirici derlemesi target/release/*.exe). Paketleme
+      # adimindan BAGIMSIZ: o kalsa da bu kapi kosar ve kendi sonucunu verir.
+      - name: dumpbin /dependents (VC runtime DLL olmamali; target/release)
+        if: (success() || failure()) && steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin bulunamadi" }
+          $bad = 0
+          $exes = @(Get-ChildItem target/release -Filter *.exe)
+          if ($exes.Count -eq 0) { throw "release exe yok" }
+          foreach ($exe in $exes) {
+            "=== $($exe.Name) ($($exe.Length) bayt)"
+            $out = & $dumpbin /nologo /dependents $exe.FullName
+            $rc = $LASTEXITCODE
+            $out
+            if ($rc -ne 0) { "HATA: dumpbin $($exe.Name) icin cikis kodu $rc"; $bad++; continue }
+            if (-not ($out | Select-String -SimpleMatch 'Image has the following dependencies')) {
+              "HATA: $($exe.Name) icin bagimlilik listesi okunamadi"; $bad++; continue
+            }
+            $hits = $out | Select-String -Pattern '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)'
+            if ($hits) { "HATA: $($exe.Name) VC/UCRT calisma zamanina bagli"; $bad++ }
+          }
+          if ($bad -gt 0) { exit 1 }
+
       # T013-A: cargo-about yalniz lisans metni uretir; workspace bagimliligi degildir. Ayri,
       # acik, surumu sabit kurulum adimi (supply-chain'deki cargo-deny/cargo-audit gibi);
       # paketleme betigi hicbir sey indirmez.
@@ -210,49 +236,48 @@ jobs:
         id: dist
         if: steps.release.outcome == 'success'
         shell: pwsh
-        run: ./packaging/build-dist.ps1 -OutDir dist
+        run: |
+          "pwsh $($PSVersionTable.PSVersion) / $($PSVersionTable.OS)"
+          ./packaging/build-dist.ps1 -OutDir dist
 
-      - name: dumpbin /dependents (VC runtime DLL olmamali) + /loadconfig (dagitim exe'si)
-        if: steps.release.outcome == 'success'
+      # Dagitim exe'si (dist/SefaVoice/SefaVoice.exe): statik CRT + load config ozeti. Yalniz
+      # paketleme adimi basariliysa (exe ancak o zaman var).
+      - name: dumpbin /dependents + /loadconfig (dagitim exe'si)
+        if: steps.dist.outcome == 'success'
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
           if (-not $dumpbin) { throw "dumpbin bulunamadi" }
-          $bad = 0
-          $exes = @(Get-ChildItem target/release -Filter *.exe)
-          if ($exes.Count -eq 0) { throw "release exe yok" }
           $distExe = 'dist/SefaVoice/SefaVoice.exe'
-          if (Test-Path -LiteralPath $distExe) { $exes += Get-Item -LiteralPath $distExe }
-          else { "NOT: $distExe yok (dagitim adimi basarisiz ya da atlandi)" }
-          foreach ($exe in $exes) {
-            "=== $($exe.Name) ($($exe.Length) bayt)"
-            $out = & $dumpbin /nologo /dependents $exe.FullName
-            $rc = $LASTEXITCODE
-            $out
-            if ($rc -ne 0) { "HATA: dumpbin $($exe.Name) icin cikis kodu $rc"; $bad++; continue }
-            if (-not ($out | Select-String -SimpleMatch 'Image has the following dependencies')) {
-              "HATA: $($exe.Name) icin bagimlilik listesi okunamadi"; $bad++; continue
-            }
-            $hits = $out | Select-String -Pattern '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)'
-            if ($hits) { "HATA: $($exe.Name) VC/UCRT calisma zamanina bagli"; $bad++ }
+          if (-not (Test-Path -LiteralPath $distExe)) { throw "$distExe yok" }
+          $bad = 0
+          "=== SefaVoice.exe ($((Get-Item -LiteralPath $distExe).Length) bayt)"
+          $out = & $dumpbin /nologo /dependents $distExe
+          $rc = $LASTEXITCODE
+          $out
+          if ($rc -ne 0) { "HATA: dumpbin cikis kodu $rc"; $bad++ }
+          elseif (-not ($out | Select-String -SimpleMatch 'Image has the following dependencies')) {
+            "HATA: bagimlilik listesi okunamadi"; $bad++
+          } elseif ($out | Select-String -Pattern '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)') {
+            "HATA: dagitim exe'si VC/UCRT calisma zamanina bagli"; $bad++
           }
-          # T013-A: dagitim exe'sinin load config ozeti (bilgi amacli; dumpbin metin bicimine
-          # baglanmamak icin asil DependentLoadFlags denetimi check-pe.ps1'de PE'den okunur).
-          if (Test-Path -LiteralPath $distExe) {
-            "=== dumpbin /loadconfig $distExe (Dependent/Guard satirlari)"
-            $lc = & $dumpbin /nologo /loadconfig $distExe
-            if ($LASTEXITCODE -ne 0) { "HATA: dumpbin /loadconfig cikis kodu $LASTEXITCODE"; $bad++ }
-            $lc | Select-String -Pattern '(?i)(depend|guard flags)' | ForEach-Object { "$_" }
-          }
+          # Load config ozeti (bilgi amacli; dumpbin metin bicimine baglanmamak icin asil
+          # DependentLoadFlags denetimi check-pe.ps1'de PE'den okunur).
+          "=== dumpbin /loadconfig (Dependent/Guard satirlari)"
+          $lc = & $dumpbin /nologo /loadconfig $distExe
+          if ($LASTEXITCODE -ne 0) { "HATA: dumpbin /loadconfig cikis kodu $LASTEXITCODE"; $bad++ }
+          $lc | Select-String -Pattern '(?i)(depend|guard flags)' | ForEach-Object { "$_" }
           if ($bad -gt 0) { exit 1 }
 
       # T007 hazirligi: derlenmis programlar indirilebilsin. Yalniz onceki tum adimlar
       # basariliysa (varsayilan `success()`): kirmizi derleme dagitilmaz.
-      - name: Derlenmis programlari yukle (sefavoice.exe, call.exe)
+      # GELISTIRICI derlemesi (T013-A): yol yeniden eslemesi yok, hash'i dagitim exe'sinden
+      # farkli; kullaniciya verilecek olan `sefavoice-portable-windows-x64`'tur.
+      - name: Gelistirici derlemesini yukle (sefavoice.exe, call.exe; dagitim icin DEGIL)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sefavoice-windows-x64
+          name: sefavoice-dev-windows-x64
           path: |
             target/release/sefavoice.exe
             target/release/call.exe

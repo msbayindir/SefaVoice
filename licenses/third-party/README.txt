@@ -13,10 +13,22 @@ portable distribution from:
        (ISC / Apache-2.0);
      - the WebRTC-derived DSP code ported by the sonora crates (BSD-3-Clause).
    The packaging script fails if any of these notices is missing from the generated file.
-2. SefaVoice-LICENSE.txt - SefaVoice itself (MIT).
-3. rust-standard-library-COPYRIGHT.html - copied from the pinned Rust toolchain
+2. font-*.txt - the copyright notices of the fonts that egui embeds in SefaVoice.exe,
+   copied verbatim from the epaint_default_fonts crate (fonts/*.txt in the cargo source
+   cache, located with `cargo metadata --offline --locked`). cargo-about lists only the
+   crate's generic license texts, not these notices. Embedded fonts (eframe "default_fonts";
+   epaint_default_fonts "monochrome_emoji_fonts" is off):
+     - Hack Regular: Source Foundry Authors (MIT), Bitstream Vera license, DejaVu (public
+       domain) - font-Hack-Regular-LICENSE.txt;
+     - Ubuntu Light: Ubuntu Font Licence 1.0 - font-Ubuntu-Light-UFL.txt;
+     - egui-icons (a five-glyph subset of emoji-icon-font by John Slegers, MIT) -
+       font-egui-icons-emoji-icon-font-LICENSE.txt, font-egui-icons-README.txt.
+   Noto Emoji and the full emoji-icon-font are NOT embedded. The packaging script fails if
+   any of these files or notices is missing.
+3. SefaVoice-LICENSE.txt - SefaVoice itself (MIT).
+4. rust-standard-library-COPYRIGHT.html - copied from the pinned Rust toolchain
    (share/doc/rust/COPYRIGHT-library.html); the Rust standard library is statically linked.
-4. The files in this folder (licenses/third-party/ of the repository), copied verbatim:
+5. The files in this folder (licenses/third-party/ of the repository), copied verbatim:
      - sonora-webrtc-BSD-3-Clause.txt - WebRTC / sonora notice (also in item 1).
 
 Static Microsoft C/C++ runtime
