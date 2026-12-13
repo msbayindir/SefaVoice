@@ -508,3 +508,12 @@ Birleştirme `c101c3a`. Entegratör onayı: `cargo-about` 0.9.3 (MIT OR Apache-2
 | T013-D4 | DÜŞÜK | Dağıtım dışı derlemelerde panik satırındaki dosya yolu derleyenin `.cargo` yolunu içerebilir | Ertelendi (belge notu); dağıtım exe'sinde yeniden eşleniyor |
 | T013-D7 | DÜŞÜK | (Önceden de vardı, şimdi daha pahalı) WASAPI ses iş parçacıkları akış başı/sonunda doğrudan log yazıyor; artık dosya kilidi + eşzamanlı yazma (dönüş sırasında bekleyebilir). Kare başına değil | Ertelendi → küçük ayrı tur (ADR-010: kilitsiz kuyruk) |
 | T013-D8 | DÜŞÜK | `clipboard::paste_text` düz `String` döndürüyor (`app.rs` ister) | Ertelendi |
+
+**T013-A — 1. düzeltme turu:** birleştirme `cc644da` (+ README `50c13a1`). **2. inceleme (ayrı `sv-reviewer`, aralık `cc3971b..50c13a1`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, DÜŞÜK 1.** Çalıştırdıkları (Linux): fmt/clippy 0; 777 test × 2 (1 yük altında); deny/audit 0; 4 mutasyon (4 öldü). **Windows CI 49062795312 (`50c13a1`) KIRMIZI:** paketleme adımı C derlemesinden önce kaldı; artifact yok. Log'dan öğrenilen: `/pathmap` `__FILE__`'ı **değiştirmiyor**; `/d1trimfile` (iki biçimi de) derleniyor ve kırpıyor (yalnız deneme dosyasında; gerçek derlemede **ÇALIŞTIRILMADI**).
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| Y1 | YÜKSEK | Deneme derlemesi `target\dist`'i cargo'dan önce oluşturuyor; cargo 1.100 `CACHEDIR.TAG` olmayan dizinde `cargo clean`'i reddediyor → taze her koşuda betik kalıyor | 2. düzeltme turu |
+| D1 | DÜŞÜK | Deneme, asıl derlemeden farklı (eski) bir `cl.exe` seçebiliyor | 2. düzeltme turu |
+
+Y1b, O1, D1 (`about.toml`), D5, D6 kodda düzeltildi ama Windows'ta **doğrulanmadı** (adıma ulaşılamadı); D2, D3 doğrulandı. Bu, T013-A'nın **ikinci** başarısız incelemesidir; üçüncüsü blocker + çözüm planı demektir. Kök neden her iki turda da aynı: PowerShell/MSVC adımları bulutta koşturulamıyor, her deneme bir Windows CI turu.
