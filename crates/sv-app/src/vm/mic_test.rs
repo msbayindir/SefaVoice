@@ -6,10 +6,16 @@
 //! and stopped only by the user, never during a call, and it is stopped as soon as a call
 //! starts or the window is hidden. Ham/Hafif A/B switching uses only the existing modes and
 //! does not change the saved setting.
+//!
+//! T012E-D3/D4: the app asks for the (non-blocking) stop **at the moment** the reason
+//! appears — when the window is hidden or closed to the tray, when the Settings page (where
+//! the test lives) is left, when a state event leaves the idle states and when a command that
+//! starts a call is handed to the session — instead of waiting for a later UI pass (which,
+//! while hidden, may not come until the test ends by itself).
 
 use std::time::{Duration, Instant};
 
-use sv_core::engine::SessionState;
+use sv_core::engine::{SessionCommand, SessionState};
 use sv_engine::mic_test::{MicTestEnd, MicTestPhase};
 
 /// Shown with the test controls.
@@ -34,10 +40,30 @@ pub const fn can_start(state: SessionState, pipeline_running: bool) -> Result<()
     }
 }
 
-/// A running test must stop: a call is starting/running (its audio takes over) or the
-/// window was hidden (nobody sees the meter; the playback must not continue unseen).
-pub const fn must_stop(state: SessionState, pipeline_running: bool, hidden: bool) -> bool {
-    hidden || can_start(state, pipeline_running).is_err()
+/// A running test must stop: a call is starting/running (its audio takes over), the window
+/// was hidden (nobody sees the meter; the playback must not continue unseen) or the Settings
+/// page — the only place that shows the test and its stop button — is no longer the page.
+pub const fn must_stop(
+    state: SessionState,
+    pipeline_running: bool,
+    hidden: bool,
+    on_settings_page: bool,
+) -> bool {
+    hidden || !on_settings_page || can_start(state, pipeline_running).is_err()
+}
+
+/// The command starts (or restarts) a call: the session will open the audio devices, so a
+/// running test is stopped as the command is handed over (not when the state event arrives).
+/// `CreateRoom` only listens (the test may go on, as in [`can_start`]); mute, deafen, NS mode
+/// and SAS answers do not open devices.
+pub const fn command_starts_call(cmd: &SessionCommand) -> bool {
+    matches!(
+        cmd,
+        SessionCommand::JoinWithInvite(_)
+            | SessionCommand::AcceptInviteResponse(_)
+            | SessionCommand::CallPairedPeer
+            | SessionCommand::ReconnectNow
+    )
 }
 
 /// Status line of the test.
@@ -96,9 +122,64 @@ mod tests {
             assert_eq!(can_start(s, false).is_ok(), idle, "{s:?}");
             // Audio pipeline running (a call's devices are open): never.
             assert_eq!(can_start(s, true), Err(BLOCKED_IN_CALL), "{s:?}");
-            assert_eq!(must_stop(s, false, false), !idle, "{s:?}");
-            assert!(must_stop(s, true, false), "{s:?}");
-            assert!(must_stop(s, false, true), "hidden: {s:?}");
+            assert_eq!(must_stop(s, false, false, true), !idle, "{s:?}");
+            assert!(must_stop(s, true, false, true), "{s:?}");
+            assert!(must_stop(s, false, true, true), "hidden: {s:?}");
+        }
+    }
+
+    /// T012E-D3/D4: hidden/closed to tray, leaving Settings, and leaving idle each stop the
+    /// test on their own; only idle + visible + on Settings keeps it running.
+    #[test]
+    fn stops_when_hidden_off_settings_or_leaving_idle() {
+        for s in ALL {
+            let idle = matches!(
+                s,
+                SessionState::Idle | SessionState::Listening | SessionState::NewInviteRequired
+            );
+            for pipeline in [false, true] {
+                for hidden in [false, true] {
+                    for on_settings in [false, true] {
+                        let keep = idle && !pipeline && !hidden && on_settings;
+                        assert_eq!(
+                            must_stop(s, pipeline, hidden, on_settings),
+                            !keep,
+                            "{s:?} pipeline={pipeline} hidden={hidden} settings={on_settings}"
+                        );
+                    }
+                }
+            }
+        }
+        // Leaving Settings alone (idle, visible) stops it.
+        assert!(must_stop(SessionState::Idle, false, false, false));
+        assert!(!must_stop(SessionState::Idle, false, false, true));
+    }
+
+    /// T012E-D3: commands that open the call's audio devices stop the test when sent.
+    #[test]
+    fn call_starting_commands_stop_the_test() {
+        use sv_core::pipeline::NsMode;
+        use sv_core::redact::SecretString;
+        for c in [
+            SessionCommand::JoinWithInvite(SecretString::new(String::from("x"))),
+            SessionCommand::AcceptInviteResponse(SecretString::new(String::from("x"))),
+            SessionCommand::CallPairedPeer,
+            SessionCommand::ReconnectNow,
+        ] {
+            assert!(command_starts_call(&c), "{c:?}");
+        }
+        for c in [
+            SessionCommand::CreateRoom,
+            SessionCommand::CancelInvite,
+            SessionCommand::ConfirmSas(true),
+            SessionCommand::HangUp,
+            SessionCommand::ForgetPeer,
+            SessionCommand::RenewIdentity,
+            SessionCommand::SetMuted(true),
+            SessionCommand::SetDeafened(true),
+            SessionCommand::SetNsMode(NsMode::Light),
+        ] {
+            assert!(!command_starts_call(&c), "{c:?}");
         }
     }
 

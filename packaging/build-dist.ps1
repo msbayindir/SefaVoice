@@ -23,7 +23,9 @@
 #   - `cargo fetch --locked` daha once calismis olmali;
 #   - cargo-about 0.9.3: `cargo install --locked --features cli cargo-about@0.9.3`.
 #
-# Kullanim (depo kokunden):  pwsh -File packaging\build-dist.ps1 [-OutDir dist] [-SkipBuild]
+# Kullanim (depo kokunden):  pwsh -File packaging\build-dist.ps1 [-OutDir dist] [-TargetDir <dizin>] [-SkipBuild]
+#   -TargetDir: cargo hedef dizini (varsayilan target\dist). Depo/profil/CARGO_HOME disindaysa
+#   o yol da yeniden eslenir, C icin kirpilir ve ikilide yasaklanir (T013-D11).
 # Not: bu dosya bilerek yalniz ASCII'dir (Windows PowerShell 5.1 BOM'suz dosyayi ANSI okur).
 # Windows PowerShell 5.1 ve PowerShell 7 ile calisacak sekilde yazildi.
 
@@ -58,12 +60,32 @@ function Get-Dir([string]$value, [string]$fallback) {
     return $fallback
 }
 
+# $child, $parent'in kendisi ya da altinda mi (buyuk/kucuk harf duyarsiz, '\' ve '/').
+function Test-Under([string]$child, [string]$parent) {
+    $c = $child.TrimEnd('\', '/')
+    $p = $parent.TrimEnd('\', '/')
+    if (-not $p) { return $false }
+    if ($c.Equals($p, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return ($c.StartsWith($p + '\', [System.StringComparison]::OrdinalIgnoreCase) -or
+        $c.StartsWith($p + '/', [System.StringComparison]::OrdinalIgnoreCase))
+}
+
 # --- Yerel yollar --------------------------------------------------------------------------
 $userHome = Get-Dir $env:USERPROFILE ([Environment]::GetFolderPath('UserProfile'))
 $cargoHome = Get-Dir $env:CARGO_HOME (Join-Path $userHome '.cargo')
 $rustupHome = Get-Dir $env:RUSTUP_HOME (Join-Path $userHome '.rustup')
 $rootTrim = $root.TrimEnd('\', '/')
+$targetTrim = $TargetDir.TrimEnd('\', '/')
+# T013-D11: ozel bir -TargetDir (depo, kullanici profili ve CARGO_HOME disinda) de yerel bir
+# yoldur: Rust yeniden eslemesine ve C kirpma oneklerine eklenir (yasak listede her zaman var).
+# Varsayilan (depo\target\dist) depo kokunun altinda oldugundan bayraklar degismez.
+$targetExtra = $true
 foreach ($p in @($userHome, $cargoHome, $rustupHome, $rootTrim)) {
+    if ($p -and (Test-Under $targetTrim $p)) { $targetExtra = $false }
+}
+$tomlPaths = @($userHome, $cargoHome, $rustupHome, $rootTrim)
+if ($targetExtra) { $tomlPaths += $targetTrim }
+foreach ($p in $tomlPaths) {
     if ($p.Contains("'")) { throw "yol tek tirnak iceriyor, TOML dizgesine konamaz: $p" }
 }
 
@@ -147,6 +169,36 @@ function Invoke-ClProbe([string]$cl, [string]$probeRoot, $variants, [string[]]$m
     return $result
 }
 
+# Reparse point (junction, sembolik bag, OneDrive yer tutucusu vb.) mi.
+function Test-Reparse($item) {
+    return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# Eski surumun hedef dizinine biraktigi sinama dizini (sv-c-probe) yalniz sinamanin kendi
+# dosyalarini mi iceriyor: 'src\probe\svprobe.c' ve 'p<N>.obj'. Hicbiri reparse point olamaz.
+# Uygunsa $null, degilse nedenini (yol icermez) dondurur. Adlar buyuk/kucuk harf DUYARLI.
+function Get-ProbeDirProblem($dir) {
+    if (-not $dir.PSIsContainer) { return 'dizin degil' }
+    if (Test-Reparse $dir) { return 'reparse point' }
+    foreach ($e in @(Get-ChildItem -LiteralPath $dir.FullName -Force)) {
+        if (Test-Reparse $e) { return "reparse point: $($e.Name)" }
+        if ($e.PSIsContainer) {
+            if ($e.Name -cne 'src') { return "beklenmeyen dizin: $($e.Name)" }
+            foreach ($s in @(Get-ChildItem -LiteralPath $e.FullName -Force)) {
+                if (Test-Reparse $s) { return "reparse point: src\$($s.Name)" }
+                if (-not $s.PSIsContainer -or $s.Name -cne 'probe') { return "beklenmeyen oge: src\$($s.Name)" }
+                foreach ($f in @(Get-ChildItem -LiteralPath $s.FullName -Force)) {
+                    if (Test-Reparse $f) { return "reparse point: src\probe\$($f.Name)" }
+                    if ($f.PSIsContainer -or $f.Name -cne 'svprobe.c') { return "beklenmeyen oge: src\probe\$($f.Name)" }
+                }
+            }
+        } elseif ($e.Name -cnotmatch '^p[0-9]{1,2}\.obj$') {
+            return "beklenmeyen dosya: $($e.Name)"
+        }
+    }
+    return $null
+}
+
 # --- 1. Derleme ----------------------------------------------------------------------------
 if (-not $SkipBuild) {
     if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS) {
@@ -159,6 +211,11 @@ if (-not $SkipBuild) {
         "--remap-path-prefix=$cargoHome=/cargo",
         "--remap-path-prefix=$rootTrim=/sefavoice"
     )
+    # Ozel hedef dizini digerlerinin altinda degil (ayri agac): siralama onemsiz.
+    if ($targetExtra) {
+        $remap += "--remap-path-prefix=$targetTrim=/target"
+        Write-Output "=== ozel hedef dizini ($targetTrim) depo/profil/CARGO_HOME disinda: yeniden esleme ve C kirpmaya eklendi"
+    }
     $toml = ($remap | ForEach-Object { "'$_'" }) -join ', '
     # --config dizileri .cargo/config.toml dizisine EKLENIR (+crt-static korunur).
     $configArg = "target.$Triple.rustflags=[$toml]"
@@ -172,7 +229,9 @@ if (-not $SkipBuild) {
     # Ikinci savunma hatti: check-pe.ps1 (yasak yol ikilide kalirsa paketleme KIRMIZI). Belgeli
     # tek alternatif (clang-cl -fmacro-prefix-map) derleyici degisikligi gerektirir; secilmedi.
     $usable = @()
-    foreach ($p in @(@($cargoHome, $rootTrim, $userHome) | Where-Object { $_ } | Select-Object -Unique)) {
+    $trimList = @($cargoHome, $rootTrim, $userHome)
+    if ($targetExtra) { $trimList += $targetTrim }
+    foreach ($p in @($trimList | Where-Object { $_ } | Select-Object -Unique)) {
         if ($p.Contains(' ')) { Write-Output "UYARI: '$p' bosluk iceriyor; C kodu icin kirpma atlandi" }
         else { $usable += $p }
     }
@@ -199,12 +258,17 @@ if (-not $SkipBuild) {
     # bir dizini temizlemeyi reddeder ve sonradan olusturdugu dizine etiket koymaz. Tercih:
     # zaten var olan <depo>\target altinda (depo koku kirpilan onekler arasinda, sonuc
     # anlamli); o yoksa gecici dizin (kullanici profili altindaysa yine anlamli).
+    # T013-D12: -TargetDir depo\target'i (ya da sinama dizinini) kapsiyorsa gecici dizine
+    # gecilir; o da hedef dizini icindeyse sinama atlanir (hata degil; kapi check-pe'dir).
     $repoTarget = Join-Path $rootTrim 'target'
+    $tempProbe = Join-Path ([System.IO.Path]::GetTempPath().TrimEnd('\', '/')) 'sv-c-probe'
+    $probeRoot = $tempProbe
     if (Test-Path -LiteralPath $repoTarget -PathType Container) { $probeRoot = Join-Path $repoTarget 'sv-c-probe' }
-    else { $probeRoot = Join-Path ([System.IO.Path]::GetTempPath().TrimEnd('\', '/')) 'sv-c-probe' }
-    if ($probeRoot.StartsWith($TargetDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "ic hata: sinama dizini hedef dizini icinde ($probeRoot)"
+    if (Test-Under $probeRoot $targetTrim) {
+        Write-Output "C-PROBE: $probeRoot hedef dizini ($targetTrim) icinde kalirdi; gecici dizin deneniyor"
+        $probeRoot = $tempProbe
     }
+    $probeInTarget = Test-Under $probeRoot $targetTrim
     Write-Output "C-PROBE: sinama dizini $probeRoot"
     # Aday sinamasi yalniz sinama dosyasi kirpilan oneklerden birinin altindaysa anlamlidir
     # (ornegin gecici dizin 8.3 kisa adla 'C:\Users\RUNNER~1\...' gelebilir).
@@ -213,6 +277,8 @@ if (-not $SkipBuild) {
             $probeRoot.StartsWith($_ + '/', [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
     if (-not $cl) {
         Write-Output "C-PROBE: ATLANDI (cl.exe vswhere ile bulunamadi); '$firstKey' kullanilacak"
+    } elseif ($probeInTarget) {
+        Write-Output "C-PROBE: ATLANDI (gecici sinama dizini de hedef dizini icinde: $probeRoot); '$firstKey' kullanilacak"
     } elseif ($probeRoot.Contains(' ')) {
         Write-Output "C-PROBE: ATLANDI (sinama dizini bosluk iceriyor: $probeRoot); '$firstKey' kullanilacak"
     } else {
@@ -286,14 +352,30 @@ if (-not $SkipBuild) {
     } elseif (-not (Test-Path -LiteralPath $TargetDir)) {
         Write-Output "=== hedef dizini yok ($TargetDir): ilk derleme, temizlik gerekmez"
     } else {
-        # Var ama cargo dizini degil. Yalniz onceki surumun birakabilecegi kendi sinama dizini
-        # (sv-c-probe) varsa ya da bossa kaldirilir; cargo onu etiketiyle yeniden olusturur.
+        # Var ama cargo dizini degil. Yalniz GERCEK bir dizinse (dosya, junction ya da sembolik
+        # bag degil) ve bossa ya da yalniz onceki surumun kendi sinama dizinini (sv-c-probe;
+        # adi buyuk/kucuk harf DUYARLI, icinde yalniz sinamanin kendi dosyalari) iceriyorsa
+        # kaldirilir; cargo onu etiketiyle yeniden olusturur (T013-D10). Aksi halde dokunulmaz.
+        $refuse = "C crate'leri temizlenemez; dizini kendiniz silin ya da baska bir -TargetDir verin"
+        $td = Get-Item -LiteralPath $TargetDir -Force
+        if (-not $td.PSIsContainer) {
+            throw "hedef dizini yolu bir dosya, dizin degil: $TargetDir. $refuse"
+        }
+        if (Test-Reparse $td) {
+            throw "hedef dizini bir junction/sembolik bag (reparse point): $TargetDir. Kaldirilmaz; $refuse"
+        }
         $items = @(Get-ChildItem -LiteralPath $TargetDir -Force)
-        $foreign = @($items | Where-Object { $_.Name -ne 'sv-c-probe' })
+        $foreign = @($items | Where-Object { $_.Name -cne 'sv-c-probe' })
         if ($foreign.Count -gt 0) {
             throw ("hedef dizini var ama cargo dizini degil (CACHEDIR.TAG yok): $TargetDir " +
-                "(icerik: $(($foreign | ForEach-Object { $_.Name }) -join ', ')). C crate'leri temizlenemez; " +
-                "dizini silin ya da baska bir -TargetDir verin")
+                "(icerik: $(($foreign | ForEach-Object { $_.Name }) -join ', ')). $refuse")
+        }
+        foreach ($it in $items) {
+            $why = Get-ProbeDirProblem $it
+            if ($why) {
+                throw ("hedef dizini CACHEDIR.TAG'siz ve icindeki sv-c-probe sinamanin kendi dizinine benzemiyor ($why): " +
+                    "$TargetDir. $refuse")
+            }
         }
         Write-Output "=== hedef dizini CACHEDIR.TAG'siz; bos ya da yalniz eski sinama dizinini iceriyor: kaldiriliyor ($TargetDir)"
         Remove-Item -LiteralPath $TargetDir -Recurse -Force
@@ -491,7 +573,7 @@ $lines = Get-ChildItem -LiteralPath $distFull -Recurse -File |
 [System.IO.File]::WriteAllText($sumsPath, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
 # --- 3. PE denetimi ------------------------------------------------------------------------
-$forbidden = @($userHome, $cargoHome, $rustupHome, $rootTrim, $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP,
+$forbidden = @($userHome, $cargoHome, $rustupHome, $rootTrim, $targetTrim, $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP,
     $env:RUNNER_WORKSPACE, $env:RUNNER_TOOL_CACHE)
 if ($env:USERNAME) { $forbidden += "Users\$($env:USERNAME)" }
 $forbidden = @($forbidden | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\', '/') } | Select-Object -Unique)
