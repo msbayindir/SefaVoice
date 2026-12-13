@@ -10,6 +10,8 @@
 #   4. -Forbidden ile verilen her metin (ornegin kullanici profili, calisma alani, CARGO_HOME)
 #      ikilide YOK: ASCII (buyuk/kucuk harf duyarsiz, '\' ve '/' bicimleri) ve UTF-16LE.
 #      Kalirsa butun farkli bulunuslar (metin basina en cok 20) baglamiyla yazilir.
+#   5. BILGI (kapi degil, cikis kodunu etkilemez): kalan crate kaynak yollari ('/cargo' ile
+#      baslayan Rust konumlari ve baslamayanlar ayri), 'opusic-sys-' ve '\celt\' yollari.
 #
 # Kullanim: pwsh -File packaging/check-pe.ps1 -Exe <yol> [-Forbidden <metin1>,<metin2>] [-NoIcon]
 # Cikis kodu: 0 = hepsi gecti; 1 = en az bir denetim kaldi (her biri HATA: satiriyla).
@@ -286,16 +288,53 @@ foreach ($f in $Forbidden) {
     Write-Hits $hits.ToArray() $MaxShow '    '
 }
 
-# Bilgi (kapi DEGIL): crate kaynak yollarinin kalan bicimleri; kullanici/makine bilgisi
-# icermemeli. (a) '\'li bicim: C `__FILE__` (MSVC; /d1trimfile ya da /pathmap sonrasi
-# 'registry\src\index.crates.io-...\x.c'); (b) Rust panik konumlari (--remap-path-prefix
-# sonrasi '/cargo/registry/src/...'), yalniz sayi + ornek.
-$infoC = Find-All '\src\index.crates.io-'
-Write-Output "BILGI: '\src\index.crates.io-' (C __FILE__ bicimi) ikilide $($infoC.Count) kez (kapi degil):"
-if ($infoC.Count -gt 0) { Write-Hits $infoC 15 '    BILGI: ' }
-$infoR = Find-All '/registry/src/index.crates.io-'
-Write-Output "BILGI: '/registry/src/index.crates.io-' (Rust yeniden eslenmis) ikilide $($infoR.Count) kez (kapi degil):"
-if ($infoR.Count -gt 0) { Write-Hits $infoR 3 '    BILGI: ' }
+# Bilgi (kapi DEGIL; hicbir sey Fail etmez, cikis kodunu degistirmez). T013-D13:
+#  (a) crate kaynak yollari ('registry\src\index.crates.io-', iki ayiriciyla): Rust panik
+#      konumlari --remap-path-prefix sonrasi '/cargo' ile baslar ('/cargo\registry\...' ya da
+#      '/cargo/registry/...'); onu OLMAYANLAR ayri sayilir (C `__FILE__` /d1trimfile sonrasi
+#      '\registry\...' ya da yeniden eslenmemis yol). Kullanici/makine bilgisi zaten yukaridaki
+#      yasak listeyle denetlenir; bu bolum yalniz ne kaldigini gosterir.
+#  (b) libopus kaynak yollari ayrica: 'opusic-sys-' ve '<ayirici>celt<ayirici>'.
+function Find-AllVariants([string[]]$texts) {
+    $all = New-Object 'System.Collections.Generic.List[object]'
+    $seen = @{}
+    foreach ($t in $texts) {
+        foreach ($h in (Find-All $t)) {
+            $key = "$($h.Off)/$($h.Wide)"
+            if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $all.Add($h) }
+        }
+    }
+    return , $all.ToArray()
+}
+
+# Bulunusun hemen onundeki $n karakter (ASCII ya da UTF-16LE; dosya basinda daha az).
+function Get-Before($h, [int]$n) {
+    $w = 1
+    if ($h.Wide) { $w = 2 }
+    $s = [math]::Max([long]0, $h.Off - $n * $w)
+    if ($h.Wide) { return [System.Text.Encoding]::Unicode.GetString($bytes, [int]$s, [int]($h.Off - $s)) }
+    return $latin1.GetString($bytes, [int]$s, [int]($h.Off - $s))
+}
+
+$infoReg = Find-AllVariants @('registry\src\index.crates.io-', 'registry/src/index.crates.io-')
+$infoRust = @($infoReg | Where-Object { (Get-Before $_ 7) -cmatch '^/cargo[\\/]$' })
+$infoOther = @($infoReg | Where-Object { (Get-Before $_ 7) -cnotmatch '^/cargo[\\/]$' })
+Write-Output ("BILGI: crate kaynak yolu 'registry\src\index.crates.io-' ikilide {0} kez (kapi degil): '/cargo' ile baslayan (Rust yeniden eslenmis) {1}; '/cargo' ile BASLAMAYAN {2}" -f
+    $infoReg.Count, $infoRust.Count, $infoOther.Count)
+if ($infoOther.Count -gt 0) {
+    Write-Output "  BILGI: '/cargo' ile baslamayanlar (C __FILE__ ya da yeniden eslenmemis; kapi degil):"
+    Write-Hits $infoOther 15 '    BILGI: '
+}
+if ($infoRust.Count -gt 0) {
+    Write-Output "  BILGI: Rust yeniden eslenmis ornekler:"
+    Write-Hits $infoRust 3 '    BILGI: '
+}
+$infoOpus = Find-AllVariants @('opusic-sys-')
+Write-Output "BILGI: 'opusic-sys-' (libopus crate dizini) ikilide $($infoOpus.Count) kez (kapi degil)"
+if ($infoOpus.Count -gt 0) { Write-Hits $infoOpus 10 '    BILGI: ' }
+$infoCelt = Find-AllVariants @('\celt\', '/celt/', '\celt/', '/celt\')
+Write-Output "BILGI: 'celt' kaynak yolu ('\celt\' ya da '/celt/'; libopus __FILE__) ikilide $($infoCelt.Count) kez (kapi degil)"
+if ($infoCelt.Count -gt 0) { Write-Hits $infoCelt 10 '    BILGI: ' }
 
 if ($script:fail -gt 0) {
     Write-Output "SONUC: $($script:fail) denetim KALDI ($Exe)"

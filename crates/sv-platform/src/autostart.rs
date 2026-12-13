@@ -320,40 +320,64 @@ mod tests {
 
     /// Windows CI: gerçek kayıt defteri, **geçici** bir HKCU anahtarında (ürünün `Run`
     /// değerine dokunmaz). Aç → değer doğru; kapat → değer silinir; ikinci kapatma da başarılı;
-    /// test sonunda geçici anahtar ağacı silinir (panikte de, `Drop`).
+    /// test sonunda geçici anahtar ağacı silinir (panikte de, `Drop`). T012E-D7: boş kalan üst
+    /// `Software\SefaVoice-test` anahtarı da silinir (başka bir koşunun alt anahtarı varsa
+    /// Windows reddeder: yok sayılır); zaten panik varken temizlik ikinci bir panik üretmez.
     #[cfg(windows)]
     #[test]
     fn registry_round_trip_in_scratch_hkcu_key() {
-        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+        };
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW, RegDeleteTreeW};
         use windows::core::PCWSTR;
 
-        struct Cleanup(Vec<u16>);
+        /// Testin anahtar ağacı ve onun (yalnız boşsa silinen) üst anahtarı.
+        struct Cleanup {
+            tree: Vec<u16>,
+            parent: Vec<u16>,
+        }
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                // SAFETY: `self.0` NUL ile biten UTF-16 dizisidir; yalnız testin kendi
-                // oluşturduğu `Software\SefaVoice-test\…` ağacı silinir.
-                let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(self.0.as_ptr())) };
+                // SAFETY: `self.tree` NUL ile biten UTF-16 dizisidir; yalnız testin kendi
+                // oluşturduğu `Software\SefaVoice-test\autostart-…` ağacı silinir.
+                let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(self.tree.as_ptr())) };
+                // SAFETY: `self.parent` NUL ile biten UTF-16 dizisidir (`Software\SefaVoice-test`).
+                // `RegDeleteKeyW` alt anahtarı olan bir anahtarı silmez: başka bir koşunun ağacı
+                // varsa reddedilir ve olduğu gibi kalır.
+                let parent_rc =
+                    unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(self.parent.as_ptr())) };
+                if std::thread::panicking() {
+                    // Asıl hata zaten raporlanıyor; ikinci panik süreci durdururdu.
+                    return;
+                }
                 assert!(
                     rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND,
                     "cleanup {rc:?}"
                 );
+                assert!(
+                    parent_rc == ERROR_SUCCESS
+                        || parent_rc == ERROR_FILE_NOT_FOUND
+                        || parent_rc == ERROR_ACCESS_DENIED,
+                    "parent cleanup {parent_rc:?}"
+                );
             }
         }
 
+        const PARENT: &str = r"Software\SefaVoice-test";
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let root = format!(
-            r"Software\SefaVoice-test\autostart-{}-{nanos}",
-            std::process::id()
-        );
+        let root = format!(r"{PARENT}\autostart-{}-{nanos}", std::process::id());
         let subkey = format!(r"{root}\Run");
         let entry = RunEntry {
             subkey: &subkey,
             value: "SefaVoiceTest",
         };
-        let cleanup = Cleanup(root.encode_utf16().chain(Some(0)).collect());
+        let cleanup = Cleanup {
+            tree: root.encode_utf16().chain(Some(0)).collect(),
+            parent: PARENT.encode_utf16().chain(Some(0)).collect(),
+        };
         let cmd = current_exe_command().unwrap();
         assert!(cmd.starts_with('"') && cmd.ends_with('"'));
 

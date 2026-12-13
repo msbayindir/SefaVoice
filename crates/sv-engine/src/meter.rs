@@ -14,8 +14,9 @@
 //! Ölçüm `process`/`suppress` içinde yapılır: 480 örnek üzerinde döngü (toplam, en büyük),
 //! ardından **blok başına iki atomik işlem** ([`LevelMeter`]: tepe için `fetch_max`, geri kalan
 //! her şey tek bir 64 bitlik `store`). NS gözlemi yalnız kip değiştiğinde (kenarda) en çok iki
-//! atomik işlem yapar. Allocation, kilit, log, sistem çağrısı yok; `log10`/`sqrt` dahi
-//! kullanılmaz (eşikler doğrusal genlikte karşılaştırılır).
+//! atomik işlem yapar. Allocation, kilit, log, sistem çağrısı yok. `log10` kullanılmaz
+//! (eşikler doğrusal genlikte karşılaştırılır); `sqrt` blok başına **bir kez** yumuşatılmış
+//! ortalama kareden RMS için çağrılır (tek bir kayan nokta komutu; sistem çağrısı değil).
 //!
 //! ## Okuma
 //! Tek okuyucu (arayüz thread'i) [`LevelMeter::read`] çağırır: tepe değeri son okumadan beri
@@ -540,7 +541,7 @@ mod tests {
     /// Sahte NS: `fall` iken süre koruması bildirir.
     struct FakeNs {
         fall: Arc<AtomicBool>,
-        resets: u32,
+        resets: Arc<AtomicU32>,
     }
 
     impl NoiseSuppressor for FakeNs {
@@ -565,7 +566,7 @@ mod tests {
             }
         }
         fn reset(&mut self) {
-            self.resets += 1;
+            self.resets.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -576,7 +577,7 @@ mod tests {
         let mut chain = TxChain::new();
         chain.noise_suppressor = Some(Box::new(FakeNs {
             fall: Arc::clone(&fall),
-            resets: 0,
+            resets: Arc::new(AtomicU32::new(0)),
         }));
         watch_ns(&mut chain, &watch);
         assert_eq!(chain.latency_samples(), 123, "gecikme beyanı aynı");
@@ -609,6 +610,32 @@ mod tests {
         assert_eq!(watch.fallbacks(), 2);
         chain.reset();
         assert!(format!("{:?}", chain.noise_suppressor).contains("Light"));
+    }
+
+    /// T012E-D1: `WatchedNs::reset` motorun kendi `reset`'ine iletilir (zincir üzerinden de);
+    /// sarmalayıcı sıfırlamayı yutmaz.
+    #[test]
+    fn watched_ns_forwards_reset_to_the_engine() {
+        let resets = Arc::new(AtomicU32::new(0));
+        let watch = Arc::new(NsWatch::new());
+        let mut w = WatchedNs::new(
+            Box::new(FakeNs {
+                fall: Arc::new(AtomicBool::new(false)),
+                resets: Arc::clone(&resets),
+            }),
+            Arc::clone(&watch),
+        );
+        assert_eq!(resets.load(Ordering::Relaxed), 0);
+        w.reset();
+        assert_eq!(resets.load(Ordering::Relaxed), 1);
+        let mut chain = TxChain::new();
+        chain.noise_suppressor = Some(Box::new(w));
+        chain.reset();
+        assert_eq!(
+            resets.load(Ordering::Relaxed),
+            2,
+            "zincir sıfırlaması da iletilir"
+        );
     }
 
     #[test]

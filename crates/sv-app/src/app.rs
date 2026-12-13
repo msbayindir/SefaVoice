@@ -40,7 +40,6 @@ use sv_engine::session::{
     RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView, address_input_error_text,
     parse_internet_address,
 };
-use sv_platform::autostart::AutostartState;
 use sv_platform::settings_store::{LoadNote, SettingsFile};
 use sv_secrets::store::SecretStore;
 
@@ -252,7 +251,7 @@ pub struct SefaApp {
     pub ns_fallback: bool,
     pub mic: MicTestUi,
     /// "Windows ile başlat" durumu (kayıt defteri; `None`: okunamadı).
-    pub autostart: Option<AutostartState>,
+    pub autostart: vm::settings::AutostartUi,
 }
 
 impl SefaApp {
@@ -351,7 +350,7 @@ impl SefaApp {
                 meter: Arc::new(LevelMeter::new()),
                 watch: MeterWatch::default(),
             },
-            autostart: crate::platform::autostart_state(),
+            autostart: vm::settings::AutostartUi::loaded(crate::platform::autostart_state()),
             startup: Some(startup),
         }
     }
@@ -423,6 +422,9 @@ impl SefaApp {
         if self.tray_active() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
+            // T012E-D4: no later UI pass comes while hidden; stop the test (and the
+            // self-listen playback) now.
+            self.enforce_mic_test();
         }
     }
 
@@ -481,6 +483,8 @@ impl SefaApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
+            // T012E-D4: `close_to_tray` runs after `mic_test_logic` in this pass.
+            self.enforce_mic_test();
         }
     }
 
@@ -686,15 +690,30 @@ impl SefaApp {
         self.mic.dsp.set_mode(vm::settings::effective_mode(mode));
     }
 
-    /// Testin süren/biten evresi; bitmiş işçi bırakılır. Görüşme başlarsa ya da pencere
-    /// gizlenirse test durdurulur.
+    /// Test sürüyorsa ve sürmemesi gerekiyorsa (görüşme başladı, pencere gizlendi, Ayarlar
+    /// sayfasından çıkıldı) durdurma ister — bloklamaz (`MicTest::stop`), kendini duyma da
+    /// durur. T012E-D3/D4: nedenin oluştuğu yerde doğrudan çağrılır (gizle/tepsiye kapat,
+    /// sayfa değişimi), sonraki bir arayüz turu beklenmez.
+    pub fn enforce_mic_test(&self) {
+        if let Some(t) = self.mic.test.as_ref()
+            && vm::mic_test::must_stop(
+                self.status.state,
+                self.status.pipeline_running,
+                self.hidden,
+                self.page == Page::Settings,
+            )
+        {
+            t.stop();
+        }
+    }
+
+    /// Testin süren/biten evresi; bitmiş işçi bırakılır. Görüşme başlarsa, pencere gizlenirse
+    /// ya da Ayarlar sayfasından çıkılırsa test durdurulur.
     fn mic_test_logic(&mut self) {
+        self.enforce_mic_test();
         let Some(t) = self.mic.test.as_ref() else {
             return;
         };
-        if vm::mic_test::must_stop(self.status.state, self.status.pipeline_running, self.hidden) {
-            t.stop();
-        }
         if let MicTestPhase::Finished(end) = t.phase()
             && t.is_finished()
         {
@@ -908,7 +927,13 @@ impl SefaApp {
         let Some(h) = self.handle.as_ref() else {
             return false;
         };
+        let starts_call = vm::mic_test::command_starts_call(&cmd);
         if h.command(cmd) {
+            // T012E-D3: the session is about to open the call's devices; stop the test now
+            // rather than when the state event arrives.
+            if starts_call && let Some(t) = self.mic.test.as_ref() {
+                t.stop();
+            }
             return true;
         }
         self.message = Some((BUSY_TEXT, true));
@@ -957,6 +982,18 @@ impl SefaApp {
     fn on_event(&mut self, e: SessionEvent) {
         match e {
             SessionEvent::State(s) => {
+                // T012E-D3: a call is starting (incoming or outgoing): stop the test at the
+                // state event itself.
+                if let Some(t) = self.mic.test.as_ref()
+                    && vm::mic_test::must_stop(
+                        s,
+                        self.status.pipeline_running,
+                        self.hidden,
+                        self.page == Page::Settings,
+                    )
+                {
+                    t.stop();
+                }
                 if !matches!(s, SessionState::Listening) {
                     self.drop_invite();
                     self.response_input.clear();
@@ -1131,10 +1168,13 @@ impl SefaApp {
         })
     }
 
-    fn repaint_input(&self, now: Instant) -> vm::repaint::RepaintInput {
+    /// `focused`: the native window has keyboard focus (egui `InputState::focused`; a focus
+    /// change itself wakes the UI). T012E-D5: unfocused → the meter repaints only slowly.
+    fn repaint_input(&self, now: Instant, focused: bool) -> vm::repaint::RepaintInput {
         let st = self.status;
         vm::repaint::RepaintInput {
             hidden: self.hidden,
+            focused,
             live_page: matches!(self.page, Page::Stats | Page::Diag),
             in_call: matches!(
                 st.state,
@@ -1241,7 +1281,8 @@ impl eframe::App for SefaApp {
         }
         ui::draw(self, ui);
         let now = Instant::now();
-        if let Some(d) = vm::repaint::repaint_after(&self.repaint_input(now)) {
+        let focused = ui.ctx().input(|i| i.focused);
+        if let Some(d) = vm::repaint::repaint_after(&self.repaint_input(now, focused)) {
             ui.ctx().request_repaint_after(d);
         }
     }

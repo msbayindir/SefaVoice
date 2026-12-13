@@ -124,20 +124,77 @@ pub const AUTOSTART_LABEL: &str = "Windows açılınca SefaVoice'u başlat";
 /// Shown when the registry entry starts a SefaVoice in another folder (moved portable copy).
 pub const AUTOSTART_OTHER: &str = "Windows başka bir klasördeki SefaVoice'u başlatıyor. Bu \
 kopyanın başlaması için kutuyu kaldırıp yeniden işaretleyin.";
-/// The registry could not be read or written.
-pub const AUTOSTART_FAILED: &str = "Windows ile başlatma ayarı okunamadı ya da değiştirilemedi.";
+/// The registry state could not be read (the checkbox cannot be toggled).
+pub const AUTOSTART_UNREADABLE: &str = "Windows ile başlatma ayarı okunamadı.";
+/// The user's last change could not be written (T012E-D6); the checkbox shows the state read
+/// back afterwards and can be used again.
+pub const AUTOSTART_CHANGE_FAILED: &str = "Windows ile başlatma ayarı değiştirilemedi. Kutu \
+şu anki gerçek durumu gösteriyor; yeniden deneyebilirsiniz.";
 /// Explains what the checkbox does (no system-wide change).
 pub const AUTOSTART_HINT: &str = "Yalnız sizin Windows hesabınız için geçerlidir; yönetici \
 izni gerekmez. Kutuyu kaldırınca kayıt silinir.";
 
-/// Checkbox state: (checked, enabled, note). The registry is the single source: unknown
-/// (`None`, could not be read) shows unchecked and disabled with a note.
-pub const fn autostart_view(state: Option<AutostartState>) -> (bool, bool, Option<&'static str>) {
-    match state {
-        None => (false, false, Some(AUTOSTART_FAILED)),
+/// "Start with Windows" as the UI holds it: the registry state (the single source, read at
+/// start and **re-read after every change, also a failed one**) and, separately, whether the
+/// user's last change failed (T012E-D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AutostartUi {
+    /// State read from the registry (`None`: could not be read).
+    pub state: Option<AutostartState>,
+    /// The last enable/disable failed (cleared by the next successful one).
+    pub change_failed: bool,
+}
+
+impl AutostartUi {
+    /// At start: only the state read.
+    pub const fn loaded(state: Option<AutostartState>) -> Self {
+        Self {
+            state,
+            change_failed: false,
+        }
+    }
+
+    /// After the user's change: `changed` is the result of the write/delete, `read_back` the
+    /// state read afterwards (whether or not the change worked).
+    pub const fn after_change(changed: bool, read_back: Option<AutostartState>) -> Self {
+        Self {
+            state: read_back,
+            change_failed: !changed,
+        }
+    }
+}
+
+/// What the checkbox shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutostartView {
+    pub checked: bool,
+    /// The checkbox can be toggled (the state is known).
+    pub enabled: bool,
+    /// About the state (unreadable / another folder's copy).
+    pub note: Option<&'static str>,
+    /// The last change failed.
+    pub change_note: Option<&'static str>,
+}
+
+/// Checkbox view. The registry is the single source: unknown state (could not be read) shows
+/// unchecked and disabled with a note; a failed change shows the state read back (still
+/// usable for a retry) plus its own note.
+pub const fn autostart_view(a: AutostartUi) -> AutostartView {
+    let (checked, enabled, note) = match a.state {
+        None => (false, false, Some(AUTOSTART_UNREADABLE)),
         Some(AutostartState::Off) => (false, true, None),
         Some(AutostartState::On) => (true, true, None),
         Some(AutostartState::OtherProgram) => (true, true, Some(AUTOSTART_OTHER)),
+    };
+    AutostartView {
+        checked,
+        enabled,
+        note,
+        change_note: if a.change_failed {
+            Some(AUTOSTART_CHANGE_FAILED)
+        } else {
+            None
+        },
     }
 }
 
@@ -221,17 +278,72 @@ mod tests {
     /// cannot be toggled; a moved portable copy is explained.
     #[test]
     fn autostart_checkbox_follows_registry() {
+        let v = |s| autostart_view(AutostartUi::loaded(s));
+        let view = |checked, enabled, note| AutostartView {
+            checked,
+            enabled,
+            note,
+            change_note: None,
+        };
+        assert_eq!(v(Some(AutostartState::Off)), view(false, true, None));
+        assert_eq!(v(Some(AutostartState::On)), view(true, true, None));
         assert_eq!(
-            autostart_view(Some(AutostartState::Off)),
-            (false, true, None)
+            v(Some(AutostartState::OtherProgram)),
+            view(true, true, Some(AUTOSTART_OTHER))
         );
-        assert_eq!(autostart_view(Some(AutostartState::On)), (true, true, None));
-        assert_eq!(
-            autostart_view(Some(AutostartState::OtherProgram)),
-            (true, true, Some(AUTOSTART_OTHER))
-        );
-        assert_eq!(autostart_view(None), (false, false, Some(AUTOSTART_FAILED)));
+        assert_eq!(v(None), view(false, false, Some(AUTOSTART_UNREADABLE)));
+        assert_eq!(AutostartUi::default(), AutostartUi::loaded(None));
         assert!(AUTOSTART_HINT.contains("yönetici"));
         assert!(!AUTOSTART_LABEL.contains("henüz yok"));
+    }
+
+    /// T012E-D6: after a failed change the checkbox shows the state read back (the truth),
+    /// stays usable for a retry, and the failure is a separate note; a later success clears it.
+    #[test]
+    fn failed_autostart_change_shows_truth_and_allows_retry() {
+        // Enabling failed; the registry still says off.
+        let failed = AutostartUi::after_change(false, Some(AutostartState::Off));
+        assert_eq!(
+            autostart_view(failed),
+            AutostartView {
+                checked: false,
+                enabled: true,
+                note: None,
+                change_note: Some(AUTOSTART_CHANGE_FAILED),
+            }
+        );
+        // Disabling failed; the registry still says on (this copy) / another copy.
+        let v = autostart_view(AutostartUi::after_change(false, Some(AutostartState::On)));
+        assert!(v.checked && v.enabled);
+        assert_eq!(v.change_note, Some(AUTOSTART_CHANGE_FAILED));
+        let v = autostart_view(AutostartUi::after_change(
+            false,
+            Some(AutostartState::OtherProgram),
+        ));
+        assert_eq!(
+            (v.checked, v.enabled, v.note, v.change_note),
+            (
+                true,
+                true,
+                Some(AUTOSTART_OTHER),
+                Some(AUTOSTART_CHANGE_FAILED)
+            )
+        );
+        // Failed and the read-back failed too: unknown, not toggleable, both notes.
+        let v = autostart_view(AutostartUi::after_change(false, None));
+        assert_eq!(
+            (v.checked, v.enabled, v.note, v.change_note),
+            (
+                false,
+                false,
+                Some(AUTOSTART_UNREADABLE),
+                Some(AUTOSTART_CHANGE_FAILED)
+            )
+        );
+        // Retry succeeded: the failure note goes away.
+        let ok = AutostartUi::after_change(true, Some(AutostartState::On));
+        assert!(!ok.change_failed);
+        assert_eq!(autostart_view(ok).change_note, None);
+        assert!(AUTOSTART_CHANGE_FAILED.contains("yeniden deneyebilirsiniz"));
     }
 }

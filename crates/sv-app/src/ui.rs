@@ -67,11 +67,16 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
             confirm_dialog(app, ui, a);
             return;
         }
+        let page_before = app.page;
         ui.horizontal(|ui| {
             for (p, label) in PAGES {
                 ui.selectable_value(&mut app.page, p, label);
             }
         });
+        // T012E-D4: leaving Settings stops the microphone test right away.
+        if app.page != page_before {
+            app.enforce_mic_test();
+        }
         ui.separator();
         banners(app, ui);
         status_line(app, ui);
@@ -694,10 +699,12 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         app.hide_to_tray(&ctx);
     }
     // T012-E: varsayılan kapalı; yalnız kullanıcı işaretleyince yazılır, kaldırınca silinir.
-    let (mut autostart, enabled, note) = vm::settings::autostart_view(app.autostart);
+    // T012E-D6: after a failed change the box shows the state read back and stays usable.
+    let view = vm::settings::autostart_view(app.autostart);
+    let mut autostart = view.checked;
     if ui
         .add_enabled(
-            enabled,
+            view.enabled,
             egui::Checkbox::new(&mut autostart, vm::settings::AUTOSTART_LABEL),
         )
         .changed()
@@ -705,7 +712,7 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         app.set_autostart(autostart);
     }
     ui.label(vm::settings::AUTOSTART_HINT);
-    if let Some(n) = note {
+    for n in [view.note, view.change_note].into_iter().flatten() {
         ui.colored_label(WARN, n);
     }
 }

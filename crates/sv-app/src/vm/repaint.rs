@@ -4,15 +4,17 @@
 //! ([`SLOW`]) is requested only when something on screen changes without an event: live
 //! statistics/diagnostics, a connection attempt, an unconfirmed media change, the SAS
 //! button delay, a key assignment wait, or the PTT "sending" indicator during a call.
-//! A level bar (T012-E) repaints faster ([`METER`]) but only while it is on the visible page
-//! and measuring. There is no unconditional repaint.
+//! A level bar (T012-E) repaints faster ([`METER`]) but only while it is on the visible page,
+//! measuring **and the window has keyboard focus**; visible but unfocused (e.g. behind a
+//! game, T012E-D5: game FPS comes first) it falls back to [`SLOW`]. There is no
+//! unconditional repaint.
 
 use std::time::Duration;
 
 /// Repaint interval while something changes without an event.
 pub const SLOW: Duration = Duration::from_millis(250);
 /// Repaint interval while a level bar is on screen (T012-E): ≈ 15 frames per second, only
-/// while visible and a call or a microphone test is on.
+/// while visible **and focused** and a call or a microphone test is on.
 pub const METER: Duration = Duration::from_millis(66);
 
 /// Inputs.
@@ -21,6 +23,9 @@ pub const METER: Duration = Duration::from_millis(66);
 pub struct RepaintInput {
     /// The app hid the window (tray).
     pub hidden: bool,
+    /// The window has keyboard focus (the OS foreground window). `false` (the default) is the
+    /// conservative value: the meter then repaints only at [`SLOW`].
+    pub focused: bool,
     /// Statistics or diagnostics page open.
     pub live_page: bool,
     /// A call is up.
@@ -46,7 +51,8 @@ pub const fn repaint_after(i: &RepaintInput) -> Option<Duration> {
         return None;
     }
     if i.meter_on_screen {
-        return Some(METER);
+        // Unfocused (behind a game or another window): the slow interval only.
+        return Some(if i.focused { METER } else { SLOW });
     }
     let live = (i.live_page && i.in_call)
         || i.connecting
@@ -66,6 +72,7 @@ mod tests {
     fn hidden_never_repaints() {
         let all = RepaintInput {
             hidden: true,
+            focused: true,
             live_page: true,
             in_call: true,
             connecting: true,
@@ -139,11 +146,69 @@ mod tests {
     fn meter_repaints_bounded_and_only_when_visible() {
         let on = RepaintInput {
             meter_on_screen: true,
+            focused: true,
             ..RepaintInput::default()
         };
         assert_eq!(repaint_after(&on), Some(METER));
         assert!(METER >= Duration::from_millis(50), "bounded rate");
         assert_eq!(repaint_after(&RepaintInput { hidden: true, ..on }), None);
         assert_eq!(repaint_after(&RepaintInput::default()), None);
+    }
+
+    /// T012E-D5: the fast meter interval only while focused. Visible but unfocused (window
+    /// behind a game) → the slow interval; hidden → nothing. Same for the call page and the
+    /// microphone test (both arrive as `meter_on_screen`), with or without other live state.
+    #[test]
+    fn meter_is_fast_only_while_focused() {
+        // (in_call, ptt_mode) — a call meter, a call meter on top of other live state, and a
+        // microphone test (no call).
+        for (in_call, ptt_mode) in [(true, false), (true, true), (false, false)] {
+            let base = RepaintInput {
+                in_call,
+                ptt_mode,
+                meter_on_screen: true,
+                ..RepaintInput::default()
+            };
+            let focused = RepaintInput {
+                focused: true,
+                ..base
+            };
+            assert_eq!(repaint_after(&focused), Some(METER), "focused {base:?}");
+            assert_eq!(repaint_after(&base), Some(SLOW), "unfocused {base:?}");
+            assert_eq!(
+                repaint_after(&RepaintInput {
+                    hidden: true,
+                    ..focused
+                }),
+                None,
+                "hidden+focused {base:?}"
+            );
+            assert_eq!(
+                repaint_after(&RepaintInput {
+                    hidden: true,
+                    ..base
+                }),
+                None,
+                "hidden {base:?}"
+            );
+        }
+        // Focus alone never causes a repaint (no meter, nothing live).
+        assert_eq!(
+            repaint_after(&RepaintInput {
+                focused: true,
+                ..RepaintInput::default()
+            }),
+            None
+        );
+        // Unfocused without a meter keeps the old behaviour (slow while live).
+        assert_eq!(
+            repaint_after(&RepaintInput {
+                in_call: true,
+                live_page: true,
+                ..RepaintInput::default()
+            }),
+            Some(SLOW)
+        );
+        assert!(SLOW > METER);
     }
 }

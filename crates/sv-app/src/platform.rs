@@ -81,19 +81,23 @@ pub fn autostart_state() -> Option<sv_platform::autostart::AutostartState> {
 
 /// Applies the user's explicit choice: on → writes this executable's quoted path to
 /// `HKCU\...\Run\SefaVoice`; off → deletes that value. Only the per-user hive; no elevation.
-/// Returns the state read back afterwards (`None`: the change or the read failed).
-pub fn set_autostart(on: bool) -> Option<sv_platform::autostart::AutostartState> {
+/// T012E-D6: the state is **always** read back afterwards — also when the change failed — so
+/// the checkbox shows the truth and can be used again; the failure is a separate flag.
+pub fn set_autostart(on: bool) -> crate::vm::settings::AutostartUi {
     use sv_platform::autostart;
     let result = if on {
         autostart::current_exe_command().and_then(|cmd| autostart::enable(autostart::PRODUCT, &cmd))
     } else {
         autostart::disable(autostart::PRODUCT)
     };
-    if let Err(e) = result {
-        tracing::warn!(error = %e, on, "app: autostart change failed");
-        return None;
-    }
-    autostart_state()
+    let changed = match result {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, on, "app: autostart change failed");
+            false
+        }
+    };
+    crate::vm::settings::AutostartUi::after_change(changed, autostart_state())
 }
 
 pub use self::win::{PlatformBridge, ShowSlot};
