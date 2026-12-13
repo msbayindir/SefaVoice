@@ -73,7 +73,7 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 
 ## 🚀 Try it
 
-Pre-release builds are produced by CI: open the latest green **ci** run under [Actions](../../actions) and download the `sefavoice-windows-x64` artifact (`sefavoice.exe` and the `call.exe` test tool). Artifacts expire after 30 days and need a GitHub login.
+Pre-release builds are produced by CI: open the latest green **ci** run under [Actions](../../actions) and download the `sefavoice-portable-windows-x64` artifact: a folder with `SefaVoice.exe`, a read-me (`BENİOKU.txt`, Turkish), license notices and a `SHA256SUMS` file. (`sefavoice-dev-windows-x64` is a developer build with the `call.exe` test tool.) Artifacts expire after 30 days and need a GitHub login.
 
 Both people must use the same build.
 

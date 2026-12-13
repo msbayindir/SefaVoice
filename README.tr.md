@@ -73,7 +73,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 
 ## 🚀 Denemek için
 
-Ön sürüm derlemelerini CI üretir: [Actions](../../actions) altındaki en son yeşil **ci** koşusunu açın ve `sefavoice-windows-x64` çıktısını indirin (`sefavoice.exe` ve `call.exe` test aracı). Çıktılar 30 gün sonra silinir ve indirmek için GitHub girişi gerekir.
+Ön sürüm derlemelerini CI üretir: [Actions](../../actions) altındaki en son yeşil **ci** koşusunu açın ve `sefavoice-portable-windows-x64` çıktısını indirin: içinde `SefaVoice.exe`, `BENİOKU.txt`, lisans bildirimleri ve `SHA256SUMS` dosyası olan bir klasör. (`sefavoice-dev-windows-x64`, `call.exe` test aracını içeren geliştirici derlemesidir.) Çıktılar 30 gün sonra silinir ve indirmek için GitHub girişi gerekir.
 
 İki kişi de aynı derlemeyi kullanmalı.
 
