@@ -20,6 +20,11 @@ olmadan açmayı deneyin.";
 /// The audio device could not be opened (from `SessionEvent::Error(text::AUDIO_FAILED)`).
 pub const AUDIO_STREAM_LOST: &str =
     "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağlayın; SefaVoice yeniden açmayı dener.";
+/// Noise reduction fell back to a lighter mode because the computer could not keep up
+/// (`NoiseSuppressor` deadline guard, T012-E).
+pub const NS_FALLBACK: &str = "Gürültü azaltma, bilgisayar zamanında yetişemediği için daha \
+hafif kipe geçti. Sesiniz gitmeye devam ediyor; oyun ya da başka programlar işlemciyi \
+yoruyor olabilir.";
 /// Settings could not be saved.
 pub const SAVE_FAILED: &str =
     "Ayarlar kaydedilemedi. Değişiklikler yalnız bu çalıştırmada geçerli.";
@@ -58,6 +63,8 @@ pub struct WarnInput {
     pub ptt_configured: bool,
     /// The hotkey/platform thread is running (push-to-talk can work at all).
     pub hotkeys_running: bool,
+    /// Noise reduction fell back during this call (deadline guard).
+    pub ns_fallback: bool,
 }
 
 /// Active warnings, most important first.
@@ -77,6 +84,9 @@ pub fn active(i: &WarnInput) -> Vec<&'static str> {
     if i.ptt_mode && i.hotkey.elevated_foreground {
         out.push(ELEVATED_PTT);
     }
+    if i.ns_fallback {
+        out.push(NS_FALLBACK);
+    }
     if i.bluetooth_capture {
         out.push(BLUETOOTH);
     }
@@ -84,6 +94,33 @@ pub fn active(i: &WarnInput) -> Vec<&'static str> {
         out.push(SAVE_FAILED);
     }
     out
+}
+
+/// Per-call noise-reduction fallback state (UI thread). The engine's counter
+/// (`sv_engine::meter::NsWatch::fallbacks`) lives as long as the app; a warning is about the
+/// current call only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NsFallbackTracker {
+    in_call: bool,
+    baseline: u64,
+    event: bool,
+}
+
+impl NsFallbackTracker {
+    /// `fallbacks`: the engine's counter now; `event`: an `EngineEvent::NsFallback` arrived
+    /// since the previous call. Returns whether the warning shows.
+    pub fn update(&mut self, in_call: bool, fallbacks: u64, event: bool) -> bool {
+        if in_call && !self.in_call {
+            self.baseline = fallbacks;
+            self.event = false;
+        }
+        if !in_call {
+            self.event = false;
+        }
+        self.in_call = in_call;
+        self.event |= in_call && event;
+        in_call && (fallbacks > self.baseline || self.event)
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +182,41 @@ mod tests {
         };
         assert_eq!(active(&i), [AUDIO_STREAM_LOST, PTT_UNAVAILABLE, BLUETOOTH]);
         assert!(PTT_UNAVAILABLE.contains("sürekli açık"));
+    }
+
+    /// T012-E: the noise-reduction fallback is a visible warning while it applies (this
+    /// call), and only then.
+    #[test]
+    fn ns_fallback_warning() {
+        let mut i = WarnInput::default();
+        assert!(active(&i).is_empty());
+        i.ns_fallback = true;
+        assert_eq!(active(&i), [NS_FALLBACK]);
+        i.bluetooth_capture = true;
+        i.audio_lost = true;
+        assert_eq!(active(&i), [AUDIO_STREAM_LOST, NS_FALLBACK, BLUETOOTH]);
+        assert!(NS_FALLBACK.contains("devam ediyor"));
+    }
+
+    /// The app decides `ns_fallback` per call from the engine's counter.
+    #[test]
+    fn ns_fallback_follows_the_call() {
+        let mut t = NsFallbackTracker::default();
+        // Before any call: nothing.
+        assert!(!t.update(false, 0, false));
+        // Fallbacks from an earlier call are not this call's.
+        assert!(!t.update(false, 3, false));
+        assert!(!t.update(true, 3, false), "call starts: baseline 3");
+        assert!(!t.update(true, 3, false));
+        assert!(t.update(true, 4, false), "fell back in this call");
+        assert!(t.update(true, 4, false), "stays for the rest of the call");
+        assert!(!t.update(false, 4, false), "call ended");
+        assert!(!t.update(true, 4, false), "new call, new baseline");
+        // An engine event alone also warns, for the current call only.
+        assert!(t.update(true, 4, true));
+        assert!(t.update(true, 4, false), "event is sticky within the call");
+        assert!(!t.update(false, 4, false));
+        assert!(!t.update(true, 4, false));
     }
 
     #[test]

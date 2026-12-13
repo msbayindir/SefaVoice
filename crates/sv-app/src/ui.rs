@@ -16,8 +16,11 @@ use crate::app::{Page, SefaApp};
 use crate::vm;
 use crate::vm::confirm::Destructive;
 use crate::vm::hotkey::{AssignInput, KeySlot};
+use crate::vm::meter::MeterLine;
 
 const WARN: Color32 = Color32::from_rgb(220, 80, 60);
+/// Level bar while speech is detected.
+const TALK: Color32 = Color32::from_rgb(70, 170, 90);
 
 /// Güvenlik duvarı ön açıklaması (ilk dinlemeden önce).
 pub const FIREWALL_NOTE: &str = "SefaVoice görüşme için bu bilgisayarda bir UDP portu açar. \
@@ -170,6 +173,7 @@ fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
         save_failed: app.saver.failed(),
         ptt_configured: crate::platform::effective_ptt(&app.settings).enabled,
         hotkeys_running: app.platform.is_some(),
+        ns_fallback: app.ns_fallback,
     };
     for w in vm::warnings::active(&input) {
         ui.colored_label(WARN, w);
@@ -501,6 +505,100 @@ fn media(app: &mut SefaApp, ui: &mut egui::Ui) {
     if !st.pipeline_running && st.media_on {
         ui.colored_label(WARN, "Ses aygıtı çalışmıyor.");
     }
+    // T012-E: seviye ve konuşma göstergesi yalnız gerçek ölçümden; ölçüm yoksa satır yok.
+    for l in app.call_meters(Instant::now()).iter().flatten() {
+        meter_line(ui, l);
+    }
+}
+
+/// Seviye çubuğu (ölçülmüşse) ve açıklaması.
+fn meter_line(ui: &mut egui::Ui, line: &MeterLine) {
+    ui.horizontal(|ui| {
+        if let Some(v) = line.bar {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(160.0, 10.0), egui::Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, 2.0, Color32::from_gray(60));
+            let mut bar = rect;
+            bar.set_width(rect.width() * v.fill);
+            let color = if v.speaking {
+                TALK
+            } else {
+                Color32::from_gray(150)
+            };
+            p.rect_filled(bar, 2.0, color);
+            let x = rect.left() + rect.width() * v.peak;
+            p.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                egui::Stroke::new(1.0, Color32::WHITE),
+            );
+        }
+        ui.label(line.text);
+    });
+}
+
+/// Mikrofon testi (T012-E): ağ yok, kayıt yok, en çok 10 s; yalnız görüşme dışında.
+fn mic_test(app: &mut SefaApp, ui: &mut egui::Ui) {
+    ui.label(RichText::new("Mikrofon testi").strong());
+    ui.label(vm::mic_test::PRIVACY_NOTE);
+    let mut loopback = app.mic.loopback;
+    if ui
+        .checkbox(&mut loopback, "Kendimi duy (sesimi kulaklıktan dinlet)")
+        .changed()
+    {
+        app.set_mic_loopback(loopback);
+    }
+    if loopback {
+        ui.label(vm::mic_test::LOOPBACK_HINT);
+    }
+    let running = app.mic.test.is_some();
+    let allowed = vm::mic_test::can_start(app.status.state, app.status.pipeline_running);
+    ui.horizontal(|ui| {
+        if running {
+            if ui.button("Testi durdur").clicked() {
+                app.stop_mic_test();
+            }
+        } else if ui
+            .add_enabled(allowed.is_ok(), egui::Button::new("Mikrofonu test et"))
+            .clicked()
+        {
+            app.start_mic_test();
+        }
+        if let (Some(t0), true) = (app.mic.started, running) {
+            let left =
+                vm::mic_test::remaining_secs(t0, Instant::now(), sv_engine::mic_test::MAX_DURATION);
+            ui.label(format!("Kalan: {left} sn"));
+        }
+    });
+    if let Err(t) = allowed
+        && !running
+    {
+        ui.label(t);
+    }
+    if let Some(t) = app.mic.test.as_ref() {
+        let phase = t.phase();
+        let no_out = phase == sv_engine::mic_test::MicTestPhase::Running && !t.loopback_available();
+        ui.label(vm::mic_test::phase_text(phase));
+        if no_out {
+            ui.colored_label(WARN, vm::mic_test::NO_LOOPBACK);
+        }
+        if let Some(l) = app.mic_meter(Instant::now()) {
+            meter_line(ui, &l);
+        }
+        ui.label(vm::mic_test::AB_HINT);
+        let current = app.mic.dsp.mode();
+        ui.horizontal(|ui| {
+            for m in vm::settings::OFFERED_MODES {
+                if ui
+                    .radio(current == m, vm::settings::mode_label(m))
+                    .clicked()
+                {
+                    app.set_mic_mode(m);
+                }
+            }
+        });
+    } else if let Some(p) = app.mic.last {
+        ui.label(vm::mic_test::phase_text(p));
+    }
 }
 
 // --- Ayarlar -------------------------------------------------------------
@@ -541,7 +639,8 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     {
         app.set_adaptive(adaptive);
     }
-    ui.add_enabled(false, egui::Label::new("Mikrofon testi — henüz yok"));
+    ui.add_space(8.0);
+    mic_test(app, ui);
     ui.add_space(8.0);
 
     ui.label(RichText::new("Bas-konuş ve kısayollar").strong());
@@ -594,11 +693,21 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         app.hide_to_tray(&ctx);
     }
-    let mut autostart = false;
-    ui.add_enabled(
-        false,
-        egui::Checkbox::new(&mut autostart, vm::settings::AUTOSTART_NOT_YET),
-    );
+    // T012-E: varsayılan kapalı; yalnız kullanıcı işaretleyince yazılır, kaldırınca silinir.
+    let (mut autostart, enabled, note) = vm::settings::autostart_view(app.autostart);
+    if ui
+        .add_enabled(
+            enabled,
+            egui::Checkbox::new(&mut autostart, vm::settings::AUTOSTART_LABEL),
+        )
+        .changed()
+    {
+        app.set_autostart(autostart);
+    }
+    ui.label(vm::settings::AUTOSTART_HINT);
+    if let Some(n) = note {
+        ui.colored_label(WARN, n);
+    }
 }
 
 fn devices(app: &mut SefaApp, ui: &mut egui::Ui) {

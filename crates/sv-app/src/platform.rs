@@ -64,6 +64,38 @@ pub fn effective_adapt(file: &SettingsFile) -> sv_engine::adapt::AdaptSettings {
     sv_engine::events::adapt_settings(file.platform.adaptive_network)
 }
 
+/// "Start with Windows" (T012-E): the current state, read from the registry (the single
+/// source; nothing is written here). `None`: the state could not be read. The executable
+/// path is never logged.
+pub fn autostart_state() -> Option<sv_platform::autostart::AutostartState> {
+    use sv_platform::autostart;
+    let cmd = autostart::current_exe_command().ok()?;
+    match autostart::query(autostart::PRODUCT, &cmd) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!(error = %e, "app: autostart state unreadable");
+            None
+        }
+    }
+}
+
+/// Applies the user's explicit choice: on → writes this executable's quoted path to
+/// `HKCU\...\Run\SefaVoice`; off → deletes that value. Only the per-user hive; no elevation.
+/// Returns the state read back afterwards (`None`: the change or the read failed).
+pub fn set_autostart(on: bool) -> Option<sv_platform::autostart::AutostartState> {
+    use sv_platform::autostart;
+    let result = if on {
+        autostart::current_exe_command().and_then(|cmd| autostart::enable(autostart::PRODUCT, &cmd))
+    } else {
+        autostart::disable(autostart::PRODUCT)
+    };
+    if let Err(e) = result {
+        tracing::warn!(error = %e, on, "app: autostart change failed");
+        return None;
+    }
+    autostart_state()
+}
+
 pub use self::win::{PlatformBridge, ShowSlot};
 
 mod win {

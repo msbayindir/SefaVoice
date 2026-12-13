@@ -33,11 +33,14 @@ use sv_engine::controller::MediaConfirmWatch;
 use sv_engine::events::{
     HotkeyStatus, MediaToggle, PttForwarder, may_hide_window, must_reveal_window,
 };
+use sv_engine::meter::{LevelMeter, NsWatch, attach_rx_meter, attach_tx_meter, watch_ns};
+use sv_engine::mic_test::{MicTest, MicTestConfig, MicTestPhase};
 use sv_engine::session::{
     BackendFactory, CallStatsView, ChainFactories, ChainFactoryMaker, InternetAddress,
     RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView, address_input_error_text,
     parse_internet_address,
 };
+use sv_platform::autostart::AutostartState;
 use sv_platform::settings_store::{LoadNote, SettingsFile};
 use sv_secrets::store::SecretStore;
 
@@ -48,7 +51,9 @@ use crate::ui;
 use crate::vm;
 use crate::vm::confirm::{ConfirmFlow, Destructive};
 use crate::vm::hotkey::{AssignInput, AssignOutcome, KeyAssign, KeySlot};
+use crate::vm::meter::{MeterLine, MeterWatch, Who};
 use crate::vm::sas::SasGate;
+use crate::vm::warnings::NsFallbackTracker;
 
 /// Komut kuyruğu doluyken gösterilir.
 const BUSY_TEXT: &str = "Uygulama şu an meşgul; işlem alınamadı. Lütfen tekrar deneyin.";
@@ -73,24 +78,67 @@ pub struct Startup {
     pub saver: SettingsSaver,
 }
 
+/// Görüşme ölçümleri (T012-E): giden/gelen seviye ve NS düşüş gözlemi. Uygulama ömrü
+/// boyunca tek; her yeni zincir aynı ölçerlere yazar.
+#[derive(Debug, Clone, Default)]
+pub struct CallProbes {
+    pub tx_meter: Arc<LevelMeter>,
+    pub rx_meter: Arc<LevelMeter>,
+    pub ns_watch: Arc<NsWatch>,
+}
+
+/// Mikrofon testi (T012-E) ve onun kendi kip denetimi (A/B; kaydedilmez).
+pub struct MicTestUi {
+    pub test: Option<MicTest>,
+    /// Son testin bitiş evresi (metni gösterilir).
+    pub last: Option<MicTestPhase>,
+    pub started: Option<Instant>,
+    /// Testin giden kipi: ayardan kopyalanır, A/B yalnız bunu değiştirir.
+    pub dsp: DspControl,
+    /// "Kendimi duy" (varsayılan kapalı: hoparlörde çınlama olmasın).
+    pub loopback: bool,
+    pub meter: Arc<LevelMeter>,
+    pub watch: MeterWatch,
+}
+
 /// DSP zinciri kurucuları (oturum thread'inde, RT dışında çağrılır). Kip `control`'dan
 /// okunur; denetleyicinin `TxChainContext::ns_mode`'u kullanılmaz (kip yalnız atomikle
 /// değişir, `SetNsMode` gönderilmez — zincir yeniden kurulursa NS yeniden uyarlanırdı).
 /// Kipin tek kaynağı ayar dosyasının `voice.ns_mode` alanıdır (T008A-F10).
-fn chain_maker(control: DspControl, adapt: AdaptSettings) -> ChainFactoryMaker {
+///
+/// T012-E: seviye ölçerleri ve NS düşüş gözlemi zincirlerin genişleme noktalarıyla bağlanır
+/// (`sv_engine::meter`): her zincirin sonunda bir ölçüm aşaması ve NS motorunun etrafında
+/// geçirgen bir sarmalayıcı. Zincirde yer yoksa görüşme yine çalışır; ölçüm olmadığı için
+/// gösterge görünmez.
+fn chain_maker(
+    control: DspControl,
+    adapt: AdaptSettings,
+    probes: &CallProbes,
+) -> ChainFactoryMaker {
+    let probes = probes.clone();
     Arc::new(move || {
         let ctl = control.clone();
+        let tx_probes = probes.clone();
+        let rx_meter = Arc::clone(&probes.rx_meter);
         ChainFactories {
             tx: Some(Box::new(move |_ctx| {
                 match build_tx_chain(&DspConfig::default(), &ctl) {
-                    Ok(chain) => Some(chain),
+                    Ok(mut chain) => {
+                        watch_ns(&mut chain, &tx_probes.ns_watch);
+                        let _ = attach_tx_meter(&mut chain, &tx_probes.tx_meter);
+                        Some(chain)
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "app: dsp chain build failed");
                         None
                     }
                 }
             })),
-            rx: Some(Box::new(|_after_restart| Some(build_rx_chain()))),
+            rx: Some(Box::new(move |_after_restart| {
+                let mut chain = build_rx_chain();
+                let _ = attach_rx_meter(&mut chain, &rx_meter);
+                Some(chain)
+            })),
             jitter: Some(adapt.jitter_policy_factory()),
             adapt: adapt.encoder_adapter(),
         }
@@ -194,6 +242,17 @@ pub struct SefaApp {
     /// Bu çalıştırmada kimlik yenilendi (motor iletisi): yeniden başlatılana dek eski parmak
     /// izi "güncel" gösterilmez, güven işlemleri kapalı (T012 DÜŞÜK-2).
     pub identity_renewed: bool,
+    // --- T012-E ---
+    pub probes: CallProbes,
+    pub tx_watch: MeterWatch,
+    pub rx_watch: MeterWatch,
+    pub ns_tracker: NsFallbackTracker,
+    /// Motor `EngineEvent::NsFallback` bildirdi (bir sonraki `logic` turunda işlenir).
+    pub ns_event: bool,
+    pub ns_fallback: bool,
+    pub mic: MicTestUi,
+    /// "Windows ile başlat" durumu (kayıt defteri; `None`: okunamadı).
+    pub autostart: Option<AutostartState>,
 }
 
 impl SefaApp {
@@ -277,6 +336,22 @@ impl SefaApp {
             bluetooth_capture: false,
             audio_lost: false,
             identity_renewed: false,
+            probes: CallProbes::default(),
+            tx_watch: MeterWatch::default(),
+            rx_watch: MeterWatch::default(),
+            ns_tracker: NsFallbackTracker::default(),
+            ns_event: false,
+            ns_fallback: false,
+            mic: MicTestUi {
+                test: None,
+                last: None,
+                started: None,
+                dsp: DspControl::new(mode),
+                loopback: false,
+                meter: Arc::new(LevelMeter::new()),
+                watch: MeterWatch::default(),
+            },
+            autostart: crate::platform::autostart_state(),
             startup: Some(startup),
         }
     }
@@ -450,7 +525,7 @@ impl SefaApp {
         let ctx = self.ctx.clone();
         let notify: sv_engine::session::Notifier = Arc::new(move || ctx.request_repaint());
         let adapt = crate::platform::effective_adapt(&self.settings);
-        let chains = chain_maker(self.dsp.clone(), adapt);
+        let chains = chain_maker(self.dsp.clone(), adapt, &self.probes);
         let port = vm::settings::effective_port(self.settings.settings.network.listen_port);
         let runtime: RuntimeConfig = crate::win_main::runtime(port, &self.settings);
         let fallback = crate::win_main::runtime(0, &self.settings);
@@ -504,6 +579,134 @@ impl SefaApp {
                 });
             }
         }
+    }
+
+    // --- Seviye, mikrofon testi, Windows ile başlat (T012-E) ---------------
+
+    /// Görüşme sayfasının seviye satırları (yalnız görünürken çizimde çağrılır). Ölçüm yoksa ya
+    /// da durduysa satır yok.
+    pub fn call_meters(&mut self, now: Instant) -> [Option<MeterLine>; 2] {
+        let ptt_blocked = self.ptt_mode()
+            && !self
+                .handle
+                .as_ref()
+                .is_some_and(sv_engine::session::SessionHandle::ptt_applied);
+        let me = self.tx_watch.observe(self.probes.tx_meter.read(), now);
+        let peer = self.rx_watch.observe(self.probes.rx_meter.read(), now);
+        [
+            vm::meter::line(Who::Me, me, ptt_blocked),
+            vm::meter::line(Who::Peer, peer, false),
+        ]
+    }
+
+    /// Mikrofon testinin seviye satırı.
+    pub fn mic_meter(&mut self, now: Instant) -> Option<MeterLine> {
+        let t = self.mic.test.as_ref()?;
+        let v = self.mic.watch.observe(t.meter().read(), now);
+        vm::meter::line(Who::Test, v, false)
+    }
+
+    /// Mikrofon testini başlatır (yalnız kullanıcı; görüşme dışında). Ağ kullanılmaz.
+    pub fn start_mic_test(&mut self) {
+        if self.mic.test.is_some() {
+            return;
+        }
+        // Görüşme sırasında başlatılmaz (düğme de kapalıdır; nedeni yanında yazar).
+        if vm::mic_test::can_start(self.status.state, self.status.pipeline_running).is_err() {
+            return;
+        }
+        let Some(backend) = self.startup.as_ref().and_then(|s| s.backend) else {
+            self.mic.last = Some(MicTestPhase::Finished(
+                sv_engine::mic_test::MicTestEnd::NoBackend,
+            ));
+            return;
+        };
+        // Test kipi ayardan başlar; A/B ayarı değiştirmez.
+        let mode = vm::settings::effective_mode(self.settings.settings.voice.ns_mode);
+        self.mic.dsp.set_mode(mode);
+        let chain = match build_tx_chain(&DspConfig::default(), &self.mic.dsp) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "app: mic test chain build failed");
+                self.mic.last = Some(MicTestPhase::Finished(
+                    sv_engine::mic_test::MicTestEnd::Failed,
+                ));
+                return;
+            }
+        };
+        let rt = crate::win_main::runtime(0, &self.settings);
+        let cfg = MicTestConfig {
+            capture: rt.session.pipeline.capture,
+            render: rt.session.pipeline.render,
+            ..MicTestConfig::default()
+        };
+        let ctx = self.ctx.clone();
+        let notify: sv_engine::session::Notifier = Arc::new(move || ctx.request_repaint());
+        // Her test yeni ölçerle başlar (önceki testin değeri gösterilmez).
+        self.mic.meter = Arc::new(LevelMeter::new());
+        self.mic.watch.reset();
+        match MicTest::start(
+            backend(),
+            cfg,
+            chain,
+            Arc::clone(&self.mic.meter),
+            self.mic.loopback,
+            Some(notify),
+        ) {
+            Ok(t) => {
+                self.mic.test = Some(t);
+                self.mic.last = None;
+                self.mic.started = Some(Instant::now());
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "app: mic test start failed");
+                self.mic.last = Some(MicTestPhase::Finished(
+                    sv_engine::mic_test::MicTestEnd::Failed,
+                ));
+            }
+        }
+    }
+
+    /// Durdurma ister (bloklamaz); işçi bitince `logic` bırakır.
+    pub fn stop_mic_test(&mut self) {
+        if let Some(t) = self.mic.test.as_ref() {
+            t.stop();
+        }
+    }
+
+    pub fn set_mic_loopback(&mut self, on: bool) {
+        self.mic.loopback = on;
+        if let Some(t) = self.mic.test.as_ref() {
+            t.set_loopback(on);
+        }
+    }
+
+    /// Test sırasında ham/işlenmiş karşılaştırma (yalnız testin kendi denetimi).
+    pub fn set_mic_mode(&mut self, mode: NsMode) {
+        self.mic.dsp.set_mode(vm::settings::effective_mode(mode));
+    }
+
+    /// Testin süren/biten evresi; bitmiş işçi bırakılır. Görüşme başlarsa ya da pencere
+    /// gizlenirse test durdurulur.
+    fn mic_test_logic(&mut self) {
+        let Some(t) = self.mic.test.as_ref() else {
+            return;
+        };
+        if vm::mic_test::must_stop(self.status.state, self.status.pipeline_running, self.hidden) {
+            t.stop();
+        }
+        if let MicTestPhase::Finished(end) = t.phase()
+            && t.is_finished()
+        {
+            self.mic.last = Some(MicTestPhase::Finished(end));
+            self.mic.test = None;
+            self.mic.started = None;
+        }
+    }
+
+    /// "Windows ile başlat": yalnız kullanıcının bu kutuyu değiştirmesiyle yazılır/silinir.
+    pub fn set_autostart(&mut self, on: bool) {
+        self.autostart = crate::platform::set_autostart(on);
     }
 
     // --- Ayarlar (T012) ---------------------------------------------------
@@ -789,6 +992,7 @@ impl SefaApp {
             SessionEvent::Engine(EngineEvent::BluetoothEndpoint {
                 direction: Direction::Capture,
             }) => self.bluetooth_capture = true,
+            SessionEvent::Engine(EngineEvent::NsFallback { .. }) => self.ns_event = true,
             SessionEvent::Engine(_) => {}
         }
     }
@@ -946,6 +1150,17 @@ impl SefaApp {
             sas_settling: self.sas_gate.settling(now),
             assigning_key: self.key_assign.waiting().is_some(),
             ptt_mode: self.ptt_mode(),
+            meter_on_screen: match self.page {
+                Page::Call => {
+                    st.media_on
+                        && matches!(
+                            st.state,
+                            SessionState::Connected | SessionState::ConnectedProvisional
+                        )
+                }
+                Page::Settings => self.mic.test.is_some(),
+                _ => false,
+            },
         }
     }
 }
@@ -989,6 +1204,25 @@ impl eframe::App for SefaApp {
             self.page = Page::Call;
             self.confirm.cancel();
         }
+        // T012-E: NS düşüş uyarısı bu görüşmeye aittir; yeni görüşmede ölçer izleri sıfırlanır.
+        let in_call = matches!(
+            self.status.state,
+            SessionState::Connected | SessionState::ConnectedProvisional
+        );
+        let was_in_call = matches!(
+            prev_state,
+            SessionState::Connected | SessionState::ConnectedProvisional
+        );
+        if in_call && !was_in_call {
+            self.tx_watch.reset();
+            self.rx_watch.reset();
+        }
+        self.ns_fallback = self.ns_tracker.update(
+            in_call,
+            self.probes.ns_watch.fallbacks(),
+            std::mem::take(&mut self.ns_event),
+        );
+        self.mic_test_logic();
         let now = Instant::now();
         if self.key_assign.tick(now) == AssignOutcome::TimedOut {
             self.key_note = Some("Tuş beklenirken süre doldu; yeniden deneyin.");
@@ -1013,6 +1247,8 @@ impl eframe::App for SefaApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Mikrofon testi kapanır (işçi beklenir; en çok bir bekleme turu + akış kapatma).
+        self.mic.test = None;
         self.drop_invite();
         if let Some(h) = self.handle.take() {
             h.shutdown();
