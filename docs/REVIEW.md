@@ -434,3 +434,11 @@ Uygulama: `sv-implementer` (birleştirme `636f7f7`). **1. inceleme (ayrı `sv-re
 | D1–D3 | DÜŞÜK | Yeniden gönderme testi sabite ölçekleniyor; `path_stats` her tikte; uyumsuzluk yalnız bitrate'te aranıyor | 2. düzeltme turu |
 
 Yoklama maliyeti (kalıcı darboğaz, benzetim): 16 s üst sınır başlangıç değeri olarak kalır; her yoklamanın maliyeti düşürülür (ilk kuyruk örneğinde vazgeç). Bu, T009'un **ikinci** başarısız incelemesidir; üçüncüsü blocker + çözüm planı demektir.
+
+**T011-D + uyarlama anahtarı (küçük entegrasyon turu, 2026-12-13):** birleştirme `020ad18`. **Dar inceleme (ayrı `sv-reviewer`, aralık `12dcff0..020ad18`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 2.** T011-D1, D2, D4, D5 ve T009 2. inceleme O1 (kapatma anahtarı: `settings.toml` `[platform] adaptive_network`, varsayılan açık) kapandı. PTT bekçisi artık art arda 2 "basılı değil" okumasında bırakır (kaybolan bırakmada mikrofon en kötü ≈500 ms açık; önce ≈250 ms); masaüstü değişimi/oturum/yükseltilmiş pencere yine anında. Çalıştırdıkları (Linux): fmt/clippy 0; 721 test × 2 (1 yük altında); yeni testler 5×; msvc hedefi clippy; 15 mutasyon (14 öldü, 1 eşdeğer). **Windows CI 49045030738 (`020ad18`) KIRMIZI** — bu turun dokunmadığı bir T009 testi (`sv-tools` `call.rs` `adapt_disabled_by_default_and_reported_when_enabled`: `--adapt --loss 0.2` ile 6 s içinde FEC açılmadı, `steps_down=1 steps_up=1 fec_on=0`); diğer adımlar (fmt, check, clippy, release derleme, sv-app/sv-platform/session_ptt testleri, supply-chain) yeşildi; `call --expect-clean` adımları, dumpbin ve artifact atlandı. Nedeni T009 3. incelemesinde aranıyor; `020ad18` yeşil sayılmaz.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T011-D6 | DÜŞÜK | Ayar dosyasında tek yanlış tür tüm dosyayı geçersiz kılar → PTT kullanan kişi sessizce açık mikrofona düşer; kullanıcıya bildirim yok | T012: geçersiz/okunamayan ayar dosyası için görünür uyarı (ve mümkünse alan bazlı geri düşüş) |
+| T011-D7 | DÜŞÜK | Bekçi belgesi: "okunamayan durum" dalına bağlı tuşta ulaşılmaz; UIPI/masaüstü okuması "basılı değil" sayılır (2 okuma) | Belge düzeltmesi, T012 öncesi |
+| T011-D8 | DÜŞÜK | Bırakma nedeni sayaçlarını uygulamada gösteren yer yok; günlük düzeyi INFO olduğu için satır görünmez | T012: tanılama görünümü (elle test için gerekli) |
