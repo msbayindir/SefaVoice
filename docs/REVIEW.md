@@ -530,3 +530,25 @@ Y1b, O1, D1 (`about.toml`), D5, D6 kodda düzeltildi ama Windows'ta **doğrulanm
 | T013-GC | — | Elle: taşınabilir klasörü indir, `SHA256SUMS` doğrula, iki PC'de aç (O2: pencere her ekran kartında açılıyor mu); temiz Windows 10/11 ilk çalıştırma, SmartScreen/güvenlik duvarı kaydı, **Smart App Control (kullanıcı kararı)**; Process Monitor DLL denemesi; oyun etkisi (PresentMon, K/S/T, A/A) ve 60 dk oyun yükü; ≥1 saat fuzz | Kullanıcı (Windows'a dönünce) |
 
 **Karar (entegratör, 2026-12-13): T013-A ACCEPTED (kısmi).** T013'ün ölçüm ve gerçek cihaz kriterleri (oyun etkisi, 60 dk yük, temiz Windows, DLL ele geçirme kanıtı) **ÇALIŞTIRILMADI**; T013-GC kapanmadan "geçti" yazılmaz. Açık: O2, T013-D4, D7…D13.
+
+## T012-E — Arayüz eksikleri (seviye çubuğu, mikrofon testi, NS uyarısı, Windows ile başlat)
+
+Birleştirme `0db118f`. Entegratör onayları: `sv-platform` `windows` kasasına `Win32_System_Registry` özelliği ve `autostart` modül satırı; `sv-engine/lib.rs`'e `meter` ve `mic_test` modül satırları. `sv-core`, `pipeline.rs`, `session.rs` değişmedi; `Cargo.lock` aynı.
+
+**1. inceleme (ayrı `sv-reviewer`, aralık `cd1c73e..0db118f`, 2026-12-13): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 8.** Çalıştırdıkları (Linux): fmt/clippy 0; 813 test × 2 (1 yük altında); yeni testler yük altında 10×; deny/audit 0; 20 mutasyon (17 öldü, 3 yaşadı; ayırma enjeksiyonu `assert_no_alloc` ile yakalandı). **Windows CI 49071074494 (`0db118f`) yeşil** (829 test; `autostart::tests::registry_round_trip_in_scratch_hkcu_key` geçti; paketleme ve `check-pe` geçti). Gerçek mikrofon/cihazla hiçbir şey denenmedi.
+
+Bilinen sınır: **NS geri düşüş uyarısı bugünkü derlemede hiç tetiklenmez** (sonora `DeadlineFallback` bildirmez; `EngineEvent::NsFallback` gönderen yok) — T008-B ile anlam kazanır.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T012E-D1 | DÜŞÜK | `WatchedNs::reset` iletimi test edilmiyor | Küçük düzeltme turu |
+| T012E-D2 | DÜŞÜK | Mikrofon testinde eski sesi atma test edilmiyor (halka sınırlı) | Ertelendi |
+| T012E-D3 | DÜŞÜK | Test sürerken gelen aramada kısa örtüşme penceresi (paylaşımlı kip, 10 s sınır) | T012-GC + küçük düzeltme turu (durum değişiminde doğrudan durdur) |
+| T012E-D4 | DÜŞÜK | Pencere tepsiye gizlenince/Ayarlar'dan çıkınca test (ve kendini duyma) 10 s'ye kadar sürebilir (DOĞRULANMADI) | Küçük düzeltme turu |
+| T012E-D5 | DÜŞÜK | Görüşme boyunca, pencere oyunun arkasındayken de ≈15 fps yeniden çizim (önce 4 fps); CPU/GPU etkisi ölçülmedi | Küçük düzeltme turu: odak yokken yavaş hıza düş (öncelik: oyun FPS'i) |
+| T012E-D6 | DÜŞÜK | Kayıt yazma başarısız olunca kutu yanlış durumda ve kilitli kalıyor | Küçük düzeltme turu |
+| T012E-D7 | DÜŞÜK | Kayıt testi boş üst anahtar bırakıyor; temizlikte `assert!` | Küçük düzeltme turu |
+| T012E-D8 | DÜŞÜK | Belge yanlışı (`sqrt` kullanılıyor); NS izleyici taban çizgisi; test iş parçacığı MMCSS'siz | Belge → küçük tur; kalanı ertelendi |
+| T012-GC (ek) | — | Gerçek mikrofonla çubuk ve kendini duyma; Bluetooth; hoparlörde ötme; test sürerken gelen arama; Windows ile başlat (yeniden açılış, boşluklu/Unicode yol, taşınmış klasör); çubuğun oyun sırasında CPU/GPU etkisi; "konuşuyor" eşiği (−40/−46 dBFS, DOĞRULANMADI) | Kullanıcı (Windows'a dönünce) |
+
+**Karar (entegratör, 2026-12-13): T012-E ACCEPTED (kısmi).**

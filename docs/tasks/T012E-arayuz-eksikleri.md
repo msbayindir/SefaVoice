@@ -1,6 +1,6 @@
 # T012-E — Arayüzde motor karşılığı olmayan özellikler
 
-**Durum:** PLANNED (2026-12-13; entegratör kararıyla açıldı — T012 incelemesinin T012-E kalemi)
+**Durum:** ACCEPTED (kısmi) — 2026-12-13 (REVIEW.md "T012-E"; küçük düzeltme turu ve elle testler açık)
 
 ## Amaç
 T012'de "henüz yok" diye kapalı bırakılan, kullanıcının ilk kurulumda gerçekten ihtiyaç duyacağı özellikleri motor sözleşmeleriyle birlikte eklemek. Uydurma gösterge yok: her değer motordan ölçülür.
