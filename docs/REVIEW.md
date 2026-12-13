@@ -442,3 +442,17 @@ Yoklama maliyeti (kalıcı darboğaz, benzetim): 16 s üst sınır başlangıç 
 | T011-D6 | DÜŞÜK | Ayar dosyasında tek yanlış tür tüm dosyayı geçersiz kılar → PTT kullanan kişi sessizce açık mikrofona düşer; kullanıcıya bildirim yok | T012: geçersiz/okunamayan ayar dosyası için görünür uyarı (ve mümkünse alan bazlı geri düşüş) |
 | T011-D7 | DÜŞÜK | Bekçi belgesi: "okunamayan durum" dalına bağlı tuşta ulaşılmaz; UIPI/masaüstü okuması "basılı değil" sayılır (2 okuma) | Belge düzeltmesi, T012 öncesi |
 | T011-D8 | DÜŞÜK | Bırakma nedeni sayaçlarını uygulamada gösteren yer yok; günlük düzeyi INFO olduğu için satır görünmez | T012: tanılama görünümü (elle test için gerekli) |
+
+**T009 — 2. düzeltme turu:** birleştirme `12dcff0`. **3. inceleme (ayrı `sv-reviewer`, aralık `5ff4544..12dcff0`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 3 (hepsi gerçek ağda ayar; biri bu turdan önce de vardı), DÜŞÜK birkaç.** Y1 (tekrarlayan patlamada salınım), O3, D1–D3 kapandı; O2 büyük ölçüde (32 mutant: 20 öldü, 12 yaşadı — sınır/temkinli yönde). Çalıştırdıkları (Linux bulut kabı, 4 vCPU; **benzetim**): fmt/clippy 0; 715 test × 2 (1 yük altında); uyarlama testleri × 3; `call --adapt --expect-clean` 3/3 CLEAN; deny (çevrim içi)/audit 0; kendi patlama desenleri (düzensiz aralık, eşik altı, değişen genlik, 121+ s aralık, patlama katarları, kayıpla birlikte, testere dişi, tıkanıklık + patlama): hiçbir desende yeni politika hem hızlı küçültme öncesi politikadan hem sabit T003'ten %0,2'den fazla kötü değil. Windows CI 49043532870 (`12dcff0`) **yeşil**.
+
+Kırmızı koşu 49045030738 (`020ad18`) için hüküm: **testteki zamanlama varsayımı** (koşucu takıldı: B 296 yerine 228 frame oynattı, derinlik 240 ms; `--local`'de kayıp B'nin alışında enjekte edilir, A yalnız saniyede bir üretilen rapordan öğrenir; 6 s'lik koşuda 3–4 rapor). FEC bloğu `decide` içinde ilk ve koşulsuz çalışır, 2. turda değişmedi → ürün hatası değil. Düzeltme: yalnız test (ayrı küçük tur).
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T009-D1 | ORTA | Yoklama vazgeçmesi 8 s'lik pencerenin tamamında tek RTT örneğiyle tetiklenir; sık takılan Wi-Fi'da (her saniye %20–30 olasılıkla +50–100 ms) hız 64 yerine 48 kbps'te kalır (benzetim: zamanın %27–65'i 64 kbps; önceki %80–97) | Ertelendi → T009-GC ayar turu (etki hafif: 48 kbps). Öneri: vazgeçmeyi yalnız ilk 2–3 örnekte kur |
+| T009-D2 | ORTA | Uzun darboğazdan (≥1 dk) sonra geri çekilme 120 s sürdüğünden jitter hedefi yavaş iner (≈+100 ms, ≈25 s) | Ertelendi → T009-GC. Bilinçli takas: önce doğal ses |
+| T009-D3 | ORTA | (Bu turdan önce de vardı) ≈65 kbps'lik dar bantta denetleyici 40 kbps'te 250 ms kalıcı kuyrukla takılır; oyun pingini etkiler | Ertelendi → T009-GC / T013 girdisi. Öneri: kuyruk boşalmıyorsa bir basamak daha in |
+| T009-D4 | DÜŞÜK | Yaşayan mutantlar (A9, A16, J9 için sabitleme testi); `reset()` geri çekilme durumunu korur (belgele); tek tük sıra dışı geç pakette derinlik hedefi izlemiyor | Ertelendi → T009-GC |
+| T009-GC | — | Elle (iki PC, gerçek ağ): 60 dk kayma; `clumsy` ile dinleme; gerçek tel bitrate; Wi-Fi'da `steps_down/steps_up` sayaçları; uzun yüklemeden sonra gecikme; neredeyse dolu çıkışta oyun pingi | Kullanıcı (Windows'a dönünce) |
+
+**Karar (entegratör, 2026-12-13): T009 ACCEPTED (kısmi).** Uygulamada uyarlama varsayılan açık; `settings.toml` `[platform] adaptive_network = false` ile kapatılır. Tüm sayılar benzetimdir.
