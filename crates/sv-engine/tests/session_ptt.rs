@@ -6,11 +6,15 @@
 //! - PTT mode: nothing before the press; audio while held; nothing after release + tail.
 //! - Muted: a held PTT key sends nothing, and unmuting after the release sends nothing either.
 //! - No session/pipeline: the calls are accepted and nothing panics.
+//! - T011-D2: `try_set_ptt_gate` reports `Full` for a full control queue (the session thread is
+//!   held inside the UI notifier, so the queue fills deterministically) and `Closed` once the
+//!   session thread is gone (a fault injected in the notifier ends the thread while the handle
+//!   still exists); `PttForwarder` retries the release only on `Full`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use sv_audio_io::fake::{FakeBackend, FakeConfig, FakePacing, FakeSignal};
@@ -18,10 +22,10 @@ use sv_core::audio::AudioFrame;
 use sv_core::engine::{SessionCommand, SessionState};
 use sv_core::pipeline::{PttConfig, RxContext, RxStage, StageStatus};
 use sv_dsp::chain::build_rx_chain;
-use sv_engine::events::GateSend;
+use sv_engine::events::{GateSend, PttForwarder};
 use sv_engine::session::{
-    BackendFactory, CandidateSource, ChainFactories, ChainFactoryMaker, RuntimeConfig,
-    SessionConfig, SessionEvent, SessionHandle,
+    BackendFactory, CONTROL_QUEUE, CandidateSource, ChainFactories, ChainFactoryMaker, Notifier,
+    RuntimeConfig, SessionConfig, SessionEvent, SessionHandle,
 };
 use sv_secrets::memory::MemoryStore;
 use sv_secrets::store::SecretStore;
@@ -259,5 +263,102 @@ fn ptt_without_session_or_pipeline_is_harmless() {
     assert_eq!(h.try_set_ptt_gate(false), GateSend::Accepted);
     // A config with PTT off again (open microphone default).
     assert!(h.set_ptt_config(PttConfig::default()));
+    h.shutdown();
+}
+
+/// T011-D2 (`Full`): while the session thread sits in the notifier it drains nothing, so the
+/// bounded control queue fills: `try_set_ptt_gate` is `Accepted` at most [`CONTROL_QUEUE`]
+/// times, then `Full` (not `Closed`: the session still runs). `PttForwarder` keeps the release
+/// pending on `Full` and delivers it once the thread drains the queue again.
+#[test]
+fn try_set_ptt_gate_reports_full_when_the_control_queue_is_full() {
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let gate = Mutex::new((Some(entered_tx), release_rx));
+    // Blocks the session thread on the first notification only (bounded by a timeout so a
+    // failing test cannot hang).
+    let notify: Notifier = Arc::new(move || {
+        let Ok(mut g) = gate.lock() else { return };
+        if let Some(tx) = g.0.take() {
+            let _ = tx.send(());
+            let _ = g.1.recv_timeout(T10);
+        }
+    });
+    let s: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+    let h = SessionHandle::start(runtime_cfg(66), s, None, Some(notify)).unwrap();
+    // Any UI event wakes the notifier (here: the state change of `CreateRoom`).
+    assert!(h.command(SessionCommand::CreateRoom));
+    entered_rx
+        .recv_timeout(T10)
+        .expect("session thread did not reach the notifier");
+    let mut accepted = 0usize;
+    let mut first_reject = None;
+    for _ in 0..=CONTROL_QUEUE {
+        match h.try_set_ptt_gate(false) {
+            GateSend::Accepted => accepted += 1,
+            other => {
+                first_reject = Some(other);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        first_reject,
+        Some(GateSend::Full),
+        "full queue must be Full (retry), after {accepted} accepted"
+    );
+    assert!(accepted <= CONTROL_QUEUE, "{accepted}");
+    assert_eq!(h.try_set_ptt_gate(true), GateSend::Full, "press: Full too");
+    // The forwarder keeps a rejected release for a retry.
+    let mut f = PttForwarder::default();
+    f.edge(Some(false), &mut |p| h.try_set_ptt_gate(p));
+    assert!(f.release_pending(), "Full: release must be retried");
+    // Unblock: the thread drains the queue; the retried release is accepted.
+    release_tx.send(()).unwrap();
+    assert!(
+        wait(|| {
+            f.edge(None, &mut |p| h.try_set_ptt_gate(p));
+            !f.release_pending()
+        }),
+        "release never accepted after the queue drained"
+    );
+    assert_eq!(h.try_set_ptt_gate(false), GateSend::Accepted);
+    h.shutdown();
+}
+
+/// T011-D2 (`Closed`): once the session thread is gone (here a fault injected in the notifier
+/// ends it while the handle still exists), `try_set_ptt_gate` is `Closed` (not `Full`: nothing
+/// would ever drain the queue) and `PttForwarder` does not keep retrying the release.
+#[test]
+fn try_set_ptt_gate_reports_closed_once_the_session_thread_is_gone() {
+    let fired = Arc::new(AtomicBool::new(false));
+    let notify: Notifier = {
+        let fired = fired.clone();
+        Arc::new(move || {
+            fired.store(true, Ordering::Release);
+            panic!("injected fault: session thread ends");
+        })
+    };
+    let s: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+    let h = SessionHandle::start(runtime_cfg(67), s, None, Some(notify)).unwrap();
+    assert_eq!(h.try_set_ptt_gate(false), GateSend::Accepted, "running");
+    assert!(h.command(SessionCommand::CreateRoom));
+    assert!(
+        wait(|| fired.load(Ordering::Acquire)),
+        "notifier not called"
+    );
+    // The receiver is dropped when the thread has unwound.
+    assert!(
+        wait(|| h.try_set_ptt_gate(false) == GateSend::Closed),
+        "gone session must be Closed"
+    );
+    // More sends than the queue holds: still Closed, never Full.
+    for _ in 0..=CONTROL_QUEUE {
+        assert_eq!(h.try_set_ptt_gate(false), GateSend::Closed);
+    }
+    assert_eq!(h.try_set_ptt_gate(true), GateSend::Closed);
+    let mut f = PttForwarder::default();
+    f.edge(Some(false), &mut |p| h.try_set_ptt_gate(p));
+    assert!(!f.release_pending(), "Closed: no endless retry");
     h.shutdown();
 }

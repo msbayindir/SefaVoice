@@ -191,7 +191,11 @@ fn main() {
         start_hidden: settings.settings.ui.start_hidden,
         close_to_tray: settings.settings.ui.close_to_tray,
         ptt: platform::effective_ptt(&settings),
+        adapt: platform::effective_adapt(&settings),
     };
+    if !startup.adapt.enabled {
+        tracing::info!("app: adaptive network behaviour off (settings file)");
+    }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()

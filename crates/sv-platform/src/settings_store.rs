@@ -1,7 +1,8 @@
 //! Settings file: `%APPDATA%\SefaVoice\settings.toml` (contains **no secrets**). Owner: T011.
 //!
 //! - Schema: [`sv_core::settings::Settings`] (versioned) plus a `[platform]` table with
-//!   platform-only switches ([`PlatformPrefs`]; LL hook fallback, default **off**).
+//!   platform-only switches ([`PlatformPrefs`]; LL hook fallback, default **off**; adaptive
+//!   network behaviour, default **on**, T009 O1 off-switch).
 //! - **Portable mode:** if a file named [`PORTABLE_MARKER`] exists next to the executable, the
 //!   **non-secret** data (this settings file and the firewall-note marker, which only says "the
 //!   note was shown") lives in `<exe dir>\SefaVoice-data` instead of `%APPDATA%\SefaVoice`.
@@ -39,13 +40,29 @@ pub const SECRETS_FILE: &str = "secrets.bin";
 /// Largest settings file read (bytes).
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 
-/// Platform-only switches (`[platform]` table).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Platform-only switches (`[platform]` table). A field missing from an older file gets its
+/// default here (`#[serde(default)]` uses [`PlatformPrefs::default`]); a value of the wrong
+/// type makes the whole file [`LoadNote::Invalid`] (defaults, file kept aside on save), like
+/// every other field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlatformPrefs {
     /// Low-level keyboard/mouse hook as a fallback for Raw Input. **Default off**; only for
     /// games where Raw Input does not deliver (`DOĞRULANMADI`, T011-GC).
     pub ll_hook_fallback: bool,
+    /// Adaptive network behaviour (T009: adaptive jitter buffer + encoder rate adaptation).
+    /// **Default on**; `false` is the off-switch (REVIEW T009 O1): fixed jitter target and
+    /// fixed encoder parameters (T003 behaviour). Read once at start; no UI yet (T012).
+    pub adaptive_network: bool,
+}
+
+impl Default for PlatformPrefs {
+    fn default() -> Self {
+        Self {
+            ll_hook_fallback: false,
+            adaptive_network: true,
+        }
+    }
 }
 
 /// Whole file.
@@ -322,6 +339,7 @@ mod tests {
         assert!(!f.settings.voice.ptt.enabled, "PTT off by default");
         assert_eq!(f.settings.voice.ptt_key, None);
         assert!(!f.platform.ll_hook_fallback, "LL hook off by default");
+        assert!(f.platform.adaptive_network, "adaptation on by default");
         assert_eq!(f.settings.voice.ptt.preroll_ms, 20);
         assert!((150..=200).contains(&f.settings.voice.ptt.tail_ms));
     }
@@ -340,11 +358,78 @@ mod tests {
         f.settings.network.listen_port = Some(47_820);
         f.settings.ui.close_to_tray = true;
         f.platform.ll_hook_fallback = true;
+        f.platform.adaptive_network = false;
         let text = to_text(&f).unwrap();
         let back = parse(&text);
         assert_eq!(back.note, LoadNote::Ok);
         assert!(!back.read_only);
         assert_eq!(back.file, f);
+    }
+
+    /// T009 O1: the adaptation off-switch. Missing (older file) → on; explicit `false` → off
+    /// and kept on save; explicit `true` → on; a wrong type invalidates the file (defaults,
+    /// i.e. on), like every other field; it never touches the other `[platform]` switch.
+    #[test]
+    fn adaptive_network_switch() {
+        // Older file without the field (and a file without `[platform]` at all).
+        for old in [
+            "version = 1\n[platform]\nll_hook_fallback = true\n",
+            "version = 1\n",
+        ] {
+            let l = parse(old);
+            assert_eq!(l.note, LoadNote::Ok, "{old}");
+            assert!(l.file.platform.adaptive_network, "{old}");
+        }
+        assert!(
+            parse("[platform]\nll_hook_fallback = true\n")
+                .file
+                .platform
+                .ll_hook_fallback
+        );
+        // Explicit false / true.
+        let l = parse("[platform]\nadaptive_network = false\n");
+        assert_eq!(l.note, LoadNote::Ok);
+        assert!(!l.file.platform.adaptive_network);
+        assert!(!l.file.platform.ll_hook_fallback, "other switch untouched");
+        let l = parse("[platform]\nadaptive_network = true\n");
+        assert_eq!(l.note, LoadNote::Ok);
+        assert!(l.file.platform.adaptive_network);
+        // Round trip of `false` through the text form.
+        let text = to_text(&parse("[platform]\nadaptive_network = false\n").file).unwrap();
+        assert!(text.contains("adaptive_network = false"), "{text}");
+        assert!(!parse(&text).file.platform.adaptive_network);
+        // Wrong types: the file is invalid → defaults (adaptation on), not read only.
+        for bad in [
+            "[platform]\nadaptive_network = \"no\"\n",
+            "[platform]\nadaptive_network = 0\n",
+            "[platform]\nadaptive_network = []\n",
+            "platform = 1\n",
+        ] {
+            let l = parse(bad);
+            assert_eq!(l.note, LoadNote::Invalid, "{bad}");
+            assert!(l.file.platform.adaptive_network, "{bad}");
+            assert!(!l.read_only, "{bad}");
+        }
+        // Unknown neighbours are ignored.
+        let l = parse("[platform]\nadaptive_network = false\nadaptive_netwrok = true\n");
+        assert_eq!(l.note, LoadNote::Ok);
+        assert!(!l.file.platform.adaptive_network);
+    }
+
+    /// The switch survives a real save/load through the file.
+    #[test]
+    fn adaptive_network_file_round_trip() {
+        let d = tmp_dir("adapt");
+        let p = d.join(FILE_NAME);
+        let first = load(&p);
+        let mut f = SettingsFile::default();
+        f.platform.adaptive_network = false;
+        save(&p, &f, &first).unwrap();
+        let l = load(&p);
+        assert_eq!(l.note, LoadNote::Ok);
+        assert!(!l.file.platform.adaptive_network);
+        assert_eq!(l.file, f);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

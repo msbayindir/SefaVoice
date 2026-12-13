@@ -26,6 +26,15 @@
 //!     it call `AllowSetForegroundWindow` for that process (so the first instance may take the
 //!     foreground without winit's injected-Alt workaround) and write the fixed request. The
 //!     request carries nothing secret anyway.
+//!   - **The server PID check is defence in depth, not authentication** (REVIEW T011-D4).
+//!     `GetNamedPipeServerProcessId` reports a process id, and a process id is not an
+//!     identity: between the query and the token check the server may exit and the id may be
+//!     reused, and a process of the **same** user passes the SID comparison by definition. So
+//!     PID reuse and same-user spoofing are not ruled out. The impact stays small because the
+//!     client side is identification-only (no impersonation, see above), the only payload ever
+//!     written is the fixed [`SHOW_REQUEST`], and the only other effect is
+//!     `AllowSetForegroundWindow` for that process (a focus permission, no data). Nothing in
+//!     the design relies on this check for confidentiality or integrity.
 //!   - The mutex lives in the session-local `Local\` namespace; a process of another user in
 //!     the *same* session (e.g. `runas`) could pre-create it and make SefaVoice exit as a
 //!     "second instance" (denial of service only; nothing is sent to it unverified).

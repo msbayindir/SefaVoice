@@ -19,13 +19,22 @@
 //!   is reported as [`PlatformEvent::ElevatedForeground`] (logged without the process name)
 //!   and `true` first releases every held key (fail closed),
 //! - the **PTT watchdog** ([`InputGuard`]): while PTT is held, every ~250 ms the physical key
-//!   state is confirmed with `GetAsyncKeyState`; if it reads "up" (it also reads 0 across
-//!   UIPI/desktop boundaries, which fails safe) the key is released. It runs only while PTT is
-//!   held and never stores or logs the key code.
+//!   state is confirmed with `GetAsyncKeyState`; if it reads "up" on
+//!   [`WATCHDOG_MISSES`] consecutive probes (it also reads 0 across UIPI/desktop boundaries)
+//!   the key is released, at most ≈500 ms after the key-up was lost. One stale "up" read does
+//!   not cut speech in a game; a state that **cannot be read** releases at once. It runs only
+//!   while PTT is held and never stores or logs the key code.
 //!
 //! **Fail closed:** every way of losing input (lock, desktop switch, elevated foreground,
 //! watchdog, rebinding, failed registration, platform thread exit) ends with
-//! [`PlatformEvent::InputLost`], and the engine side closes the PTT gate on it.
+//! [`PlatformEvent::InputLost`], and the engine side closes the PTT gate on it. Only the
+//! watchdog waits for a second probe; every other input-loss event releases immediately.
+//!
+//! **Release counters** ([`ReleaseCounters`], T011-D5): per reason, how often a forced release
+//! hit a **held PTT key** (and how often hotkey registration failed), so a manual test can tell
+//! why PTT was cut. Plain counts in atomics: no key code, no timestamp, no keystroke data.
+//! Readable through `PlatformHandle`/`PlatformProxy`; logged once at thread exit at debug
+//! level as plain numbers.
 //!
 //! Decoded events go to a [`PlatformSink`] (in the app: `sv_engine::events::EventHub` + the
 //! lock-free mailbox). The sink runs on this thread and must not block. Nothing here is on the
@@ -34,6 +43,8 @@
 //! The event types, the sink trait and the request codecs are pure and unit-tested on every
 //! OS; the window itself is `cfg(windows)`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use sv_core::audio::Direction;
@@ -113,6 +124,103 @@ pub const fn wts_loses_input(code: u32) -> bool {
     matches!(code, 2 | 4 | 6 | 7)
 }
 
+/// Consecutive watchdog probes that must read "not down" before PTT is released (integrator
+/// decision, T011 small round): a single stale `GetAsyncKeyState` read must not cut speech in a
+/// game. With the default 250 ms period the release comes at most ≈500 ms after a lost key-up.
+/// An unreadable state (`None`) and every other input-loss event still release immediately.
+pub const WATCHDOG_MISSES: u8 = 2;
+
+/// Why a held PTT key was released by force (or why hotkeys stopped). No key code, no time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseReason {
+    /// The PTT watchdog read "not down" [`WATCHDOG_MISSES`] times or could not read the key.
+    Watchdog,
+    /// Desktop switch (UAC prompt, secure desktop).
+    DesktopSwitch,
+    /// Session lock / logoff / console or remote disconnect (`WM_WTSSESSION_CHANGE`).
+    SessionChange,
+    /// The foreground window became elevated.
+    ElevatedForeground,
+    /// Hotkey registration failed (neither Raw Input nor the LL hook is active).
+    RegistrationFailed,
+    /// Hotkeys were re-registered (new bindings).
+    Rebind,
+}
+
+impl ReleaseReason {
+    const COUNT: usize = 6;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Watchdog => 0,
+            Self::DesktopSwitch => 1,
+            Self::SessionChange => 2,
+            Self::ElevatedForeground => 3,
+            Self::RegistrationFailed => 4,
+            Self::Rebind => 5,
+        }
+    }
+}
+
+/// Snapshot of [`ReleaseCounters`]: plain numbers only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReleaseCounts {
+    /// Watchdog releases of a held PTT key.
+    pub watchdog: u32,
+    /// Desktop-switch releases of a held PTT key.
+    pub desktop_switch: u32,
+    /// Session-change (lock, logoff, disconnect) releases of a held PTT key.
+    pub session_change: u32,
+    /// Elevated-foreground releases of a held PTT key.
+    pub elevated_foreground: u32,
+    /// Failed hotkey registrations (counted whether or not a key was held: hotkeys are dead).
+    pub registration_failed: u32,
+    /// Re-registration releases of a held PTT key.
+    pub rebind: u32,
+}
+
+/// Lock-free per-reason counters shared between the platform thread (writer) and any reader.
+/// Relaxed atomics: independent diagnostic counts, never used for synchronisation. Saturating
+/// at `u32::MAX` is not needed in practice (one increment per forced release).
+#[derive(Default)]
+pub struct ReleaseCounters {
+    counts: [AtomicU32; ReleaseReason::COUNT],
+}
+
+impl core::fmt::Debug for ReleaseCounters {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.snapshot().fmt(f)
+    }
+}
+
+impl ReleaseCounters {
+    /// Counts one release for `reason`.
+    pub fn record(&self, reason: ReleaseReason) {
+        if let Some(c) = self.counts.get(reason.index()) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count for one reason.
+    pub fn get(&self, reason: ReleaseReason) -> u32 {
+        self.counts
+            .get(reason.index())
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    /// All counts.
+    pub fn snapshot(&self) -> ReleaseCounts {
+        ReleaseCounts {
+            watchdog: self.get(ReleaseReason::Watchdog),
+            desktop_switch: self.get(ReleaseReason::DesktopSwitch),
+            session_change: self.get(ReleaseReason::SessionChange),
+            elevated_foreground: self.get(ReleaseReason::ElevatedForeground),
+            registration_failed: self.get(ReleaseReason::RegistrationFailed),
+            rebind: self.get(ReleaseReason::Rebind),
+        }
+    }
+}
+
 /// [`InputGuard`] timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuardConfig {
@@ -138,29 +246,49 @@ const MAX_EDGES: usize = 6;
 
 /// Pure input state of the platform thread: the Raw Input [`KeyFilter`], the PTT watchdog,
 /// the elevated-foreground state and the focus-Alt suppression. Every way of losing input
-/// goes through [`Self::input_lost`] (filter reset + [`PlatformEvent::InputLost`]). Holds no
-/// key code beyond the configured bindings; logs nothing.
+/// goes through [`Self::input_lost`] (filter reset + [`PlatformEvent::InputLost`]); a forced
+/// release of a held PTT key is counted per reason in [`ReleaseCounters`]. Holds no key code
+/// beyond the configured bindings; logs nothing.
 #[derive(Debug, Clone)]
 pub struct InputGuard {
     cfg: GuardConfig,
     filter: KeyFilter,
     ptt_down: bool,
     next_probe: Option<Instant>,
+    /// Consecutive watchdog probes that read "not down" (reset by any PTT edge or release).
+    misses: u8,
     suppress_alt_until: Option<Instant>,
     elevated: bool,
+    counters: Arc<ReleaseCounters>,
 }
 
 impl InputGuard {
-    /// New guard.
+    /// New guard with its own counters.
     pub fn new(bindings: KeyBindings, cfg: GuardConfig) -> Self {
+        Self::with_counters(bindings, cfg, Arc::default())
+    }
+
+    /// New guard that counts forced releases into `counters` (shared with readers).
+    pub fn with_counters(
+        bindings: KeyBindings,
+        cfg: GuardConfig,
+        counters: Arc<ReleaseCounters>,
+    ) -> Self {
         Self {
             cfg,
             filter: KeyFilter::new(bindings),
             ptt_down: false,
             next_probe: None,
+            misses: 0,
             suppress_alt_until: None,
             elevated: false,
+            counters,
         }
+    }
+
+    /// Forced-release counters.
+    pub const fn counters(&self) -> &Arc<ReleaseCounters> {
+        &self.counters
     }
 
     /// Current bindings.
@@ -201,6 +329,7 @@ impl InputGuard {
     ) {
         if slot == Slot::Ptt {
             self.ptt_down = pressed;
+            self.misses = 0;
             self.next_probe = pressed
                 .then(|| now.checked_add(self.cfg.probe_interval))
                 .flatten();
@@ -293,17 +422,39 @@ impl InputGuard {
         self.edge(slot, pressed, now, out);
     }
 
-    /// Input may be lost: forget held keys, stop the watchdog, release everything.
+    /// Input may be lost: forget held keys, stop the watchdog, release everything. Not
+    /// counted (platform thread exit); the counted reasons use their own methods.
     pub fn input_lost(&mut self, out: &mut dyn FnMut(PlatformEvent)) {
+        self.release(None, out);
+    }
+
+    fn release(&mut self, reason: Option<ReleaseReason>, out: &mut dyn FnMut(PlatformEvent)) {
+        if self.ptt_down
+            && let Some(r) = reason
+        {
+            self.counters.record(r);
+        }
         self.filter.reset();
         self.ptt_down = false;
         self.next_probe = None;
+        self.misses = 0;
         out(PlatformEvent::InputLost);
     }
 
     /// Desktop switch (UAC prompt, secure desktop, lock screen).
     pub fn desktop_switch(&mut self, out: &mut dyn FnMut(PlatformEvent)) {
-        self.input_lost(out);
+        self.release(Some(ReleaseReason::DesktopSwitch), out);
+    }
+
+    /// Session lock / logoff / console or remote disconnect ([`wts_loses_input`]).
+    pub fn session_change(&mut self, out: &mut dyn FnMut(PlatformEvent)) {
+        self.release(Some(ReleaseReason::SessionChange), out);
+    }
+
+    /// Hotkey registration failed (the engine side releases on
+    /// [`PlatformEvent::HotkeyRegistration`] `ok = false`); counted for diagnostics only.
+    pub fn registration_failed(&self) {
+        self.counters.record(ReleaseReason::RegistrationFailed);
     }
 
     /// Foreground elevation changed. `true` releases first (the key-up from an elevated window
@@ -314,7 +465,7 @@ impl InputGuard {
         }
         self.elevated = elevated;
         if elevated {
-            self.input_lost(out);
+            self.release(Some(ReleaseReason::ElevatedForeground), out);
         }
         out(PlatformEvent::ElevatedForeground(elevated));
     }
@@ -322,7 +473,7 @@ impl InputGuard {
     /// New bindings: held keys may never report their release under them.
     pub fn set_bindings(&mut self, bindings: KeyBindings, out: &mut dyn FnMut(PlatformEvent)) {
         self.filter = KeyFilter::new(bindings);
-        self.input_lost(out);
+        self.release(Some(ReleaseReason::Rebind), out);
     }
 
     /// A "show window" request (tray, second instance, tray loss): start ignoring Alt presses
@@ -332,8 +483,13 @@ impl InputGuard {
     }
 
     /// Watchdog timer. `key_down`: the physical state of [`Self::probe_key`]
-    /// (`GetAsyncKeyState`; `None` if it could not be read). Anything but "still down" releases
-    /// (fail closed). Returns whether input was declared lost.
+    /// (`GetAsyncKeyState`; `None` if it could not be read).
+    /// - "still down": stays open, the miss count is cleared;
+    /// - "not down": stays open until [`WATCHDOG_MISSES`] consecutive probes agree, then
+    ///   releases (one stale read does not cut speech);
+    /// - unreadable (`None`): releases at once (fail closed).
+    ///
+    /// Returns whether input was declared lost.
     pub fn probe(
         &mut self,
         now: Instant,
@@ -346,11 +502,22 @@ impl InputGuard {
         if now < due {
             return false;
         }
-        if self.ptt_down && key_down == Some(true) {
-            self.next_probe = now.checked_add(self.cfg.probe_interval);
-            return false;
+        match key_down {
+            Some(true) if self.ptt_down => {
+                self.misses = 0;
+                self.next_probe = now.checked_add(self.cfg.probe_interval);
+                return false;
+            }
+            Some(false) if self.ptt_down => {
+                self.misses = self.misses.saturating_add(1);
+                if self.misses < WATCHDOG_MISSES {
+                    self.next_probe = now.checked_add(self.cfg.probe_interval);
+                    return false;
+                }
+            }
+            _ => {}
         }
-        self.input_lost(out);
+        self.release(Some(ReleaseReason::Watchdog), out);
         true
     }
 }
@@ -482,9 +649,10 @@ mod win {
     use windows::core::w;
 
     use super::{
-        GuardConfig, InputGuard, PlatformEvent, PlatformSink, WM_SV_BINDINGS, WM_SV_DEVICE,
-        WM_SV_HOTKEY, WM_SV_NETWORK, WM_SV_POWER, WM_SV_SHOW, WM_SV_SHUTDOWN, WM_SV_TRAY,
-        WM_SV_TRAY_STATE, decode_device, encode_device, slot_from_code, wts_loses_input,
+        GuardConfig, InputGuard, PlatformEvent, PlatformSink, ReleaseCounters, ReleaseCounts,
+        WM_SV_BINDINGS, WM_SV_DEVICE, WM_SV_HOTKEY, WM_SV_NETWORK, WM_SV_POWER, WM_SV_SHOW,
+        WM_SV_SHUTDOWN, WM_SV_TRAY, WM_SV_TRAY_STATE, decode_device, encode_device, slot_from_code,
+        wts_loses_input,
     };
     use crate::ll_hook::LlHook;
     use crate::network::NetworkRegistration;
@@ -531,6 +699,7 @@ mod win {
         bindings: Arc<Mutex<Option<KeyBindings>>>,
         alive: Arc<AtomicBool>,
         tray: Arc<AtomicBool>,
+        counters: Arc<ReleaseCounters>,
     }
 
     impl core::fmt::Debug for PlatformProxy {
@@ -595,6 +764,11 @@ mod win {
         pub fn tray_active(&self) -> bool {
             self.alive.load(Ordering::Acquire) && self.tray.load(Ordering::Acquire)
         }
+
+        /// Forced PTT releases per reason so far (T011-D5; plain counts, lock-free).
+        pub fn release_counts(&self) -> ReleaseCounts {
+            self.counters.snapshot()
+        }
     }
 
     /// Running platform thread. Dropping it stops and joins the thread.
@@ -620,10 +794,12 @@ mod win {
             let bindings = Arc::new(Mutex::new(None));
             let alive = Arc::new(AtomicBool::new(false));
             let tray = Arc::new(AtomicBool::new(false));
+            let counters = Arc::new(ReleaseCounters::default());
             let shared = Shared {
                 pending: bindings.clone(),
                 alive: alive.clone(),
                 tray: tray.clone(),
+                counters: counters.clone(),
             };
             let thread = std::thread::Builder::new()
                 .name("sv-platform".to_owned())
@@ -636,6 +812,7 @@ mod win {
                         bindings,
                         alive,
                         tray,
+                        counters,
                     },
                     thread: Some(thread),
                 }),
@@ -655,6 +832,11 @@ mod win {
         pub fn tray_active(&self) -> bool {
             self.proxy.tray_active()
         }
+
+        /// See [`PlatformProxy::release_counts`].
+        pub fn release_counts(&self) -> ReleaseCounts {
+            self.proxy.release_counts()
+        }
     }
 
     impl Drop for PlatformHandle {
@@ -671,6 +853,7 @@ mod win {
         pending: Arc<Mutex<Option<KeyBindings>>>,
         alive: Arc<AtomicBool>,
         tray: Arc<AtomicBool>,
+        counters: Arc<ReleaseCounters>,
     }
 
     /// Per-thread state reached from the window procedure.
@@ -783,6 +966,9 @@ mod win {
             }
             self.update_hooks();
             let ok = !b.classes().any() || raw_ok || self.ll.is_some();
+            if !ok {
+                self.guard.registration_failed();
+            }
             self.emit(PlatformEvent::HotkeyRegistration { ok });
         }
 
@@ -1023,7 +1209,7 @@ mod win {
             }),
             WM_WTSSESSION_CHANGE => {
                 if u32::try_from(w.0).is_ok_and(wts_loses_input) {
-                    with_state(|st| st.with_guard(|g, out| g.input_lost(out)));
+                    with_state(|st| st.with_guard(|g, out| g.session_change(out)));
                 }
             }
             WM_TIMER if w.0 == TIMER_ID => with_state(State::on_timer),
@@ -1101,7 +1287,11 @@ mod win {
         let mut state = State {
             hwnd,
             sink,
-            guard: InputGuard::new(KeyBindings::default(), GuardConfig::default()),
+            guard: InputGuard::with_counters(
+                KeyBindings::default(),
+                GuardConfig::default(),
+                shared.counters.clone(),
+            ),
             registered: KeyBindings::default(),
             ll_enabled: cfg.ll_hook,
             ll: None,
@@ -1145,6 +1335,17 @@ mod win {
         // SAFETY: own window on this thread; destroyed once, after every registration that
         // targets it was removed.
         let _ = unsafe { DestroyWindow(hwnd) };
+        // T011-D5: why PTT was cut during this run (plain counts; no key, no time).
+        let c = shared.counters.snapshot();
+        tracing::debug!(
+            watchdog = c.watchdog,
+            desktop_switch = c.desktop_switch,
+            session_change = c.session_change,
+            elevated_foreground = c.elevated_foreground,
+            registration_failed = c.registration_failed,
+            rebind = c.rebind,
+            "platform: forced ptt releases"
+        );
         tracing::info!("platform: thread stopped");
     }
 }
@@ -1266,9 +1467,14 @@ mod tests {
     }
 
     /// H1(c): the watchdog runs only while PTT is held, keeps a still-held key open and
-    /// releases when the key reads up (or cannot be read).
+    /// releases when the key reads up on [`WATCHDOG_MISSES`] consecutive probes (or at once
+    /// when it cannot be read).
     #[test]
     fn ptt_watchdog_confirms_or_releases() {
+        assert_eq!(
+            WATCHDOG_MISSES, 2,
+            "integrator decision: two probes (≈500 ms)"
+        );
         let t0 = Instant::now();
         let mut g = guard(Hotkey::Keyboard(F13));
         let mut out = Vec::new();
@@ -1285,13 +1491,61 @@ mod tests {
             assert_eq!(g.next_probe(), Some(t + MS(250)));
         }
         assert_eq!(out, [PTT_DOWN], "held key stays open, no spurious edge");
-        // Key reads up (lost key-up): released.
-        assert!(g.probe(t0 + MS(2_250), Some(false), &mut |e| out.push(e)));
+        // Key reads up (lost key-up): the first "up" is not trusted yet (stale read)...
+        assert!(!g.probe(t0 + MS(2_250), Some(false), &mut |e| out.push(e)));
+        assert_eq!(out, [PTT_DOWN], "one miss keeps the gate open");
+        assert!(g.ptt_down());
+        assert_eq!(
+            g.next_probe(),
+            Some(t0 + MS(2_500)),
+            "re-armed after a miss"
+        );
+        // ...the second consecutive "up" releases.
+        assert!(g.probe(t0 + MS(2_500), Some(false), &mut |e| out.push(e)));
         assert_eq!(out[1..], [PlatformEvent::InputLost]);
         assert_eq!(g.next_probe(), None, "stops when released");
-        // Unknown state also releases (fail closed).
-        press(&mut g, t0 + MS(3_000), &mut out);
-        assert!(g.probe(t0 + MS(3_300), None, &mut |e| out.push(e)));
+        assert_eq!(g.counters().get(ReleaseReason::Watchdog), 1);
+        // Misses must be consecutive: up, down, up does not release.
+        press(&mut g, t0 + MS(2_600), &mut out);
+        let n = out.len();
+        assert!(!g.probe(t0 + MS(2_850), Some(false), &mut |e| out.push(e)));
+        assert!(!g.probe(t0 + MS(3_100), Some(true), &mut |e| out.push(e)));
+        assert!(!g.probe(t0 + MS(3_350), Some(false), &mut |e| out.push(e)));
+        assert_eq!(out.len(), n, "non-consecutive misses keep the gate open");
+        assert!(g.probe(t0 + MS(3_600), Some(false), &mut |e| out.push(e)));
+        assert_eq!(out.last(), Some(&PlatformEvent::InputLost));
+        // Unknown state releases at once (fail closed), even right after a miss.
+        press(&mut g, t0 + MS(3_700), &mut out);
+        let n = out.len();
+        assert!(g.probe(t0 + MS(3_950), None, &mut |e| out.push(e)));
+        assert_eq!(
+            out[n..],
+            [PlatformEvent::InputLost],
+            "unreadable: no second probe"
+        );
+        press(&mut g, t0 + MS(4_000), &mut out);
+        assert!(!g.probe(t0 + MS(4_250), Some(false), &mut |e| out.push(e)));
+        assert!(g.probe(t0 + MS(4_500), None, &mut |e| out.push(e)));
+        assert_eq!(out.last(), Some(&PlatformEvent::InputLost));
+        assert_eq!(g.counters().get(ReleaseReason::Watchdog), 4);
+        // Another input-loss event after one miss still releases immediately.
+        press(&mut g, t0 + MS(5_000), &mut out);
+        assert!(!g.probe(t0 + MS(5_250), Some(false), &mut |e| out.push(e)));
+        let n = out.len();
+        g.desktop_switch(&mut |e| out.push(e));
+        assert_eq!(out[n..], [PlatformEvent::InputLost]);
+        assert_eq!(g.next_probe(), None);
+        // A miss before a release + new press is forgotten (the count restarts per press).
+        press(&mut g, t0 + MS(5_500), &mut out);
+        assert!(!g.probe(t0 + MS(5_750), Some(false), &mut |e| out.push(e)));
+        g.keyboard(F13, 0x64, RI_KEY_BREAK, t0 + MS(5_800), &mut |e| {
+            out.push(e)
+        });
+        press(&mut g, t0 + MS(5_900), &mut out);
+        let n = out.len();
+        assert!(!g.probe(t0 + MS(6_150), Some(false), &mut |e| out.push(e)));
+        assert_eq!(out.len(), n, "miss count restarts with a new press");
+        assert!(g.probe(t0 + MS(6_400), Some(false), &mut |e| out.push(e)));
         assert_eq!(out.last(), Some(&PlatformEvent::InputLost));
         // Normal release stops the watchdog.
         press(&mut g, t0 + MS(4_000), &mut out);
@@ -1314,8 +1568,82 @@ mod tests {
         let mut out = Vec::new();
         g.hook_edge(Slot::Ptt, true, t0, &mut |e| out.push(e));
         assert_eq!(g.next_probe(), Some(t0 + MS(250)));
-        assert!(g.probe(t0 + MS(250), Some(false), &mut |e| out.push(e)));
+        assert!(!g.probe(t0 + MS(250), Some(false), &mut |e| out.push(e)));
+        assert!(g.probe(t0 + MS(500), Some(false), &mut |e| out.push(e)));
         assert_eq!(out, [PTT_DOWN, PlatformEvent::InputLost]);
+    }
+
+    /// T011-D5: every forced release of a **held** PTT key is counted under its own reason;
+    /// releases with nothing held, normal key-ups and thread exit are not; registration
+    /// failures are always counted. The counters are shared (readable from another owner).
+    #[test]
+    fn release_counters_per_reason() {
+        let t0 = Instant::now();
+        let counters = Arc::new(ReleaseCounters::default());
+        let mut g = InputGuard::with_counters(
+            KeyBindings {
+                ptt: Some(Hotkey::Keyboard(F13)),
+                mute: None,
+                deafen: None,
+            },
+            GuardConfig::default(),
+            counters.clone(),
+        );
+        let mut out = Vec::new();
+        let mut sink = |e| out.push(e);
+        // Nothing held: no count for any reason.
+        g.desktop_switch(&mut sink);
+        g.session_change(&mut sink);
+        g.elevated_foreground(true, &mut sink);
+        g.elevated_foreground(false, &mut sink);
+        g.set_bindings(g.bindings(), &mut sink);
+        g.input_lost(&mut sink);
+        assert_eq!(counters.snapshot(), ReleaseCounts::default());
+        // Held: one count per reason.
+        let held = |g: &mut InputGuard, t: u64| {
+            g.keyboard(F13, 0x64, 0, t0 + MS(t), &mut |_| {});
+            assert!(g.ptt_down());
+        };
+        held(&mut g, 10);
+        g.desktop_switch(&mut |_| {});
+        held(&mut g, 20);
+        g.session_change(&mut |_| {});
+        held(&mut g, 30);
+        g.session_change(&mut |_| {});
+        held(&mut g, 40);
+        g.elevated_foreground(true, &mut |_| {});
+        g.elevated_foreground(false, &mut |_| {});
+        held(&mut g, 50);
+        g.set_bindings(g.bindings(), &mut |_| {});
+        held(&mut g, 60);
+        assert!(g.probe(t0 + MS(310), None, &mut |_| {}));
+        // Normal release and thread exit: not counted.
+        held(&mut g, 400);
+        g.keyboard(F13, 0x64, RI_KEY_BREAK, t0 + MS(410), &mut |_| {});
+        held(&mut g, 420);
+        g.input_lost(&mut |_| {});
+        g.registration_failed();
+        g.registration_failed();
+        assert_eq!(
+            counters.snapshot(),
+            ReleaseCounts {
+                watchdog: 1,
+                desktop_switch: 1,
+                session_change: 2,
+                elevated_foreground: 1,
+                registration_failed: 2,
+                rebind: 1,
+            }
+        );
+        assert!(Arc::ptr_eq(g.counters(), &counters));
+        // Debug is plain numbers (no key code, no time).
+        let s = format!("{counters:?}");
+        assert_eq!(
+            s,
+            "ReleaseCounts { watchdog: 1, desktop_switch: 1, session_change: 2, \
+             elevated_foreground: 1, registration_failed: 2, rebind: 1 }"
+        );
+        assert!(!s.contains("124") && !s.contains("7C"));
     }
 
     /// Rebinding releases (held keys may never report their release under new bindings).
@@ -1359,6 +1687,16 @@ mod tests {
         // Same through the LL hook path.
         g.hook_edge(Slot::Ptt, true, t0 + MS(32), &mut |e| out.push(e));
         assert!(out.is_empty(), "{out:?}");
+        // T011-D1: a release through the LL hook path is never suppressed, not even inside
+        // the focus-Alt window (fail closed). Nothing was held here (the press was dropped),
+        // so the release reaches the engine as a plain up edge.
+        g.hook_edge(Slot::Ptt, false, t0 + MS(33), &mut |e| out.push(e));
+        assert_eq!(
+            out,
+            [PTT_UP],
+            "hook release suppressed in the focus-Alt window"
+        );
+        out.clear();
         // Non-Alt keys are not suppressed.
         g.keyboard(F13, 0x64, 0, t0 + MS(40), &mut |e| out.push(e));
         assert_eq!(
@@ -1378,6 +1716,20 @@ mod tests {
             out.push(e)
         });
         assert_eq!(out, [PTT_DOWN, PTT_UP]);
+        // T011-D1, LL hook path: a real Alt press through the hook after the window, then a
+        // new show request, then the hook's release inside it: the release passes and stops
+        // the watchdog.
+        out.clear();
+        g.hook_edge(Slot::Ptt, true, t0 + MS(2_200), &mut |e| out.push(e));
+        assert!(g.ptt_down());
+        g.show_requested(t0 + MS(2_300));
+        g.hook_edge(Slot::Ptt, false, t0 + MS(2_350), &mut |e| out.push(e));
+        assert_eq!(out, [PTT_DOWN, PTT_UP], "hook release suppressed");
+        assert!(!g.ptt_down());
+        assert_eq!(g.next_probe(), None);
+        // A press through the hook inside the window is still dropped.
+        g.hook_edge(Slot::Ptt, true, t0 + MS(2_400), &mut |e| out.push(e));
+        assert_eq!(out.len(), 2);
     }
 
     /// The guard's and the decoded report's `Debug` print no key code.
