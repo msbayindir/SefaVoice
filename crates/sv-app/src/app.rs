@@ -178,10 +178,17 @@ pub struct SefaApp {
     pub response_copied: bool,
     /// Host: yapıştırılan yanıt kodu.
     pub response_input: String,
-    /// "Dış adresimi otomatik bul" (STUN). Kalıcı değil: her açılışta kapalı (T010 kararı).
+    /// "Dış adresimi otomatik bul" (STUN). T016-A: onay `settings.network`'te saklanır ve
+    /// açılışta oradan okunur (varsayılan kapalı; açılışta sorgu yapılmaz). Değiştirmek için
+    /// [`Self::set_stun_enabled`].
     pub stun_enabled: bool,
     /// STUN sunucusu (boş = önerilen varsayılan).
     pub stun_server: String,
+    /// STUN seçimi dolu kuyruk yüzünden motora henüz verilemedi (özellikle geri alma; yeniden
+    /// denenir).
+    pub stun_pending: bool,
+    /// T016-A: sabit port alınamadı, bu çalıştırmada rastgele port kullanılıyor.
+    pub port_fallback: bool,
     pub peer_addr_input: String,
     /// Elle girilen internet adresi (isteğe bağlı; yalnız bellekte, loglanmaz).
     pub internet_addr_input: String,
@@ -280,6 +287,8 @@ impl SefaApp {
             SettingsSaver::start(None, LoadNote::Ok, true),
         );
         let mode = vm::settings::effective_mode(settings.settings.voice.ns_mode);
+        // T016-A: kalıcı STUN onayı (geçersiz sunucu = onay yok).
+        let stun_consent = vm::settings::stun_consent(&settings.settings.network);
         Self {
             show_firewall_note: false,
             handle: None,
@@ -291,8 +300,11 @@ impl SefaApp {
             response: None,
             response_copied: false,
             response_input: String::new(),
-            stun_enabled: false,
-            stun_server: String::from(sv_net::discovery::stun::DEFAULT_STUN_SERVER),
+            stun_enabled: stun_consent.is_some(),
+            stun_server: stun_consent
+                .unwrap_or_else(|| vm::settings::stun_server_text(&settings.settings.network)),
+            stun_pending: false,
+            port_fallback: false,
             peer_addr_input: String::new(),
             internet_addr_input: String::new(),
             invite_extra: Vec::new(),
@@ -590,6 +602,7 @@ impl SefaApp {
         });
         match started {
             Ok(h) => {
+                self.port_fallback = vm::warnings::port_fell_back(port, h.status().local_port);
                 self.handle = Some(h);
                 self.session_settings = Some(self.settings.clone());
                 self.refresh_lan_ip();
@@ -602,6 +615,7 @@ impl SefaApp {
                 {
                     self.message = Some((BUSY_TEXT, true));
                 }
+                // Kalıcı onay motora verilir; sorgu yalnız oda/katılma/eşleşmiş aramada.
                 if self.stun_enabled {
                     self.apply_stun();
                 }
@@ -1110,19 +1124,54 @@ impl SefaApp {
         }
     }
 
+    /// STUN kutusu (T016-A): seçim ayarlara kaydedilir (onay, verildiği sunucuyla) ve motora
+    /// verilir. Kutuyu kaldırmak onayı geri alır, motoru kapatır ve süren sorguyu iptal eder.
+    /// Geçersiz sunucu: kutu kapalı kalır, hiçbir şey kaydedilmez.
+    pub fn set_stun_enabled(&mut self, on: bool) {
+        match vm::settings::record_stun_choice(
+            &mut self.settings.settings.network,
+            on,
+            &self.stun_server,
+        ) {
+            Ok(changed) => {
+                self.stun_enabled = on;
+                if on && let Some(s) = vm::settings::stun_consent(&self.settings.settings.network) {
+                    self.stun_server = s;
+                }
+                if changed {
+                    self.settings_changed();
+                }
+            }
+            Err(msg) => {
+                self.stun_enabled = false;
+                self.message = Some((msg, true));
+            }
+        }
+        self.apply_stun();
+    }
+
+    /// Geçerli STUN seçimini motora verir (oturum yoksa başlarken verilir). Dolu kuyrukta
+    /// [`Self::stun_pending`] ile sonraki karede yeniden denenir: geri alma kaybolmaz.
     pub fn apply_stun(&mut self) {
+        self.stun_pending = false;
         let Some(h) = self.handle.as_ref() else {
             return;
         };
         let server = self.stun_enabled.then_some(self.stun_server.as_str());
         match h.set_stun(server) {
             Ok(true) => {}
-            Ok(false) => self.message = Some((BUSY_TEXT, true)),
+            Ok(false) => self.stun_pending = true,
             Err(_) => {
-                self.message = Some((
-                    "Sunucu adresi anlaşılamadı. Örnek: stun.cloudflare.com:3478",
-                    true,
-                ));
+                // Kayıt öncesi aynı doğrulamadan geçti; yine de reddedilirse onay geri alınır
+                // ve motor kapalı kalır.
+                self.stun_enabled = false;
+                self.message = Some((vm::settings::STUN_SERVER_INVALID, true));
+                if vm::settings::record_stun_choice(&mut self.settings.settings.network, false, "")
+                    == Ok(true)
+                {
+                    self.settings_changed();
+                }
+                self.stun_pending = true;
             }
         }
     }
@@ -1315,6 +1364,12 @@ impl eframe::App for SefaApp {
             self.key_note = Some("Tuş beklenirken süre doldu; yeniden deneyin.");
         }
         self.poll_devices();
+        if self.stun_pending {
+            self.apply_stun();
+            if self.stun_pending {
+                ctx.request_repaint_after(Duration::from_millis(10));
+            }
+        }
         self.platform_logic(ctx);
         #[cfg(target_os = "macos")]
         self.stream_lost_logic(ctx);

@@ -195,9 +195,10 @@ pub const STUN_DEFAULT_PORT: u16 = 3478;
 /// Sunucu metninin üst sınırı (DNS adı 253 + `:port`).
 pub const MAX_STUN_SERVER_LEN: usize = 260;
 
-/// STUN ayarı. **Varsayılan kapalıdır** ve kalıcı saklanmaz (her açılışta kapalı başlar;
-/// kalıcı ayar T012'de sorulur). Kapalıyken [`Self::server`] `None` döner: çağıran hiçbir
-/// DNS/ağ işlemi yapmaz.
+/// STUN ayarı. **Varsayılan kapalıdır**. Kullanıcının onayını (verildiği sunucuyla) uygulama
+/// ayar dosyasında saklar ve açılışta bu doğrulamadan geçirerek verir (T016-A); bu tür yalnız
+/// bellekte durur. Kapalıyken [`Self::server`] `None` döner: çağıran hiçbir DNS/ağ işlemi
+/// yapmaz.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct StunConfig {
     server: Option<String>,

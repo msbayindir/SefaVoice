@@ -20,7 +20,8 @@ use sv_core::net::transport::{DatagramChannels, PathStats, Transport, TransportE
 use sv_core::redact::{LegId, PeerAddr, PublicKey, SasWords, SecretBytes, SecretString};
 use sv_core::signal::WakeSignal;
 use sv_engine::session::{
-    LinkKind, MediaParts, NetAction, PeerLink, Session, SessionConfig, SessionEvent, text,
+    CodeNote, LinkKind, MediaParts, NetAction, OwnCodeWarning, PeerLink, Session, SessionConfig,
+    SessionEvent, StunOutcome, text,
 };
 use sv_net::error::NetError;
 use sv_net::invite::HostInvite;
@@ -801,10 +802,16 @@ fn join_error_messages() {
         assert!(r.errors().contains(&want), "{err:?}");
     }
     // Ulaşılamadı (T010): katılımcı yanıt kodunu gösterip bekler ve geri çekilerek yeniden
-    // dener; davet süresi dolunca "güvenlik duvarı".
+    // dener; davet süresi dolunca "güvenlik duvarı". Davette dış adres var (T016-A: yalnız ev
+    // içi adresli davetin metinleri `lan_only_invite_*` testlerinde).
     for err in [NetError::Timeout, NetError::ConnectFailed] {
         let mut r = Rig::new(store(None));
-        let code = invite_text(key(BIG_PEER), addr(), Duration::from_secs(300), unix_now());
+        let code = invite_text(
+            key(BIG_PEER),
+            sock("203.0.113.70:47000"),
+            Duration::from_secs(300),
+            unix_now(),
+        );
         r.cmd(SessionCommand::JoinWithInvite(code));
         assert!(
             r.actions
@@ -3001,13 +3008,15 @@ fn key_mismatch_with_addresses_left_is_not_fatal() {
         "198.51.100.4:47000",
     ];
     let (mut r, p) = connected_decider(&stored_list);
+    // Ev içi adresler (T016-A): kalıcı kayıtta dış adreslerin arkasına düşer, kayıt (4 dış
+    // adres) değişmez; halka 4 kayıtlı + 6 öğrenilmiş = 10 adres kalır.
     let learned = [
-        "203.0.113.31:47000",
-        "203.0.113.32:47000",
-        "203.0.113.33:47000",
-        "203.0.113.34:47000",
-        "203.0.113.35:47000",
-        "203.0.113.36:47000",
+        "10.0.0.31:47000",
+        "10.0.0.32:47000",
+        "10.0.0.33:47000",
+        "10.0.0.34:47000",
+        "10.0.0.35:47000",
+        "10.0.0.36:47000",
     ];
     p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
         candidates: cand_list(&learned),
@@ -3228,4 +3237,340 @@ fn skipped_address_list_is_bounded_and_drops_the_oldest() {
         addrs.contains(&sock(list[0])),
         "en eski eleme düşmedi: {addrs:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// T016-A: yalnız ev içi adresli kod uyarıları, dış adres yenileme, adres kalıcılığı
+// ---------------------------------------------------------------------------
+
+/// Katılımcı: davette yalnız ev içi adres var → ilk ulaşılamama ve bekleme sonu metinleri bunu
+/// söyler ("güvenlik duvarı" değil). Host'un kararı (ölümcül hata) kendi metnini korur.
+#[test]
+fn lan_only_invite_joiner_texts() {
+    for lan in ["192.168.1.20:47000", "[fe80::1]:47000", "[fd00::5]:47000"] {
+        let mut r = Rig::with(store(None), t010_cfg());
+        let code = invite_text(
+            key(BIG_PEER),
+            sock(lan),
+            Duration::from_secs(300),
+            unix_now(),
+        );
+        r.cmd(SessionCommand::JoinWithInvite(code));
+        let Some(g) = r.last_dial_generation() else {
+            // Bağlantı-yerel IPv6 aday kanonik biçimden geçmez (kapsam kimliği; T007H-D3).
+            assert!(r.errors().contains(&text::NO_CANDIDATES), "{lan}");
+            continue;
+        };
+        r.s.dial_result(g, Err(NetError::Timeout), r.now);
+        r.pump();
+        assert_eq!(r.s.state(), SessionState::Connecting, "{lan}");
+        assert!(
+            r.errors().contains(&text::PEER_INVITE_LAN_ONLY_WAIT),
+            "{lan}"
+        );
+        assert!(!r.errors().contains(&text::WAITING_FOR_HOST), "{lan}");
+        r.advance(Duration::from_secs(301));
+        assert_eq!(r.s.state(), SessionState::Idle, "{lan}");
+        assert!(r.errors().contains(&text::PEER_INVITE_LAN_ONLY), "{lan}");
+        assert!(!r.errors().contains(&text::FIREWALL), "{lan}");
+    }
+    // Bekleme sonu dial hatasıyla gelirse de aynı metin.
+    let mut r = Rig::with(store(None), t010_cfg());
+    let code = invite_text(key(BIG_PEER), addr(), Duration::from_secs(300), unix_now());
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    let g = r.last_dial_generation().unwrap();
+    r.now += Duration::from_secs(301);
+    r.s.dial_result(g, Err(NetError::ConnectFailed), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert!(r.errors().contains(&text::PEER_INVITE_LAN_ONLY));
+    // Ölümcül hata: kendi metni.
+    let mut r = Rig::with(store(None), t010_cfg());
+    let code = invite_text(key(BIG_PEER), addr(), Duration::from_secs(300), unix_now());
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    let g = r.last_dial_generation().unwrap();
+    r.s.dial_result(
+        g,
+        Err(NetError::AuthRejected(AuthResultCode::InviteAlreadyUsed)),
+        r.now,
+    );
+    r.pump();
+    assert!(r.errors().contains(&text::INVITE_USED));
+    assert!(!r.errors().contains(&text::PEER_INVITE_LAN_ONLY));
+    // Dış adresli davet: eski metinler (geri dönüş yok).
+    let mut r = Rig::with(store(None), t010_cfg());
+    let code = invite_text(
+        key(BIG_PEER),
+        sock("203.0.113.70:47000"),
+        Duration::from_secs(300),
+        unix_now(),
+    );
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    let g = r.last_dial_generation().unwrap();
+    r.s.dial_result(g, Err(NetError::Timeout), r.now);
+    r.pump();
+    assert!(r.errors().contains(&text::WAITING_FOR_HOST));
+    assert!(!r.errors().contains(&text::PEER_INVITE_LAN_ONLY_WAIT));
+}
+
+/// Host: yanıt kodunda yalnız ev içi adres var ve ulaşılamadı → açıklayıcı metin, oda açık.
+#[test]
+fn lan_only_response_host_text() {
+    for (joiner, want, not) in [
+        (
+            "192.168.7.9:51000",
+            text::RESPONSE_LAN_ONLY,
+            text::RESPONSE_UNREACHABLE,
+        ),
+        (
+            "203.0.113.9:51000",
+            text::RESPONSE_UNREACHABLE,
+            text::RESPONSE_LAN_ONLY,
+        ),
+        // Paylaşılan/overlay (ör. Tailscale) ev içi sayılmaz.
+        (
+            "100.64.3.4:51000",
+            text::RESPONSE_UNREACHABLE,
+            text::RESPONSE_LAN_ONLY,
+        ),
+    ] {
+        let mut r = Rig::with(store(None), t010_cfg());
+        r.cmd(SessionCommand::CreateRoom);
+        r.s.invite_created(Ok(SecretString::new("x".into())));
+        r.pump();
+        r.cmd(SessionCommand::AcceptInviteResponse(response_text(
+            key(LOCAL),
+            key(BIG_PEER),
+            sock(joiner),
+        )));
+        let g = r
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                NetAction::DialJoiner { generation, .. } => Some(*generation),
+                _ => None,
+            })
+            .unwrap();
+        r.s.dial_result(g, Err(NetError::Timeout), r.now);
+        r.pump();
+        assert!(r.errors().contains(&want), "{joiner}");
+        assert!(!r.errors().contains(&not), "{joiner}");
+        assert_eq!(r.s.state(), SessionState::Listening, "{joiner}");
+    }
+}
+
+/// Kendi kodumuzun uyarısı yalnız kod kullanımdayken görünür; eski/başarısız kod not bırakmaz.
+#[test]
+fn own_code_warning_follows_code_lifecycle() {
+    let lan_off = CodeNote {
+        lan_only: true,
+        stun: StunOutcome::Off,
+    };
+    let failed = CodeNote {
+        lan_only: false,
+        stun: StunOutcome::Failed,
+    };
+    let found = CodeNote {
+        lan_only: false,
+        stun: StunOutcome::Found,
+    };
+    // Host: oda açık → uyarı; bağlantı gelince → yok.
+    let mut r = Rig::with(store(None), t010_cfg());
+    assert_eq!(r.s.own_code_warning(), None);
+    r.cmd(SessionCommand::CreateRoom);
+    r.s.invite_created_noted(Ok(SecretString::new("x".into())), lan_off);
+    r.pump();
+    assert!(r.has_event(|e| matches!(e, SessionEvent::InviteReady(_))));
+    assert_eq!(r.s.own_code_warning(), Some(OwnCodeWarning::LanOnlyStunOff));
+    let (l, _p) = FakeLink::invited(key(BIG_PEER), false, [1, 2, 3, 4]);
+    r.incoming(l);
+    assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
+    assert_eq!(r.s.own_code_warning(), None);
+    // Yeni oda eski notu taşımaz; dış adres bulunduysa uyarı yok.
+    let mut r = Rig::with(store(None), t010_cfg());
+    r.cmd(SessionCommand::CreateRoom);
+    r.s.invite_created_noted(Ok(SecretString::new("x".into())), lan_off);
+    r.pump();
+    r.cmd(SessionCommand::CancelInvite);
+    assert_eq!(r.s.own_code_warning(), None);
+    r.cmd(SessionCommand::CreateRoom);
+    assert_eq!(r.s.own_code_warning(), None, "yeni oda eski notu gösterdi");
+    r.s.invite_created_noted(Ok(SecretString::new("x".into())), found);
+    r.pump();
+    assert_eq!(r.s.own_code_warning(), None);
+    // Davet üretilemedi: not yok.
+    let mut r = Rig::with(store(None), t010_cfg());
+    r.cmd(SessionCommand::CreateRoom);
+    r.s.invite_created_noted(Err(NetError::ConnectFailed), lan_off);
+    r.pump();
+    assert_eq!(r.s.own_code_warning(), None);
+    // Oda kapandıktan sonra gelen davet sonucu not bırakmaz.
+    let mut r = Rig::with(store(None), t010_cfg());
+    r.cmd(SessionCommand::CreateRoom);
+    r.cmd(SessionCommand::CancelInvite);
+    r.s.invite_created_noted(Ok(SecretString::new("x".into())), lan_off);
+    r.pump();
+    r.cmd(SessionCommand::CreateRoom);
+    assert_eq!(r.s.own_code_warning(), None);
+    // Katılımcı: yanıt kodu üretildi, STUN yanıtsız → uyarı; iptal → yok.
+    let mut r = Rig::with(store(None), t010_cfg());
+    let code = invite_text(key(BIG_PEER), addr(), Duration::from_secs(300), unix_now());
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    r.s.response_created_noted(Ok(SecretString::new("SVR1X".into())), failed);
+    r.pump();
+    assert!(r.has_event(|e| matches!(e, SessionEvent::ResponseReady(_))));
+    assert_eq!(r.s.own_code_warning(), Some(OwnCodeWarning::StunFailed));
+    r.cmd(SessionCommand::CancelInvite);
+    assert_eq!(r.s.own_code_warning(), None);
+    // Katılmıyorken gelen yanıt kodu not bırakmaz.
+    r.s.response_created_noted(Ok(SecretString::new("SVR1X".into())), failed);
+    r.pump();
+    let code = invite_text(key(BIG_PEER), addr(), Duration::from_secs(300), unix_now());
+    r.cmd(SessionCommand::JoinWithInvite(code));
+    assert_eq!(r.s.own_code_warning(), None);
+}
+
+/// Eşleşmiş arama dış adresi yeniler (sürücü yalnız onay açıksa sorgular); oda açma ve
+/// katılma bu eylemi üretmez (kendi sorgularını kod üretirken yaparlar).
+#[test]
+fn paired_call_requests_external_refresh() {
+    let refresh = |r: &Rig| {
+        r.actions
+            .iter()
+            .filter(|a| matches!(a, NetAction::RefreshExternal))
+            .count()
+    };
+    let mut r = Rig::with(
+        store_with_addrs(BIG_PEER, &["198.51.100.7:47000"]),
+        t010_cfg(),
+    );
+    r.cmd(SessionCommand::CallPairedPeer);
+    assert_eq!(refresh(&r), 1);
+    // Adres bilinmeden (eşi bekleyerek) aramada da.
+    let mut r = Rig::with(store(Some(BIG_PEER)), t010_cfg());
+    r.cmd(SessionCommand::CallPairedPeer);
+    assert_eq!(refresh(&r), 1);
+    // Eşleşmemişken arama reddedilir: sorgu yok.
+    let mut r = Rig::with(store(None), t010_cfg());
+    r.cmd(SessionCommand::CallPairedPeer);
+    assert_eq!(refresh(&r), 0);
+    r.cmd(SessionCommand::CreateRoom);
+    let code = invite_text(key(BIG_PEER), addr(), Duration::from_secs(300), unix_now());
+    let mut j = Rig::with(store(None), t010_cfg());
+    j.cmd(SessionCommand::JoinWithInvite(code));
+    assert_eq!(refresh(&r) + refresh(&j), 0);
+}
+
+/// Eşin bildirdiği adresler kalıcı kayda yazılır: bağlı olunan adres başta, sonra eşin dış
+/// adresleri (bildirim sırasıyla), sonra eski kayıt, en son ev içi; en çok 4; geri döngü, çok
+/// noktaya yayın ve kendi adresimiz (yansıtma) girmez. Liste değişmediyse yazım yok.
+#[test]
+fn learned_addresses_are_persisted_external_first() {
+    let st = store_with_addrs(BIG_PEER, &["198.51.100.7:47000", "198.51.100.8:47000"]);
+    let mut r = Rig::with(st.clone(), t010_cfg());
+    r.s.set_local_candidates(vec![sock("192.168.1.5:47000"), sock("203.0.113.5:47000")]);
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = last_pinned_dial(&r).unwrap();
+    let (l, p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.leg(1).at(sock("198.51.100.7:47000"))), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&[
+            "192.168.1.40:47000",
+            "127.0.0.1:47000",
+            "203.0.113.5:47000",
+            "[2001:db8::9]:47000",
+            "100.64.0.9:47000",
+        ]),
+    }));
+    r.tick();
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![
+            sock("198.51.100.7:47000"),
+            sock("[2001:db8::9]:47000"),
+            sock("100.64.0.9:47000"),
+            sock("198.51.100.8:47000"),
+        ]
+    );
+    // Yalnız ev içi adres bildiren eş: dış adresler korunur, ev içi sona (yer varsa).
+    let st = store_with_addrs(BIG_PEER, &["198.51.100.7:47000"]);
+    let mut r = Rig::with(st.clone(), t010_cfg());
+    r.s.set_local_candidates(vec![sock("192.168.1.5:47000")]);
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = last_pinned_dial(&r).unwrap();
+    let (l, p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.leg(1).at(sock("198.51.100.7:47000"))), r.now);
+    r.pump();
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&["192.168.1.40:47000", "192.168.1.5:47000"]),
+    }));
+    r.tick();
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![sock("198.51.100.7:47000"), sock("192.168.1.40:47000")]
+    );
+    // Yeniden başlatınca kayıttaki öğrenilmiş adres aranır (girdi gerekmez).
+    let mut r2 = Rig::with(st.clone(), t010_cfg());
+    r2.cmd(SessionCommand::CallPairedPeer);
+    let (_, addrs) = pinned_dial_addrs(&r2).unwrap();
+    assert!(addrs.contains(&sock("192.168.1.40:47000")), "{addrs:?}");
+}
+
+/// Kalıcı yazım yalnız liste değişince (her güncellemede DPAPI yazımı yok).
+#[test]
+fn learned_addresses_write_only_on_change() {
+    let inner = MemoryStore::new();
+    let mut rec = SecretRecord::new(SecretBytes::new([7u8; 32]));
+    rec.pin_peer(key(BIG_PEER), 1, PinPolicy::OnlyIfEmpty)
+        .unwrap();
+    assert!(
+        rec.set_peer_addrs(&[PeerAddr::new(sock("198.51.100.7:47000"))])
+            .unwrap()
+    );
+    inner.save(&rec).unwrap();
+    let st = Arc::new(CountingStore {
+        inner,
+        ..CountingStore::default()
+    });
+    let mut r = Rig::on(st.clone(), t010_cfg(), LOCAL);
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = last_pinned_dial(&r).unwrap();
+    let (l, p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.leg(1).at(sock("198.51.100.7:47000"))), r.now);
+    r.pump();
+    let before = st.counts();
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&["203.0.113.80:47000"]),
+    }));
+    r.tick();
+    let after_first = st.counts();
+    assert_eq!(after_first.1, before.1 + 1, "ilk güncelleme yazılır");
+    for _ in 0..2 {
+        r.advance(Duration::from_secs(6));
+        p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+            candidates: cand_list(&["203.0.113.80:47000"]),
+        }));
+        r.tick();
+    }
+    assert_eq!(st.counts(), after_first, "değişmeyen liste yeniden yazıldı");
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![sock("198.51.100.7:47000"), sock("203.0.113.80:47000")]
+    );
+}
+
+/// Geçici (eşleşmemiş) eşin bildirdiği adresler hiçbir zaman kayda yazılmaz.
+#[test]
+fn provisional_peer_candidates_are_not_persisted() {
+    let st = store(None);
+    let before = blob(&st);
+    let mut r = Rig::with(st.clone(), t010_cfg());
+    let p = host_to_provisional(&mut r, BIG_PEER);
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&["203.0.113.81:47000"]),
+    }));
+    r.tick();
+    assert_eq!(blob(&st), before);
 }

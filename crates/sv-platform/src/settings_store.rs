@@ -598,6 +598,46 @@ mod tests {
         }
     }
 
+    /// T016-A: the STUN consent is stored with the server it was given for (the only new
+    /// field); the file version does not change; an older file without the field loads as "no
+    /// consent"; `Debug` does not show the server; no peer address is ever written.
+    #[test]
+    fn stun_consent_round_trip_keeps_version_and_hides_server_in_debug() {
+        let mut f = SettingsFile::default();
+        f.settings.network.stun_enabled = true;
+        f.settings.network.stun_server = Some(sv_core::redact::Redacted::new(
+            "stun.example.org:3478".to_owned(),
+        ));
+        let text = to_text(&f).unwrap();
+        assert!(text.contains("stun_enabled = true"), "{text}");
+        assert!(
+            text.contains("stun_server = \"stun.example.org:3478\""),
+            "{text}"
+        );
+        for forbidden in ["invite", "secret", "addr", "peer"] {
+            assert!(!text.to_ascii_lowercase().contains(forbidden), "{text}");
+        }
+        let back = parse(&text);
+        assert_eq!(back.note, LoadNote::Ok);
+        assert_eq!(back.file, f);
+        assert_eq!(back.file.settings.version, SETTINGS_VERSION);
+        assert_eq!(SETTINGS_VERSION, 1, "T016-A does not bump the version");
+        assert!(!format!("{:?}", back.file).contains("example"));
+        // Withdrawn consent round-trips as off.
+        f.settings.network.stun_enabled = false;
+        let back = parse(&to_text(&f).unwrap());
+        assert!(!back.file.settings.network.stun_enabled);
+        // A version-1 file written before T016-A (no `stun_server`) loads as no consent.
+        let old = parse("version = 1\n[network]\nstun_enabled = false\nmdns_enabled = true\n");
+        assert_eq!(old.note, LoadNote::Ok);
+        assert!(!old.file.settings.network.stun_enabled);
+        assert!(old.file.settings.network.stun_server.is_none());
+        // A wrong type for the server is an invalid file (defaults: STUN off).
+        let bad = parse("version = 1\n[network]\nstun_enabled = true\nstun_server = 5\n");
+        assert_eq!(bad.note, LoadNote::Invalid);
+        assert!(!bad.file.settings.network.stun_enabled);
+    }
+
     /// M3: the secret store stays under `%APPDATA%` in portable mode; only settings move.
     #[test]
     fn secrets_never_follow_portable_mode() {

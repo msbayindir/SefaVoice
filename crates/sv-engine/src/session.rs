@@ -228,6 +228,10 @@ pub enum NetAction {
     },
     /// Etkin daveti iptal et.
     RevokeInvite,
+    /// T016-A: eşleşmiş aramada dış adresi yenile. Sürücü **yalnız STUN onayı açıksa** tek
+    /// sorgu yapar (kapalıyken hiçbir şey; DNS/paket yok); bulunan adres görüşme içi aday
+    /// güncellemesine girer.
+    RefreshExternal,
     /// Dinlemeyi aç/kapat.
     SetListening(bool),
     /// Uç noktanın sabitlenmiş eşini ayarla.
@@ -279,6 +283,7 @@ impl core::fmt::Debug for NetAction {
         match self {
             Self::HostInvite { ttl } => f.debug_struct("HostInvite").field("ttl", ttl).finish(),
             Self::RevokeInvite => f.write_str("RevokeInvite"),
+            Self::RefreshExternal => f.write_str("RefreshExternal"),
             Self::SetListening(on) => f.debug_tuple("SetListening").field(on).finish(),
             Self::SetPinnedPeer(k) => f.debug_tuple("SetPinnedPeer").field(&k.is_some()).finish(),
             Self::DialInvite {
@@ -450,6 +455,91 @@ pub mod text {
     /// Port 0.
     pub const ADDRESS_PORT_ZERO: &str =
         "Port 0 olamaz. Portu boş bırakın ya da 1–65535 arasında bir değer girin.";
+    /// T016-A, katılımcı: davette yalnız ev içi (özel/bağlantı-yerel) adres var ve ilk arama
+    /// ulaşamadı ([`WAITING_FOR_HOST`] yerine; bekleme sürer).
+    pub const PEER_INVITE_LAN_ONLY_WAIT: &str = "Karşı tarafın davet kodunda yalnız ev içi adres var; ayrı evlerdeyseniz doğrudan ulaşılamaz. Yanıt kodunu karşı tarafa gönderin. Olmazsa karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.";
+    /// T016-A, katılımcı: aynı durumda bekleme bitti ([`FIREWALL`] yerine).
+    pub const PEER_INVITE_LAN_ONLY: &str = "Karşı tarafa ulaşılamadı: davet kodunda yalnız ev içi adres var, ayrı evlerde bu kodla bağlanılamaz. Karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.";
+    /// T016-A, host: yanıt kodunda yalnız ev içi adres var ve ulaşılamadı
+    /// ([`RESPONSE_UNREACHABLE`] yerine; oda açık kalır).
+    pub const RESPONSE_LAN_ONLY: &str = "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var, ayrı evlerde bu kodla bağlanılamaz. Oda açık. Karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.";
+}
+
+// ---------------------------------------------------------------------------
+// Adres sınıfı notları (T016-A; yalnız yerel bilgi, protokol değişmez)
+// ---------------------------------------------------------------------------
+
+/// Bir kod (davet/yanıt) üretilirken yapılan STUN sorgusunun sonucu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StunOutcome {
+    /// Sorgu yapılmadı (onay kapalı).
+    #[default]
+    Off,
+    /// Dış adres bulundu.
+    Found,
+    /// Sunucu yanıt vermedi ya da yanıt kullanılamadı.
+    Failed,
+    /// Sorgu sürerken onay geri alındı (iptal; sonuç kullanılmadı).
+    Cancelled,
+}
+
+/// Kendi kodumuzun (davet ya da yanıt) adres notu: adres içermez.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CodeNote {
+    /// Koddaki adreslerin hepsi ev içi (özel ya da bağlantı-yerel; [`lan_only`]).
+    pub lan_only: bool,
+    /// Bu kod için STUN sorgusunun sonucu.
+    pub stun: StunOutcome,
+}
+
+/// Kendi kodumuz için kullanıcıya gösterilecek uyarı (metinler `sv-app`'te).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnCodeWarning {
+    /// Kodda yalnız ev içi adres var ve STUN kapalı.
+    LanOnlyStunOff,
+    /// STUN açık ama dış adres bulunamadı.
+    StunFailed,
+}
+
+impl CodeNote {
+    /// Uyarı (yoksa `None`). STUN başarısızsa her durumda; yalnız ev içi adres ve STUN
+    /// kullanılmadıysa (kapalı/iptal) "STUN kapalı" uyarısı.
+    pub const fn warning(self) -> Option<OwnCodeWarning> {
+        match self.stun {
+            StunOutcome::Failed => Some(OwnCodeWarning::StunFailed),
+            StunOutcome::Off | StunOutcome::Cancelled if self.lan_only => {
+                Some(OwnCodeWarning::LanOnlyStunOff)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Adreslerin **hepsi** ev içi mi: boş olmayan liste ve her adres özel (RFC 1918, ULA) ya da
+/// bağlantı-yerel. Genel, paylaşılan/overlay (100.64/10) ve geri döngü adresi bulunan liste
+/// `false` (geri döngü yalnız testlerde aday olur; uyarı üretmez).
+pub fn lan_only(addrs: impl IntoIterator<Item = SocketAddr>) -> bool {
+    use sv_net::discovery::candidates::{AddrClass, classify_ip};
+    let mut any = false;
+    for a in addrs {
+        any = true;
+        if !matches!(
+            classify_ip(a.ip()),
+            AddrClass::Private | AddrClass::LinkLocal
+        ) {
+            return false;
+        }
+    }
+    any
+}
+
+/// Kayıt sırası için dış adres sınıfı mı (genel IPv4/IPv6 ya da paylaşılan/overlay).
+fn is_external(a: &PeerAddr) -> bool {
+    use sv_net::discovery::candidates::{AddrClass, classify_ip};
+    matches!(
+        classify_ip(a.expose().ip()),
+        AddrClass::PublicV4 | AddrClass::PublicV6 | AddrClass::SharedOrOverlay
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -807,6 +897,12 @@ pub struct Session<L: PeerLink> {
     pending_mode: ConnectionMode,
     identity_stale: bool,
     media_on: bool,
+    /// T016-A: kendi kodumuzun (davet/yanıt) adres notu; kod yokken `None`.
+    own_code: Option<CodeNote>,
+    /// T016-A, katılımcı/host: eşin kodundaki adreslerin hepsi ev içi (yalnız metin seçimi).
+    peer_code_lan_only: bool,
+    /// T016-A: son STUN sorgusunda eşlenen dış port yerel porttan farklıydı (tanılama).
+    stun_port_changed: bool,
     actions: VecDeque<NetAction>,
     events: VecDeque<SessionEvent>,
 }
@@ -895,6 +991,9 @@ impl<L: PeerLink> Session<L> {
             pending_mode: ConnectionMode::Unknown,
             identity_stale: false,
             media_on: false,
+            own_code: None,
+            peer_code_lan_only: false,
+            stun_port_changed: false,
             actions: VecDeque::new(),
             events: VecDeque::new(),
         })
@@ -1156,6 +1255,8 @@ impl<L: PeerLink> Session<L> {
         self.go(SessionState::Idle);
         // Önceki odanın yanıt kodu adresleri bu odaya taşınmaz.
         self.invite_addrs.clear();
+        self.own_code = None;
+        self.peer_code_lan_only = false;
         self.room_expires = Some(now + self.cfg.invite_ttl);
         self.actions.push_back(NetAction::HostInvite {
             ttl: self.cfg.invite_ttl,
@@ -1216,6 +1317,9 @@ impl<L: PeerLink> Session<L> {
         }
         self.go(SessionState::Idle);
         self.joining = true;
+        self.own_code = None;
+        // T016-A: davette yalnız ev içi adres varsa ulaşılamama metni bunu söyler.
+        self.peer_code_lan_only = lan_only(addrs.iter().map(PeerAddr::expose));
         self.invite_addrs.clear();
         self.invite_addrs
             .extend(addrs.iter().copied().take(MAX_PEER_ADDRS));
@@ -1260,6 +1364,53 @@ impl<L: PeerLink> Session<L> {
         }
     }
 
+    /// Sürücü (T016-A): [`Self::invite_created`] + kodun adres notu (adres taşımaz). Not
+    /// yalnız davet bu odaya aitse ve üretildiyse tutulur.
+    pub fn invite_created_noted(&mut self, result: Result<SecretString, NetError>, note: CodeNote) {
+        let ok = result.is_ok();
+        self.invite_created(result);
+        if ok && self.state == SessionState::Listening {
+            self.own_code = Some(note);
+        }
+    }
+
+    /// Sürücü (T016-A): [`Self::response_created`] + kodun adres notu. Not yalnız katılımcı
+    /// beklerken ve kod üretildiyse tutulur.
+    pub fn response_created_noted(
+        &mut self,
+        result: Result<SecretString, NetError>,
+        note: CodeNote,
+    ) {
+        let ok = result.is_ok();
+        self.response_created(result);
+        if ok && self.joining && self.state == SessionState::Connecting {
+            self.own_code = Some(note);
+        }
+    }
+
+    /// Sürücü (T016-A): STUN'un eşlediği dış port yerel porttan farklı mı (yalnız tanılama).
+    pub fn set_stun_port_changed(&mut self, changed: bool) {
+        self.stun_port_changed = changed;
+    }
+
+    /// Kendi kodumuz için gösterilecek uyarı (T016-A): yalnız kod kullanımdayken (oda açık ya
+    /// da katılımcı bekliyor ve henüz bağlanılmadı).
+    pub fn own_code_warning(&self) -> Option<OwnCodeWarning> {
+        let in_use = self.active.is_none()
+            && (self.state == SessionState::Listening
+                || (self.joining && self.state == SessionState::Connecting));
+        if in_use {
+            self.own_code.and_then(CodeNote::warning)
+        } else {
+            None
+        }
+    }
+
+    /// STUN'un gördüğü dış port yerel porttan farklıydı (tanılama; T016-A).
+    pub const fn stun_port_changed(&self) -> bool {
+        self.stun_port_changed
+    }
+
     /// Host: katılımcının yanıt kodu (iki yönlü davet).
     fn accept_response(&mut self, text_in: &SecretString) {
         if self.state != SessionState::Listening || self.room_expires.is_none() {
@@ -1277,6 +1428,7 @@ impl<L: PeerLink> Session<L> {
         }
         let generation = self.next_generation();
         self.host_punch = Some(generation);
+        self.peer_code_lan_only = lan_only(addrs.iter().map(PeerAddr::expose));
         // Yanıt kodundaki adresler kararlı adreslerdir (eşleşmede kayda; ORTA-2/O3). Yanıt
         // yalnız bu katılımcının anahtarıyla bağlantıya izin verir, adresler ona aittir.
         self.invite_addrs.clone_from(&addrs);
@@ -1348,6 +1500,9 @@ impl<L: PeerLink> Session<L> {
             dial_at,
         });
         self.actions.push_back(NetAction::SetPinnedPeer(Some(peer)));
+        // T016-A: dış adres yenilenir (sürücü yalnız STUN onayı açıksa sorgular); bulunan
+        // adres bağlanınca görüşme içi aday güncellemesiyle eşe gider.
+        self.actions.push_back(NetAction::RefreshExternal);
         self.go(SessionState::Connecting);
         if dial_at.is_none() {
             self.emit(SessionEvent::Notice(text::WAITING_FOR_PEER));
@@ -1644,6 +1799,7 @@ impl<L: PeerLink> Session<L> {
                         NetError::AuthRejected(AuthResultCode::InviteAlreadyUsed) => {
                             text::INVITE_USED
                         }
+                        _ if self.peer_code_lan_only => text::RESPONSE_LAN_ONLY,
                         _ => text::RESPONSE_UNREACHABLE,
                     }));
                 }
@@ -1668,15 +1824,24 @@ impl<L: PeerLink> Session<L> {
                     | NetError::InvalidInvite
             );
             if fatal || self.join_deadline.is_none_or(|t| now >= t) {
+                let lan_only = !fatal && self.peer_code_lan_only;
                 self.cancel_all();
                 self.go(SessionState::Idle);
-                self.emit(SessionEvent::Error(join_error_text(e)));
+                self.emit(SessionEvent::Error(if lan_only {
+                    text::PEER_INVITE_LAN_ONLY
+                } else {
+                    join_error_text(e)
+                }));
                 return;
             }
             // Ulaşılamadı: yanıt kodu host'a gidince host da arar; biz de geri çekilerek
             // yeniden deneriz (0,5 s → 8 s).
             if self.join_backoff.is_zero() {
-                self.emit(SessionEvent::Notice(text::WAITING_FOR_HOST));
+                self.emit(SessionEvent::Notice(if self.peer_code_lan_only {
+                    text::PEER_INVITE_LAN_ONLY_WAIT
+                } else {
+                    text::WAITING_FOR_HOST
+                }));
             }
             self.join_backoff = next_backoff(self.join_backoff);
             self.join_redial_at = Some(now + self.join_backoff);
@@ -2196,6 +2361,12 @@ impl<L: PeerLink> Session<L> {
         } else {
             self.merged_addrs(self.stored_addrs.iter().chain(core::iter::once(&addr)))
         };
+        self.store_peer_addrs(list, peer);
+    }
+
+    /// Adres listesini (değiştiyse) sabitlenmiş eşin kaydına yazar; yazım hatası görüşmeyi
+    /// bozmaz, adres loglanmaz.
+    fn store_peer_addrs(&mut self, list: Vec<PeerAddr>, peer: PublicKey) {
         if list == self.stored_addrs {
             return;
         }
@@ -2513,6 +2684,44 @@ impl<L: PeerLink> Session<L> {
             .take(MAX_LEARNED_ADDRS)
             .map(PeerAddr::new)
             .collect();
+        self.persist_learned();
+    }
+
+    /// T016-A: eşin bildirdiği adresler kalıcı kayda yazılır; böylece her görüşme iki tarafın
+    /// kaydını tazeler. Sıra: şu an bağlı olunan (aradığımız) adres, sonra eşin dış adresleri
+    /// (genel IPv4/IPv6, paylaşılan/overlay), sonra depodaki öteki adresler, en son eşin ev içi
+    /// adresleri; en çok [`MAX_PEER_ADDRS`], politika süzgeci ve "yanlış anahtar sona" kuralı
+    /// [`Self::merged_addrs`]'tan. Yansıtma süzgeci girişte uygulandı. Liste değişmediyse
+    /// depoya dokunulmaz.
+    fn persist_learned(&mut self) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        if active.pairing.is_some() {
+            return;
+        }
+        let peer = active.peer;
+        if !self.pinned.is_some_and(|k| keys_equal(&k, &peer)) {
+            return;
+        }
+        let current = active.link.remote_addr().map(|a| normalized(&a));
+        // Depodaki ilk adres bağlı olunan adresse (aradığımız; `remember_peer_addr`) başta kalır.
+        let head: Vec<PeerAddr> = self
+            .stored_addrs
+            .first()
+            .copied()
+            .filter(|f| current.is_some_and(|c| c == *f))
+            .into_iter()
+            .collect();
+        let external = self.learned.iter().filter(|a| is_external(a));
+        let lan = self.learned.iter().filter(|a| !is_external(a));
+        let list = self.merged_addrs(
+            head.iter()
+                .chain(external)
+                .chain(self.stored_addrs.iter())
+                .chain(lan),
+        );
+        self.store_peer_addrs(list, peer);
     }
 
     // --- periyodik ----------------------------------------------------------
@@ -2742,9 +2951,14 @@ impl<L: PeerLink> Session<L> {
         if self.joining && self.state == SessionState::Connecting && self.active.is_none() {
             if self.join_deadline.is_some_and(|t| now >= t) {
                 // Davet süresi içinde iki yönden de bağlanılamadı.
+                let lan_only = self.peer_code_lan_only;
                 self.cancel_all();
                 self.go(SessionState::Idle);
-                self.emit(SessionEvent::Error(text::FIREWALL));
+                self.emit(SessionEvent::Error(if lan_only {
+                    text::PEER_INVITE_LAN_ONLY
+                } else {
+                    text::FIREWALL
+                }));
                 self.emit(SessionEvent::Engine(EngineEvent::Notice(
                     UserNotice::FirewallMayBlock,
                 )));
@@ -2866,6 +3080,14 @@ pub struct SharedStatus {
     stats: StatsCell,
     /// T012: sabitlenmiş eşin açık anahtarı (parmak izi gösterimi; loglanmaz).
     pinned_key: KeyCell,
+    /// T016-A: kendi kodumuzun uyarısı (0 yok, 1 yalnız ev içi + STUN kapalı, 2 STUN yanıtsız).
+    own_code_warning: AtomicU8,
+    /// T016-A: STUN'un gördüğü dış port yerel porttan farklı (tanılama).
+    stun_port_changed: AtomicBool,
+    /// T016-A: uç noktanın gönderdiği ham (QUIC dışı) datagram sayısı ve yapılan STUN
+    /// sorgusu sayısı (onay kapalıyken 0 kalmalı; testler ve tanılama).
+    raw_datagrams_sent: AtomicU64,
+    stun_queries: AtomicU64,
 }
 
 /// Encoder uyarlamasının anlık görüntüsü (T009, tanılama/test; UI'da gösterilmez).
@@ -2912,6 +3134,10 @@ pub struct StatusView {
     pub local_port: u16,
     /// Etkin bağlantının modu (T010).
     pub mode: ConnectionMode,
+    /// T016-A: kendi kodumuz (davet/yanıt) için uyarı; yalnız kod kullanımdayken.
+    pub own_code_warning: Option<OwnCodeWarning>,
+    /// T016-A: STUN'un gördüğü dış port yerel porttan farklı (yalnız tanılama bilgisi).
+    pub stun_port_changed: bool,
 }
 
 const ALL_MODES: [ConnectionMode; 6] = [
@@ -2966,7 +3192,23 @@ impl SharedStatus {
                 .get(usize::from(self.mode.load(Ordering::Acquire)))
                 .copied()
                 .unwrap_or_default(),
+            own_code_warning: match self.own_code_warning.load(Ordering::Acquire) {
+                1 => Some(OwnCodeWarning::LanOnlyStunOff),
+                2 => Some(OwnCodeWarning::StunFailed),
+                _ => None,
+            },
+            stun_port_changed: r(&self.stun_port_changed),
         }
+    }
+
+    /// Uç noktanın gönderdiği ham (QUIC dışı) datagram sayısı (T016-A).
+    pub fn raw_datagrams_sent(&self) -> u64 {
+        self.raw_datagrams_sent.load(Ordering::Acquire)
+    }
+
+    /// Sürücünün yaptığı STUN sorgusu sayısı (T016-A; onay kapalıyken 0).
+    pub fn stun_queries(&self) -> u64 {
+        self.stun_queries.load(Ordering::Acquire)
     }
 
     fn publish<L: PeerLink>(&self, s: &Session<L>) {
@@ -2991,6 +3233,15 @@ impl SharedStatus {
             .and_then(|i| u8::try_from(i).ok())
             .unwrap_or(0);
         self.mode.store(code, Ordering::Release);
+        self.own_code_warning.store(
+            match s.own_code_warning() {
+                None => 0,
+                Some(OwnCodeWarning::LanOnlyStunOff) => 1,
+                Some(OwnCodeWarning::StunFailed) => 2,
+            },
+            Ordering::Release,
+        );
+        w(&self.stun_port_changed, s.stun_port_changed());
         let (ks, kr) = s.keep_leg_counts();
         self.keep_legs_sent.store(ks, Ordering::Release);
         self.keep_legs_received.store(kr, Ordering::Release);
@@ -3485,7 +3736,8 @@ enum Ctl {
     Engine(EngineEvent),
     /// Davetin elle internet adayları (sonraki davetten itibaren geçerli).
     InviteExtra(Vec<PeerAddr>),
-    /// "Dış adresimi otomatik bul" (STUN) ayarı; yalnız bellekte.
+    /// "Dış adresimi otomatik bul" (STUN) onayı (T016-A: uygulama kalıcı saklar; sürücü
+    /// yalnız uygular). Kapatmak bekleyen sorguyu iptal eder ve bulunan adresi unutur.
     Stun(StunConfig),
     /// PTT kapısı (T011).
     PttGate(bool),
@@ -3497,8 +3749,10 @@ enum Ctl {
 
 /// Ağ sürücüsünden gelen girdi.
 enum Net {
-    Invite(Result<SecretString, NetError>),
-    Response(Result<SecretString, NetError>),
+    Invite(Result<SecretString, NetError>, CodeNote, Option<StunHit>),
+    Response(Result<SecretString, NetError>, CodeNote, Option<StunHit>),
+    /// `RefreshExternal` sonucu (yalnız bulunduysa).
+    Stun(StunHit),
     Accepted(QuicTransport),
     Dialed(u64, Result<QuicTransport, NetError>),
     /// Kademeli aramada bu adres başka anahtarla yanıt verdi (ORTA-2/D1).
@@ -3766,6 +4020,45 @@ async fn dial_staggered<F, Fut>(
     }
 }
 
+/// STUN'un bulduğu dış adres (T016-A). `Debug` yok: adres loglanmaz.
+struct StunHit {
+    /// Sorgu başlarken onay çağı; çağ değiştiyse (onay geri alındı) sonuç atılır.
+    epoch: u64,
+    addr: SocketAddr,
+    /// Eşlenen dış port yerel porttan farklı (yalnız tanılama).
+    port_changed: bool,
+}
+
+/// Tek STUN sorgusu (T016-A). Onay kapalıysa hiçbir şey yapılmaz (DNS/paket yok). Onay çağı
+/// sorgu sürerken değişirse (kutu kaldırıldı) sorgu bırakılır ve sonuç kullanılmaz.
+async fn query_stun(
+    ep: &SvEndpoint,
+    stun: &StunConfig,
+    mut epoch_rx: tokio::sync::watch::Receiver<u64>,
+) -> (StunOutcome, Option<StunHit>) {
+    if !stun.is_enabled() {
+        return (StunOutcome::Off, None);
+    }
+    let epoch = *epoch_rx.borrow_and_update();
+    let r = tokio::select! {
+        r = ep.discover_external(stun) => Some(r),
+        _ = epoch_rx.wait_for(|e| *e != epoch) => None,
+    };
+    match r {
+        None => (StunOutcome::Cancelled, None),
+        Some(Err(_)) => (StunOutcome::Failed, None),
+        Some(Ok(addr)) => {
+            let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
+            let hit = StunHit {
+                epoch,
+                addr,
+                port_changed: addr.port() != port,
+            };
+            (StunOutcome::Found, Some(hit))
+        }
+    }
+}
+
 struct Driver {
     rt: tokio::runtime::Runtime,
     ep: Arc<SvEndpoint>,
@@ -3777,8 +4070,16 @@ struct Driver {
     candidates: CandidateSource,
     /// Elle girilen internet adresleri (yalnız bellekte; davette LAN adaylarından önce).
     extra: Vec<PeerAddr>,
-    /// STUN ayarı: **yalnız bellekte**, her açılışta kapalı (T010 STUN kararı).
+    /// STUN onayı: başlangıçta kapalı; uygulama kalıcı onayı açılışta bildirir (T016-A).
+    /// Açılışta sorgu yapılmaz.
     stun: StunConfig,
+    /// T016-A: son STUN sorgusunun bulduğu dış adres (yalnız bellekte; görüşme içi aday
+    /// güncellemesine girer). Onay kapanınca silinir.
+    stun_addr: Option<SocketAddr>,
+    /// T016-A: onay çağı; her `Ctl::Stun`'da artar, süren sorguları iptal eder.
+    stun_epoch: tokio::sync::watch::Sender<u64>,
+    /// T016-A: başlatılan STUN sorgusu sayısı (tanılama/test; onay kapalıyken 0).
+    stun_queries: u64,
     /// Arama görevleri (`CancelDials` yalnız bunları iptal eder).
     dials: Vec<tokio::task::JoinHandle<()>>,
     /// Davet/yanıt kodu üretimi (STUN sorgusu dahil): aramalar iptal edilince sürer
@@ -3793,22 +4094,30 @@ async fn gather_candidates(
     src: &CandidateSource,
     extra: &[PeerAddr],
     stun: &StunConfig,
-) -> (Result<CandidateList, NetError>, Option<NetError>) {
+    epoch_rx: tokio::sync::watch::Receiver<u64>,
+) -> (Result<CandidateList, NetError>, CodeNote, Option<StunHit>) {
     let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
     let mut all: Vec<PeerAddr> = extra.iter().take(MAX_EXTRA_CANDIDATES).copied().collect();
-    let mut stun_err = None;
-    if stun.is_enabled() {
-        match ep.discover_external(stun).await {
-            Ok(a) => {
-                let a = PeerAddr::new(a);
-                if !all.contains(&a) && all.len() < MAX_EXTRA_CANDIDATES {
-                    all.push(a);
-                }
-            }
-            Err(e) => stun_err = Some(e),
+    let (outcome, hit) = query_stun(ep, stun, epoch_rx).await;
+    if let Some(h) = &hit {
+        let a = PeerAddr::new(h.addr);
+        if !all.contains(&a) && all.len() < MAX_EXTRA_CANDIDATES {
+            all.push(a);
         }
     }
-    (invite_candidates(src, &all, port), stun_err)
+    let list = invite_candidates(src, &all, port);
+    let note = code_note(&list, outcome);
+    (list, note, hit)
+}
+
+/// Kodun adres notu (adres taşımaz).
+fn code_note(list: &Result<CandidateList, NetError>, stun: StunOutcome) -> CodeNote {
+    CodeNote {
+        lan_only: list
+            .as_ref()
+            .is_ok_and(|l| lan_only(l.as_slice().iter().map(Candidate::socket_addr))),
+        stun,
+    }
 }
 
 /// Host: yanıt kodundaki adresleri delme penceresi boyunca paralel arar (0,5 s → 8 s geri
@@ -3862,12 +4171,63 @@ async fn punch_joiner(
 }
 
 impl Driver {
-    /// Yerel adaylar (elle girilenler + yerel arayüzler; STUN sorgusu yok). Adresler loglanmaz.
+    /// Yerel adaylar (elle girilenler + son STUN'un bulduğu dış adres + yerel arayüzler; STUN
+    /// sorgusu **yapılmaz**). Adresler loglanmaz.
     fn local_candidates(&self) -> Vec<SocketAddr> {
         let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
-        invite_candidates(&self.candidates, &self.extra, port)
+        let mut extra: Vec<PeerAddr> = self
+            .extra
+            .iter()
+            .take(MAX_EXTRA_CANDIDATES)
+            .copied()
+            .collect();
+        if let Some(a) = self.stun_addr.map(PeerAddr::new)
+            && !extra.contains(&a)
+            && extra.len() < MAX_EXTRA_CANDIDATES
+        {
+            extra.push(a);
+        }
+        invite_candidates(&self.candidates, &extra, port)
             .map(|l| l.as_slice().iter().map(Candidate::socket_addr).collect())
             .unwrap_or_default()
+    }
+
+    /// Geçerli onay çağı.
+    fn stun_epoch_now(&self) -> u64 {
+        *self.stun_epoch.borrow()
+    }
+
+    /// STUN onayını uygular (T016-A). Her değişiklik çağı artırır (süren sorgu iptal); kapatma
+    /// bulunan adresi de unutur. `true`: onay kapandı (çağıran aday listesini yeniler).
+    fn set_stun(&mut self, cfg: StunConfig) -> bool {
+        if cfg == self.stun {
+            return false;
+        }
+        self.stun = cfg;
+        self.stun_epoch.send_modify(|e| *e = e.wrapping_add(1));
+        if self.stun.is_enabled() {
+            return false;
+        }
+        self.stun_addr = None;
+        true
+    }
+
+    /// STUN sonucunu alır: onay hâlâ açık ve çağ değişmediyse adres önbelleğe girer ve
+    /// `Some(port_changed)` döner (çağıran aday listesini yeniler); aksi halde atılır.
+    fn take_stun_hit(&mut self, hit: Option<StunHit>) -> Option<bool> {
+        let hit = hit?;
+        if hit.epoch != self.stun_epoch_now() || !self.stun.is_enabled() {
+            return None;
+        }
+        self.stun_addr = Some(hit.addr);
+        Some(hit.port_changed)
+    }
+
+    /// STUN sorgusu sayacı (yalnız onay açıkken artar).
+    fn count_stun_query(&mut self) {
+        if self.stun.is_enabled() {
+            self.stun_queries = self.stun_queries.saturating_add(1);
+        }
     }
 
     fn exec(&mut self, a: NetAction) {
@@ -3875,43 +4235,66 @@ impl Driver {
             NetAction::HostInvite { ttl } => {
                 if self.stun.is_enabled() {
                     // Dış adres sorgusu (oda açarken tek sorgu) ağ görevinde.
+                    self.count_stun_query();
                     let ep = self.ep.clone();
                     let (src, extra, stun) = (
                         self.candidates.clone(),
                         self.extra.clone(),
                         self.stun.clone(),
                     );
+                    let epoch_rx = self.stun_epoch.subscribe();
                     let (tx, wake) = (self.tx.clone(), self.wake.clone());
                     self.aux.push(self.rt.spawn(async move {
-                        let (c, _stun_err) = gather_candidates(&ep, &src, &extra, &stun).await;
+                        let (c, note, hit) =
+                            gather_candidates(&ep, &src, &extra, &stun, epoch_rx).await;
                         let r = c
                             .and_then(|c| ep.host_invite(c, ttl))
                             .map(|(_host, code)| code.encode());
-                        send_net(&tx, &wake, Net::Invite(r)).await;
+                        send_net(&tx, &wake, Net::Invite(r, note, hit)).await;
                     }));
                 } else {
                     let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
-                    let r = invite_candidates(&self.candidates, &self.extra, port)
+                    let c = invite_candidates(&self.candidates, &self.extra, port);
+                    let note = code_note(&c, StunOutcome::Off);
+                    let r = c
                         .and_then(|c| self.ep.host_invite(c, ttl))
                         .map(|(_host, code)| code.encode());
-                    self.local.push_back(Net::Invite(r));
+                    self.local.push_back(Net::Invite(r, note, None));
                 }
             }
             NetAction::Joining(None) => self.ep.set_joining(None),
             NetAction::Joining(Some(invite)) => {
                 self.ep.set_joining(Some(invite.clone()));
+                self.count_stun_query();
                 let ep = self.ep.clone();
                 let (src, extra, stun) = (
                     self.candidates.clone(),
                     self.extra.clone(),
                     self.stun.clone(),
                 );
+                let epoch_rx = self.stun_epoch.subscribe();
                 let (tx, wake) = (self.tx.clone(), self.wake.clone());
                 self.aux.push(self.rt.spawn(async move {
-                    let (c, _stun_err) = gather_candidates(&ep, &src, &extra, &stun).await;
+                    let (c, note, hit) =
+                        gather_candidates(&ep, &src, &extra, &stun, epoch_rx).await;
                     let r = c.and_then(|c| ResponseCode::create(&invite, ep.public_key(), &c));
-                    send_net(&tx, &wake, Net::Response(r)).await;
+                    send_net(&tx, &wake, Net::Response(r, note, hit)).await;
                 }));
+            }
+            NetAction::RefreshExternal => {
+                // Onay kapalıyken hiçbir şey (DNS/paket yok).
+                if self.stun.is_enabled() {
+                    self.count_stun_query();
+                    let ep = self.ep.clone();
+                    let stun = self.stun.clone();
+                    let epoch_rx = self.stun_epoch.subscribe();
+                    let (tx, wake) = (self.tx.clone(), self.wake.clone());
+                    self.aux.push(self.rt.spawn(async move {
+                        if let (_, Some(hit)) = query_stun(&ep, &stun, epoch_rx).await {
+                            send_net(&tx, &wake, Net::Stun(hit)).await;
+                        }
+                    }));
+                }
             }
             NetAction::DialJoiner {
                 generation,
@@ -4024,6 +4407,12 @@ impl SessionHandle {
             SvEndpoint::bind(cfg.bind, identity, cfg.session.endpoint).map_err(SessionError::Net)?
         };
         ep.set_listening(false);
+        // Yalnız testler (geri döngü adayları açık yapılandırma, hata ayıklama derlemesi):
+        // yerel sahte STUN sunucusunun geri döngü eşlemesi kabul edilir (T016-A testleri).
+        #[cfg(debug_assertions)]
+        if cfg.session.allow_loopback_candidates {
+            ep.allow_loopback_stun_for_tests();
+        }
         let ep = Arc::new(ep);
         let status = Arc::new(SharedStatus::default());
         status.local_port.store(
@@ -4084,6 +4473,9 @@ impl SessionHandle {
                     candidates: cfg.candidates,
                     extra: Vec::new(),
                     stun: StunConfig::disabled(),
+                    stun_addr: None,
+                    stun_epoch: tokio::sync::watch::Sender::new(0),
+                    stun_queries: 0,
                     dials: Vec::new(),
                     aux: Vec::new(),
                 };
@@ -4191,9 +4583,11 @@ impl SessionHandle {
     }
 
     /// "Dış adresimi otomatik bul" anahtarı (STUN). `None` kapatır; `Some(sunucu)` açar (boş
-    /// metin önerilen varsayılan sunucu). Ayar **yalnız bellekte** tutulur; her açılışta kapalı
-    /// başlar. Açıkken yalnız oda açarken/katılırken tek sorgu yapılır; kapalıyken hiçbir DNS
-    /// ya da ağ isteği yoktur. `Err`: sunucu metni geçersiz; `Ok(false)`: kuyruk dolu.
+    /// metin önerilen varsayılan sunucu). Oturum her açılışta kapalı başlar; kalıcı onayı
+    /// uygulama saklar ve açılışta bildirir (T016-A). Açıkken yalnız oda açarken, katılırken ve
+    /// eşleşmiş kardeşi ararken tek sorgu yapılır (açılışta sorgu yok); kapalıyken hiçbir DNS
+    /// ya da ağ isteği yoktur. Kapatmak süren sorguyu iptal eder ve bulunan adresi unutur.
+    /// `Err`: sunucu metni geçersiz; `Ok(false)`: kuyruk dolu (çağıran yeniden göndermeli).
     pub fn set_stun(&self, server: Option<&str>) -> Result<bool, NetError> {
         let cfg = match server {
             None => StunConfig::disabled(),
@@ -4303,6 +4697,17 @@ impl SessionHandle {
         self.status.keep_leg_counts()
     }
 
+    /// Uç noktanın gönderdiği ham (QUIC dışı, STUN) datagram sayısı (T016-A; oturum thread'i
+    /// her turda yayımlar). STUN onayı kapalıyken 0 kalır.
+    pub fn raw_datagrams_sent(&self) -> u64 {
+        self.status.raw_datagrams_sent()
+    }
+
+    /// Başlatılan STUN sorgusu sayısı (T016-A; onay kapalıyken 0).
+    pub fn stun_queries(&self) -> u64 {
+        self.status.stun_queries()
+    }
+
     /// Sabitlenmiş aramada başka anahtarla yanıt veren adres bildirimi sayısı (tanılama).
     pub fn addr_mismatch_count(&self) -> u64 {
         self.status.addr_mismatch_count()
@@ -4342,10 +4747,26 @@ struct LoopIo {
     dropped_code: Arc<std::sync::Mutex<Option<DroppedCode>>>,
 }
 
-fn apply_net(session: &mut Session<QuicTransport>, n: Net, now: Instant) {
+/// STUN sonucu (T016-A): kabul edilirse yerel adaylar (görüşme içi aday güncellemesi) ve
+/// tanılama bilgisi yenilenir.
+fn apply_stun_hit(session: &mut Session<QuicTransport>, driver: &mut Driver, hit: Option<StunHit>) {
+    if let Some(port_changed) = driver.take_stun_hit(hit) {
+        session.set_stun_port_changed(port_changed);
+        session.set_local_candidates(driver.local_candidates());
+    }
+}
+
+fn apply_net(session: &mut Session<QuicTransport>, driver: &mut Driver, n: Net, now: Instant) {
     match n {
-        Net::Invite(r) => session.invite_created(r),
-        Net::Response(r) => session.response_created(r),
+        Net::Invite(r, note, hit) => {
+            apply_stun_hit(session, driver, hit);
+            session.invite_created_noted(r, note);
+        }
+        Net::Response(r, note, hit) => {
+            apply_stun_hit(session, driver, hit);
+            session.response_created_noted(r, note);
+        }
+        Net::Stun(hit) => apply_stun_hit(session, driver, Some(hit)),
         Net::Accepted(t) => session.incoming(t, now),
         Net::Dialed(g, r) => session.dial_result(g, r, now),
         Net::AddrMismatch(g, a) => session.dial_addr_mismatch(g, a),
@@ -4383,12 +4804,20 @@ fn run_loop(
                         e,
                         EngineEvent::NetworkChanged | EngineEvent::ResumedFromSleep
                     ) {
+                        // T016-A: eski ağın dış adresi bildirilmez (yeniden sorgu yok; yalnız
+                        // sonraki oda/katılma/eşleşmiş aramada, onay varsa).
+                        driver.stun_addr = None;
                         session.set_local_candidates(driver.local_candidates());
                     }
                     session.engine_event(e, now);
                 }
                 Ctl::InviteExtra(v) => driver.extra = v,
-                Ctl::Stun(c) => driver.stun = c,
+                Ctl::Stun(c) => {
+                    if driver.set_stun(c) {
+                        session.set_stun_port_changed(false);
+                        session.set_local_candidates(driver.local_candidates());
+                    }
+                }
                 Ctl::PttGate(p) => session.set_ptt_gate(p),
                 Ctl::PttConfig(c) => session.set_ptt_config(c),
                 Ctl::Wake => {}
@@ -4399,7 +4828,7 @@ fn run_loop(
             let Ok(n) = io.net.try_recv() else {
                 break;
             };
-            apply_net(session, n, Instant::now());
+            apply_net(session, driver, n, Instant::now());
         }
         session.tick(Instant::now());
         // Eylemler ve kontrol thread'inin kendi sonuçları (davet) sınırlı turda işlenir.
@@ -4410,10 +4839,16 @@ fn run_loop(
             let Some(n) = driver.local.pop_front() else {
                 break;
             };
-            apply_net(session, n, Instant::now());
+            apply_net(session, driver, n, Instant::now());
         }
         // Durum olaylardan önce yayımlanır: olayı alan UI tutarlı durumu okur.
         status.publish(session);
+        status
+            .raw_datagrams_sent
+            .store(driver.ep.raw_datagrams_sent(), Ordering::Release);
+        status
+            .stun_queries
+            .store(driver.stun_queries, Ordering::Release);
         let mut any = false;
         while let Some(e) = session.next_event() {
             // T012 ORTA-3: atılmış bir kod yalnız üretildiği durum sürerken geçerlidir. Her
@@ -4517,6 +4952,9 @@ mod tests {
             candidates: CandidateSource::Fixed(vec![lo(0)]),
             extra: Vec::new(),
             stun: StunConfig::enabled(&stun_silent.local_addr().unwrap().to_string()).unwrap(),
+            stun_addr: None,
+            stun_epoch: tokio::sync::watch::Sender::new(0),
+            stun_queries: 0,
             dials: Vec::new(),
             aux: Vec::new(),
         };
@@ -4535,12 +4973,223 @@ mod tests {
         let got =
             d.rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await });
         match got {
-            Ok(Some(Net::Invite(r))) => assert!(r.is_ok(), "davet üretilemedi"),
+            Ok(Some(Net::Invite(r, note, hit))) => {
+                assert!(r.is_ok(), "davet üretilemedi");
+                // T016-A uyarı (b): STUN açık ama yanıt yok → kodun notu "bulunamadı".
+                assert_eq!(note.stun, StunOutcome::Failed);
+                assert_eq!(note.warning(), Some(OwnCodeWarning::StunFailed));
+                assert!(hit.is_none());
+            }
             Ok(Some(Net::Dialed(..))) => panic!("iptal edilen aramanın sonucu geldi"),
             _ => panic!("davet sonucu gelmedi"),
         }
         drop(stun_silent);
         drop(dial_silent);
+    }
+
+    /// T016-A sürücü düzeneği: geri döngüde uç nokta + sürücü (STUN `stun` ile).
+    fn t016_driver(
+        stun: StunConfig,
+    ) -> (
+        Driver,
+        tokio::sync::mpsc::Receiver<Net>,
+        mpsc::Receiver<Ctl>,
+    ) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let lo = |p: u16| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p);
+        let ep = {
+            let _g = rt.enter();
+            SvEndpoint::bind(
+                lo(0),
+                Identity::generate().unwrap(),
+                EndpointOptions::default(),
+            )
+            .unwrap()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<Net>(NET_QUEUE);
+        let (wake, wake_rx) = mpsc::sync_channel::<Ctl>(CONTROL_QUEUE);
+        let d = Driver {
+            rt,
+            ep: Arc::new(ep),
+            tx,
+            wake,
+            local: VecDeque::new(),
+            candidates: CandidateSource::Fixed(vec![lo(0)]),
+            extra: Vec::new(),
+            stun,
+            stun_addr: None,
+            stun_epoch: tokio::sync::watch::Sender::new(0),
+            stun_queries: 0,
+            dials: Vec::new(),
+            aux: Vec::new(),
+        };
+        (d, rx, wake_rx)
+    }
+
+    /// Yerel sahte STUN sunucusu: her isteğe `mapped` ile yanıt verir (yalnız geri döngü).
+    fn fake_stun(rt: &tokio::runtime::Runtime, mapped: SocketAddr) -> (SocketAddr, Arc<AtomicU64>) {
+        use sv_net::discovery::stun::{
+            MAX_STUN_MESSAGE_LEN, encode_binding_success, looks_like_stun, transaction_id,
+        };
+        let sock = {
+            let _g = rt.enter();
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_nonblocking(true).unwrap();
+            tokio::net::UdpSocket::from_std(s).unwrap()
+        };
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(AtomicU64::new(0));
+        let seen_t = seen.clone();
+        rt.spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                let req = &buf[..n];
+                if !looks_like_stun(req) {
+                    continue;
+                }
+                seen_t.fetch_add(1, Ordering::AcqRel);
+                let txid = transaction_id(req).unwrap();
+                let mut out = [0u8; MAX_STUN_MESSAGE_LEN];
+                let len = encode_binding_success(&txid, mapped, &[], &mut out).unwrap();
+                let _ = sock.send_to(&out[..len], from).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    /// T016-A: onay kapalıyken eşleşmiş arama dış adresi sormaz: görev yok, sayaç 0, ham
+    /// datagram 0.
+    #[test]
+    fn refresh_external_without_consent_sends_nothing() {
+        let (mut d, mut rx, _w) = t016_driver(StunConfig::disabled());
+        d.exec(NetAction::RefreshExternal);
+        assert!(d.aux.is_empty());
+        assert_eq!(d.stun_queries, 0);
+        // Katılımcı yanıt kodu da (onay kapalı) sorgu yapmaz.
+        let got = d.rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            rx.try_recv().is_ok()
+        });
+        assert!(!got, "onay kapalıyken STUN sonucu geldi");
+        assert_eq!(d.ep.raw_datagrams_sent(), 0);
+    }
+
+    /// T016-A: onay açıkken eşleşmiş arama tek sorgu yapar; bulunan dış adres yerel adaylara
+    /// (görüşme içi aday güncellemesi) girer; eşlenen port farklıysa tanılama bayrağı.
+    #[test]
+    fn refresh_external_with_consent_adds_found_address() {
+        let (mut d, mut rx, _w) = t016_driver(StunConfig::disabled());
+        // Belgeleme bloğu (TEST-NET-3): yalnız aday listesine girer, hiçbir paket gönderilmez.
+        let mapped: SocketAddr = "203.0.113.9:4000".parse().unwrap();
+        let (server, seen) = fake_stun(&d.rt, mapped);
+        assert!(!d.set_stun(StunConfig::enabled(&server.to_string()).unwrap()));
+        assert!(!d.local_candidates().contains(&mapped));
+        d.exec(NetAction::RefreshExternal);
+        assert_eq!(d.stun_queries, 1);
+        let got =
+            d.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await });
+        let Ok(Some(Net::Stun(hit))) = got else {
+            panic!("STUN sonucu gelmedi");
+        };
+        assert_eq!(hit.addr, mapped);
+        assert!(hit.port_changed);
+        assert_eq!(d.take_stun_hit(Some(hit)), Some(true));
+        assert!(d.local_candidates().contains(&mapped));
+        assert_eq!(seen.load(Ordering::Acquire), 1);
+        assert_eq!(d.ep.raw_datagrams_sent(), 1);
+        // Onay geri alınır: bulunan adres unutulur.
+        assert!(d.set_stun(StunConfig::disabled()));
+        assert!(!d.local_candidates().contains(&mapped));
+    }
+
+    /// T016-A: onay sorgu sürerken geri alınırsa sorgu iptal edilir (sonuç gelmez, yeniden
+    /// gönderim yapılmaz) ve geç gelen sonuç (eski çağ) kabul edilmez.
+    #[test]
+    fn revoking_consent_cancels_pending_stun_query() {
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cfg = StunConfig::enabled(&silent.local_addr().unwrap().to_string()).unwrap();
+        let (mut d, mut rx, _w) = t016_driver(cfg);
+        d.exec(NetAction::RefreshExternal);
+        assert_eq!(d.aux.len(), 1);
+        let t0 = Instant::now();
+        d.rt.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+        assert!(d.set_stun(StunConfig::disabled()));
+        // Sorgu görevi (yanıtsız sunucuda ~3,5 s sürerdi) hemen biter.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !d.aux.iter().all(tokio::task::JoinHandle::is_finished) {
+            assert!(Instant::now() < deadline, "STUN sorgusu iptal edilmedi");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(rx.try_recv().is_err(), "iptal edilen sorgunun sonucu geldi");
+        // İptalden sonra yeniden gönderim yok: ilk istekten fazlası gitmedi.
+        let sent = d.ep.raw_datagrams_sent();
+        d.rt.block_on(async { tokio::time::sleep(Duration::from_millis(800)).await });
+        assert_eq!(d.ep.raw_datagrams_sent(), sent);
+        assert!(sent <= 1, "{sent}");
+        // Eski çağın sonucu atılır (onay yeniden açılsa bile).
+        let stale = StunHit {
+            epoch: 0,
+            addr: "203.0.113.9:4000".parse().unwrap(),
+            port_changed: true,
+        };
+        let cfg = StunConfig::enabled(&silent.local_addr().unwrap().to_string()).unwrap();
+        assert!(!d.set_stun(cfg));
+        assert_eq!(d.take_stun_hit(Some(stale)), None);
+        assert!(d.stun_addr.is_none());
+        drop(silent);
+    }
+
+    /// T016-A: kod notu ve uyarı seçimi.
+    #[test]
+    fn code_note_warnings() {
+        let lan: SocketAddr = "192.168.1.5:47820".parse().unwrap();
+        let ll: SocketAddr = "[fe80::1]:47820".parse().unwrap();
+        let ula: SocketAddr = "[fd00::5]:47820".parse().unwrap();
+        let public: SocketAddr = "203.0.113.9:47820".parse().unwrap();
+        let cgnat: SocketAddr = "100.64.1.2:47820".parse().unwrap();
+        let lo: SocketAddr = "127.0.0.1:47820".parse().unwrap();
+        assert!(lan_only([lan]));
+        assert!(lan_only([lan, ll, ula]));
+        assert!(!lan_only([lan, public]));
+        assert!(!lan_only([lan, cgnat]));
+        assert!(!lan_only([lo]));
+        assert!(!lan_only([lan, lo]));
+        assert!(!lan_only(core::iter::empty()));
+        let n = |lan_only, stun| CodeNote { lan_only, stun };
+        assert_eq!(
+            n(true, StunOutcome::Off).warning(),
+            Some(OwnCodeWarning::LanOnlyStunOff)
+        );
+        assert_eq!(
+            n(true, StunOutcome::Cancelled).warning(),
+            Some(OwnCodeWarning::LanOnlyStunOff)
+        );
+        assert_eq!(n(false, StunOutcome::Off).warning(), None);
+        assert_eq!(n(true, StunOutcome::Found).warning(), None);
+        assert_eq!(
+            n(false, StunOutcome::Failed).warning(),
+            Some(OwnCodeWarning::StunFailed)
+        );
+        assert_eq!(
+            n(true, StunOutcome::Failed).warning(),
+            Some(OwnCodeWarning::StunFailed)
+        );
+        // Durum atomiği gidiş-dönüş.
+        let st = SharedStatus::default();
+        for (code, w) in [
+            (0, None),
+            (1, Some(OwnCodeWarning::LanOnlyStunOff)),
+            (2, Some(OwnCodeWarning::StunFailed)),
+            (9, None),
+        ] {
+            st.own_code_warning.store(code, Ordering::Release);
+            assert_eq!(st.view().own_code_warning, w);
+        }
     }
 
     #[test]
