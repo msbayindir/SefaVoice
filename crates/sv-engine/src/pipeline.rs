@@ -502,6 +502,8 @@ fn register_mmcss(
 /// time-constraint (`sv_audio_io::mac_thread`). Yalnız QoS uygulanabildiyse durum `Failed`,
 /// hata kodu time-constraint'in `kern_return_t`'si (QoS etkin kalır: "azaltılmış"); QoS da
 /// olmadıysa `Failed` + `mac_thread::QOS_FAILED | errno`. Pipeline hiçbir durumda durmaz.
+/// Sonuç saklanmadan önce belirlenir; durum bir kez yazılır (okuyan geçici bir `Registered`
+/// görmez, T015-D12).
 #[cfg(target_os = "macos")]
 fn register_mmcss(
     enabled: bool,
@@ -509,14 +511,20 @@ fn register_mmcss(
     rx: bool,
 ) -> Option<sv_audio_io::mac_thread::MacThreadGuard> {
     use sv_audio_io::mac_thread::{AUDIO_PERIOD, MacThreadGuard, Promotion};
-    let guard = register_mmcss_with(enabled, metrics, rx, || {
-        MacThreadGuard::promote_current(AUDIO_PERIOD)
-    });
-    if let Some(Promotion::QosOnly { kern_return }) = guard.as_ref().map(MacThreadGuard::promotion)
-    {
-        metrics.set_mmcss_error(rx, kern_return);
-        metrics.set_mmcss(rx, MmcssStatus::Failed);
+    if !enabled {
+        return register_mmcss_with(false, metrics, rx, || {
+            MacThreadGuard::promote_current(AUDIO_PERIOD)
+        });
     }
+    let (guard, status, code) = match MacThreadGuard::promote_current(AUDIO_PERIOD) {
+        Ok(g) => match g.promotion() {
+            Promotion::TimeConstraint => (Some(g), MmcssStatus::Registered, 0),
+            Promotion::QosOnly { kern_return } => (Some(g), MmcssStatus::Failed, kern_return),
+        },
+        Err(code) => (None, MmcssStatus::Failed, code),
+    };
+    metrics.set_mmcss_error(rx, code);
+    metrics.set_mmcss(rx, status);
     guard
 }
 

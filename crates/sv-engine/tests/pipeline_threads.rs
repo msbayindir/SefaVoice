@@ -26,6 +26,8 @@ use sv_engine::pipeline::{MmcssStatus, Pipeline, PipelineConfig};
 static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 const T5: Duration = Duration::from_secs(5);
+/// Koşul beklemeleri için cömert üst sınır (yalnız başarısızlıkta beklenir).
+const T10: Duration = Duration::from_secs(10);
 
 fn sine_backend(pacing: FakePacing) -> FakeBackend {
     FakeBackend::new(FakeConfig {
@@ -54,11 +56,14 @@ fn rx_produces_only_on_render_wake() {
     let mut backend = sine_backend(FakePacing::Manual(ticker.clone()));
     let p = Pipeline::start(&mut backend, mem_loop(), None, cfg()).unwrap();
     assert!(wait_until(T5, || ticker.registered() == 2));
-    std::thread::sleep(Duration::from_millis(300));
+    // En az üç canlılık turunu bekle (sabit uyku yerine koşul: öncelik verilmemiş RX thread'i
+    // macOS runner'ında park(50 ms)'den onlarca ms geç dönebilir; T015-O6). Sonra, o turlar
+    // boyunca ses üretilmediği denetlenir.
+    let turns_ok = wait_until(T10, || p.snapshot().rx_timeouts >= 3);
     let s = p.snapshot();
+    assert!(turns_ok, "canlılık turları: {}", s.rx_timeouts);
     assert_eq!(s.rx_blocks, 0, "render tıklamadan RX ses üretti");
     assert_eq!(s.rx_wakeups, 0);
-    assert!(s.rx_timeouts >= 3, "canlılık turları: {}", s.rx_timeouts);
     assert_eq!(s.tx_frames, 0, "yakalama yokken TX kodladı");
 
     let ticks = 50u64;
@@ -149,9 +154,12 @@ fn realtime_fake_devices_two_pipelines() {
 fn render_reopen_keeps_call_alive() {
     let mut backend = sine_backend(FakePacing::RealTime);
     let mut p = Pipeline::start(&mut backend, mem_loop(), None, cfg()).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    let blocks0 = p.snapshot().rx_blocks;
-    assert!(blocks0 > 20);
+    // RX üretiyor (sabit uyku yerine koşul, T015-O6).
+    assert!(
+        wait_until(T10, || p.snapshot().rx_blocks > 20),
+        "rx_blocks {}",
+        p.snapshot().rx_blocks
+    );
     backend.enable_render_tap(48_000 * 2 * 3);
     p.reopen(Direction::Render, &mut backend).unwrap();
     let mut tap = backend.take_render_tap().unwrap();
