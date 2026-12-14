@@ -557,6 +557,154 @@ fn assert_no_end(h: &SessionHandle, round: usize, what: &str) {
     }
 }
 
+/// T015 tanılama (yalnız başarısızlıkta yazdırılır): eşzamanlı arama testinin bir turundaki
+/// iki tarafın olay/durum izi, tur başından geçen ms ile. Sınırlı halka (`TRACE_CAP` satır;
+/// taşarsa en eski satır düşer ve sayılır). Yalnız durum, mod, medya bayrakları, KeepLeg
+/// sayaçları, verilen komutlar ve oturum olaylarının `Debug`'ı yazılır (davet/SAS `Debug`'da
+/// redakte; adres, port, anahtar ve cihaz adı yok). Olaylar beklemeler sırasında çekilir ve
+/// `assert_no_end` için aynı sırayla saklanır: denetlenen olay kümesi değişmez.
+const TRACE_CAP: usize = 400;
+
+struct RoundTrace<'h> {
+    sides: [(&'static str, &'h SessionHandle); 2],
+    t0: Instant,
+    round: usize,
+    lines: std::collections::VecDeque<String>,
+    dropped: usize,
+    last: [Option<String>; 2],
+    pending: [std::collections::VecDeque<SessionEvent>; 2],
+}
+
+impl<'h> RoundTrace<'h> {
+    fn new(a: &'h SessionHandle, b: &'h SessionHandle) -> Self {
+        Self {
+            sides: [("A", a), ("B", b)],
+            t0: Instant::now(),
+            round: 0,
+            lines: std::collections::VecDeque::with_capacity(TRACE_CAP),
+            dropped: 0,
+            last: [None, None],
+            pending: [
+                std::collections::VecDeque::new(),
+                std::collections::VecDeque::new(),
+            ],
+        }
+    }
+
+    /// Yeni tur: iz yalnız bu turu taşır.
+    fn begin(&mut self, round: usize) {
+        self.round = round;
+        self.t0 = Instant::now();
+        self.lines.clear();
+        self.dropped = 0;
+        self.last = [None, None];
+        self.sample();
+    }
+
+    fn push(&mut self, side: &str, what: String) {
+        if self.lines.len() == TRACE_CAP {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        let ms = self.t0.elapsed().as_millis();
+        self.lines.push_back(format!("{ms:>6} ms {side} {what}"));
+    }
+
+    fn note(&mut self, side: usize, what: &str) {
+        let label = self.sides[side].0;
+        self.push(label, what.to_owned());
+    }
+
+    fn side_of(&self, h: &SessionHandle) -> usize {
+        usize::from(!std::ptr::eq(self.sides[0].1, h))
+    }
+
+    /// Durum değişikliklerini ve yeni olayları kaydeder (olaylar `pending`'e de gider).
+    fn sample(&mut self) {
+        for i in 0..2 {
+            let (label, h) = self.sides[i];
+            let st = h.status();
+            let (sent, recv) = h.keep_leg_counts();
+            let view = format!(
+                "durum={:?} mod={:?} medya={} pipeline={} onay={} keep_leg(gönd={sent} al={recv})",
+                st.state, st.mode, st.media_on, st.pipeline_running, st.confirmed
+            );
+            if self.last[i].as_deref() != Some(view.as_str()) {
+                self.last[i] = Some(view.clone());
+                self.push(label, view);
+            }
+            while let Some(e) = h.try_event() {
+                self.push(label, format!("olay {e:?}"));
+                self.pending[i].push_back(e);
+            }
+        }
+    }
+
+    fn dump(&self) -> String {
+        let mut out = format!(
+            "\n--- tur {} izi (iki taraf, tur başından ms; düşen eski satır: {}) ---\n",
+            self.round, self.dropped
+        );
+        for l in &self.lines {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str("--- iz sonu ---");
+        out
+    }
+
+    /// `wait_state` ile aynı süre ve yoklama aralığı; başarısızlıkta iz eklenir.
+    fn wait_state(&mut self, h: &SessionHandle, want: SessionState) {
+        let end = Instant::now() + T10;
+        while Instant::now() < end {
+            self.sample();
+            if h.status().state == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "durum {want:?} olmadı; şu an {:?}{}",
+            h.status().state,
+            self.dump()
+        );
+    }
+
+    /// `thread::sleep(d)` yerine: aynı süre, arada iz örneklenir.
+    fn sleep(&mut self, d: Duration) {
+        let end = Instant::now() + d;
+        loop {
+            self.sample();
+            let now = Instant::now();
+            if now >= end {
+                return;
+            }
+            std::thread::sleep((end - now).min(Duration::from_millis(5)));
+        }
+    }
+
+    /// `assert_no_end` ile aynı denetim (aynı ileti başı), başarısızlıkta iz eklenir.
+    fn assert_no_end(&mut self, h: &SessionHandle, round: usize, what: &str) {
+        self.sample();
+        let i = self.side_of(h);
+        while let Some(e) = self.pending[i].pop_front() {
+            assert!(
+                !matches!(e, SessionEvent::Ended(_) | SessionEvent::Error(_)),
+                "tur {round} ({what}): {e:?}{}",
+                self.dump()
+            );
+        }
+    }
+
+    /// Turun sonundaki "olayları boşalt" adımı.
+    fn drain(&mut self) {
+        self.sample();
+        for p in &mut self.pending {
+            p.clear();
+        }
+    }
+}
+
 /// ORTA-1: eşleşmiş iki gerçek tutamaç (loopback QUIC) aynı anda `CallPairedPeer` yapar;
 /// 20 turun hepsinde tek bacakta Bağlı'ya yakınsar ve kararlı kalır ("karşı taraf kapattı"
 /// yok). Her 5 turda bir ağ değişimi olayıyla `YenidenBağlanıyor` yolu da sürülür.
@@ -580,45 +728,68 @@ fn simultaneous_paired_calls_converge_over_real_quic() {
         let (sb_, rb_) = b.keep_leg_counts();
         (sa_ + sb_, ra_ + rb_)
     };
+    let mut tr = RoundTrace::new(&a, &b);
     for round in 0..20usize {
+        tr.begin(round);
         // Aynı an (iki komut arka arkaya) ya da birkaç ms arayla, sıra değişerek.
         let (x, y) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let (xi, yi) = (tr.side_of(x), tr.side_of(y));
         let (sent0, recv0) = keep_leg_totals();
         assert!(x.command(SessionCommand::CallPairedPeer));
+        tr.note(xi, "komut CallPairedPeer");
         if round % 3 == 1 {
             std::thread::sleep(Duration::from_millis((round as u64 * 7) % 40));
         }
         assert!(y.command(SessionCommand::CallPairedPeer));
-        wait_state(&a, SessionState::Connected);
-        wait_state(&b, SessionState::Connected);
+        tr.note(yi, "komut CallPairedPeer");
+        tr.wait_state(&a, SessionState::Connected);
+        tr.wait_state(&b, SessionState::Connected);
         // Çapraz bacak tekilleştirmesi bitene kadar kararlı kalmalı.
-        std::thread::sleep(Duration::from_millis(1200));
+        tr.sleep(Duration::from_millis(1200));
         // T010-B DÜŞÜK-3: yakınsama `KeepLeg` yolundan geçti (karar veren gönderdi, takipçi
         // aldı).
         let (sent1, recv1) = keep_leg_totals();
         assert!(
             sent1 > sent0 && recv1 > recv0,
-            "tur {round}: KeepLeg yolu kullanılmadı ({sent0}→{sent1}, {recv0}→{recv1})"
+            "tur {round}: KeepLeg yolu kullanılmadı ({sent0}→{sent1}, {recv0}→{recv1}){}",
+            tr.dump()
         );
-        assert_eq!(a.status().state, SessionState::Connected, "tur {round}");
-        assert_eq!(b.status().state, SessionState::Connected, "tur {round}");
-        assert_no_end(&a, round, "arama");
-        assert_no_end(&b, round, "arama");
+        assert_eq!(
+            a.status().state,
+            SessionState::Connected,
+            "tur {round}{}",
+            tr.dump()
+        );
+        assert_eq!(
+            b.status().state,
+            SessionState::Connected,
+            "tur {round}{}",
+            tr.dump()
+        );
+        tr.assert_no_end(&a, round, "arama");
+        tr.assert_no_end(&b, round, "arama");
         if round % 5 == 4 {
             // Yeniden bağlanma yolu: ağ değişimi → YenidenBağlanıyor → bağlantı sağ → Bağlı.
             a.engine_event(sv_core::engine::EngineEvent::NetworkChanged);
+            tr.note(0, "motor olayı NetworkChanged");
             b.engine_event(sv_core::engine::EngineEvent::NetworkChanged);
-            wait_state(&a, SessionState::Reconnecting);
-            wait_state(&a, SessionState::Connected);
-            wait_state(&b, SessionState::Connected);
-            assert_no_end(&a, round, "yeniden bağlanma");
-            assert_no_end(&b, round, "yeniden bağlanma");
+            tr.note(1, "motor olayı NetworkChanged");
+            tr.wait_state(&a, SessionState::Reconnecting);
+            tr.wait_state(&a, SessionState::Connected);
+            tr.wait_state(&b, SessionState::Connected);
+            tr.assert_no_end(&a, round, "yeniden bağlanma");
+            tr.assert_no_end(&b, round, "yeniden bağlanma");
         }
-        assert!(a.status().media_on && b.status().media_on, "tur {round}");
+        assert!(
+            a.status().media_on && b.status().media_on,
+            "tur {round}{}",
+            tr.dump()
+        );
         assert!(y.command(SessionCommand::HangUp));
-        wait_state(&a, SessionState::Idle);
-        wait_state(&b, SessionState::Idle);
-        while a.try_event().is_some() || b.try_event().is_some() {}
+        tr.note(yi, "komut HangUp");
+        tr.wait_state(&a, SessionState::Idle);
+        tr.wait_state(&b, SessionState::Idle);
+        tr.drain();
     }
     a.shutdown();
     b.shutdown();
