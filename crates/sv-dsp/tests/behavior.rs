@@ -29,6 +29,7 @@ use sv_dsp::chain::{BlockProcessor, DspConfig, DspControl, NsEngineKind, build_t
 #[cfg(feature = "eval-engines")]
 use sv_dsp::nnnoise::NnnoiseNs;
 use sv_dsp::sonora_stage::{SonoraAgc2, SonoraHpf, SonoraNs, SonoraNsLevel};
+use sv_dsp::strong::StrongNs;
 
 const SECS: usize = 12;
 const WARM: usize = 2 * 48_000;
@@ -57,6 +58,9 @@ fn noise_suppression_reduces_noise() {
         for &engine in NsEngineKind::AVAILABLE {
             let min_db = match engine {
                 NsEngineKind::Sonora => 6.0,
+                // VeryHigh NS + gate at −24 dB in pauses (masked_dbfs measures pauses and
+                // syllable valleys; valleys are inside the hold, so less than the floor).
+                NsEngineKind::SonoraStrong => 12.0,
                 #[cfg(feature = "eval-engines")]
                 NsEngineKind::Nnnoiseless => 8.0,
             };
@@ -217,8 +221,8 @@ fn agc_pumping_at_low_noise_levels() {
     }
 }
 
-/// Kip değişimi (her 250 ms'de Ham ↔ Hafif): ardışık örnek farkı, iki kipin kendi
-/// çıkışlarındaki en büyük farkın 1,5 katını aşmaz (çapraz geçiş tıkırtı üretmez).
+/// Kip değişimi (her 250 ms'de Ham/Hafif/Güçlü arasında, her çift): ardışık örnek farkı,
+/// kiplerin kendi çıkışlarındaki en büyük farkın 1,5 katını aşmaz (geçiş tıkırtı üretmez).
 #[test]
 fn mode_switch_has_no_clicks() {
     let n = 6 * 48_000;
@@ -232,18 +236,25 @@ fn mode_switch_has_no_clicks() {
     for &engine in NsEngineKind::AVAILABLE {
         let (mut a, _) = chain(engine, NsMode::Raw, true);
         let (mut b, _) = chain(engine, NsMode::Light, true);
-        let ref_step =
-            max_step(&run_chain(&mut a, &x, false)).max(max_step(&run_chain(&mut b, &x, false)));
+        let (mut g, _) = chain(engine, NsMode::Strong, true);
+        let ref_step = max_step(&run_chain(&mut a, &x, false))
+            .max(max_step(&run_chain(&mut b, &x, false)))
+            .max(max_step(&run_chain(&mut g, &x, false)));
         let (mut c, control) = chain(engine, NsMode::Light, true);
         let mut out = Vec::with_capacity(n);
         let mut block = AudioFrame::silence(BLOCK_10MS).unwrap();
         for (k, chunk) in x.chunks(BLOCK_10MS).enumerate() {
             if k % 25 == 0 {
-                control.set_mode(if (k / 25) % 2 == 0 {
-                    NsMode::Raw
-                } else {
-                    NsMode::Light
-                });
+                // Every pair: Ham↔Hafif, Hafif↔Güçlü, Güçlü↔Ham (T008-B1b).
+                const CYCLE: [NsMode; 6] = [
+                    NsMode::Raw,
+                    NsMode::Light,
+                    NsMode::Strong,
+                    NsMode::Raw,
+                    NsMode::Strong,
+                    NsMode::Light,
+                ];
+                control.set_mode(CYCLE[(k / 25) % CYCLE.len()]);
             }
             block.as_mut_slice().copy_from_slice(chunk);
             c.process(&mut block, &TxContext::default());
@@ -326,6 +337,7 @@ fn digital_silence_has_no_denormal_slowdown() {
         Box::new(SonoraHpf::new()),
         Box::new(SonoraNs::new(SonoraNsLevel::Moderate)),
         Box::new(SonoraAgc2::new()),
+        Box::new(StrongNs::new()),
         #[cfg(feature = "eval-engines")]
         Box::new(NnnoiseNs::new()),
     ];

@@ -30,6 +30,16 @@ static ALLOC: AllocDisabler = AllocDisabler;
 
 const CANARY_ENV: &str = "SV_DSP_ALLOC_CANARY";
 
+/// Kip döngüsü (UI'ın yapacağı atomik yazma): Light → Strong → Raw → Light (T008-B1b: her
+/// geçiş çifti — Ham↔Hafif, Hafif↔Güçlü, Güçlü↔Ham — ses yolunda allocation'sız).
+fn next_mode(m: NsMode) -> NsMode {
+    match m {
+        NsMode::Light => NsMode::Strong,
+        NsMode::Strong => NsMode::Raw,
+        _ => NsMode::Light,
+    }
+}
+
 /// Yalnız [`alloc_guard_is_armed`] tarafından alt süreçte çalıştırılır.
 #[test]
 #[ignore = "alt süreç kanaryası; alloc_guard_is_armed çalıştırır"]
@@ -78,11 +88,7 @@ fn tx_chain_hot_path_does_not_allocate_same_thread() {
             for (k, chunk) in x.chunks(BLOCK_10MS).enumerate() {
                 // Kip değişimi (UI thread'inin yapacağı atomik yazma) ses yolunda.
                 if k % 40 == 20 {
-                    control.set_mode(if control.mode() == NsMode::Raw {
-                        NsMode::Light
-                    } else {
-                        NsMode::Raw
-                    });
+                    control.set_mode(next_mode(control.mode()));
                 }
                 let muted = (100..150).contains(&k);
                 let b = block.as_mut_slice();
@@ -133,11 +139,7 @@ fn drive(chain: &mut sv_core::pipeline::TxChain, control: &DspControl, x: &[f32]
     let mut blocks = 0u32;
     for (k, chunk) in x.chunks(BLOCK_10MS).enumerate() {
         if k % 40 == 20 {
-            control.set_mode(if control.mode() == NsMode::Raw {
-                NsMode::Light
-            } else {
-                NsMode::Raw
-            });
+            control.set_mode(next_mode(control.mode()));
         }
         let muted = (100..150).contains(&k);
         let b = block.as_mut_slice();
@@ -198,6 +200,42 @@ fn tx_chain_cross_thread_does_not_allocate() {
         checked += 1;
     }
     assert!(checked >= 1, "ürün motoru (sonora) sınanmadı");
+}
+
+/// `Güçlü` engine directly (T008-B1a), built on this thread and processed on a new one,
+/// with the VAD's periodic internal reset forced inside the guarded region (20 ms period:
+/// the reset path runs every other block) and the gate reset (`BlockProcessor::reset`).
+#[test]
+fn strong_engine_cross_thread_with_vad_resets_does_not_allocate() {
+    use sv_dsp::chain::BlockProcessor;
+    use sv_dsp::strong::StrongNs;
+    let x = test_signal();
+    for period_ms in [20, sv_dsp::strong::VAD_RESET_PERIOD_MS] {
+        let mut s = StrongNs::with_vad_reset_period(period_ms);
+        let xs = x.clone();
+        let blocks = std::thread::spawn(move || {
+            let mut out = [0.0f32; BLOCK_10MS];
+            assert_no_alloc(|| {
+                let mut n = 0u32;
+                for (k, c) in xs.chunks(BLOCK_10MS).enumerate() {
+                    if k == 150 {
+                        s.reset();
+                    }
+                    let silent = [0.0f32; BLOCK_10MS];
+                    let input = if (100..130).contains(&k) {
+                        &silent[..]
+                    } else {
+                        c
+                    };
+                    n += u32::from(s.process(input, &mut out));
+                }
+                n
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(blocks as usize, x.len() / BLOCK_10MS, "period {period_ms}");
+    }
 }
 
 /// RX zinciri de çapraz thread.

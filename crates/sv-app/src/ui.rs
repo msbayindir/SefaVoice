@@ -599,7 +599,7 @@ fn mic_test(app: &mut SefaApp, ui: &mut egui::Ui) {
         }
         ui.label(vm::mic_test::AB_HINT);
         let current = app.mic.dsp.mode();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for m in vm::settings::OFFERED_MODES {
                 if ui
                     .radio(current == m, vm::settings::mode_label(m))
@@ -629,16 +629,18 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
 
     ui.label(RichText::new("Giden ses kalitesi").strong());
     let current = vm::settings::effective_mode(app.settings.settings.voice.ns_mode);
-    for m in vm::settings::OFFERED_MODES {
+    // One plain-language line under each option (T008-B1).
+    for (i, m) in vm::settings::OFFERED_MODES.into_iter().enumerate() {
         if ui
             .radio(current == m, vm::settings::mode_label(m))
-            .on_hover_text(vm::settings::mode_hint(m))
             .clicked()
         {
             app.set_ns_mode(m);
         }
+        ui.indent(("ns_mode_hint", i), |ui| {
+            ui.weak(vm::settings::mode_hint(m));
+        });
     }
-    ui.label(vm::settings::mode_hint(current));
     for t in vm::settings::NOT_YET {
         ui.add_enabled(false, egui::Label::new(t));
     }

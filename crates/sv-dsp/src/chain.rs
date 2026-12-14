@@ -4,12 +4,18 @@
 //! ```text
 //! pre_ns:  [giriş koruması (denormal/sonlu olmayan süpürme)] → [HPF/DC (sonora; yalnız
 //!          nnnoiseless ile — sonora NS HPF'yi kendi içinde uygular)]
-//! NS:      tek motor (sonora NS [+ iç HPF] | nnnoiseless — yalnız `eval-engines` feature'ı)
+//! NS:      tek motor (sonora NS [+ iç HPF] | `Güçlü`: sonora NS VeryHigh + VAD güdümlü
+//!          aşağı genişletici [`crate::strong`] | nnnoiseless — yalnız `eval-engines`)
 //! post_ns: [AGC2 (sonora, adaptif dijital)] → [yumuşak limiter (sv-dsp-core)]
 //! ```
 //! - **Kipler** ([`DspControl`], atomik): `Ham` = HPF, NS ve AGC2 devre dışı (çıkış, girişin
 //!   NS gecikmesi kadar gecikmiş hâli; limiter eşik altında bit düzeyinde geçirgen),
-//!   `Hafif` = hepsi açık. `Yüksek (AI)` kademe A'da yoktur, `Hafif` gibi davranır.
+//!   `Hafif` = hepsi açık (sonora NS Moderate), `Güçlü` = hepsi açık, NS yerine
+//!   [`crate::strong::StrongNs`] (T008-B1). `Yüksek (AI)` yoktur, `Hafif` gibi davranır.
+//! - **Ürün NS aşaması** ([`SonoraSwitch`], `NsEngineKind::Sonora`): `Hafif` ve `Güçlü`
+//!   motorları **ikisi de her blokta çalışır** (durumları sıcak kalır; ikisinin gecikmesi
+//!   aynı, 334 örnek). Kip yalnız çıkışta hangi yolun duyulacağını seçer: Ham↔işlenmiş
+//!   ve Hafif↔Güçlü geçişleri aynı [`CROSSFADE_SAMPLES`] doğrusal karışımıyla yapılır.
 //! - **Kip değişimi** ses yolunda kilit/allocation olmadan: her blok başında atomik okunur;
 //!   işlenmiş (ıslak) ve işlenmemiş (kuru) yol [`CROSSFADE_SAMPLES`] boyunca doğrusal olarak
 //!   karıştırılır. Motorlar her iki kipte de çalışır (durumları sıcak kalır), kuru yol
@@ -46,6 +52,7 @@ use sv_dsp_core::limiter::{LimiterConfig, LimiterError, SoftLimiter};
 #[cfg(feature = "eval-engines")]
 use crate::nnnoise::NnnoiseNs;
 use crate::sonora_stage::{SonoraAgc2, SonoraHpf, SonoraNs, SonoraNsLevel};
+use crate::strong::StrongNs;
 
 /// Kip değişiminde ıslak/kuru karışımının süresi (örnek): 20 ms @ 48 kHz.
 pub const CROSSFADE_SAMPLES: u32 = 960;
@@ -83,9 +90,16 @@ pub enum DspError {
 /// NS motoru seçimi (`Hafif` kip).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NsEngineKind {
-    /// sonora (WebRTC NS portu). Varsayılan (ADR-005).
+    /// sonora (WebRTC NS portu). Varsayılan, ürün motoru (ADR-005): [`SonoraSwitch`] —
+    /// `Hafif` (sonora NS, [`DspConfig::sonora_level`]) ve `Güçlü` ([`crate::strong`]) kipleri
+    /// çalışma zamanında [`DspControl`] ile seçilir.
     #[default]
     Sonora,
+    /// Yalnız `Güçlü` motor (değerlendirme/testler; ürün [`Self::Sonora`] +
+    /// `NsMode::Strong` kullanır): sonora NS `VeryHigh` + RNN-VAD driven downward expander
+    /// ([`crate::strong::StrongNs`], ADR-005 appendix D). `Hafif` ve `Güçlü` kiplerinde aynı
+    /// motor; [`DspConfig::sonora_level`]'i yok sayar. RT safe across threads.
+    SonoraStrong,
     /// nnnoiseless (RNNoise portu). Yalnız karşılaştırma (`eval-engines`): RT güvenli
     /// değildir, ses thread'inde ilk işlemede allocation yapar (modül belgesi).
     #[cfg(feature = "eval-engines")]
@@ -93,9 +107,10 @@ pub enum NsEngineKind {
 }
 
 impl NsEngineKind {
-    /// Bu derlemede kullanılabilen motorlar (ürün derlemesinde yalnız sonora).
+    /// Bu derlemede kullanılabilen motorlar (ürün derlemesinde sonora ve sonora `Güçlü`).
     pub const AVAILABLE: &'static [NsEngineKind] = &[
         NsEngineKind::Sonora,
+        NsEngineKind::SonoraStrong,
         #[cfg(feature = "eval-engines")]
         NsEngineKind::Nnnoiseless,
     ];
@@ -104,7 +119,17 @@ impl NsEngineKind {
     /// allocation yapmaz mı (`tests/no_alloc.rs` ile sabitlenir).
     pub const fn rt_safe_across_threads(self) -> bool {
         match self {
-            NsEngineKind::Sonora => true,
+            NsEngineKind::Sonora | NsEngineKind::SonoraStrong => true,
+            #[cfg(feature = "eval-engines")]
+            NsEngineKind::Nnnoiseless => false,
+        }
+    }
+
+    /// Motor HPF'yi kendi içinde uyguluyor mu (sonora NS: WebRTC'de NS açıkken HPF
+    /// zorunlu). Öyleyse zincire ayrı HPF aşaması eklenmez (çift süzme olmasın).
+    pub const fn has_internal_hpf(self) -> bool {
+        match self {
+            NsEngineKind::Sonora | NsEngineKind::SonoraStrong => true,
             #[cfg(feature = "eval-engines")]
             NsEngineKind::Nnnoiseless => false,
         }
@@ -142,11 +167,13 @@ impl Default for DspConfig {
 const MODE_RAW: u8 = 0;
 const MODE_LIGHT: u8 = 1;
 const MODE_HIGH: u8 = 2;
+const MODE_STRONG: u8 = 3;
 
 fn mode_to_u8(m: NsMode) -> u8 {
     match m {
         NsMode::Raw => MODE_RAW,
         NsMode::Light => MODE_LIGHT,
+        NsMode::Strong => MODE_STRONG,
         NsMode::High => MODE_HIGH,
     }
 }
@@ -154,6 +181,7 @@ fn mode_to_u8(m: NsMode) -> u8 {
 fn mode_from_u8(v: u8) -> NsMode {
     match v {
         MODE_RAW => NsMode::Raw,
+        MODE_STRONG => NsMode::Strong,
         MODE_HIGH => NsMode::High,
         _ => NsMode::Light,
     }
@@ -193,10 +221,11 @@ impl DspControl {
         mode_from_u8(self.mode.load(Ordering::Relaxed))
     }
 
-    /// Zincirin uyguladığı kip: kademe A'da `High` → `Light` (AI yok).
+    /// Zincirin uyguladığı kip: `High` → `Light` (AI yok); `Raw`, `Light`, `Strong` aynen.
     pub fn effective_mode(&self) -> NsMode {
         match self.mode() {
             NsMode::Raw => NsMode::Raw,
+            NsMode::Strong => NsMode::Strong,
             NsMode::Light | NsMode::High => NsMode::Light,
         }
     }
@@ -217,6 +246,10 @@ pub trait BlockProcessor: Send {
     /// `input` (480 örnek) → `output` (480 örnek). `false`: blok işlenemedi (çıktı
     /// tanımsız; sarmalayıcı kuru yolu kullanır). RT güvenli olmalı.
     fn process(&mut self, input: &[f32], output: &mut [f32]) -> bool;
+    /// Allocation'sız sıfırlanabilen iç durumu sıfırlar (varsayılan: hiçbir şey). RT güvenli
+    /// olmalı. `Güçlü` motor kapıyı kapatır; sonora/nnnoiseless durumu korunur
+    /// ([`Moded`] `reset` belgesi).
+    fn reset(&mut self) {}
 }
 
 /// Sabit gecikme hattı (önceden ayrılmış halka).
@@ -354,13 +387,15 @@ impl<P: BlockProcessor> Moded<P> {
     /// allocation'sız sıfırlaması yok (sonora `initialize` ayırır), bu yüzden motorun iç
     /// tamponları ve uyarlanmış durumu (gürültü kestirimi, örtüşme penceresi, AGC kazancı)
     /// korunur ve sonraki bloklarla uyarlanarak toparlanır. Yalnız kuru gecikme hattı ve
-    /// karışım sıfırlanır.
+    /// karışım sıfırlanır; motorun [`BlockProcessor::reset`]'i çağrılır (allocation'sız
+    /// sıfırlanabilen kısmı için; `Güçlü` motorda kapı kapanır).
     ///
     /// **Reset bir gizlilik mekanizması değildir** (T008-A F11): reset sonrası ilk bloklarda
     /// motorun önceki sesten kalan iç durumu çıkışa sızabilir. Susturulmuş sesin
     /// gönderilmemesi pipeline'ın susturmada zincire sıfır vermesine dayanır (T005-N3;
     /// `sv-engine/tests/dsp_chain.rs`), reset'e değil.
     fn clear(&mut self) {
+        self.proc.reset();
         self.dry.clear();
         self.mix = Self::target_for(&self.control);
     }
@@ -399,6 +434,181 @@ impl<P: BlockProcessor> NoiseSuppressor for Moded<P> {
 
     fn reset(&mut self) {
         self.clear();
+    }
+}
+
+// İki motorun gecikmesi aynı olmalı: Hafif↔Güçlü geçişinde zaman kayması olmasın.
+const _: () = assert!(crate::strong::STRONG_NS_LATENCY == crate::sonora_stage::SONORA_NS_LATENCY);
+
+/// Ürün NS aşaması (`NsEngineKind::Sonora`): `Hafif` (sonora NS, `DspConfig::sonora_level`)
+/// ve `Güçlü` ([`StrongNs`]) motorlarını birlikte taşır ve kipe göre karıştırır (T008-B1b).
+///
+/// - İki motor da **her blokta** aynı girdiyi işler (Ham kipte de): kip değişince geçilen
+///   motor zaten uyarlanmıştır (gürültü kestirimi, VAD durumu). Bedel: CPU iki motor kadar.
+/// - Çıkış = `d·(1−mix) + mix·(h·(1−sel) + g·sel)`; `d` kuru (334 örnek gecikmeli) giriş,
+///   `h`/`g` Hafif/Güçlü çıkışı. Hedefler: Ham → `mix 0` (`sel` korunur), Hafif → `mix 1,
+///   sel 0`, Güçlü → `mix 1, sel 1`. İkisi de örnek başına `1/CROSSFADE_SAMPLES` adımla
+///   ilerler ([`Moded`] ile aynı geçiş; tıkırtı yok). Uçlarda (0/1) karışım yapılmaz, seçilen
+///   yol bit düzeyinde aynen çıkar.
+/// - Gecikme üç kipte de [`crate::sonora_stage::SONORA_NS_LATENCY`] (zaman sıçraması yok).
+/// - Bir motor bloğu işleyemezse (ya da sonlu olmayan örnek üretirse) o yolun yerine kuru
+///   yol kullanılır.
+pub struct SonoraSwitch {
+    light: SonoraNs,
+    strong: StrongNs,
+    control: DspControl,
+    dry: DelayLine,
+    input: Box<[f32; BLOCK_10MS]>,
+    wet_light: Box<[f32; BLOCK_10MS]>,
+    wet_strong: Box<[f32; BLOCK_10MS]>,
+    /// Kuru (0) ↔ işlenmiş (1).
+    mix: f32,
+    /// Hafif (0) ↔ Güçlü (1).
+    sel: f32,
+    step: f32,
+}
+
+impl core::fmt::Debug for SonoraSwitch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SonoraSwitch")
+            .field("mix", &self.mix)
+            .field("sel", &self.sel)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SonoraSwitch {
+    /// Kurar (RT dışında; allocation yapar). Başlangıç karışımı denetimdeki kipe göredir.
+    pub fn new(light_level: SonoraNsLevel, control: DspControl) -> Self {
+        let (mix, sel) = Self::targets(control.effective_mode(), 0.0);
+        Self {
+            light: SonoraNs::new(light_level),
+            strong: StrongNs::new(),
+            control,
+            dry: DelayLine::new(crate::sonora_stage::SONORA_NS_LATENCY as usize),
+            input: Box::new([0.0; BLOCK_10MS]),
+            wet_light: Box::new([0.0; BLOCK_10MS]),
+            wet_strong: Box::new([0.0; BLOCK_10MS]),
+            mix,
+            sel,
+            step: 1.0 / CROSSFADE_SAMPLES as f32,
+        }
+    }
+
+    /// Kipin `(mix, sel)` hedefi; Ham kipte `sel` olduğu yerde kalır.
+    fn targets(mode: NsMode, sel: f32) -> (f32, f32) {
+        match mode {
+            NsMode::Raw => (0.0, sel),
+            NsMode::Strong => (1.0, 1.0),
+            NsMode::Light | NsMode::High => (1.0, 0.0),
+        }
+    }
+
+    /// Kuru↔işlenmiş karışımı (test/teşhis).
+    pub fn mix(&self) -> f32 {
+        self.mix
+    }
+
+    /// Hafif↔Güçlü seçimi (test/teşhis).
+    pub fn sel(&self) -> f32 {
+        self.sel
+    }
+
+    /// `Güçlü` motor (test/teşhis).
+    pub fn strong(&self) -> &StrongNs {
+        &self.strong
+    }
+
+    fn run(&mut self, block: &mut AudioFrame) -> StageStatus {
+        let x = block.as_mut_slice();
+        if x.len() != BLOCK_10MS {
+            return StageStatus::Bypassed;
+        }
+        self.input.copy_from_slice(x);
+        let ok_l = self.light.process(&self.input[..], &mut self.wet_light[..]);
+        let ok_s = self
+            .strong
+            .process(&self.input[..], &mut self.wet_strong[..]);
+        let _ = flush_denormals(&mut self.wet_light[..]);
+        let _ = flush_denormals(&mut self.wet_strong[..]);
+        let mode = self.control.effective_mode();
+        let (tm, ts) = Self::targets(mode, self.sel);
+        let (mut mix, mut sel) = (self.mix, self.sel);
+        let step = self.step;
+        for (((y, l), g), xin) in x
+            .iter_mut()
+            .zip(self.wet_light.iter())
+            .zip(self.wet_strong.iter())
+            .zip(self.input.iter())
+        {
+            let d = self.dry.tick(*xin);
+            mix = approach(mix, tm, step);
+            sel = approach(sel, ts, step);
+            let lv = if ok_l && l.is_finite() { *l } else { d };
+            let gv = if ok_s && g.is_finite() { *g } else { d };
+            let w = if sel <= 0.0 {
+                lv
+            } else if sel >= 1.0 {
+                gv
+            } else {
+                lv * (1.0 - sel) + gv * sel
+            };
+            *y = if mix >= 1.0 {
+                w
+            } else if mix <= 0.0 {
+                d
+            } else {
+                w * mix + d * (1.0 - mix)
+            };
+        }
+        self.mix = mix;
+        self.sel = sel;
+        let ok = match mode {
+            NsMode::Raw => ok_l && ok_s,
+            NsMode::Strong => ok_s,
+            NsMode::Light | NsMode::High => ok_l,
+        };
+        if ok {
+            StageStatus::Processed
+        } else {
+            StageStatus::Bypassed
+        }
+    }
+}
+
+/// `v`'yi `target`'a en çok `step` kadar yaklaştırır.
+#[inline]
+fn approach(v: f32, target: f32, step: f32) -> f32 {
+    if v < target {
+        (v + step).min(target)
+    } else if v > target {
+        (v - step).max(target)
+    } else {
+        v
+    }
+}
+
+impl NoiseSuppressor for SonoraSwitch {
+    fn mode(&self) -> NsMode {
+        self.control.effective_mode()
+    }
+
+    fn latency_samples(&self) -> u32 {
+        crate::sonora_stage::SONORA_NS_LATENCY
+    }
+
+    fn suppress(&mut self, block: &mut AudioFrame, _ctx: &TxContext) -> StageStatus {
+        self.run(block)
+    }
+
+    /// [`Moded`] `reset` ile aynı sözleşme: motorların uyarlanmış durumu korunur, `Güçlü`
+    /// motorun kapısı kapanır, kuru hat ve karışım sıfırlanır. Gizlilik mekanizması değildir.
+    fn reset(&mut self) {
+        BlockProcessor::reset(&mut self.strong);
+        self.dry.clear();
+        let (mix, sel) = Self::targets(self.control.effective_mode(), self.sel);
+        self.mix = mix;
+        self.sel = sel;
     }
 }
 
@@ -498,9 +708,8 @@ fn push_post(chain: &mut TxChain, s: Box<dyn TxStage>) -> Result<(), DspError> {
 /// NS motorunu kurar (RT dışında).
 pub fn build_noise_suppressor(cfg: &DspConfig, control: &DspControl) -> Box<dyn NoiseSuppressor> {
     match cfg.engine {
-        NsEngineKind::Sonora => {
-            Box::new(Moded::new(SonoraNs::new(cfg.sonora_level), control.clone()))
-        }
+        NsEngineKind::Sonora => Box::new(SonoraSwitch::new(cfg.sonora_level, control.clone())),
+        NsEngineKind::SonoraStrong => Box::new(Moded::new(StrongNs::new(), control.clone())),
         #[cfg(feature = "eval-engines")]
         NsEngineKind::Nnnoiseless => Box::new(Moded::new(NnnoiseNs::new(), control.clone())),
     }
@@ -516,7 +725,7 @@ pub fn populate_tx_chain(
     push_pre(chain, Box::new(InputGuard))?;
     // sonora NS, WebRTC gibi HPF'yi kendisi uygular (NS açıkken HPF zorunlu; alt bantta,
     // 16 kHz'de): ayrı HPF yalnız başka motorla eklenir (çift süzme olmasın).
-    if cfg.hpf && cfg.engine != NsEngineKind::Sonora {
+    if cfg.hpf && !cfg.engine.has_internal_hpf() {
         push_pre(
             chain,
             Box::new(Moded::new(SonoraHpf::new(), control.clone())),
@@ -558,6 +767,7 @@ pub fn build_rx_chain() -> Box<RxChain> {
 )]
 mod tests {
     use super::*;
+    use crate::sonora_stage::SONORA_NS_LATENCY;
 
     /// Sahte motor: `delay` örnek gecikmeyle `gain` uygular; `fail` iken başarısız.
     struct Fake {
@@ -619,6 +829,92 @@ mod tests {
         assert!(x[6].is_nan());
     }
 
+    /// T008-B1b: the product NS stage outputs exactly the selected engine's output in each
+    /// steady mode (bit-exact vs standalone engines fed the same input), the dry path in
+    /// `Ham`, and the same latency in all three.
+    #[test]
+    fn switch_outputs_selected_engine_bit_exact() {
+        use crate::strong::StrongNs;
+        let mut seed = 7u32;
+        let x: Vec<f32> = (0..300 * BLOCK_10MS)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.01;
+                let v = (i as f32 * 0.02).sin() * if (i / 24_000) % 2 == 0 { 0.2 } else { 0.0 };
+                n + v
+            })
+            .collect();
+        for mode in [NsMode::Raw, NsMode::Light, NsMode::Strong, NsMode::High] {
+            let control = DspControl::new(mode);
+            let mut sw = SonoraSwitch::new(SonoraNsLevel::Moderate, control.clone());
+            assert_eq!(NoiseSuppressor::latency_samples(&sw), SONORA_NS_LATENCY);
+            assert_eq!(NoiseSuppressor::mode(&sw), control.effective_mode());
+            let mut light = SonoraNs::new(SonoraNsLevel::Moderate);
+            let mut strong = StrongNs::new();
+            let mut b = AudioFrame::silence(BLOCK_10MS).unwrap();
+            let (mut ol, mut os) = ([0.0f32; BLOCK_10MS], [0.0f32; BLOCK_10MS]);
+            let mut dry = vec![0.0f32; SONORA_NS_LATENCY as usize];
+            dry.extend_from_slice(&x);
+            for (k, c) in x.chunks(BLOCK_10MS).enumerate() {
+                b.as_mut_slice().copy_from_slice(c);
+                let st = sw.suppress(&mut b, &TxContext::default());
+                assert_eq!(st, StageStatus::Processed);
+                assert!(light.process(c, &mut ol) && strong.process(c, &mut os));
+                let _ = flush_denormals(&mut ol);
+                let _ = flush_denormals(&mut os);
+                let want: &[f32] = match control.effective_mode() {
+                    NsMode::Raw => &dry[k * BLOCK_10MS..(k + 1) * BLOCK_10MS],
+                    NsMode::Strong => &os,
+                    _ => &ol,
+                };
+                assert_eq!(b.as_slice(), want, "{mode:?} block {k}");
+            }
+        }
+    }
+
+    /// Switching between all three modes: weights move by at most one crossfade step per
+    /// sample (no jump), reach their targets within `CROSSFADE_SAMPLES`, and `Ham` → any
+    /// keeps the Hafif/Güçlü selection where it was.
+    #[test]
+    fn switch_crossfades_every_pair() {
+        let control = DspControl::new(NsMode::Light);
+        let mut sw = SonoraSwitch::new(SonoraNsLevel::Moderate, control.clone());
+        let mut b = AudioFrame::silence(BLOCK_10MS).unwrap();
+        let ctx = TxContext::default();
+        let blocks = (CROSSFADE_SAMPLES as usize).div_ceil(BLOCK_10MS) + 1;
+        for (mode, mix, sel) in [
+            (NsMode::Strong, 1.0, 1.0),
+            (NsMode::Raw, 0.0, 1.0),
+            (NsMode::Light, 1.0, 0.0),
+            (NsMode::Raw, 0.0, 0.0),
+            (NsMode::Strong, 1.0, 1.0),
+            (NsMode::Light, 1.0, 0.0),
+            (NsMode::High, 1.0, 0.0),
+        ] {
+            control.set_mode(mode);
+            let (pm, ps) = (sw.mix(), sw.sel());
+            b.as_mut_slice().fill(0.1);
+            let _ = sw.suppress(&mut b, &ctx);
+            let step = 1.0 / CROSSFADE_SAMPLES as f32;
+            assert!((sw.mix() - pm).abs() <= step * BLOCK_10MS as f32 + 1e-4);
+            assert!((sw.sel() - ps).abs() <= step * BLOCK_10MS as f32 + 1e-4);
+            for _ in 1..blocks {
+                b.as_mut_slice().fill(0.1);
+                let _ = sw.suppress(&mut b, &ctx);
+            }
+            assert_eq!((sw.mix(), sw.sel()), (mix, sel), "{mode:?}");
+            assert_eq!(NoiseSuppressor::latency_samples(&sw), SONORA_NS_LATENCY);
+        }
+        // Reset: gate of the strong engine closed, weights at the targets.
+        control.set_mode(NsMode::Strong);
+        NoiseSuppressor::reset(&mut sw);
+        assert_eq!((sw.mix(), sw.sel()), (1.0, 1.0));
+        assert_eq!(
+            sw.strong().expander().gain(),
+            crate::strong::EXPANDER_FLOOR_GAIN
+        );
+    }
+
     #[test]
     fn control_maps_modes() {
         let c = DspControl::default();
@@ -626,6 +922,13 @@ mod tests {
         c.set_mode(NsMode::High);
         assert_eq!(c.mode(), NsMode::High);
         assert_eq!(c.effective_mode(), NsMode::Light);
+        c.set_mode(NsMode::Strong);
+        assert_eq!(c.mode(), NsMode::Strong);
+        assert_eq!(c.effective_mode(), NsMode::Strong);
+        for m in [NsMode::Raw, NsMode::Light, NsMode::Strong, NsMode::High] {
+            assert_eq!(mode_from_u8(mode_to_u8(m)), m);
+        }
+        assert_eq!(mode_from_u8(200), NsMode::Light);
         c.set_mode(NsMode::Raw);
         assert_eq!(c.clone().effective_mode(), NsMode::Raw);
     }

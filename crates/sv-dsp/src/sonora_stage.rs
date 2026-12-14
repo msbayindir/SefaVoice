@@ -25,15 +25,16 @@ pub const SONORA_NS_LATENCY: u32 = 334;
 /// sonora AGC2'nin (yalnız AGC2 açık örnek) algoritmik gecikmesi. Ölçüm: `tests/latency.rs`.
 pub const SONORA_AGC2_LATENCY: u32 = 0;
 
-/// sonora NS düzeyi.
+/// sonora NS düzeyi. dB değerleri sonora 0.3.0 `config.rs` belgesindeki hedef bastırmadır
+/// (kaynak beyanı; ölçüm değil — sentetik ölçümler `tests/behavior.rs`, `dsp_eval`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SonoraNsLevel {
     /// Düşük (≈6 dB hedef bastırma).
     Low,
-    /// Orta (≈10 dB). `Hafif` varsayılanı.
+    /// Orta (≈12 dB). `Hafif` varsayılanı.
     #[default]
     Moderate,
-    /// Yüksek (≈15 dB).
+    /// Yüksek (≈18 dB).
     High,
     /// Çok yüksek (≈21 dB).
     VeryHigh,

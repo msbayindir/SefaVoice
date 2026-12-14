@@ -71,6 +71,10 @@ opusic-sys = "=0.7.9"
 # --- DSP / AI (ADR-005, ADR-006) ---
 rubato = "5.1"
 sonora = "=0.3.0"
+# `Güçlü` mode (T008-B1, ADR-005 appendix D): the WebRTC RNN VAD and the SIMD backend
+# handle its constructor takes. Already in Cargo.lock through sonora (no new package).
+sonora-agc2 = { version = "=0.3.0", default-features = false }
+sonora-simd = { version = "=0.3.0", default-features = false }
 nnnoiseless = { version = "=0.5.2", default-features = false }
 # AI çıkarım bağımlılıkları (tract vb.) T008 bake-off'undan sonra entegratör sırasıyla
 # eklenir (ADR-005 Ek B: `cargo deny`/`cargo audit` istisnasız geçmeli).
