@@ -9,6 +9,7 @@
 //! loopback --mode latency --secs 15            # klik ile gidiş-dönüş gecikmesi (kablo/akustik)
 //! loopback --stress-threads 8 --secs 120       # CPU yükü altında glitch sayımı
 //! loopback --backend fake --mode latency       # sahte cihaz + 30 ms sahte kablo (araç sınaması)
+//! loopback --backend coreaudio --secs 60      # macOS: CoreAudio mikrofon→kulaklık (T015-A)
 //! ```
 //! Ayrıntılı seçenekler: `loopback --help`. Çıktının sonundaki `summary` satırları
 //! PERFORMANCE.md'ye girilecek biçimdedir (donanım/Windows sürümü/cihaz elle eklenir).
@@ -59,7 +60,9 @@ loopback — SefaVoice yerel ses loopback araci (T002)
 
 KULLANIM: loopback [SECENEKLER]
 
-  --backend wasapi|fake      arka uc (varsayilan: Windows'ta wasapi, digerlerinde fake)
+  --backend wasapi|coreaudio|fake   arka uc (varsayilan: Windows'ta wasapi, macOS'ta
+                             coreaudio, digerlerinde fake). coreaudio: cihazin kendi hizi ve
+                             kanal sayisi; --raw/--category/--role/ducking yok sayilir
   --mode loop|latency|list   loop: mikrofon->kulaklik; latency: klik gecikmesi; list: cihazlar
   --secs N                   sure, >= 1 (varsayilan 10)
   --period-ms N              istenen periyot/tampon (varsayilan 10)
@@ -94,7 +97,23 @@ KULLANIM: loopback [SECENEKLER]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackendKind {
     Wasapi,
+    /// macOS CoreAudio (cpal; T015-A).
+    CoreAudio,
     Fake,
+}
+
+impl BackendKind {
+    /// Platformun gerçek cihaz arka ucu: Windows'ta wasapi, macOS'ta coreaudio, başka yerde
+    /// sahte cihaz.
+    const fn platform_default() -> Self {
+        if cfg!(windows) {
+            Self::Wasapi
+        } else if cfg!(target_os = "macos") {
+            Self::CoreAudio
+        } else {
+            Self::Fake
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,11 +155,7 @@ struct Args {
 impl Default for Args {
     fn default() -> Self {
         Self {
-            backend: if cfg!(windows) {
-                BackendKind::Wasapi
-            } else {
-                BackendKind::Fake
-            },
+            backend: BackendKind::platform_default(),
             mode: Mode::Loop,
             secs: 10,
             period_ms: 10,
@@ -183,6 +198,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, Stri
             "--backend" => {
                 a.backend = match it.next().as_deref() {
                     Some("wasapi") => BackendKind::Wasapi,
+                    Some("coreaudio") => BackendKind::CoreAudio,
                     Some("fake") => BackendKind::Fake,
                     other => return Err(format!("--backend: gecersiz {other:?}")),
                 }
@@ -263,6 +279,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, Stri
 enum Backend {
     #[cfg(windows)]
     Wasapi(sv_audio_io::wasapi_backend::WasapiBackend),
+    #[cfg(target_os = "macos")]
+    CoreAudio(sv_audio_io::cpal_backend::CpalBackend),
     Fake(FakeBackend),
 }
 
@@ -271,6 +289,8 @@ impl Backend {
         match self {
             #[cfg(windows)]
             Self::Wasapi(b) => b.list_devices(d),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(b) => b.list_devices(d),
             Self::Fake(b) => b.list_devices(d),
         }
     }
@@ -279,6 +299,8 @@ impl Backend {
         match self {
             #[cfg(windows)]
             Self::Wasapi(b) => b.mix_format(d, sel),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(b) => b.mix_format(d, sel),
             Self::Fake(b) => b.mix_format(d, sel),
         }
     }
@@ -291,6 +313,8 @@ impl Backend {
         match self {
             #[cfg(windows)]
             Self::Wasapi(b) => b.open_capture_stream(o, w),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(b) => b.open_capture_stream(o, w),
             Self::Fake(b) => b.open_capture_stream(o, w),
         }
     }
@@ -303,6 +327,8 @@ impl Backend {
         match self {
             #[cfg(windows)]
             Self::Wasapi(b) => b.open_render_stream(o, w),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudio(b) => b.open_render_stream(o, w),
             Self::Fake(b) => b.open_render_stream(o, w),
         }
     }
@@ -347,6 +373,18 @@ fn make_backend(a: &Args) -> Result<Backend, String> {
             #[cfg(not(windows))]
             {
                 Err("wasapi arka ucu yalniz Windows'ta; --backend fake kullanin".into())
+            }
+        }
+        BackendKind::CoreAudio => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Backend::CoreAudio(
+                    sv_audio_io::cpal_backend::CpalBackend::default(),
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("coreaudio arka ucu yalniz macOS'ta; --backend fake kullanin".into())
             }
         }
         BackendKind::Fake => {
@@ -1258,6 +1296,34 @@ mod tests {
         assert!(args(&["--click-dbfs", "-3"]).is_err());
         assert!(args(&["--bogus"]).is_err());
         assert!(args(&["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn backend_choice_per_platform() {
+        let pick = |v: &[&str]| args(v).unwrap().unwrap().backend;
+        assert_eq!(pick(&["--backend", "coreaudio"]), BackendKind::CoreAudio);
+        assert_eq!(pick(&["--backend", "wasapi"]), BackendKind::Wasapi);
+        assert_eq!(pick(&["--backend", "fake"]), BackendKind::Fake);
+        assert!(args(&["--backend", "alsa"]).is_err());
+        let want = if cfg!(windows) {
+            BackendKind::Wasapi
+        } else if cfg!(target_os = "macos") {
+            BackendKind::CoreAudio
+        } else {
+            BackendKind::Fake
+        };
+        assert_eq!(pick(&[]), want);
+        // A backend of another platform is a clean error, not a panic.
+        let foreign = if cfg!(target_os = "macos") {
+            BackendKind::Wasapi
+        } else {
+            BackendKind::CoreAudio
+        };
+        let a = Args {
+            backend: foreign,
+            ..Args::default()
+        };
+        assert!(make_backend(&a).is_err());
     }
 
     fn verdict() -> Verdict {
