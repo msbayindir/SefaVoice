@@ -676,3 +676,12 @@ Denetçinin yerel koşuları (Linux): fmt/clippy 0; 868 test × 2 (1 yük altın
 | T015-D18 | DÜŞÜK | Kesinti sonrası kayıp oranı tek aralıkta %100 okunuyor (eski davranış, artık daha çok evrede); FEC + iki kademe düşüş, ≈9 sn'de toparlanma | Ertelendi → T009-GC ayarı |
 
 **Karar (entegratör, 2026-12-14): T015 ACCEPTED (kısmi). ENGEL kapandı** (çıkış ölçütü: macOS CI yeşil — karşılandı). Açık: T015-D7, D13, D14, D16, D17, D18 ve bilinen sınırlar (varsayılan aygıt değişimini izlemez; izin penceresi ile 5 sn açılış sınırı; yeniden açma başarısız olursa otomatik deneme yok; akış açılırken aygıtın fiziksel biçimi değişebilir — T015-O3). **Gerçek Mac'te hiçbir şey çalıştırılmadı; T015-GC (elle test) ÇALIŞTIRILMADI.**
+
+### T015-GC / M1 — ilk gerçek görüşme (elle, kullanıcı bildirimi, 2026-12-14)
+
+Kullanıcının bildirdiği (entegratör tarafından gözlenmedi; ölçüm değil): M1 Mac (`sefavoice-macos-arm64-trial`) ↔ ağabeyinin Windows PC'si (`sefavoice-portable-windows-x64`), CI 49306097476 çıktıları, **ayrı evler**, modem ayarına dokunulmadan.
+- Mac'te uygulama açıldı; mikrofon testi ve seviye çubuğu çalıştı.
+- İlk deneme başarısız: "Yanıt kodundaki adreslere ulaşılamadı" — Windows tarafında STUN seçeneği kapalıydı (yanıt kodu yalnız ev içi adres taşıyordu). İki tarafta STUN açılınca bağlandı.
+- Ekran: "Eşleşme tamamlandı", "Durum: Görüşmede", "Bağlantı: doğrudan (NAT delindi)". Kullanıcı: konuşma sorunsuz, "gecikme neredeyse yok".
+- **Kaydedilmeyenler (DOĞRULANMADI):** macOS ve Windows sürümleri, ses aygıtları, internet sağlayıcıları/NAT türü, görüşme süresi, istatistik değerleri, gürültü engelleme kipi. Gecikme ölçülmedi (kulak izlenimi).
+- Bulgu (kullanılabilirlik, DÜŞÜK, T015-D19): ayrı evlerde STUN kapalıyken katılan tarafa "dış adres yok, karşı taraf ulaşamayabilir" uyarısı yok; hata iletisi nedeni söylemiyor. Ertelendi → arayüz turu.
