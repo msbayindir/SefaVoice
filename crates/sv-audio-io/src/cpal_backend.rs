@@ -9,9 +9,27 @@
 //! delivered by cpal's error callback, or when callbacks stall (see [`StallWatch`]).
 //!
 //! **Format** (ADR-011): the device's own default rate and channel count, interleaved `f32`
-//! when offered ([`choose_format`]); the device's nominal rate is never changed (we always ask
-//! cpal for the rate the device already runs at, so cpal's rate-change path is a no-op). The
-//! engine resamples to/from 48 kHz. Buffer: a fixed size close to `period_ms`, clamped into
+//! when offered ([`choose_format`]). The engine resamples to/from 48 kHz.
+//!
+//! What we guarantee: we never *ask* for a sample rate or channel count other than the ones
+//! the device reports as its current default, so cpal's rate-change fallback
+//! (`set_sample_rate`, `kAudioDevicePropertyNominalSampleRate`) only writes when the rate
+//! differs, and with our request it does not differ.
+//!
+//! What we do NOT guarantee (read in cpal 0.18.2 `host/coreaudio/macos/device.rs` and
+//! coreaudio-rs 0.14.2 `audio_unit/macos_helpers.rs`): before building either stream,
+//! `build_input_stream_raw` / `build_output_stream_raw` call cpal's `set_physical_format`. It
+//! looks through the device's supported *physical* formats for the first linear-PCM entry with
+//! the requested number kind and bit depth (for us: 32-bit float), at least the requested
+//! channel count, and a rate equal to or range-covering the requested one; if one exists,
+//! `set_device_physical_stream_format` writes `kAudioStreamPropertyPhysicalFormat` (skipped
+//! only when the current physical format is already equal). So the hardware's physical format
+//! — bit depth / integer-vs-float and, for an entry matched through its rate range, possibly
+//! the entry's own nominal rate — **may be changed** by opening a stream, and the change
+//! persists for other apps. Whether this actually happens on the built-in M1 devices, USB
+//! interfaces or AirPods is DOĞRULANMADI (UNVERIFIED): check by hand in Audio MIDI Setup
+//! (format shown for the device before and after a call). The cpal call is unconditional; this
+//! module cannot skip it. Buffer: a fixed size close to `period_ms`, clamped into
 //! the device's range ([`choose_buffer`]); if the device refuses it, the stream is rebuilt with
 //! the device default. Variable callback sizes are handled (processors work in chunks).
 //!

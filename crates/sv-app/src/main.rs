@@ -222,8 +222,9 @@ mod desktop {
         cfg
     }
 
-    /// Çizici: Windows'ta her zaman glow (T013'teki gibi; ortam değişkeni okunmaz), macOS'ta
-    /// wgpu (Metal), `SEFAVOICE_RENDERER=glow` ise glow ([`crate::vm::caps::renderer`]).
+    /// Çizici: Windows'ta her zaman glow (T013'teki gibi; `SEFAVOICE_RENDERER` okunur ama
+    /// yok sayılır), macOS'ta wgpu (Metal), `SEFAVOICE_RENDERER=glow` ise glow
+    /// ([`crate::vm::caps::renderer`]).
     fn renderer() -> eframe::Renderer {
         use crate::vm::caps;
         let env = std::env::var_os(caps::RENDERER_ENV);

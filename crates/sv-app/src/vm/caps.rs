@@ -142,6 +142,14 @@ pub const fn tray_view(c: Caps, tray_active: bool) -> ControlsView {
     }
 }
 
+/// Value a feature checkbox shows: the stored setting where the feature is offered; always
+/// unchecked where it is not (macOS trial: tray, start hidden, push-to-talk). Only the shown
+/// value changes — the stored setting is kept as it is and never rewritten (the box is
+/// disabled, so it cannot report a change).
+pub const fn shown_checked(offered: bool, stored: bool) -> bool {
+    offered && stored
+}
+
 /// "Start with the system" checkbox: Windows → the registry view (unchanged); macOS →
 /// unchecked, disabled, "not in the Mac trial" (nothing is read or written).
 pub const fn autostart_view(c: Caps, a: AutostartUi) -> AutostartView {
@@ -204,11 +212,21 @@ pub fn renderer(c: Caps, env: Option<&std::ffi::OsStr>) -> Renderer {
 /// permission prompt, so the text says to allow it and try again.
 pub const AUDIO_FAILED_MAC: &str = "Ses aygıtı açılamadı. macOS mikrofon izni sorduysa \"İzin Ver\"e basın ve yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Mikrofon/hoparlör bağlantısını da kontrol edin.";
 
+/// macOS: the secret store (Keychain) could not be read or written. The engine's
+/// `text::STORE_FAILED` talks about a record file, which is the Windows DPAPI store.
+pub const STORE_FAILED_MAC: &str = "Anahtar Zinciri'ne erişilemedi. macOS izin sorarsa \
+\"Her Zaman İzin Ver\"i seçin ve SefaVoice'u yeniden açın.";
+
 /// An engine text as this build shows it: unchanged on Windows; on macOS the texts that name
-/// Windows are replaced by their macOS variant.
+/// Windows (or its record file) are replaced by their macOS variant.
 pub fn engine_text(c: Caps, m: &'static str) -> &'static str {
-    if !c.windows_texts && m == sv_engine::session::text::AUDIO_FAILED {
+    use sv_engine::session::text;
+    if c.windows_texts {
+        m
+    } else if m == text::AUDIO_FAILED {
         AUDIO_FAILED_MAC
+    } else if m == text::STORE_FAILED {
+        STORE_FAILED_MAC
     } else {
         m
     }
@@ -313,12 +331,43 @@ mod tests {
         let w = sv_engine::session::text::AUDIO_FAILED;
         assert_eq!(engine_text(WINDOWS, w), w, "Windows unchanged");
         assert_eq!(engine_text(MAC_TRIAL, w), AUDIO_FAILED_MAC);
-        let other = sv_engine::session::text::STORE_FAILED;
+        let other = sv_engine::session::text::RESPONSE_ACCEPTED;
         assert_eq!(engine_text(MAC_TRIAL, other), other);
         assert!(!AUDIO_FAILED_MAC.contains("Windows"));
         assert!(AUDIO_FAILED_MAC.contains("İzin Ver"));
         assert!(AUDIO_FAILED_MAC.contains("Sistem Ayarları"));
         assert!(AUDIO_FAILED_MAC.contains("yeniden deneyin"));
+    }
+
+    #[test]
+    fn engine_text_store_failed_per_platform() {
+        let w = sv_engine::session::text::STORE_FAILED;
+        assert_eq!(engine_text(WINDOWS, w), w, "Windows unchanged");
+        assert!(
+            core::ptr::eq(engine_text(WINDOWS, w), w),
+            "same bytes on Windows"
+        );
+        assert_eq!(engine_text(MAC_TRIAL, w), STORE_FAILED_MAC);
+        assert!(
+            !STORE_FAILED_MAC.contains("dosya"),
+            "no record file on macOS"
+        );
+        assert!(STORE_FAILED_MAC.contains("Anahtar Zinciri"));
+        assert!(STORE_FAILED_MAC.contains("Her Zaman İzin Ver"));
+    }
+
+    #[test]
+    fn unoffered_features_show_unchecked() {
+        for stored in [false, true] {
+            // Windows: the stored value, unchanged.
+            assert_eq!(shown_checked(WINDOWS.tray, stored), stored);
+            assert_eq!(shown_checked(WINDOWS.hotkeys, stored), stored);
+            // macOS trial: never checked, whatever the settings file says.
+            assert!(!shown_checked(MAC_TRIAL.tray, stored));
+            assert!(!shown_checked(MAC_TRIAL.hotkeys, stored));
+        }
+        // Autostart already renders unchecked on macOS (and nothing is read).
+        assert!(!autostart_view(MAC_TRIAL, AutostartUi::loaded(None)).checked);
     }
 
     #[test]

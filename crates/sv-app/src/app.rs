@@ -608,7 +608,10 @@ impl SefaApp {
                 tracing::error!(error = %e, "app: session start failed");
                 self.pending = None;
                 self.start_error = Some(match e {
-                    SessionError::Store(_) => sv_engine::session::text::STORE_FAILED,
+                    SessionError::Store(_) => vm::caps::engine_text(
+                        vm::caps::CURRENT,
+                        sv_engine::session::text::STORE_FAILED,
+                    ),
                     SessionError::Net(ref n) => sv_engine::session::net_error_text(n),
                     _ => "Uygulama başlatılamadı. Yeniden başlatmayı deneyin.",
                 });

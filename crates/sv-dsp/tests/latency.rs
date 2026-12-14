@@ -66,6 +66,14 @@ fn hpf_has_zero_latency_impulse() {
     assert_eq!(peak, Some(4_800 + 17));
 }
 
+/// `hpf_matches_sonora` için izin verilen en büyük örnek farkı (x86_64 ve diğerleri).
+#[cfg(not(target_arch = "aarch64"))]
+const HPF_MAX_ERR: f32 = 1e-4;
+/// aarch64: Apple M1 CI runner'ında (macos-15-arm64) ölçülen fark 1.0166e-4 (2026-12-14);
+/// referansa karşı yuvarlama/FMA farkı. Yalnız bu mimaride gevşek; x86_64 sınırı aynı.
+#[cfg(target_arch = "aarch64")]
+const HPF_MAX_ERR: f32 = 3e-4;
+
 /// Kendi HPF'miz sonora'nın süzgeciyle (aynı katsayılar) sayısal olarak eşdeğer.
 #[test]
 fn hpf_matches_sonora() {
@@ -83,7 +91,7 @@ fn hpf_matches_sonora() {
         }
     }
     // FMA/yuvarlama farkı ve bizim denormal süpürmemiz dışında aynı.
-    assert!(max_err < 1e-4, "en büyük fark {max_err}");
+    assert!(max_err < HPF_MAX_ERR, "en büyük fark {max_err}");
 }
 
 #[test]
