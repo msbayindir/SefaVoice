@@ -39,6 +39,9 @@ windows = { workspace = true, features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 tracing.workspace = true
 cpal.workspace = true
+# T015 düzeltme 2 (entegratör onayı): pipeline thread önceliği (`mac_thread`; QoS +
+# THREAD_TIME_CONSTRAINT_POLICY). Cargo.lock'ta zaten 0.2.191; yalnız bu kenar eklenir.
+libc = "=0.2.191"
 
 [lints]
 workspace = true

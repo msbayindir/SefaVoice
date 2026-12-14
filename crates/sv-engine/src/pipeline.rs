@@ -498,8 +498,30 @@ fn register_mmcss(
     })
 }
 
-/// MMCSS yalnız Windows'ta vardır: başka platformda istenmiş sayılmaz.
-#[cfg(not(windows))]
+/// macOS (T015 düzeltme 2, ADR-011): MMCSS karşılığı — QoS user-interactive + Mach
+/// time-constraint (`sv_audio_io::mac_thread`). Yalnız QoS uygulanabildiyse durum `Failed`,
+/// hata kodu time-constraint'in `kern_return_t`'si (QoS etkin kalır: "azaltılmış"); QoS da
+/// olmadıysa `Failed` + `mac_thread::QOS_FAILED | errno`. Pipeline hiçbir durumda durmaz.
+#[cfg(target_os = "macos")]
+fn register_mmcss(
+    enabled: bool,
+    metrics: &PipelineMetrics,
+    rx: bool,
+) -> Option<sv_audio_io::mac_thread::MacThreadGuard> {
+    use sv_audio_io::mac_thread::{AUDIO_PERIOD, MacThreadGuard, Promotion};
+    let guard = register_mmcss_with(enabled, metrics, rx, || {
+        MacThreadGuard::promote_current(AUDIO_PERIOD)
+    });
+    if let Some(Promotion::QosOnly { kern_return }) = guard.as_ref().map(MacThreadGuard::promotion)
+    {
+        metrics.set_mmcss_error(rx, kern_return);
+        metrics.set_mmcss(rx, MmcssStatus::Failed);
+    }
+    guard
+}
+
+/// MMCSS yalnız Windows'ta (macOS'ta karşılığı) vardır: başka platformda istenmiş sayılmaz.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn register_mmcss(_enabled: bool, metrics: &PipelineMetrics, rx: bool) -> Option<()> {
     register_mmcss_with(false, metrics, rx, || Ok(()))
 }
@@ -1469,7 +1491,7 @@ mod tests {
         assert!(matches!(bad.validate(), Err(PipelineError::Config(_))));
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn mmcss_is_not_requested_off_windows() {
         let m = PipelineMetrics::new(1, 1);

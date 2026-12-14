@@ -232,6 +232,30 @@ pub fn engine_text(c: Caps, m: &'static str) -> &'static str {
     }
 }
 
+/// macOS (T015 fix 2, L2): an audio stream ended by itself. Unlike the Windows text
+/// (`warnings::AUDIO_STREAM_LOST`) it promises no automatic reopening: on macOS that path is
+/// not verified on a real device yet (ADR-011), so the text says what the user can do.
+pub const AUDIO_STREAM_LOST_MAC: &str = "Ses cihazı kayboldu. Ses geri gelmezse görüşmeyi \
+bitirip yeniden başlatın; mikrofonun ve hoparlörün bağlı olduğunu kontrol edin.";
+
+/// The lost-audio-device warning as this build shows it (Windows text unchanged).
+pub const fn audio_lost_text(c: Caps) -> &'static str {
+    pick(c, super::warnings::AUDIO_STREAM_LOST, AUDIO_STREAM_LOST_MAC)
+}
+
+/// macOS (T015 fix 2, L1): whether a "stream ended by itself" bit goes to the session. Only
+/// while a session exists, its pipeline is running and the microphone test does not own the
+/// device; otherwise the bit is dropped (nothing of the session's is open to reopen, and a
+/// late bit must not reach a pipeline that starts afterwards).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const fn forward_stream_lost(
+    has_session: bool,
+    pipeline_running: bool,
+    mic_test: bool,
+) -> bool {
+    has_session && pipeline_running && !mic_test
+}
+
 /// Fixed help texts of the diagnostics page.
 pub const fn help_texts(c: Caps) -> &'static [&'static str] {
     if c.windows_texts {
@@ -415,5 +439,42 @@ mod tests {
         assert!(MAC_FIRST_USE_NOTE.contains("kuralı eklemez"));
         assert!(HELP_MAC_KEYCHAIN.contains("Her Zaman İzin"));
         assert!(HELP_MAC_TRIAL.contains("bas-konuş"));
+    }
+
+    /// L2: Windows keeps its text byte for byte; macOS gets a text that promises no automatic
+    /// reopening and tells the user to end and restart the call.
+    #[test]
+    fn audio_lost_text_per_build() {
+        assert_eq!(
+            audio_lost_text(WINDOWS),
+            "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağlayın; SefaVoice yeniden açmayı dener."
+        );
+        let mac = audio_lost_text(MAC_TRIAL);
+        assert_eq!(mac, AUDIO_STREAM_LOST_MAC);
+        assert!(!mac.contains("yeniden açmayı dener"), "{mac}");
+        assert!(!mac.contains("Windows"), "{mac}");
+        assert!(mac.contains("bitirip yeniden başlatın"), "{mac}");
+        assert!(mac.contains("bağlı olduğunu kontrol"), "{mac}");
+    }
+
+    /// L1: the lost-stream bit reaches the session only while its pipeline runs and the
+    /// microphone test does not own the device; every other combination drops it.
+    #[test]
+    fn stream_lost_forwarded_only_while_pipeline_runs() {
+        for has_session in [false, true] {
+            for running in [false, true] {
+                for mic_test in [false, true] {
+                    assert_eq!(
+                        forward_stream_lost(has_session, running, mic_test),
+                        has_session && running && !mic_test,
+                        "{has_session} {running} {mic_test}"
+                    );
+                }
+            }
+        }
+        assert!(forward_stream_lost(true, true, false));
+        assert!(!forward_stream_lost(true, false, false));
+        assert!(!forward_stream_lost(false, true, false));
+        assert!(!forward_stream_lost(true, true, true));
     }
 }

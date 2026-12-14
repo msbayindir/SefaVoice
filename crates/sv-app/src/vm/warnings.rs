@@ -77,7 +77,8 @@ pub struct WarnInput {
 pub fn active(i: &WarnInput) -> Vec<&'static str> {
     let mut out = Vec::new();
     if i.audio_lost {
-        out.push(AUDIO_STREAM_LOST);
+        // Windows text unchanged; the macOS trial promises no automatic reopening (`vm::caps`).
+        out.push(super::caps::audio_lost_text(super::caps::CURRENT));
     }
     // The microphone is open although the user chose push-to-talk: as important as a lost
     // device (privacy), so right after it.
@@ -138,6 +139,9 @@ impl NsFallbackTracker {
 mod tests {
     use super::*;
 
+    /// The lost-device text this build shows (Windows text on Windows/Linux, `vm::caps`).
+    const LOST: &str = super::super::caps::audio_lost_text(super::super::caps::CURRENT);
+
     #[test]
     fn warnings_follow_state_only() {
         assert!(active(&WarnInput::default()).is_empty());
@@ -159,13 +163,7 @@ mod tests {
         i.save_failed = true;
         assert_eq!(
             active(&i),
-            [
-                AUDIO_STREAM_LOST,
-                HOTKEYS_FAILED,
-                ELEVATED_PTT,
-                BLUETOOTH,
-                SAVE_FAILED
-            ]
+            [LOST, HOTKEYS_FAILED, ELEVATED_PTT, BLUETOOTH, SAVE_FAILED]
         );
     }
 
@@ -190,7 +188,7 @@ mod tests {
             bluetooth_capture: true,
             ..WarnInput::default()
         };
-        assert_eq!(active(&i), [AUDIO_STREAM_LOST, PTT_UNAVAILABLE, BLUETOOTH]);
+        assert_eq!(active(&i), [LOST, PTT_UNAVAILABLE, BLUETOOTH]);
         assert!(PTT_UNAVAILABLE.contains("sürekli açık"));
     }
 
@@ -226,7 +224,7 @@ mod tests {
         assert_eq!(active(&i), [NS_FALLBACK]);
         i.bluetooth_capture = true;
         i.audio_lost = true;
-        assert_eq!(active(&i), [AUDIO_STREAM_LOST, NS_FALLBACK, BLUETOOTH]);
+        assert_eq!(active(&i), [LOST, NS_FALLBACK, BLUETOOTH]);
         assert!(NS_FALLBACK.contains("devam ediyor"));
     }
 
