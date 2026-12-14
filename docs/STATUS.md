@@ -26,7 +26,7 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T015 | macOS (Apple Silicon) deneme sürümü — yalnız `main-mac-trial` dalı | ACCEPTED (kısmi) (5. inceleme 2026-12-14; CI 49306097476 üç iş yeşil; T015-GC ÇALIŞTIRILMADI; ADR-011) | `sv-implementer` ×2 (A ses, B uygulama) | — | — | — | Elle test T015-GC (kullanıcı, M1 Mac) |
 | T008-B | Güçlü gürültü engelleme (klavye/fare sesi) — kullanıcı kararı 2026-12-14: sıradaki ilk iş | B1 (`Güçlü` klasik kip) IN_PROGRESS (2026-12-14; ADR-005 Ek D); AI ölçüm spike'ı PLANNED | — | `main-ns-ui` | — | — | Dinleyerek seçim (kullanıcı) |
 | T016 | Bağlanma kolaylığı: STUN onayını hatırla, kapalıyken uyar, eşleşmiş kardeşi tek tuşla ara ([görev](tasks/T016-baglanma-kolayligi.md)) | T016-A IN_PROGRESS (2026-12-14); T016-B PLANNED (kullanıcı kararları bekliyor) | — | `main-ns-ui` | — | — | İki evde elle |
-| T017 | Arayüzü sadeleştirme ("daha insancıl") — kullanıcı isteği 2026-12-14 | PLANNED (T016'dan sonra; aynı dosyalar) | — | `main-ns-ui` | — | — | Kullanıcı |
+| T017 | Arayüzü sadeleştirme ("daha insancıl") — kullanıcı isteği 2026-12-14 ([görev](tasks/T017-arayuz-sadelestirme.md)) | PLANNED (T016'dan sonra; aynı dosyalar) | — | `main-ns-ui` | — | — | Kullanıcı |
 | T018 | macOS bas-konuş (Girdi İzleme izni) | PLANNED (T017'den sonra) | — | `main-ns-ui` | — | — | Kullanıcı, M1 |
 | T014 | İki PC kabul testi + soak | PLANNED | — | — | — | T013 | — |
 

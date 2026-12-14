@@ -1,0 +1,43 @@
+# T017 — Arayüzü sadeleştirme ("daha insancıl")
+
+**Durum:** PLANNED (2026-12-14). T016-A birleşince başlar (aynı dosyalar: `sv-app/src/ui.rs`, `app.rs`, `vm/`).
+
+## Amaç
+Kullanıcı geri bildirimi (ilk gerçek görüşme, 2026-12-14): "arayüz çok karışık duruyor, daha insancıl olsun". Bugünkü ekran beş sekme ve tek sayfada üst üste teknik alanlar (adres kutuları, STUN sunucusu, port) gösteriyor; ilk kez kullanan kişi ne yapacağını ekrandan anlayamıyor. Hedef: teknik bilgisi olmayan iki kardeş, hiçbir açıklama okumadan eşleşip konuşabilsin.
+
+İlgili ADR: [007](../adr/ADR-007-gui-ve-girdi.md), [002](../adr/ADR-002-baglanti-ve-davet.md), [008](../adr/ADR-008-guvenlik-ve-kimlik.md).
+
+## Tasarım (bağlayıcı ilkeler; ayrıntı yazara bırakılmıştır)
+1. **Ana ekran duruma göre tek bir iş gösterir.**
+   - *Eşleşme yok:* başlık "Kardeşinle eşleş" + iki büyük seçenek: **"Davet edeceğim"** / **"Bana davet geldi"**. Seçilince adım adım sihirbaz: her ekranda tek iş, üstte "1/3 · 2/3 · 3/3" ilerleme. Davet eden: (1) kodu kopyala ve gönder → (2) gelen yanıt kodunu yapıştır → (3) dört kelimeyi sesli karşılaştır, onayla. Katılan: (1) kodu yapıştır → (2) yanıt kodunu kopyala ve gönder → (3) dört kelime. Sihirbazın başında tek soru: **"Aynı evde misiniz, ayrı evlerde mi?"** — "ayrı evlerde" seçilirse dış adres bulma (STUN) onayı sade bir açıklamayla istenir (ne gönderilir, kime, ses oradan geçmez, sonradan Ayarlar'dan kapatılabilir). Teknik kutu olarak değil, soru olarak.
+   - *Eşleşmiş, boşta:* ortada büyük **"Ara"** düğmesi, altında kısa durum ("Kardeşin kayıtlı"). Küçük bağlantılar: "Yeniden eşleş", "Eşleşmeyi sil" (onaylı).
+   - *Bağlanıyor:* ne beklendiğini söyleyen tek cümle + "Vazgeç".
+   - *Görüşmede:* büyük durum ("Görüşmedesiniz · süre"), bağlantı kalitesi **tek kelime + renkli nokta** (İyi / Orta / Zayıf — istatistiklerden türetilir, eşikler `vm` içinde, testli), büyük düğmeler: **Mikrofonu kapat**, **Sesi kapat**, **Bitir**; seviye çubukları; karşı tarafın mikrofon durumu.
+2. **Sekmeler ikiye iner:** "Görüşme" ve "Ayarlar". "Güven", "İstatistik", "Tanılama" Ayarlar'ın altındaki **"Gelişmiş"** bölümüne taşınır (kapalı açılır). Hiçbir işlev silinmez.
+3. **Ayarlar gruplanır:** Ses (cihazlar, mikrofon testi, gürültü engelleme — her kip için bir cümlelik sade açıklama), Kısayollar, Genel (bilgisayarla başlat, tepsi), Bağlantı (dış adres bulma onayı), Gelişmiş (adres/port, sunucu, güven, istatistik, tanılama).
+4. **Dil:** ana ekranlarda "NAT", "STUN", "IP", "port" geçmez; bunlar yalnız Gelişmiş'te. Her hata iletisi **ne olduğunu ve ne yapılacağını** söyler. Platformda olmayan özellik (Mac'te bas-konuş vb.) gri kutu yerine tek satırlık not olarak gösterilir.
+5. **Görünüm:** daha büyük yazı ve boşluk, tek belirgin birincil düğme, tutarlı renkler (yeşil = bağlı, sarı = uyarı, kırmızı = bitir/hata), makul varsayılan pencere boyutu. Yalnız egui stil ayarları; yeni tema/ikon kasası yok.
+
+## Korunacaklar (inceleme reddi nedeni)
+- Güvenlik adımları görünür kalır: davet/yanıt kodunun ağ adresi içerdiği ve yalnız kardeşle paylaşılacağı; dört kelimenin **sesli** karşılaştırılması; eşleşme değiştirme/silme onayları; pano gizliliği.
+- Arayüz ses yolunda değildir; gizliyken çizmez; yeniden çizim hızları (odakta 66 ms seviye çubuğu, odak dışında yavaş) kötüleşmez.
+- Mantık `vm/` içinde, birim testli; `ui.rs` yalnız çizer. Windows ve macOS aynı tasarımı kullanır (`Caps`).
+- STUN varsayılan kapalı; onay yalnız açık kullanıcı eylemiyle.
+
+## Ekran görüntüleri
+Bulutta arayüz görülemiyor. İstenen: CI'da ana durumların (eşleşme yok, sihirbaz adımları, boşta, görüşmede, ayarlar) PNG görüntülerini üreten bir test/araç ve bunların CI çıktısı olarak yüklenmesi (ön onaylı: egui sürümüyle uyumlu `egui_kittest` **geliştirme bağımlılığı**, `cargo deny` geçerse). Yapılamıyorsa neden yapılamadığı raporlanır.
+
+## Yetkili dosyalar
+`crates/sv-app/src/{ui.rs, app.rs, main.rs (yalnız pencere boyutu/stil), vm/*}`, `crates/sv-app/Cargo.toml` (yalnız ön onaylı geliştirme bağımlılığı), `crates/sv-app/tests/*`, `.github/workflows/ci.yml` (yalnız ekran görüntüsü adımı/çıktısı), `packaging/BENIOKU.txt` ve `packaging/macos/BENIOKU.txt` (adımlar değiştiyse). Motor, ağ, ses kasalarına dokunulmaz.
+
+## Kabul kriterleri
+- Yukarıdaki beş ilke uygulanmış; hiçbir işlev kaybolmamış (eski her kontrolün yeni yeri raporda tabloyla).
+- Sihirbaz ve bağlantı kalitesi mantığı birim testli; mutasyon örnekleri.
+- Tüm kullanıcı metinleri raporda liste hâlinde (sade Türkçe denetimi için).
+- Windows/macOS/Linux kapıları yeşil; ekran görüntüleri CI çıktısında (ya da gerekçeli "yapılamadı").
+
+## Elle test (kullanıcı — T017-GC)
+İki kardeş, açıklama okumadan sıfırdan eşleşip konuşabiliyor mu; neresi hâlâ kafa karıştırıyor.
+
+## Rapor formatı
+[README](README.md).
