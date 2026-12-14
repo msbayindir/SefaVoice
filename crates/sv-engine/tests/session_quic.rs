@@ -544,7 +544,26 @@ fn pair_and_hang_up(a: &SessionHandle, b: &SessionHandle) {
     assert!(a.command(SessionCommand::HangUp));
     wait_state(a, SessionState::Idle);
     wait_state(b, SessionState::Idle);
+    wait_ended(a, text::HUNG_UP);
+    wait_ended(b, text::PEER_HUNG_UP);
     while a.try_event().is_some() || b.try_event().is_some() {}
+}
+
+/// T015-O7: oturum thread'i durumu olaylardan önce yayımlar; iki taraf `Idle` okunduğunda
+/// kapatmanın kendi `Ended` olayı henüz kuyrukta olmayabilir. Boşaltmadan önce o olay
+/// beklenir, yoksa bir sonraki turun "bitiren ileti yok" denetimine sızar. Aradaki diğer
+/// olaylar (boşaltılacaklardı) atılır. Süre dolarsa açıkça başarısız olur.
+fn wait_ended(h: &SessionHandle, want: &'static str) {
+    let end = Instant::now() + T10;
+    while Instant::now() < end {
+        while let Some(e) = h.try_event() {
+            if matches!(e, SessionEvent::Ended(m) if m == want) {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("kapatma olayı gelmedi: Ended({want:?})");
 }
 
 /// Görüşmeyi bitiren beklenmedik ileti yok.
@@ -696,6 +715,23 @@ impl<'h> RoundTrace<'h> {
         }
     }
 
+    /// [`wait_ended`] ile aynı (T015-O7; aynı süre), beklemede çekilmiş olaylar da aranır;
+    /// süre dolarsa iz eklenir.
+    fn wait_ended(&mut self, h: &SessionHandle, want: &'static str) {
+        let i = self.side_of(h);
+        let end = Instant::now() + T10;
+        while Instant::now() < end {
+            self.sample();
+            while let Some(e) = self.pending[i].pop_front() {
+                if matches!(e, SessionEvent::Ended(m) if m == want) {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("kapatma olayı gelmedi: Ended({want:?}){}", self.dump());
+    }
+
     /// Turun sonundaki "olayları boşalt" adımı.
     fn drain(&mut self) {
         self.sample();
@@ -789,6 +825,8 @@ fn simultaneous_paired_calls_converge_over_real_quic() {
         tr.note(yi, "komut HangUp");
         tr.wait_state(&a, SessionState::Idle);
         tr.wait_state(&b, SessionState::Idle);
+        tr.wait_ended(y, text::HUNG_UP);
+        tr.wait_ended(x, text::PEER_HUNG_UP);
         tr.drain();
     }
     a.shutdown();
@@ -869,6 +907,8 @@ fn mixed_version_rounds(new_smaller: bool) {
         assert!(y.command(SessionCommand::HangUp));
         wait_state(&a, SessionState::Idle);
         wait_state(&b, SessionState::Idle);
+        wait_ended(y, text::HUNG_UP);
+        wait_ended(x, text::PEER_HUNG_UP);
         while a.try_event().is_some() || b.try_event().is_some() {}
     }
     println!(
@@ -1448,6 +1488,8 @@ fn cross_legs_converge_over_impaired_real_quic() {
         assert!(y.command(SessionCommand::HangUp));
         assert!(wait_state_for(&a, SessionState::Idle, T10), "tur {round}");
         assert!(wait_state_for(&b, SessionState::Idle, T10), "tur {round}");
+        wait_ended(y, text::HUNG_UP);
+        wait_ended(x, text::PEER_HUNG_UP);
         while a.try_event().is_some() || b.try_event().is_some() {}
         drop((to_a, to_b));
     }
