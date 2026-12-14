@@ -1,6 +1,6 @@
 # T016 — Bağlanma kolaylığı
 
-**Durum:** T016-A IN_PROGRESS (2026-12-14). T016-B PLANNED — kullanıcı kararları bekliyor.
+**Durum:** T016-A IN_PROGRESS (2026-12-14). T016-B PLANNED — kullanıcı kararları alındı (2026-12-14); T016-A birleşince başlar.
 
 ## Amaç
 İlk gerçek görüşmede (2026-12-14) görülen üç sorun: (1) katılan tarafta STUN kapalıyken yanıt kodu yalnız ev içi adres taşıdı, kimse uyarılmadı; (2) STUN seçimi saklanmıyor; (3) eşleşmiş kardeşi davetsiz arama iki tarafın da basmasını istiyor, anlaşılmadı. Kullanıcı kararı (2026-12-14): STUN onayı bir kez verilince hatırlansın, kapalıyken uygulama uyarsın, eşleşmiş kardeş tek tuşla aranabilsin.
@@ -26,7 +26,9 @@ Tasarım kaynağı: salt okunur tasarım raporu (2026-12-14); özeti bu dosyada.
 ## T016-B — tek tuşla arama ("hazır bekle" + çalma) (kullanıcı kararından sonra)
 Bugün eşleşmiş arama iki tarafın da basmasını ister: uygulama boştayken dinlemez; NAT arkasında aranan tarafın modemi, ancak o da dışarı paket gönderiyorsa içeri alır. Önerilen tasarım: uygulama açık ve eşleşmişken **hazır bekleme** — yalnız eşleşmiş anahtarı kabul eden dinleme + kayıtlı dış adrese 20 sn'de bir 20 baytlık yoklama paketi (yanıtsız; yükseltme vektörü değil; ≈9 kB/saat/adres) → tek taraf arayınca karşıda **çalar**, kabul edilmeden ses başlamaz. Adres değişirse ve karşı NAT kısıtlıysa sunucusuz hiçbir yol yetmez → kısa "adres kodu" ile yenileme. Protokol: `Ringing` durumu, `CallAccepted` iletisi, `RING` yeteneği (eski sürümle uyumlu).
 
-**Kullanıcı kararı gerekenler:** (1) hazır bekleme ayrı bir onay mı; (2) uygulama açıkken sürekli dinleme + 20 sn'de bir küçük paket; (3) STUN'un açılışta ve ağ değişiminde de sorulması; (4) çalma bildirimi biçimi; (5) otomatik kabul seçeneği; (6) 14 gün temassız adrese yoklamayı bırakma. **DOĞRULANMADI:** modemlerin UDP zaman aşımları ve port koruması (yalnız iki gerçek ağda görülür); quinn'in 20 baytlık yoklamayı sessizce attığı.
+**Kullanıcı kararları (2026-12-14):** hazır bekleme **yapılsın** (ayrı açma/kapama düğmesi, varsayılan kapalı; açıkken uygulama açık olduğu sürece yalnız eşleşmiş anahtarı dinler, 20 sn'de bir küçük yoklama paketi gönderir ve STUN'a açılışta + ağ değişiminde de sorar — kullanıcıya böyle anlatıldı ve kabul etti); gelen arama bildirimi **pencere/tepsi + sistem bip sesi** (ses yoluna dokunulmaz); **otomatik kabul yok** (seçenek olarak da şimdilik eklenmez; her arama elle kabul edilir). Entegratör kararı: 14 gün temassız adrese yoklama bırakılır.
+
+**Önceki soru listesi (kayıt için):** (1) hazır bekleme ayrı bir onay mı; (2) uygulama açıkken sürekli dinleme + 20 sn'de bir küçük paket; (3) STUN'un açılışta ve ağ değişiminde de sorulması; (4) çalma bildirimi biçimi; (5) otomatik kabul seçeneği; (6) 14 gün temassız adrese yoklamayı bırakma. **DOĞRULANMADI:** modemlerin UDP zaman aşımları ve port koruması (yalnız iki gerçek ağda görülür); quinn'in 20 baytlık yoklamayı sessizce attığı.
 
 ## Elle test (kullanıcı — T016-GC)
 İki evde: STUN onayı bir kez verilip uygulama kapatılıp açılınca hatırlanıyor mu; STUN kapalıyken uyarılar çıkıyor mu; görüşmeden sonra davetsiz arama (ikiniz de basarak) çalışıyor mu; modem yeniden başlatıldıktan sonra ne oluyor.
