@@ -24,7 +24,7 @@ Encrypted, low-latency, **serverless** (peer-to-peer) voice chat for two people 
 
 No accounts. No telemetry. No audio recording. By default the app makes no request to any outside server.
 
-> **Status: early development (pre-release).** The core works in automated tests and on one real PC in local loopback. A call between two real homes over the internet **has not been tested yet**. Not ready for everyday use. Live status: [docs/STATUS.md](docs/STATUS.md) (Turkish).
+> **Status: early development (pre-release).** The core works in automated tests and on one real PC in local loopback. On 2026-12-14 the first real call was made: an Apple Silicon Mac and a Windows PC in two different homes, connected directly (NAT hole punching, no router changes) and talked for about 10 minutes without problems, as reported by the two users. Nothing was measured in that call, and it is a single pair of networks. Not ready for everyday use. Live status: [docs/STATUS.md](docs/STATUS.md) (Turkish).
 
 ## 🎯 Why
 
@@ -60,9 +60,9 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 
 ## 🚧 Not done yet
 
-- **A real two-home internet call** (milestone M1) — pending manual testing.
-- **AI-assisted noise suppression and echo cancellation** — after M1. The classical chain has not been listened to on a real microphone yet.
-- **Any run of the full UI, push-to-talk, tray or the portable folder on a real Windows PC.** They are tested in automation only; the manual checklists are still open.
+- **More real-world calls.** One two-home call has worked (see status above); other networks, long calls, bad connections, headset changes and the rest of the manual checklists are still open.
+- **AI-assisted noise suppression and echo cancellation** — next. In the first real call the light classical chain sounded clean, but keyboard and mouse clicks came through.
+- **Systematic checks on a real Windows PC.** The portable folder and the UI were used for the first real call, but push-to-talk, tray, start-with-Windows and the manual checklists have not been gone through.
 - Game impact (ping/FPS) measurement, and tuning of the adaptive network logic on a real connection.
 - Code signing and an installer.
 
@@ -80,7 +80,7 @@ Pre-release builds are produced by CI: open the latest green **ci** run under [A
 
 Both people must use the same build.
 
-**macOS trial (Apple Silicon, branch `main-mac-trial` only):** CI runs on that branch also produce `sefavoice-macos-arm64-trial`, an unsigned (ad-hoc signed) `SefaVoice.app` for macOS 14.2 or later, with a Turkish read-me covering the Gatekeeper steps. It has no push-to-talk, global hotkeys, tray icon or start-at-login. It has passed CI only; nothing has been verified on a real Mac yet. For a Mac–Windows call, take both artifacts from the same run. See [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
+**macOS trial (Apple Silicon):** CI runs also produce `sefavoice-macos-arm64-trial`, an unsigned (ad-hoc signed) `SefaVoice.app` for macOS 14.2 or later, with a Turkish read-me covering the Gatekeeper steps. It has no push-to-talk, global hotkeys, tray icon or start-at-login. On a real M1 Mac it has so far been used for the microphone test and the first real call only; the rest of its manual checklist is open. For a Mac–Windows call, take both artifacts from the same run. See [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
 
 ## 🛠️ Build from source
 
