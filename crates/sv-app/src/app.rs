@@ -350,7 +350,11 @@ impl SefaApp {
                 meter: Arc::new(LevelMeter::new()),
                 watch: MeterWatch::default(),
             },
-            autostart: vm::settings::AutostartUi::loaded(crate::platform::autostart_state()),
+            // T015-B: macOS reads nothing (not offered; `vm::caps`).
+            autostart: vm::caps::autostart_initial(
+                vm::caps::CURRENT,
+                crate::platform::autostart_state,
+            ),
             startup: Some(startup),
         }
     }
@@ -531,8 +535,8 @@ impl SefaApp {
         let adapt = crate::platform::effective_adapt(&self.settings);
         let chains = chain_maker(self.dsp.clone(), adapt, &self.probes);
         let port = vm::settings::effective_port(self.settings.settings.network.listen_port);
-        let runtime: RuntimeConfig = crate::win_main::runtime(port, &self.settings);
-        let fallback = crate::win_main::runtime(0, &self.settings);
+        let runtime: RuntimeConfig = crate::desktop::runtime(port, &self.settings);
+        let fallback = crate::desktop::runtime(0, &self.settings);
         let started = SessionHandle::start_with_chains(
             runtime,
             s.store.clone(),
@@ -638,7 +642,7 @@ impl SefaApp {
                 return;
             }
         };
-        let rt = crate::win_main::runtime(0, &self.settings);
+        let rt = crate::desktop::runtime(0, &self.settings);
         let cfg = MicTestConfig {
             capture: rt.session.pipeline.capture,
             render: rt.session.pipeline.render,
@@ -725,6 +729,10 @@ impl SefaApp {
 
     /// "Windows ile başlat": yalnız kullanıcının bu kutuyu değiştirmesiyle yazılır/silinir.
     pub fn set_autostart(&mut self, on: bool) {
+        // T015-B: the macOS trial offers no autostart (the checkbox is disabled there).
+        if !vm::caps::CURRENT.autostart {
+            return;
+        }
         self.autostart = crate::platform::set_autostart(on);
     }
 
@@ -792,7 +800,8 @@ impl SefaApp {
         self.settings_changed();
     }
 
-    /// Cihazları kısa ömürlü bir thread'de listeler (WASAPI; UI thread'i beklemez).
+    /// Cihazları kısa ömürlü bir thread'de listeler (WASAPI / macOS'ta CoreAudio; UI thread'i
+    /// beklemez).
     pub fn list_devices(&mut self) {
         if self.device_rx.is_some() {
             return;
@@ -802,7 +811,7 @@ impl SefaApp {
         let spawned = std::thread::Builder::new()
             .name("sv-devices".into())
             .spawn(move || {
-                let b = sv_audio_io::wasapi_backend::WasapiBackend::default();
+                let b = crate::desktop::device_lister();
                 let r = match (
                     b.list_devices(Direction::Capture),
                     b.list_devices(Direction::Render),

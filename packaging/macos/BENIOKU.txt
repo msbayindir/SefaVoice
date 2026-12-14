@@ -1,0 +1,124 @@
+SefaVoice (Mac deneme sürümü) — BENİOKU
+=======================================
+
+SefaVoice, iki kişinin bilgisayarları arasında doğrudan ve şifreli sesli görüşme
+yapmak için küçük bir programdır. Bu, Apple Silicon (M1 ve sonrası) Mac'ler için
+bir DENEME SÜRÜMÜDÜR: asıl hedef Windows'tur; Mac sürümü yalnız denemek içindir.
+Sorun çıkabilir.
+
+Bu dosyadaki macOS adımları (özellikle 2. bölüm) sizin macOS sürümünüzde henüz
+DENENMEDİ (DOĞRULANMADI). Bir adım farklı görünürse ekranda gördüğünüzü not edin.
+
+
+1. Arşivde neler var?
+---------------------
+  SefaVoice.app   Programın kendisi.
+                  (Lisans metinleri: SefaVoice.app/Contents/Resources/licenses)
+  SHA256SUMS      Dosyaların "parmak izleri" (aşağıda 6. bölüm).
+  BENİOKU.txt     Bu dosya.
+
+Ayarlar ve kayıt (log) dosyaları şu klasöre yazılır:
+  ~/Library/Application Support/SefaVoice
+Kimliğiniz ve eşleşmiş kardeşinizin bilgisi Mac'inizin Anahtar Zinciri'nde
+("SefaVoice" adıyla) saklanır. Log dosyalarına davet kodu, anahtar veya IP adresi
+yazılmaz.
+
+
+2. İlk açılış: "SefaVoice açılamıyor" / "Apple doğrulayamadı" uyarısı
+---------------------------------------------------------------------
+SefaVoice Apple tarafından imzalanmamış ve onaylanmamıştır (bu ücretlidir). Bu
+yüzden macOS ilk açılışta programı engeller. Programı size gönderen kişiden
+aldıysanız ve parmak izini kontrol ettiyseniz (6. bölüm):
+
+macOS 15 (Sequoia) ve sonrası:
+  1. SefaVoice.app'i çift tıklayın. Uyarı çıkınca "Bitti" (veya "Tamam") deyin.
+  2. Apple menüsü → Sistem Ayarları → Gizlilik ve Güvenlik'i açın.
+  3. Aşağı kaydırın; "SefaVoice engellendi…" satırının yanındaki "Yine de Aç"
+     düğmesine basın.
+  4. Çıkan pencerede yine "Yine de Aç" deyin; Mac parolanızı isteyebilir.
+Not: macOS 15'ten beri "sağ tık → Aç" yolu bu uyarıyı geçmez.
+
+Alternatif (Terminal): SefaVoice.app'in bulunduğu klasörde Terminal'i açıp şunu
+yazın, ardından programı çift tıklayın:
+
+  xattr -dr com.apple.quarantine SefaVoice.app
+
+Bu komut yalnız bu programın "internetten indirildi" işaretini kaldırır; başka
+hiçbir ayarı değiştirmez.
+
+Her yeni deneme sürümünde (yeni indirmede) bu adım yeniden gerekebilir.
+
+
+3. İzin pencereleri
+-------------------
+SefaVoice bazı izinleri ilk kullanımda sorar. Programın kendisi bu ayarları
+değiştirmez; karar sizindir.
+
+  - Mikrofon: "SefaVoice mikrofona erişmek istiyor" → "İzin Ver". İzin
+    vermezseniz karşı taraf sizi duymaz. Sonradan değiştirmek için:
+    Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon.
+  - Yerel Ağ: "SefaVoice yerel ağınızdaki aygıtları bulmak ve onlara bağlanmak
+    istiyor" → aynı evdeki ağda görüşecekseniz "İzin Ver". Sonradan:
+    Sistem Ayarları → Gizlilik ve Güvenlik → Yerel Ağ.
+  - Anahtar Zinciri: "SefaVoice, anahtar zincirinizdeki 'SefaVoice' bilgisini
+    kullanmak istiyor" diye sorarsa Mac parolanızı yazıp "Her Zaman İzin Ver"i
+    seçin. Reddederseniz eşleşme hatırlanmaz.
+  - Güvenlik duvarı açıksa gelen bağlantılar için izin sorabilir: "İzin Ver".
+
+Bu deneme sürümü imzasız olduğu için bu sorular HER YENİ SÜRÜMDE yeniden
+gelebilir. Bu beklenen bir durumdur.
+
+
+4. Mac deneme sürümünde olmayanlar
+----------------------------------
+  - Bas-konuş ve kısayol tuşları (Mac'te ayrı bir izin gerektirir).
+  - Menü çubuğu / tepsi simgesi ve pencereyi gizleme: pencereyi kapatınca
+    program kapanır.
+  - Oturum açılınca otomatik başlatma.
+  - Uyku / ağ değişimi bildirimleri.
+Bu seçenekler programda gri ve "Mac deneme sürümünde yok" yazılı görünür. Ayar
+dosyanızda bas-konuş açık olsa bile Mac'te mikrofonunuz SÜREKLİ AÇIKTIR;
+konuşmadığınızda "Sustur" düğmesini kullanın.
+
+
+5. Program açılıyor ama pencere boş ya da bozuk görünüyorsa
+-----------------------------------------------------------
+Programı, SefaVoice.app'in bulunduğu klasörde açtığınız Terminal'den yedek çizim
+yöntemiyle başlatmayı deneyin (Terminal açık kaldıkça program çalışır):
+
+  SEFAVOICE_RENDERER=glow ./SefaVoice.app/Contents/MacOS/SefaVoice
+
+Bu yolla açıldığında macOS mikrofon iznini SefaVoice yerine Terminal için
+sorabilir.
+
+
+6. Dosyanın değişmediğini kontrol etmek (SHA-256 parmak izi)
+------------------------------------------------------------
+SHA256SUMS dosyası, arşivdeki her dosyanın parmak izini içerir. Kontrol için
+arşivi açtığınız klasörde Terminal'i açıp şunu yazın:
+
+  shasum -a 256 -c SHA256SUMS
+
+Her satırın sonunda "OK" görmelisiniz.
+
+Önemli: SHA256SUMS dosyası arşivle birlikte geldiği için, arşivi değiştiren biri
+onu da değiştirebilir. Gerçek güvence için SefaVoice.app/Contents/MacOS/SefaVoice
+satırındaki parmak izini programı gönderen kişiden İKİNCİ BİR YOLLA (örneğin
+telefonda okuyarak) alın ve karşılaştırın. Değerler farklıysa programı açmayın.
+
+
+7. Gizlilik
+-----------
+SefaVoice hesap istemez, telemetri göndermez ve ses kaydetmez. Ses yalnız iki
+bilgisayar arasında, şifreli olarak gider. Dış adres bulma (STUN) özelliği
+varsayılan olarak kapalıdır ve yalnız siz onay verirseniz kullanılır.
+
+Eşleşme sırasında iki tarafta dört kelime gösterilir. Bu kelimeleri karşı tarafla
+telefonda veya yüz yüze karşılaştırın; aynı değilse eşleşmeyi onaylamayın.
+
+
+8. Lisans
+---------
+SefaVoice MIT lisanslıdır
+(SefaVoice.app/Contents/Resources/licenses/SefaVoice-LICENSE.txt). Kullanılan
+diğer açık kaynak parçaların lisansları aynı klasördedir.

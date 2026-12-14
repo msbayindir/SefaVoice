@@ -90,6 +90,15 @@ bytes = "1"
 eframe = { version = "=0.38.0", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
 tray-icon = "=0.28.0"
 
+# --- macOS deneme sürümü (ADR-011, T015-B; yalnız `cfg(target_os = "macos")` hedef bağımlılığı) ---
+# Anahtar Zinciri (oturum anahtar zinciri, genel parola öğesi). Entegratör onayı: ADR-011.
+security-framework = { version = "=3.7.0", default-features = false }
+# NSPasteboard (davet/yanıt kodu panosu). Üçü de Cargo.lock'ta zaten vardı (eframe/winit/cpal
+# üzerinden); yeni paket eklemez. Özellikler yalnız gerekenler.
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+
 [profile.dev]
 # Bağımlılıkların hata ayıklama bilgisi CI süresini ve önbelleği büyütür.
 debug = "line-tables-only"

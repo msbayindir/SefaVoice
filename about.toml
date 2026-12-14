@@ -20,8 +20,10 @@ accepted = [
     "Unicode-3.0",
 ]
 
-# Yalnız ürün hedefi; derleme ve geliştirme bağımlılıkları ikiliye girmez.
-targets = ["x86_64-pc-windows-msvc"]
+# Ürün hedefleri (Windows x64 + T015-B macOS arm64 denemesi); derleme ve geliştirme
+# bağımlılıkları ikiliye girmez. Not: tek liste; Windows lisans çıktısı macOS-yalnız
+# crate'leri de listeler (fazla bildirim, eksik değil).
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 

@@ -1,5 +1,5 @@
 //! View models (T012): every UI decision as pure functions of engine/settings state, so it
-//! builds and is unit-tested on every OS. The egui code (`ui.rs`, Windows only) only draws
+//! builds and is unit-tested on every OS. The egui code (`ui.rs`, Windows and macOS) only draws
 //! what these return and forwards clicks.
 //!
 //! Rules kept here (and tested):
@@ -12,6 +12,7 @@
 //!
 //! Nothing in this module logs.
 
+pub mod caps;
 pub mod confirm;
 pub mod connection;
 pub mod devices;

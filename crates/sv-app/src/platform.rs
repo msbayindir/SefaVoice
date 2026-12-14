@@ -23,7 +23,10 @@
 //!   forced-release counters (T011-D8) and Bluetooth/audio-loss hints are exposed for the
 //!   diagnostics view and warnings.
 //!
-//! Windows only (the window is Windows only).
+//! The bridge itself is Windows only. T015-B (ADR-011): on the macOS trial there is no
+//! platform thread at all — [`PlatformBridge`] is an uninhabited type there, so the app's
+//! `Option<PlatformBridge>` is always `None` (open microphone, no tray, no hotkeys); nothing
+//! pretends to work.
 
 use sv_platform::settings_store::SettingsFile;
 
@@ -67,6 +70,7 @@ pub fn effective_adapt(file: &SettingsFile) -> sv_engine::adapt::AdaptSettings {
 /// "Start with Windows" (T012-E): the current state, read from the registry (the single
 /// source; nothing is written here). `None`: the state could not be read. The executable
 /// path is never logged.
+#[cfg(windows)]
 pub fn autostart_state() -> Option<sv_platform::autostart::AutostartState> {
     use sv_platform::autostart;
     let cmd = autostart::current_exe_command().ok()?;
@@ -83,6 +87,7 @@ pub fn autostart_state() -> Option<sv_platform::autostart::AutostartState> {
 /// `HKCU\...\Run\SefaVoice`; off → deletes that value. Only the per-user hive; no elevation.
 /// T012E-D6: the state is **always** read back afterwards — also when the change failed — so
 /// the checkbox shows the truth and can be used again; the failure is a separate flag.
+#[cfg(windows)]
 pub fn set_autostart(on: bool) -> crate::vm::settings::AutostartUi {
     use sv_platform::autostart;
     let result = if on {
@@ -100,8 +105,67 @@ pub fn set_autostart(on: bool) -> crate::vm::settings::AutostartUi {
     crate::vm::settings::AutostartUi::after_change(changed, autostart_state())
 }
 
+/// macOS trial: no autostart (not offered; `vm::caps` never calls this). Nothing is read.
+#[cfg(not(windows))]
+pub const fn autostart_state() -> Option<sv_platform::autostart::AutostartState> {
+    None
+}
+
+/// macOS trial: no autostart; nothing is written and the change is reported as failed (the
+/// checkbox is disabled, `SefaApp::set_autostart` returns before calling this).
+#[cfg(not(windows))]
+pub const fn set_autostart(_on: bool) -> crate::vm::settings::AutostartUi {
+    crate::vm::settings::AutostartUi::after_change(false, None)
+}
+
+#[cfg(windows)]
 pub use self::win::{PlatformBridge, ShowSlot};
 
+#[cfg(not(windows))]
+pub use self::none::PlatformBridge;
+
+/// macOS trial (T015-B): no platform thread. The bridge cannot be constructed (no variants),
+/// so every method below is statically unreachable.
+#[cfg(not(windows))]
+mod none {
+    use sv_core::settings::VoiceSettings;
+    use sv_engine::session::{SessionHandle, StatusView};
+    use sv_platform::message_window::ReleaseCounts;
+
+    use super::UiActions;
+
+    /// Never constructed on this platform.
+    #[derive(Debug)]
+    pub enum PlatformBridge {}
+
+    impl PlatformBridge {
+        pub const fn tray_active(&self) -> bool {
+            match *self {}
+        }
+
+        pub fn poll(&mut self, _session: Option<&SessionHandle>) -> UiActions {
+            match *self {}
+        }
+
+        pub fn set_bindings(&mut self, _voice: &VoiceSettings) -> bool {
+            match *self {}
+        }
+
+        pub const fn release_counts(&self) -> ReleaseCounts {
+            match *self {}
+        }
+
+        pub const fn retry_pending(&self) -> bool {
+            match *self {}
+        }
+
+        pub fn sync_tray(&mut self, _status: &StatusView) {
+            match *self {}
+        }
+    }
+}
+
+#[cfg(windows)]
 mod win {
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::{Arc, OnceLock};

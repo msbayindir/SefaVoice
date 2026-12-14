@@ -29,6 +29,8 @@ pub struct DiagInput {
     pub save_failed: bool,
     /// UI events dropped (`None`: no session).
     pub dropped_events: Option<u64>,
+    /// This build offers hotkeys at all (`false`: macOS trial, `vm::caps`).
+    pub hotkeys_offered: bool,
 }
 
 /// One row.
@@ -40,7 +42,9 @@ const fn yes_no(b: bool) -> &'static str {
 
 /// Hotkey registration text.
 pub const fn hotkey_text(i: &DiagInput) -> &'static str {
-    if i.releases.is_none() {
+    if !i.hotkeys_offered {
+        super::caps::NOT_IN_MAC_TRIAL
+    } else if i.releases.is_none() {
         "kısayol altyapısı çalışmıyor"
     } else if !i.any_hotkey {
         "atanmış kısayol yok"
@@ -131,6 +135,7 @@ mod tests {
             load_note: LoadNote::Ok,
             save_failed: false,
             dropped_events: Some(0),
+            hotkeys_offered: true,
         }
     }
 
@@ -171,6 +176,18 @@ mod tests {
         assert_eq!(
             value(&r, "Ön plandaki program yönetici olarak çalışıyor"),
             DASH
+        );
+    }
+
+    /// T015-B: the macOS trial says hotkeys are not offered (not "not running").
+    #[test]
+    fn mac_trial_hotkeys_row() {
+        let mut i = base();
+        i.releases = None;
+        i.hotkeys_offered = false;
+        assert_eq!(
+            value(&rows(&i), "Kısayollar"),
+            crate::vm::caps::NOT_IN_MAC_TRIAL
         );
     }
 

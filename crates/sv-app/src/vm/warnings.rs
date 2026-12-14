@@ -13,6 +13,10 @@ pub const HOTKEYS_FAILED: &str =
 /// open-mic mode, so the microphone is always open (T012 LOW-6).
 pub const PTT_UNAVAILABLE: &str = "Bas-konuş çalışmıyor; mikrofonunuz sürekli açık. \
 Uygulamayı yeniden başlatmayı deneyin; olmazsa \"Sustur\" düğmesini kullanın.";
+/// macOS trial (T015-B): the loaded settings ask for push-to-talk, which the trial does not
+/// offer; the microphone is open (never silently closed or opened by a missing key).
+pub const PTT_NOT_IN_MAC_TRIAL: &str = "Bas-konuş Mac deneme sürümünde yok; mikrofonunuz \
+sürekli açık. Konuşmadığınızda \"Sustur\" düğmesini kullanın.";
 /// PTT with an elevated foreground program.
 pub const ELEVATED_PTT: &str = "Öndeki program yönetici olarak çalışıyor: bas-konuş tuşunuz \
 SefaVoice'a ulaşmayabilir. SefaVoice'u yönetici olarak çalıştırmayın; oyunu yönetici \
@@ -65,6 +69,8 @@ pub struct WarnInput {
     pub hotkeys_running: bool,
     /// Noise reduction fell back during this call (deadline guard).
     pub ns_fallback: bool,
+    /// This build does not offer push-to-talk at all (macOS trial, `vm::caps`).
+    pub ptt_not_offered: bool,
 }
 
 /// Active warnings, most important first.
@@ -76,7 +82,11 @@ pub fn active(i: &WarnInput) -> Vec<&'static str> {
     // The microphone is open although the user chose push-to-talk: as important as a lost
     // device (privacy), so right after it.
     if i.ptt_configured && !i.hotkeys_running {
-        out.push(PTT_UNAVAILABLE);
+        out.push(if i.ptt_not_offered {
+            PTT_NOT_IN_MAC_TRIAL
+        } else {
+            PTT_UNAVAILABLE
+        });
     }
     if i.any_hotkey && i.hotkey.registration_failed {
         out.push(HOTKEYS_FAILED);
@@ -182,6 +192,28 @@ mod tests {
         };
         assert_eq!(active(&i), [AUDIO_STREAM_LOST, PTT_UNAVAILABLE, BLUETOOTH]);
         assert!(PTT_UNAVAILABLE.contains("sürekli açık"));
+    }
+
+    /// T015-B: on the macOS trial a settings file asking for push-to-talk shows the "open
+    /// microphone" banner with the trial wording (never the "restart" advice).
+    #[test]
+    fn ptt_in_settings_on_mac_trial_is_an_open_mic_banner() {
+        let mut i = WarnInput {
+            ptt_configured: true,
+            hotkeys_running: false,
+            ptt_not_offered: true,
+            ..WarnInput::default()
+        };
+        assert_eq!(active(&i), [PTT_NOT_IN_MAC_TRIAL]);
+        assert!(PTT_NOT_IN_MAC_TRIAL.contains("sürekli açık"));
+        assert!(!PTT_NOT_IN_MAC_TRIAL.contains("Windows"));
+        // Open-mic mode chosen: nothing to say.
+        i.ptt_configured = false;
+        assert!(active(&i).is_empty());
+        // Windows wording unchanged when PTT is offered.
+        i.ptt_configured = true;
+        i.ptt_not_offered = false;
+        assert_eq!(active(&i), [PTT_UNAVAILABLE]);
     }
 
     /// T012-E: the noise-reduction fallback is a visible warning while it applies (this
