@@ -33,5 +33,12 @@ windows = { workspace = true, features = [
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
+
+# macOS deneme sürümü (ADR-011, T015-A): CoreAudio arka ucu `cpal` 0.18.2 üzerinden
+# (`cpal_backend`). Sürüm ve kapalı varsayılan özellikler kök Cargo.toml'da sabit.
+[target.'cfg(target_os = "macos")'.dependencies]
+tracing.workspace = true
+cpal.workspace = true
+
 [lints]
 workspace = true
