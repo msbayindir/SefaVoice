@@ -205,11 +205,14 @@ pub fn sanitize_report(r: &ReceiverReport) -> Option<u16> {
     u16::try_from(permille.min(1000)).ok()
 }
 
+/// Yol kaybının hesaplandığı en az gönderilen paket (aralık başına); altında kayıp 0 sayılır.
+const PATH_MIN_SENT_PACKETS: u64 = 10;
+
 /// İki yol anlık görüntüsü arasındaki kayıp (binde), kuyruk gecikmesi ve atım.
 pub fn path_sample(prev: &PathStats, cur: &PathStats) -> (u16, u32, bool) {
     let sent = cur.sent_packets.saturating_sub(prev.sent_packets);
     let lost = cur.lost_packets.saturating_sub(prev.lost_packets).min(sent);
-    let loss = if sent >= 10 {
+    let loss = if sent >= PATH_MIN_SENT_PACKETS {
         u16::try_from(lost.saturating_mul(1000) / sent.max(1)).unwrap_or(1000)
     } else {
         0
@@ -224,6 +227,17 @@ pub fn path_sample(prev: &PathStats, cur: &PathStats) -> (u16, u32, bool) {
         )
         > 0;
     (loss.min(1000), queue_ms.min(10_000), drops)
+}
+
+/// T015-O8: kayıp tabanı bu aralıkta ilerletilmez mi? Aralıkta değerlendirmeye yetecek kadar
+/// paket gönderilmediği ([`path_sample`] kaybı 0 sayar) ama kayıp sayacı arttığı zaman evet:
+/// tam kesintide QUIC kayıpları ancak yol açılınca bildirir; o aralıkta az paket gittiyse kayıp
+/// atılmaz, yeterli paketli ilk aralıkta sayılır. Sayaçlar geri gittiyse (yeni bağlantı) taban
+/// her zaman ilerler: eski bağlantının tabanı takılı kalamaz.
+fn keep_loss_baseline(prev: &PathStats, cur: &PathStats) -> bool {
+    cur.sent_packets >= prev.sent_packets
+        && cur.sent_packets - prev.sent_packets < PATH_MIN_SENT_PACKETS
+        && cur.lost_packets > prev.lost_packets
 }
 
 /// Kuyruk gecikmesi tabanı için kayan en küçük RTT penceresi (örnek ≈ saniye). QUIC'in ömür
@@ -410,13 +424,20 @@ impl RateController {
         let mut drops = false;
         if let Some(cur) = input.path {
             let q = self.windowed_queue_ms(cur.rtt_us);
+            let mut baseline = cur;
             if let Some(prev) = self.prev_path.as_ref() {
                 let (pl, _lifetime_q, d) = path_sample(prev, &cur);
                 loss = Some(loss.map_or(pl, |l| l.max(pl)));
                 queue_delay_ms = q;
                 drops = d;
+                // T015-O8: yalnız gönderilen/kayıp tabanı taşınır; atım sayaçları ilerler
+                // (aynı atım iki kez sayılmaz).
+                if keep_loss_baseline(prev, &cur) {
+                    baseline.sent_packets = prev.sent_packets;
+                    baseline.lost_packets = prev.lost_packets;
+                }
             }
-            self.prev_path = Some(cur);
+            self.prev_path = Some(baseline);
         }
         if loss.is_none() && queue_delay_ms.is_none() {
             return None;
@@ -1158,5 +1179,106 @@ mod tests {
         }
         assert_eq!(c.stats().changes, 0);
         assert_eq!(c.current().profile, CodecProfile::Quality);
+    }
+
+    fn path(sent: u64, lost: u64) -> PathStats {
+        PathStats {
+            sent_packets: sent,
+            lost_packets: lost,
+            rtt_us: 20_000,
+            min_rtt_us: 20_000,
+            ..PathStats::default()
+        }
+    }
+
+    fn path_only(c: &mut RateController, now_ms: u64, p: PathStats) {
+        let _ = c.tick(
+            now_ms,
+            &RateInput {
+                report: None,
+                path: Some(p),
+            },
+        );
+    }
+
+    fn baseline(c: &RateController) -> Option<(u64, u64)> {
+        c.prev_path.map(|p| (p.sent_packets, p.lost_packets))
+    }
+
+    /// T015-O8: QUIC declares the outage's losses when the path reopens, in an interval with
+    /// few packets sent. Those losses are not dropped: the next interval with enough packets
+    /// counts them and FEC turns on.
+    #[test]
+    fn losses_declared_in_a_low_traffic_interval_are_counted_next_interval() {
+        let mut c = RateController::new(RateConfig::default());
+        path_only(&mut c, 1_000, path(1_000, 0));
+        path_only(&mut c, 2_000, path(1_050, 0));
+        assert!(!c.fec());
+        // Path reopens: 5 packets sent, 74 losses declared. Too few packets to judge.
+        path_only(&mut c, 3_000, path(1_055, 74));
+        assert!(!c.fec(), "a low-traffic interval is not judged by itself");
+        assert_eq!(baseline(&c), Some((1_050, 0)), "loss baseline kept");
+        // Next interval: 50 more packets, no new loss → the 74 losses count now.
+        path_only(&mut c, 4_000, path(1_105, 74));
+        assert!(c.fec(), "loss after the outage must turn FEC on");
+        assert!(c.filtered_loss_permille() > 0);
+        assert_eq!(
+            baseline(&c),
+            Some((1_105, 74)),
+            "baseline advances once judged"
+        );
+    }
+
+    /// Without new losses a low-traffic interval advances the baseline as before; so does an
+    /// interval with exactly the minimum number of packets (it is judged).
+    #[test]
+    fn low_traffic_without_loss_and_judged_intervals_advance_the_baseline() {
+        let mut c = RateController::new(RateConfig::default());
+        path_only(&mut c, 1_000, path(1_000, 3));
+        path_only(&mut c, 2_000, path(1_005, 3));
+        assert_eq!(baseline(&c), Some((1_005, 3)));
+        path_only(&mut c, 3_000, path(1_015, 4));
+        assert_eq!(
+            baseline(&c),
+            Some((1_015, 4)),
+            "10 packets: judged, baseline advances"
+        );
+        path_only(&mut c, 4_000, path(1_024, 5));
+        assert_eq!(
+            baseline(&c),
+            Some((1_015, 4)),
+            "9 packets with a loss: kept"
+        );
+    }
+
+    /// Counters that go backwards (new connection) always replace the baseline, so a stale
+    /// baseline cannot stick; `reset` (new call / pipeline) clears it and the next call starts
+    /// clean.
+    #[test]
+    fn loss_baseline_never_sticks_across_connections_or_calls() {
+        let mut c = RateController::new(RateConfig::default());
+        path_only(&mut c, 1_000, path(1_000, 0));
+        path_only(&mut c, 2_000, path(1_004, 40));
+        assert_eq!(baseline(&c), Some((1_000, 0)));
+        // New connection: counters restart below the old baseline, more losses than before.
+        path_only(&mut c, 3_000, path(3, 41));
+        assert_eq!(
+            baseline(&c),
+            Some((3, 41)),
+            "counter reset replaces the baseline"
+        );
+        assert!(!keep_loss_baseline(&path(1_000, 0), &path(3, 41)));
+
+        // Kept baseline, then a new call.
+        path_only(&mut c, 4_000, path(7, 60));
+        assert_eq!(baseline(&c), Some((3, 41)));
+        c.reset();
+        assert_eq!(baseline(&c), None);
+        path_only(&mut c, 5_000, path(0, 0));
+        path_only(&mut c, 6_000, path(50, 0));
+        assert!(!c.fec(), "clean start after reset");
+        assert_eq!(c.filtered_loss_permille(), 0);
+        assert_eq!(c.stats().changes, 0);
+        assert_eq!(c.current(), profile::quality());
     }
 }

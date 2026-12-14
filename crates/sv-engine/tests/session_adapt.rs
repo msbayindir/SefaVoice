@@ -26,7 +26,7 @@ use sv_engine::controller::Controller;
 use sv_engine::pipeline::PipelineConfig;
 use sv_engine::session::{
     AdaptView, BackendFactory, CandidateSource, ChainFactories, ChainFactoryMaker, RuntimeConfig,
-    SessionConfig, SessionEvent, SessionHandle,
+    SessionConfig, SessionEvent, SessionHandle, text,
 };
 use sv_net::impair::{ImpairConfig, ImpairProxy};
 use sv_secrets::memory::MemoryStore;
@@ -133,6 +133,23 @@ fn wait_event(h: &SessionHandle, mut pred: impl FnMut(&SessionEvent) -> bool) {
     panic!("event did not arrive");
 }
 
+/// T015-O7: the session thread publishes its status before its events, so when both sides
+/// read `Idle` the hang-up's own `Ended` may not be queued yet. Wait for it before draining;
+/// otherwise it leaks into the next call's "no call end" check. Other events on the way (they
+/// would be drained anyway) are dropped. Fails loudly when the deadline passes.
+fn wait_ended(h: &SessionHandle, want: &'static str) {
+    let end = Instant::now() + T10;
+    while Instant::now() < end {
+        while let Some(e) = h.try_event() {
+            if matches!(e, SessionEvent::Ended(m) if m == want) {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("hang-up event did not arrive: Ended({want:?})");
+}
+
 /// Pairs the two handles with an invite (both confirm the SAS), then hangs up.
 fn pair(a: &SessionHandle, b: &SessionHandle) {
     assert!(b.command(SessionCommand::CreateRoom));
@@ -156,6 +173,8 @@ fn pair(a: &SessionHandle, b: &SessionHandle) {
     assert!(a.command(SessionCommand::HangUp));
     wait_state(a, SessionState::Idle);
     wait_state(b, SessionState::Idle);
+    wait_ended(a, text::HUNG_UP);
+    wait_ended(b, text::PEER_HUNG_UP);
     while a.try_event().is_some() || b.try_event().is_some() {}
 }
 
@@ -186,6 +205,8 @@ fn hang_up(a: &SessionHandle, b: &SessionHandle) {
     assert!(a.command(SessionCommand::HangUp));
     wait_state(a, SessionState::Idle);
     wait_state(b, SessionState::Idle);
+    wait_ended(a, text::HUNG_UP);
+    wait_ended(b, text::PEER_HUNG_UP);
     while a.try_event().is_some() || b.try_event().is_some() {}
 }
 
