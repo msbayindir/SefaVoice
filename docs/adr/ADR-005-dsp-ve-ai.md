@@ -65,3 +65,11 @@ Sonuçları:
 - **`Ham` kip sabit zincir gecikmesi taşır (≈7 ms, 334 örnek):** kuru yol motor gecikmesi kadar geciktirilir; kip değişimi tık ve zaman kayması üretmez. Kabul edildi (`Ham` varsayılan değil).
 - **HPF:** sonora'nın kendi HighPassFilter'ı sayısal sessizlikte yavaşladığı için (ölçüm: 3 µs → 186 µs, bulut makinesi) WebRTC 48 kHz katsayılarıyla proje içi 3 biquad kullanılır; BSD-3 bildirimi `licenses/third-party/` altında.
 - **Ölçümler sentetiktir** (bulut makinesi, yapay sinyal); gerçek mikrofonla dinleme ve PC'de süre ölçümü T008-GC.
+
+## Ek D — kademe B sıra kararı güncellemesi (2026-12-14)
+Bağlam: ilk gerçek görüşmede (M1 Mac ↔ Windows) `Hafif` temiz duyuldu ama klavye/fare tıkları karşıya geçti. Araştırma: [RESEARCH](../RESEARCH.md) "T008 kademe B araştırması — klavye/fare sesi".
+
+**Karar:**
+1. **Önce `Güçlü` (klasik) kip:** sonora NS VeryHigh + RNN-VAD güdümlü aşağı genişletici (taban −20…−30 dB, tut ≈150–300 ms, hızlı açılış; VAD NS girişinde, kazanç NS çıkışında). Ek gecikme 0, yeni kasa yok (`sonora-agc2` zaten kilitte; `sv-dsp`'ye doğrudan bağımlılık entegratör onaylı). Varsayılan **`Hafif` kalır**; `Güçlü` kullanıcının kulakla seçeceği bir seçenektir. Beklenti dürüstçe: yalnız konuşma aralarındaki tıklar.
+2. **AI (`Yüksek`) hâlâ ürüne girmez.** DFN3-LL umut verici (≈10 ms) ama tek çalıştırıcısı (`sew-noise`) genç ve kanıtsız; önce `spikes/` içinde ölçülür (CPU p99, üst akımla sadakat, ayırma, iki hedefte derleme, `cargo deny`/`audit`). Ölçüt (3) "tract'te çalışır" şöyle okunur: "saf Rust'ta çalışır **ve** üst akım çıktısıyla sadakat testinden geçer". AI kipleri için gecikme tavanı: algoritmik ≤ 10 ms. Harici model dosyası (gömülü SHA-256 + boyut sınırı) kabul edilebilir.
+3. WebRTC geçici ses bastırıcısı taşınmaz (tuş kancası ister).
