@@ -2,6 +2,8 @@
 
 An encrypted, low-latency, Rust-native P2P voice chat for two siblings on Windows x64. No mandatory dependency on a third-party service or a paid server.
 
+**macOS trial (user decision 2026-12-14):** an unsigned Apple Silicon trial build is being developed on branch `main-mac-trial` only; Windows x64 stays the primary target and must not regress. Scope and limits: [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
+
 **Priority order:** natural sound → game ping/FPS → low latency → resilience → independence → security → ease of use.
 
 ## Read at the start of every session
