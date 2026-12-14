@@ -1,0 +1,35 @@
+# T016 — Bağlanma kolaylığı
+
+**Durum:** T016-A IN_PROGRESS (2026-12-14). T016-B PLANNED — kullanıcı kararları bekliyor.
+
+## Amaç
+İlk gerçek görüşmede (2026-12-14) görülen üç sorun: (1) katılan tarafta STUN kapalıyken yanıt kodu yalnız ev içi adres taşıdı, kimse uyarılmadı; (2) STUN seçimi saklanmıyor; (3) eşleşmiş kardeşi davetsiz arama iki tarafın da basmasını istiyor, anlaşılmadı. Kullanıcı kararı (2026-12-14): STUN onayı bir kez verilince hatırlansın, kapalıyken uygulama uyarsın, eşleşmiş kardeş tek tuşla aranabilsin.
+
+Tasarım kaynağı: salt okunur tasarım raporu (2026-12-14); özeti bu dosyada. İlgili ADR: [002](../adr/ADR-002-baglanti-ve-davet.md), [008](../adr/ADR-008-guvenlik-ve-kimlik.md); [SECURITY](../SECURITY.md).
+
+## T016-A — onayı hatırla, uyar, adresleri taze tut (şimdi)
+1. **Kalıcı STUN onayı.** `settings.toml` → `network.stun_enabled` (alan zaten var, kullanılmıyor) + yeni `network.stun_server` (uzunluk sınırlı, `StunConfig` doğrulamasından geçer; onay hangi sunucu için verildiyse onunla saklanır). Varsayılan **kapalı**; sürüm numarası değişmez. Kutuyu kaldırmak: kaydı kapatır, motoru kapatır, bekleyen STUN sorgusunu iptal eder. Açılışta ayardan okunur; **açılışta sorgu yapılmaz** (yalnız oda açarken, katılırken ve — yeni — eşleşmiş kardeşi ararken).
+2. **Uyarılar (yalnız yerel bilgi; protokol değişmez).**
+   - Kodumda dış adres yok ve STUN kapalı → "Kodunuzda yalnız ev içi adres var; ayrı evlerde çalışmaz…".
+   - STUN açık ama yanıt gelmedi (bugün hata yutuluyor) → "Dış adres bulunamadı…".
+   - Karşı tarafın davet/yanıt kodunda yalnız özel/bağlantı-yerel adres var → "Karşı tarafın kodunda dış adres yok…" (çıplak "ulaşılamadı" yerine).
+   - Sabit port (47820) alınamayıp geçici porta düşüldü → uyarı.
+   - STUN'un gördüğü port ≠ yerel port → yalnız Tanılama'da bilgi.
+3. **Adres tazeliği.** STUN ile bulunan dış adres görüşme içi aday güncellemesine eklenir; karşıdan öğrenilen adresler kalıcı kayda yazılır (önce dış adresler, en çok 4, yansıma süzgeci korunur); `CallPairedPeer` de (onay varsa) STUN sorar. Böylece her başarılı görüşme iki tarafın kaydını yeniler.
+
+**Kurallar:** STUN varsayılan kapalı ve yalnız açık onayla; onaysız hiçbir dış istek yok (test: onay kapalıyken ham datagram sayısı 0). IP, davet, anahtar hiçbir düzeyde loglanmaz (kanarya testi). Ağdan gelen her girdi sınır denetiminden geçer. Ses yolu değişmez. Arayüz metinleri sade Türkçe; arayüzün genel düzeni T017'de yeniden yapılacak, burada yalnız gereken metin/kutu değişir.
+
+**Yetkili dosyalar:** `crates/sv-core/src/settings.rs` (entegratör onayı: yalnız `stun_server` alanı ve yorum), `crates/sv-engine/src/session.rs` + `tests/session_fsm.rs`, `tests/session_quic.rs`, `crates/sv-net/src/transport.rs`, `crates/sv-net/src/discovery/stun.rs`, `crates/sv-app/src/{app.rs,ui.rs,vm/settings.rs,vm/connection.rs,vm/warnings.rs}`, `crates/sv-platform/src/settings_store.rs` (testler), gerekiyorsa `crates/sv-secrets/src/store.rs` (yalnız mevcut 4 adres yuvasının yazımı). Yeni bağımlılık yok. Yeni `127.0.0.N` adresi gerekiyorsa `ci.yml` macOS `lo0` listesine eklenir (rapor et).
+
+**Kabul kriterleri:** onay saklanır/geri alınır (gidiş-dönüş testi); onay kapalıyken dış istek 0; dört uyarı için birim/oturum testi; öğrenilen adreslerin kalıcılığı ve sınıf süzgeci testi; `CallPairedPeer` STUN yolu testi; Windows/macOS/Linux kapıları yeşil; log kanaryası.
+
+## T016-B — tek tuşla arama ("hazır bekle" + çalma) (kullanıcı kararından sonra)
+Bugün eşleşmiş arama iki tarafın da basmasını ister: uygulama boştayken dinlemez; NAT arkasında aranan tarafın modemi, ancak o da dışarı paket gönderiyorsa içeri alır. Önerilen tasarım: uygulama açık ve eşleşmişken **hazır bekleme** — yalnız eşleşmiş anahtarı kabul eden dinleme + kayıtlı dış adrese 20 sn'de bir 20 baytlık yoklama paketi (yanıtsız; yükseltme vektörü değil; ≈9 kB/saat/adres) → tek taraf arayınca karşıda **çalar**, kabul edilmeden ses başlamaz. Adres değişirse ve karşı NAT kısıtlıysa sunucusuz hiçbir yol yetmez → kısa "adres kodu" ile yenileme. Protokol: `Ringing` durumu, `CallAccepted` iletisi, `RING` yeteneği (eski sürümle uyumlu).
+
+**Kullanıcı kararı gerekenler:** (1) hazır bekleme ayrı bir onay mı; (2) uygulama açıkken sürekli dinleme + 20 sn'de bir küçük paket; (3) STUN'un açılışta ve ağ değişiminde de sorulması; (4) çalma bildirimi biçimi; (5) otomatik kabul seçeneği; (6) 14 gün temassız adrese yoklamayı bırakma. **DOĞRULANMADI:** modemlerin UDP zaman aşımları ve port koruması (yalnız iki gerçek ağda görülür); quinn'in 20 baytlık yoklamayı sessizce attığı.
+
+## Elle test (kullanıcı — T016-GC)
+İki evde: STUN onayı bir kez verilip uygulama kapatılıp açılınca hatırlanıyor mu; STUN kapalıyken uyarılar çıkıyor mu; görüşmeden sonra davetsiz arama (ikiniz de basarak) çalışıyor mu; modem yeniden başlatıldıktan sonra ne oluyor.
+
+## Rapor formatı
+[README](README.md).
