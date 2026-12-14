@@ -12,6 +12,10 @@ sv-core.workspace = true
 # Son aşama yumuşak limiter (T008-A; entegratör onayı 2026-12-12).
 sv-dsp-core.workspace = true
 sonora.workspace = true
+# `Güçlü` mode (T008-B1, ADR-005 appendix D): the WebRTC RNN VAD (`vad_wrapper`) and the
+# SIMD backend handle its constructor takes. Integrator approval 2026-12-14.
+sonora-agc2.workspace = true
+sonora-simd.workspace = true
 # Evaluation-only engine (T008-A F1): not RT-safe across threads, kept out of product
 # builds; enabled only via the `eval-engines` feature below.
 nnnoiseless = { workspace = true, optional = true }

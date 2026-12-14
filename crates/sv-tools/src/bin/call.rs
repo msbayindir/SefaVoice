@@ -76,11 +76,12 @@ KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
                              girisine akustik ya da kabloyla donmeli; fake'te 30 ms kablo)
   --click-interval-ms N      klik araligi (varsayilan 500)
   --threshold X              klik algilama esigi, dogrusal 0..1 (varsayilan 0.1)
-  --ns none|raw|light        gonderen taraf DSP zinciri (T008). none (varsayilan) = zincir
+  --ns none|raw|light|strong gonderen taraf DSP zinciri (T008). none (varsayilan) = zincir
                              yok, T005 davranisi; raw = zincir Ham kipte (motorlar calisir,
-                             cikis gecikmeli ham ses; uygulamadaki onay kutusu kapali);
-                             light = HPF+NS(sonora)+AGC2+limiter (uygulama varsayilani).
-                             Esanlamlilar: ham = raw, hafif = light
+                             cikis gecikmeli ham ses); light = HPF+NS(sonora)+AGC2+limiter
+                             (uygulama varsayilani); strong = Guclu kip (NS VeryHigh + konusma
+                             algilayici gudumlu kapi)+AGC2+limiter.
+                             Esanlamlilar: ham = raw, hafif = light, guclu = strong
   --adapt                    uyarlama acik (T009): uyarlamali jitter + bitrate/FEC
                              uyarlayicisi (uygulama varsayilani). Yoksa kapali: sabit
                              jitter hedefi, encoder sabit (T005 davranisi)
@@ -241,7 +242,8 @@ fn parse_args(it: impl Iterator<Item = String>) -> Result<Option<Args>, String> 
                     "none" => None,
                     "raw" | "ham" => Some(NsMode::Raw),
                     "light" | "hafif" => Some(NsMode::Light),
-                    _ => return Err("--ns: none|raw|light".into()),
+                    "strong" | "guclu" => Some(NsMode::Strong),
+                    _ => return Err("--ns: none|raw|light|strong".into()),
                 }
             }
             "--verbose" => a.verbose = true,
@@ -274,6 +276,7 @@ fn ns_label(ns: Option<NsMode>) -> &'static str {
         None => "none (zincir yok)",
         Some(NsMode::Raw) => "raw (zincir Ham kipte: motorlar calisir, cikis gecikmeli ham ses)",
         Some(NsMode::Light | NsMode::High) => "light (sonora HPF+NS+AGC2+limiter)",
+        Some(NsMode::Strong) => "strong (Guclu: sonora NS VeryHigh + VAD kapisi, AGC2, limiter)",
     }
 }
 
@@ -1204,6 +1207,8 @@ mod tests {
             ("ham", NsMode::Raw),
             ("light", NsMode::Light),
             ("hafif", NsMode::Light),
+            ("strong", NsMode::Strong),
+            ("guclu", NsMode::Strong),
         ] {
             assert_eq!(args(&["--ns", v]).unwrap().unwrap().ns, Some(m), "{v}");
         }

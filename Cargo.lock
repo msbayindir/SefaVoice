@@ -3220,6 +3220,8 @@ dependencies = [
  "assert_no_alloc",
  "nnnoiseless",
  "sonora",
+ "sonora-agc2",
+ "sonora-simd",
  "sv-core",
  "sv-dsp-core",
  "thiserror 2.0.21",

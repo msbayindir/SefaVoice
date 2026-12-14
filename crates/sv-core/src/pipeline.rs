@@ -157,16 +157,79 @@ pub trait RxStage: Send {
 }
 
 /// Gürültü bastırma kipi (ADR-005).
+///
+/// Ayar dosyasında adıyla saklanır (`"Raw"`, `"Light"`, `"Strong"`, `"High"`). Okurken
+/// bilinmeyen ya da desteklenmeyen bir değer (ör. daha yeni bir sürümün yazdığı kip adı,
+/// sayı, tablo) hata değil, [`NsMode::Light`]'tır: tek bir alan yüzünden tüm ayar dosyası
+/// geçersiz sayılıp varsayılanlara (açık mikrofon) dönülmesin (T008-B1b).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum NsMode {
     /// `Ham`: bastırma yok.
     Raw,
     /// `Hafif`: sonora NS ya da nnnoiseless. Bake-off'a kadar varsayılan.
     #[default]
     Light,
-    /// `Yüksek (AI)`: T008 bake-off'unda seçilen model.
+    /// `Güçlü` (klasik): sonora NS VeryHigh + konuşma algılayıcı güdümlü aşağı genişletici;
+    /// konuşma aralarındaki tık/klavye seslerini kısar (ADR-005 Ek D, T008-B1).
+    Strong,
+    /// `Yüksek (AI)`: T008 bake-off'unda seçilen model. Henüz yok, sunulmaz.
     High,
+}
+
+impl NsMode {
+    /// Saklanan ad → kip; bilinmeyen ad `Light` (tür belgesi).
+    pub fn from_stored_name(name: &str) -> Self {
+        match name {
+            "Raw" => Self::Raw,
+            "Strong" => Self::Strong,
+            "High" => Self::High,
+            _ => Self::Light,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for NsMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = NsMode;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a noise suppression mode name")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<NsMode, E> {
+                Ok(NsMode::from_stored_name(v))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<NsMode, E> {
+                Ok(NsMode::Light)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<NsMode, E> {
+                Ok(NsMode::Light)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<NsMode, E> {
+                Ok(NsMode::Light)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<NsMode, E> {
+                Ok(NsMode::Light)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<NsMode, E> {
+                Ok(NsMode::Light)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<NsMode, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(NsMode::Light)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<NsMode, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(NsMode::Light)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// Tek NS motoru (TX zincirinde HPF/AEC ile AGC arasında). Sahibi T008.
@@ -787,6 +850,44 @@ impl fmt::Debug for Retired {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// T008-B1b: stored names map to modes; anything unknown is `Light` (default).
+    #[test]
+    fn ns_mode_stored_names_fall_back_to_light() {
+        assert_eq!(NsMode::default(), NsMode::Light);
+        for (n, m) in [
+            ("Raw", NsMode::Raw),
+            ("Light", NsMode::Light),
+            ("Strong", NsMode::Strong),
+            ("High", NsMode::High),
+            ("Ultra", NsMode::Light),
+            ("strong", NsMode::Light),
+            ("", NsMode::Light),
+        ] {
+            assert_eq!(NsMode::from_stored_name(n), m, "{n}");
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn ns_mode_deserialize_falls_back_to_light() {
+        use serde::Deserialize;
+        use serde::de::IntoDeserializer;
+        use serde::de::value::Error;
+        let s = |v: &str| {
+            NsMode::deserialize(
+                v.into_deserializer() as serde::de::value::StrDeserializer<'_, Error>
+            )
+        };
+        assert_eq!(s("Strong").unwrap(), NsMode::Strong);
+        assert_eq!(s("Raw").unwrap(), NsMode::Raw);
+        assert_eq!(s("High").unwrap(), NsMode::High);
+        assert_eq!(s("FutureMode").unwrap(), NsMode::Light);
+        let n = NsMode::deserialize(IntoDeserializer::<Error>::into_deserializer(7u64));
+        assert_eq!(n.unwrap(), NsMode::Light);
+        let b = NsMode::deserialize(IntoDeserializer::<Error>::into_deserializer(true));
+        assert_eq!(b.unwrap(), NsMode::Light);
+    }
 
     struct Mul(f32, u32);
     impl TxStage for Mul {

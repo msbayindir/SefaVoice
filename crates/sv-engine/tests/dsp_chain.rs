@@ -1,4 +1,4 @@
-//! T008 kademe A: gerçek DSP zinciri (`sv-dsp`, `Hafif` ve `Ham`) pipeline'a bağlıyken
+//! T008 kademe A/B1: gerçek DSP zinciri (`sv-dsp`, `Hafif`, `Güçlü` ve `Ham`) pipeline'a bağlıyken
 //! gizlilik kuralı ve uçtan uca akış (sahte cihaz, deterministik sim).
 //!
 //! Gizlilik: "susturma/sağırlık etkinken yakalanan hiçbir örnek gönderilmez" (REVIEW
@@ -88,8 +88,10 @@ fn worst_marker(s: &mut SimCall) -> f64 {
         .fold(0.0, f64::max)
 }
 
-const CHAINS: [(NsEngineKind, NsMode); 3] = [
+const CHAINS: [(NsEngineKind, NsMode); 4] = [
     (NsEngineKind::Sonora, NsMode::Light),
+    // `Güçlü` (T008-B1): ürünün sonora anahtarı, kip `Strong` (NS VeryHigh + VAD kapısı).
+    (NsEngineKind::Sonora, NsMode::Strong),
     (NsEngineKind::Nnnoiseless, NsMode::Light),
     (NsEngineKind::Sonora, NsMode::Raw),
 ];
@@ -107,7 +109,7 @@ fn canary_marker_passes_chain_when_not_muted() {
         let sent = s.sent();
         let audio = sent.iter().filter(|p| !p.silence).count();
         assert!(audio > 100, "{engine:?}/{mode:?}: ses gitmedi ({audio})");
-        // NS bayrağı yalnız Hafif'te.
+        // NS bayrağı Hafif'te ve Güçlü'de; Ham'da yok.
         let ns = sent.iter().filter(|p| !p.silence && p.ns).count();
         if mode == NsMode::Raw {
             assert_eq!(ns, 0, "{engine:?}/{mode:?}");
@@ -210,11 +212,11 @@ fn short_mute_through_delayed_chain_never_sends_muted_input() {
     }
 }
 
-/// Kip değişimi pipeline içinde (atomik, zincir değişmeden): ses akışı kesilmez, NS bayrağı
+/// Kip değişimi pipeline içinde (atomik, zincir değişmeden; Ham/Hafif/Güçlü): ses akışı kesilmez, NS bayrağı
 /// kipe uyar, deadline kaçırma yok.
 #[test]
 fn runtime_mode_switch_inside_pipeline() {
-    let mut s = sim(400, &[], PttConfig::default());
+    let mut s = sim(600, &[], PttConfig::default());
     let control = DspControl::new(NsMode::Light);
     let chain = build_tx_chain(&DspConfig::default(), &control).unwrap();
     s.tx_cmd(PipelineCommand::ReplaceTxChain(chain));
@@ -223,9 +225,13 @@ fn runtime_mode_switch_inside_pipeline() {
     s.run_ms(1_000);
     control.set_mode(NsMode::Light);
     s.run_ms(1_000);
+    control.set_mode(NsMode::Strong);
+    s.run_ms(1_000);
+    control.set_mode(NsMode::Raw);
+    s.run_ms(1_000);
     let sent = s.sent();
     let audio: Vec<_> = sent.iter().filter(|p| !p.silence).collect();
-    assert!(audio.len() > 140, "ses {}", audio.len());
+    assert!(audio.len() > 240, "ses {}", audio.len());
     let in_range = |a: usize, b: usize| {
         audio
             .iter()
@@ -235,6 +241,10 @@ fn runtime_mode_switch_inside_pipeline() {
     assert!(in_range(20, 95).iter().all(|p| p.ns));
     assert!(in_range(110, 195).iter().all(|p| !p.ns));
     assert!(in_range(210, 295).iter().all(|p| p.ns));
+    // Güçlü'ye geçiş (Hafif → Güçlü) NS bayrağını korur; Güçlü → Ham bayrağı kaldırır.
+    assert!(in_range(310, 395).iter().all(|p| p.ns));
+    assert!(in_range(410, 495).iter().all(|p| !p.ns));
+    assert!(!in_range(310, 395).is_empty() && !in_range(410, 495).is_empty());
     // Sıra numaraları kesintisiz (kip değişimi paket düşürmez).
     for w in audio.windows(2) {
         assert_eq!(w[1].seq, w[0].seq.wrapping_add(1));

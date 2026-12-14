@@ -4,8 +4,9 @@
 //! it back live into the headphones ("hear yourself"). Nothing is recorded or written to
 //! disk; it ends by itself after `sv_engine::mic_test::MAX_DURATION` (10 s). It is started
 //! and stopped only by the user, never during a call, and it is stopped as soon as a call
-//! starts or the window is hidden. Ham/Hafif A/B switching uses only the existing modes and
-//! does not change the saved setting.
+//! starts or the window is hidden. It starts in the saved outgoing mode (`Ham`, `Hafif` or
+//! `Güçlü`, T008-B1) so the user hears what the sibling would hear; the A/B switch offers the
+//! same modes and does not change the saved setting.
 //!
 //! T012E-D3/D4: the app asks for the (non-blocking) stop **at the moment** the reason
 //! appears — when the window is hidden or closed to the tray, when the Settings page (where
@@ -192,6 +193,43 @@ mod tests {
         ] {
             assert!(!command_starts_call(&c), "{c:?}");
         }
+    }
+
+    /// T008-B1: the test chain is built exactly as `SefaApp::start_mic_test` builds it
+    /// (`effective_mode(saved)` into the test's own `DspControl`, then `build_tx_chain` with the
+    /// default config), so it runs in the saved mode, `Güçlü` included; the A/B switch
+    /// (`set_mic_mode` → the same control) changes the running chain's mode in place.
+    /// `sv-dsp` is a dependency of the windowed app only, so this runs on Windows and macOS.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn test_chain_runs_in_the_saved_mode_and_follows_ab() {
+        use crate::vm::settings::{OFFERED_MODES, effective_mode};
+        use sv_core::pipeline::NsMode;
+        use sv_dsp::chain::{DspConfig, DspControl, build_tx_chain};
+        for saved in [NsMode::Raw, NsMode::Light, NsMode::Strong, NsMode::High] {
+            let dsp = DspControl::new(NsMode::Light);
+            dsp.set_mode(effective_mode(saved));
+            let chain = build_tx_chain(&DspConfig::default(), &dsp).unwrap();
+            let ns = chain.noise_suppressor.as_ref().unwrap();
+            assert_eq!(ns.mode(), effective_mode(saved), "{saved:?}");
+            for ab in OFFERED_MODES {
+                dsp.set_mode(effective_mode(ab));
+                assert_eq!(ns.mode(), ab, "A/B {saved:?} -> {ab:?}");
+            }
+        }
+    }
+
+    /// T008-B1 (all platforms): every saved mode starts the test in an offered mode, the saved
+    /// `Güçlü` stays `Güçlü`, and every A/B choice is one of the offered modes.
+    #[test]
+    fn test_start_mode_is_the_saved_offered_mode() {
+        use crate::vm::settings::{OFFERED_MODES, effective_mode};
+        use sv_core::pipeline::NsMode;
+        assert_eq!(effective_mode(NsMode::Strong), NsMode::Strong);
+        for saved in [NsMode::Raw, NsMode::Light, NsMode::Strong, NsMode::High] {
+            assert!(OFFERED_MODES.contains(&effective_mode(saved)), "{saved:?}");
+        }
+        assert!(OFFERED_MODES.contains(&NsMode::Strong));
     }
 
     #[test]

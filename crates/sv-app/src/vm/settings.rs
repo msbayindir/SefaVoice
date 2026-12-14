@@ -3,8 +3,10 @@
 //! - **Quality (T008A-F10):** the outgoing processing mode lives in exactly one place, the
 //!   settings file field `voice.ns_mode`. The app copies it into the lock-free `DspControl`
 //!   the TX chain reads (at start and on every change) and never sends `SetNsMode` (the chain
-//!   factory ignores the controller's copy). Only `Ham` and `Hafif` exist today; a file that
-//!   says `High` (not built yet) runs as `Hafif` and is shown as such.
+//!   factory ignores the controller's copy). `Ham`, `Hafif` and `Güçlü` (T008-B1) exist; a
+//!   file that says `High` (not built yet) or an unknown value runs as `Hafif` and is shown as
+//!   such (the unknown value is mapped by `sv-core`'s `NsMode` deserialiser, so the rest of the
+//!   file still loads).
 //! - **Load note (T011-D6):** a settings file that was invalid, unreadable, too large or written
 //!   by a newer version makes the app run on defaults — PTT and hotkeys off, i.e. an **open
 //!   microphone**. The window says so.
@@ -16,30 +18,36 @@ use sv_platform::settings_store::LoadNote;
 /// Fixed UDP port used when the settings do not name one (T006 behaviour).
 pub const DEFAULT_PORT: u16 = 47_820;
 
-/// Outgoing modes offered (no "High (AI)": not built yet).
-pub const OFFERED_MODES: [NsMode; 2] = [NsMode::Raw, NsMode::Light];
+/// Outgoing modes offered, in display order (no "High (AI)": not built yet).
+pub const OFFERED_MODES: [NsMode; 3] = [NsMode::Raw, NsMode::Light, NsMode::Strong];
 
 /// Effective mode of a stored value (`High` is not available → `Light`).
 pub const fn effective_mode(stored: NsMode) -> NsMode {
     match stored {
         NsMode::Raw => NsMode::Raw,
-        _ => NsMode::Light,
+        NsMode::Strong => NsMode::Strong,
+        NsMode::Light | NsMode::High => NsMode::Light,
     }
 }
 
 /// Mode name.
 pub const fn mode_label(m: NsMode) -> &'static str {
-    match m {
+    match effective_mode(m) {
         NsMode::Raw => "Ham (işlem yok)",
-        _ => "Hafif (gürültü azaltma)",
+        NsMode::Strong => "Güçlü (klavye ve fare sesini de kısar)",
+        NsMode::Light | NsMode::High => "Hafif (gürültü azaltma)",
     }
 }
 
-/// Mode explanation.
+/// Mode explanation (one line under each option).
 pub const fn mode_hint(m: NsMode) -> &'static str {
-    match m {
+    match effective_mode(m) {
         NsMode::Raw => "Sesiniz hiç işlenmeden gider. Sesiniz tuhaf gelirse bunu deneyin.",
-        _ => "Fan, uğultu ve oda gürültüsünü azaltır (önerilen).",
+        NsMode::Strong => {
+            "Konuşmadığınız anlarda klavye, fare ve arka plan seslerini kısar. Konuşurken \
+             basılan tuşlar yine duyulabilir; kelime başlarını çok hafif yumuşatabilir."
+        }
+        NsMode::Light | NsMode::High => "Fan, uğultu ve oda gürültüsünü azaltır (önerilen).",
     }
 }
 
@@ -271,12 +279,31 @@ mod tests {
         assert_eq!(effective_mode(NsMode::Raw), NsMode::Raw);
         assert_eq!(effective_mode(NsMode::Light), NsMode::Light);
         assert_eq!(effective_mode(NsMode::High), NsMode::Light);
+        assert_eq!(effective_mode(NsMode::Strong), NsMode::Strong);
         assert!(!OFFERED_MODES.contains(&NsMode::High));
+        assert_eq!(
+            OFFERED_MODES,
+            [NsMode::Raw, NsMode::Light, NsMode::Strong],
+            "Ham / Hafif / Güçlü, in this order"
+        );
+        // Every offered mode runs as itself and has its own name and explanation.
+        for m in OFFERED_MODES {
+            assert_eq!(effective_mode(m), m);
+            for o in OFFERED_MODES.iter().filter(|o| **o != m) {
+                assert_ne!(mode_label(m), mode_label(*o));
+                assert_ne!(mode_hint(m), mode_hint(*o));
+            }
+        }
+        assert!(mode_label(NsMode::Strong).starts_with("Güçlü"));
+        assert!(mode_hint(NsMode::Strong).contains("Konuşurken basılan tuşlar yine duyulabilir"));
         let mut f = SettingsFile::default();
         assert_eq!(f.settings.voice.ns_mode, NsMode::Light, "default");
-        f.settings.voice.ns_mode = NsMode::Raw;
-        let back = parse(&to_text(&f).unwrap());
-        assert_eq!(back.file.settings.voice.ns_mode, NsMode::Raw);
+        for m in [NsMode::Raw, NsMode::Strong, NsMode::Light] {
+            f.settings.voice.ns_mode = m;
+            let back = parse(&to_text(&f).unwrap());
+            assert_eq!(back.note, LoadNote::Ok);
+            assert_eq!(back.file.settings.voice.ns_mode, m);
+        }
         assert_eq!(
             mode_label(effective_mode(NsMode::High)),
             mode_label(NsMode::Light)
@@ -284,6 +311,43 @@ mod tests {
         for t in NOT_YET {
             assert!(t.ends_with("henüz yok"), "{t}");
         }
+    }
+
+    /// T008-B1: files written before `Güçlü` existed still load; a stored `High` (never
+    /// offered) and an unknown or damaged mode value run as `Hafif` **without** discarding the
+    /// rest of the file (PTT and hotkeys stay as the user set them, no "defaults in use" note).
+    #[test]
+    fn stored_mode_values_old_unknown_and_strong() {
+        let file = |mode: &str| {
+            format!("version = 1\n[voice]\nns_mode = {mode}\n[voice.ptt]\nenabled = true\n")
+        };
+        for (text, want) in [
+            ("\"Raw\"", NsMode::Raw),
+            ("\"Light\"", NsMode::Light),
+            ("\"Strong\"", NsMode::Strong),
+            ("\"High\"", NsMode::High),
+            ("\"Ultra\"", NsMode::Light),
+            ("\"\"", NsMode::Light),
+            ("\"strong\"", NsMode::Light),
+            ("3", NsMode::Light),
+            ("true", NsMode::Light),
+            ("[\"Strong\"]", NsMode::Light),
+            ("{ a = 1 }", NsMode::Light),
+        ] {
+            let back = parse(&file(text));
+            assert_eq!(back.note, LoadNote::Ok, "{text}");
+            assert_eq!(back.file.settings.voice.ns_mode, want, "{text}");
+            assert!(
+                back.file.settings.voice.ptt.enabled,
+                "{text}: rest of file kept"
+            );
+            let eff = effective_mode(back.file.settings.voice.ns_mode);
+            assert!(OFFERED_MODES.contains(&eff), "{text}");
+        }
+        // A file without the field (older than T008-A) gets the default.
+        let back = parse("version = 1\n[voice.ptt]\nenabled = true\n");
+        assert_eq!(back.note, LoadNote::Ok);
+        assert_eq!(back.file.settings.voice.ns_mode, NsMode::Light);
     }
 
     /// T011-D6: every "defaults in use" note warns, and says the microphone is open.
