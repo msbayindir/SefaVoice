@@ -171,3 +171,10 @@ Kullanıcı Windows PC'sine uzun süre erişemeyecek: "uygulamayı tamamlayalım
 - **Bu dalda Windows'u da etkileyen ürün değişikliği:** uyarlayıcıda az paketli aralıkta bildirilen kayıp artık atılmıyor (`adapt.rs`, T015-O8). Yan etkisi T015-D16.
 - **Sıradaki:** kullanıcı M1 Mac'te elle dener (T015-GC listesi görev dosyasında). Sonuca göre düzeltme. Gerçek Windows ve gerçek Mac'te bugüne dek **hiçbir şey çalıştırılmadı**.
 - **CI notu:** macOS işi koşucuda `lo0` takma adresleri açar (yalnız CI), iki oturum testini 20'şer kez yineler (engelleyici değil); iş ≈60–75 dk sürer.
+
+## Güncel devir — 2026-12-14 akşam (üsttekilerle çelişirse bu geçerlidir)
+
+- **`main` = Windows + macOS deneme sürümü** (PR #4, kullanıcı isteğiyle). Yeni çalışma dalı: **`main-ns-ui`** (`main`'den).
+- **İlk gerçek görüşme yapıldı (M1):** M1 Mac ↔ Windows, ayrı evler, doğrudan bağlantı, ≈10 dk, kullanıcı bildirimi; ölçüm yok. Kayıt: REVIEW.md "T015-GC / M1". Kulak izlenimi: ses temiz, gecikme az; **klavye/fare sesi karşıya geçiyor**.
+- **Kullanıcının verdiği sıra (2026-12-14, kodlama onayı dahil):** (1) güçlü gürültü engelleme → T008-B; (2) bağlanmayı kolaylaştırma → T016; (3) macOS bas-konuş → T018; ayrıca arayüz sadeleştirme → T017 ("çok karışık duruyor").
+- **Kullanıcı kararı:** STUN onayı bir kez verilince hatırlansın (varsayılan yine kapalı; geri alınabilir) — ADR-002 ve SECURITY.md buna göre güncellenecek (T016).
