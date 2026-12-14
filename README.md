@@ -80,6 +80,8 @@ Pre-release builds are produced by CI: open the latest green **ci** run under [A
 
 Both people must use the same build.
 
+**macOS trial (Apple Silicon, branch `main-mac-trial` only):** CI runs on that branch also produce `sefavoice-macos-arm64-trial`, an unsigned (ad-hoc signed) `SefaVoice.app` for macOS 14.2 or later, with a Turkish read-me covering the Gatekeeper steps. It has no push-to-talk, global hotkeys, tray icon or start-at-login. It has passed CI only; nothing has been verified on a real Mac yet. For a Mac–Windows call, take both artifacts from the same run. See [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
+
 ## 🛠️ Build from source
 
 Requirements: Windows 10/11 x64, Rust (the version pinned in [rust-toolchain.toml](rust-toolchain.toml), MSVC toolchain), Visual Studio Build Tools (C/C++), and CMake (for Opus).

@@ -80,6 +80,8 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 
 İki kişi de aynı derlemeyi kullanmalı.
 
+**macOS deneme sürümü (Apple Silicon, yalnız `main-mac-trial` dalı):** o daldaki CI koşuları ayrıca `sefavoice-macos-arm64-trial` çıktısını üretir: macOS 14.2 ve sonrası için imzasız (ad-hoc imzalı) bir `SefaVoice.app` ve Gatekeeper adımlarını anlatan `BENIOKU.txt`. Bas-konuş, genel kısayollar, tepsi simgesi ve bilgisayarla başlatma yoktur. Yalnızca CI'dan geçti; gerçek bir Mac'te henüz hiçbir şey doğrulanmadı. Mac–Windows görüşmesi için iki çıktıyı da aynı koşudan alın. Ayrıntı: [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
+
 ## 🛠️ Kaynaktan derleme
 
 Gerekenler: Windows 10/11 x64, Rust ([rust-toolchain.toml](rust-toolchain.toml) içinde sabitlenen sürüm, MSVC araç zinciri), Visual Studio Build Tools (C/C++) ve CMake (Opus için).

@@ -162,3 +162,12 @@ Kullanıcı Windows PC'sine uzun süre erişemeyecek: "uygulamayı tamamlayalım
 - **Kullanıcı kararı bekleyenler (dönünce):** Smart App Control; kardeşin ağ türü; T008 kademe B (yapay zekâlı bastırma, yankı önleme).
 - **Bulutta yapılabilecek kalan iş:** T012-E (seviye çubuğu/konuşma göstergesi, mikrofon testi, Windows ile başlat, `NsFallback` uyarısı — [görev dosyası](tasks/T012E-arayuz-eksikleri.md)); küçük ertelenmişler (T012-D9…D13, T013-D7…D13, T009-D1…D4). Gerçek ağ ayarı gerektirenler (T009-D1…D3) ölçüm olmadan değiştirilmez.
 - **Süreç dersi:** PowerShell/MSVC adımları bulutta koşmaz; her deneme bir Windows CI turudur (≈25 dk). Betikler tanılama çıktısıyla yazılır; uygulayıcı `pwsh`'ı yalnız paket depolarından, sistem dışı kurar.
+
+## Güncel devir — 2026-12-14 (macOS deneme sürümü; üsttekilerle çelişirse bu geçerlidir)
+
+- **Dallar:** `main` = Windows işi (PR #3 ile birleşti). **`main-mac-trial`** = `main` + T015 (macOS Apple Silicon deneme sürümü, ADR-011). `main`'e birleştirme kullanıcının açık isteğiyle yapılır.
+- **T015 ACCEPTED (kısmi):** 5 inceleme turu (kayıt: REVIEW.md "T015"). Son CI 49306097476 (`3d63d24`) üç işte yeşil. Çıktılar: `sefavoice-macos-arm64-trial` (Mac), `sefavoice-portable-windows-x64` (Windows) — iki taraf **aynı koşunun** çıktılarını kullanmalı.
+- **Mac'te var:** CoreAudio ses (cpal), Anahtar Zinciri, pano, `.app` paketi (ad-hoc imza, en düşük macOS 14.2), işlem hattı iş parçacıklarına öncelik. **Yok:** bas-konuş/kısayollar, tepsi, bilgisayarla başlat, tek örnek denetimi.
+- **Bu dalda Windows'u da etkileyen ürün değişikliği:** uyarlayıcıda az paketli aralıkta bildirilen kayıp artık atılmıyor (`adapt.rs`, T015-O8). Yan etkisi T015-D16.
+- **Sıradaki:** kullanıcı M1 Mac'te elle dener (T015-GC listesi görev dosyasında). Sonuca göre düzeltme. Gerçek Windows ve gerçek Mac'te bugüne dek **hiçbir şey çalıştırılmadı**.
+- **CI notu:** macOS işi koşucuda `lo0` takma adresleri açar (yalnız CI), iki oturum testini 20'şer kez yineler (engelleyici değil); iş ≈60–75 dk sürer.

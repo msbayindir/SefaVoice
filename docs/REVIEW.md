@@ -659,3 +659,20 @@ Denetçinin yerel koşuları (Linux): fmt/clippy 0; 865 test × 2 (1 yük altın
 - Yüz kez tekrar hedefine ulaşılamadı (koşu başına 35–138 sn); ana kanıt gecikme/evre enjeksiyonu. macOS'ta hiçbir şey çalıştırılmadı.
 
 **Karar (entegratör):** O7 — yalnız test düzeltmesi (kapanışın kendi olaylarını bekle, sonra boşalt); ürün sırası değişmez. O8 — **ürün düzeltmesi** (az paketli aralıkta kayıp arttıysa tabanı ilerletme) + birim testleri; oturum testinin sıkı denetimi gevşetilmez. Ek olarak tanı: iki test hata anında iz basıyor, macOS CI iki testi 20'şer kez koşturuyor (birleştirme `1215b85`, engelleyici olmayan adımlar).
+
+**O7/O8 düzeltme turu:** birleştirme `3d63d24` (tanı `1215b85` dahil). Entegratör onayı: `sv-engine/src/adapt.rs`'te yalnız kayıp tabanı mantığı (T009 kodu; Windows'u da etkiler). **5. inceleme (ayrı `sv-reviewer`, aralık `8ff1351..3d63d24`, 2026-12-14): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 3.** T015-O7, O8, D15 kapandı.
+
+**CI 49306097476 (`3d63d24`): üç iş de yeşil.**
+- macOS (macos-15 arm64 sanal koşucu): 877 test geçti, 0 kaldı, 12 yok sayıldı; tekrar döngüleri `simultaneous_paired_calls…` 20/20 ve `adaptation_reacts…` 20/20; öncelik iki iş parçacığında kayıtlı (QoS + zaman kısıtı); `call --expect-clean` 2/2 temiz; CoreAudio duman testleri gerçek akışla (sanal aygıt); Anahtar Zinciri testi geçti; paket: `minos 14.2`, ad-hoc imza geçerli, yerel yol yok; çıktı `sefavoice-macos-arm64-trial` 7.476.773 bayt.
+- Windows: 886 test geçti, 0 kaldı; yeni uyarlayıcı testleri, `adapt_controller` 20/20, `session_adapt` 3/3; arama testleri 3 × 2/2 temiz; `check-pe` geçti; çıktılar `sefavoice-portable-windows-x64` 8.498.638 bayt, `sefavoice-dev-windows-x64` 10.815.306 bayt.
+- supply-chain yeşil.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 868 test × 2 (1 yük altında); uyarlayıcı birim testleri, `adapt_controller`, `session_adapt` 10'ar kez 10/10; 8 mutasyon (7 öldü). Yerelde **ÇALIŞTIRILMADI:** deny/audit (kilit dosyası değişmedi; CI'da yeşil), hedefler arası clippy.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-D16 | DÜŞÜK | Yeni davranışın yan etkisi: iki taraf sessizken (saniyede 1–2 paket) tek bir kayıp artık atılmıyor; ≈10 paket birikince FEC açılıp hız ≈5 sn 40–48 kbps'ye inebiliyor (kademe düşmesi ve gecikme yok). Gerçek kullanımda sıklığı **DOĞRULANMADI** | Ertelendi → T009-GC ayarı (taşınan taban için süre sınırı ya da daha büyük payda) |
+| T015-D17 | DÜŞÜK | Yalnız gönderilen/kayıp sayaçlarının taşındığını sabitleyen test yok (mutasyon yaşadı; kod doğru) | Ertelendi → küçük test turu |
+| T015-D18 | DÜŞÜK | Kesinti sonrası kayıp oranı tek aralıkta %100 okunuyor (eski davranış, artık daha çok evrede); FEC + iki kademe düşüş, ≈9 sn'de toparlanma | Ertelendi → T009-GC ayarı |
+
+**Karar (entegratör, 2026-12-14): T015 ACCEPTED (kısmi). ENGEL kapandı** (çıkış ölçütü: macOS CI yeşil — karşılandı). Açık: T015-D7, D13, D14, D16, D17, D18 ve bilinen sınırlar (varsayılan aygıt değişimini izlemez; izin penceresi ile 5 sn açılış sınırı; yeniden açma başarısız olursa otomatik deneme yok; akış açılırken aygıtın fiziksel biçimi değişebilir — T015-O3). **Gerçek Mac'te hiçbir şey çalıştırılmadı; T015-GC (elle test) ÇALIŞTIRILMADI.**
