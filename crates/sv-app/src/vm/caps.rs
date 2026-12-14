@@ -199,6 +199,21 @@ pub fn renderer(c: Caps, env: Option<&std::ffi::OsStr>) -> Renderer {
     }
 }
 
+/// macOS: the session could not open the audio device (engine `text::AUDIO_FAILED` names
+/// Windows). The first microphone open can fail or time out while macOS still shows its
+/// permission prompt, so the text says to allow it and try again.
+pub const AUDIO_FAILED_MAC: &str = "Ses aygıtı açılamadı. macOS mikrofon izni sorduysa \"İzin Ver\"e basın ve yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Mikrofon/hoparlör bağlantısını da kontrol edin.";
+
+/// An engine text as this build shows it: unchanged on Windows; on macOS the texts that name
+/// Windows are replaced by their macOS variant.
+pub fn engine_text(c: Caps, m: &'static str) -> &'static str {
+    if !c.windows_texts && m == sv_engine::session::text::AUDIO_FAILED {
+        AUDIO_FAILED_MAC
+    } else {
+        m
+    }
+}
+
 /// Fixed help texts of the diagnostics page.
 pub const fn help_texts(c: Caps) -> &'static [&'static str] {
     if c.windows_texts {
@@ -291,6 +306,19 @@ mod tests {
         );
         assert_eq!(autostart_label(WINDOWS), AUTOSTART_LABEL);
         assert_eq!(autostart_hint(WINDOWS), Some(AUTOSTART_HINT));
+    }
+
+    #[test]
+    fn engine_text_audio_failed_per_platform() {
+        let w = sv_engine::session::text::AUDIO_FAILED;
+        assert_eq!(engine_text(WINDOWS, w), w, "Windows unchanged");
+        assert_eq!(engine_text(MAC_TRIAL, w), AUDIO_FAILED_MAC);
+        let other = sv_engine::session::text::STORE_FAILED;
+        assert_eq!(engine_text(MAC_TRIAL, other), other);
+        assert!(!AUDIO_FAILED_MAC.contains("Windows"));
+        assert!(AUDIO_FAILED_MAC.contains("İzin Ver"));
+        assert!(AUDIO_FAILED_MAC.contains("Sistem Ayarları"));
+        assert!(AUDIO_FAILED_MAC.contains("yeniden deneyin"));
     }
 
     #[test]

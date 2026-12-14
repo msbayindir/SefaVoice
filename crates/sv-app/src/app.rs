@@ -197,6 +197,9 @@ pub struct SefaApp {
     pub ctx: egui::Context,
     /// Platform köprüsü (T011; yoksa tray/kısayol yok).
     pub platform: Option<PlatformBridge>,
+    /// macOS (T015-B): kendiliğinden biten ses akışları → oturum (`AudioStreamLost`).
+    #[cfg(target_os = "macos")]
+    stream_lost: crate::stream_lost::StreamLostForwarder,
     /// Pencere uygulama tarafından gizlendi (tray). Gizliyken çizim/yeniden çizim yok.
     pub hidden: bool,
     /// Kapatma isteği tray'e gizlemek yerine uygulamayı kapatsın (tray "Çıkış").
@@ -300,6 +303,12 @@ impl SefaApp {
             dsp: DspControl::new(mode),
             ctx: ctx.clone(),
             platform,
+            #[cfg(target_os = "macos")]
+            stream_lost: {
+                let c = ctx.clone();
+                crate::stream_lost::MAILBOX.set_wake(Arc::new(move || c.request_repaint()));
+                crate::stream_lost::StreamLostForwarder::new()
+            },
             hidden,
             quitting: false,
             mute_toggle: MediaToggle::default(),
@@ -436,6 +445,24 @@ impl SefaApp {
         self.platform
             .as_ref()
             .is_some_and(PlatformBridge::tray_active)
+    }
+
+    /// macOS (T015-B): CoreAudio akışı kendiliğinden bittiyse (`CpalConfig::on_stream_lost`)
+    /// oturuma `AudioStreamLost` gider; denetleyici akışı Windows'taki gibi yeniden açar.
+    /// Oturum yokken ya da mikrofon testi cihazı kullanırken atılır (test kendisi biter).
+    #[cfg(target_os = "macos")]
+    fn stream_lost_logic(&mut self, ctx: &egui::Context) {
+        let lost = crate::stream_lost::MAILBOX.take();
+        let pending = match self.handle.as_ref().filter(|_| self.mic.test.is_none()) {
+            Some(h) => {
+                let mut send = |e: EngineEvent| h.engine_event(e);
+                self.stream_lost.forward(lost, Some(&mut send))
+            }
+            None => self.stream_lost.forward(lost, None),
+        };
+        if pending {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     fn platform_logic(&mut self, ctx: &egui::Context) {
@@ -1045,6 +1072,8 @@ impl SefaApp {
 
     /// Motorun sabit iletisi (olaydan ya da dolu kuyrukta atılan ileti yuvasından).
     fn show_engine_text(&mut self, m: &'static str, is_error: bool) {
+        // T015-B: motorun Windows'a özgü metinleri macOS'ta karşılığıyla gösterilir.
+        let m = vm::caps::engine_text(vm::caps::CURRENT, m);
         if vm::confirm::renews_identity(m) {
             self.identity_renewed = true;
         }
@@ -1278,6 +1307,8 @@ impl eframe::App for SefaApp {
         }
         self.poll_devices();
         self.platform_logic(ctx);
+        #[cfg(target_os = "macos")]
+        self.stream_lost_logic(ctx);
         self.close_to_tray(ctx);
         self.flush_settings(ctx);
     }
