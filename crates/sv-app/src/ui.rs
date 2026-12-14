@@ -181,6 +181,8 @@ fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
         hotkeys_running: app.platform.is_some(),
         ns_fallback: app.ns_fallback,
         ptt_not_offered: !CURRENT.hotkeys,
+        own_code: app.status.own_code_warning,
+        port_fallback: app.port_fallback,
     };
     for w in vm::warnings::active(&input) {
         ui.colored_label(WARN, w);
@@ -403,10 +405,16 @@ fn response_out(app: &mut SefaApp, ui: &mut egui::Ui) {
     );
 }
 
-/// "Dış adresimi otomatik bul" (STUN): varsayılan kapalı, kalıcı değil (T010).
+/// "Dış adresimi otomatik bul" (STUN): varsayılan kapalı; seçim kaydedilir ve kutuyu
+/// kaldırınca geri alınır (T016-A). Görüşme ve Ayarlar sayfasında aynı kutu.
 fn stun_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
-    let before = app.stun_enabled;
-    ui.checkbox(&mut app.stun_enabled, "Dış adresimi otomatik bul (STUN)");
+    let mut on = app.stun_enabled;
+    if ui
+        .checkbox(&mut on, "Dış adresimi otomatik bul (STUN)")
+        .changed()
+    {
+        app.set_stun_enabled(on);
+    }
     if app.stun_enabled {
         ui.label(vm::settings::STUN_CONSENT);
         let r = ui.add(
@@ -414,12 +422,10 @@ fn stun_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
                 .hint_text(sv_net::discovery::stun::DEFAULT_STUN_SERVER)
                 .desired_width(260.0),
         );
+        // Sunucu değişince onay yeni sunucuyla kaydedilir (geçersizse kutu kapanır).
         if r.lost_focus() {
-            app.apply_stun();
+            app.set_stun_enabled(true);
         }
-    }
-    if before != app.stun_enabled {
-        app.apply_stun();
     }
 }
 
@@ -665,10 +671,8 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     if let Some(e) = app.port_error {
         ui.colored_label(WARN, e);
     }
-    ui.label(
-        "Dış adres ve STUN seçimi \"Görüşme\" sayfasında, oda oluştururken yapılır \
-         (kaydedilmez). Modem port yönlendirme (UPnP) yoktur.",
-    );
+    stun_switch(app, ui);
+    ui.label("Modem port yönlendirme (UPnP) yoktur.");
     ui.add_space(8.0);
 
     ui.label(RichText::new("Pencere").strong());
@@ -965,6 +969,10 @@ fn diag_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         hotkeys_offered: CURRENT.hotkeys,
     };
     rows_grid(ui, "sv-diag", &vm::diag::rows(&input));
+    // T016-A: yalnız bilgi (uyarı değil); sayı/adres göstermez.
+    if app.status.stun_port_changed {
+        ui.label(vm::warnings::DIAG_PORT_MAPPED_DIFFERS);
+    }
     ui.add_space(8.0);
     ui.label(RichText::new("Yardım").strong());
     for t in caps::help_texts(CURRENT) {

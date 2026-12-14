@@ -1568,3 +1568,238 @@ fn two_way_invite_end_to_end_when_host_unreachable() {
     b.shutdown();
     drop(silent);
 }
+
+// ---------------------------------------------------------------------------
+// T016-A: STUN onayı (kapalıyken dış istek 0; açıkken eşleşmiş aramada tek sorgu)
+// ---------------------------------------------------------------------------
+
+/// Yerel sahte STUN sunucusu (yalnız geri döngü): her isteğe `mapped` ile yanıt verir;
+/// gelen istekleri sayar. Düşünce durur.
+struct FakeStun {
+    addr: SocketAddr,
+    seen: Arc<std::sync::atomic::AtomicU64>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeStun {
+    fn start(last: u8, mapped: Option<SocketAddr>) -> Self {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        use sv_net::discovery::stun::{
+            MAX_STUN_MESSAGE_LEN, encode_binding_success, looks_like_stun, transaction_id,
+        };
+        let sock = std::net::UdpSocket::bind(lo(last)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen_t, stop_t) = (seen.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            while !stop_t.load(Acquire) {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                let req = &buf[..n];
+                if !looks_like_stun(req) {
+                    continue;
+                }
+                seen_t.fetch_add(1, AcqRel);
+                // `None`: yanıtsız sunucu.
+                if let (Some(m), Some(txid)) = (mapped, transaction_id(req)) {
+                    let mut out = [0u8; MAX_STUN_MESSAGE_LEN];
+                    let len = encode_binding_success(&txid, m, &[], &mut out).unwrap();
+                    let _ = sock.send_to(&out[..len], from);
+                }
+            }
+        });
+        Self {
+            addr,
+            seen,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn seen(&self) -> u64 {
+        self.seen.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for FakeStun {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f()
+}
+
+/// T016-A güvenlik kapısı: STUN onayı kapalıyken oda açma, davete katılma (yanıt kodu dahil),
+/// eşleşme ve eşleşmiş kardeşi arama boyunca uç noktadan **hiçbir** ham (QUIC dışı) datagram
+/// çıkmaz ve hiçbir STUN sorgusu başlatılmaz. Yalnız geri döngü.
+#[test]
+fn consent_off_sends_nothing_outside_quic_across_host_join_and_paired_call() {
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(11, &sa);
+    let b = start(12, &sb);
+    // Açık kapatma da (uygulama açılışta kalıcı kapalı onayı böyle bildirir) sorgu yapmaz.
+    assert!(a.set_stun(None).unwrap());
+    let zero = |h: &SessionHandle| (h.raw_datagrams_sent(), h.stun_queries());
+    let (_wa, _wb, _) = invite_to_prompts(&a, &b);
+    // Katılımcı yanıt kodunu da üretti (onay kapalı: STUN yok).
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    assert!(b.command(SessionCommand::CallPairedPeer));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    // Yayımlanması için birkaç tur.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(zero(&a), (0, 0), "host/arayan: onay kapalıyken dış istek");
+    assert_eq!(
+        zero(&b),
+        (0, 0),
+        "katılımcı/arayan: onay kapalıyken dış istek"
+    );
+    // Geri döngü adayları ev içi sayılmaz; STUN sorgusu olmadığından port bilgisi de yok.
+    assert_eq!(a.status().own_code_warning, None);
+    assert!(!a.status().stun_port_changed);
+    a.shutdown();
+    b.shutdown();
+}
+
+/// T016-A: onay açıkken açılışta ve onay verilince sorgu yapılmaz; eşleşmiş kardeşi arayınca
+/// **tek** sorgu yapılır; bulunan dış adres görüşme içi aday güncellemesiyle karşıya gider ve
+/// karşının kalıcı kaydına yazılır. Onay geri alınınca yeni aramada sorgu yoktur. Adresler
+/// hiçbir log düzeyinde yazılmaz (kanarya).
+#[test]
+fn paired_call_with_consent_queries_stun_once_and_peer_stores_found_address() {
+    let logs = global_logs();
+    // Sahte "dış" adres: geri döngüde dinlenmeyen bir port (aranırsa bile makineden çıkmaz).
+    let mapped = loopback(13, 9);
+    let stun = FakeStun::start(13, Some(mapped));
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(11, &sa);
+    let b = start(12, &sb);
+    let (_wa, _wb, _) = invite_to_prompts(&a, &b);
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    // Onay verilir: hemen sorgu yok (yalnız oda açma, katılma ve eşleşmiş arama sorar).
+    assert!(a.set_stun(Some(&stun.addr.to_string())).unwrap());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        (a.stun_queries(), stun.seen()),
+        (0, 0),
+        "onayla birlikte sorgu"
+    );
+    assert_eq!(a.raw_datagrams_sent(), 0);
+
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    assert!(b.command(SessionCommand::CallPairedPeer));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(
+        wait_until(T10, || a.stun_queries() == 1 && stun.seen() == 1),
+        "eşleşmiş aramada STUN sorulmadı: {} {}",
+        a.stun_queries(),
+        stun.seen()
+    );
+    assert!(wait_until(T10, || a.status().stun_port_changed));
+    // Bulunan adres aday güncellemesiyle (hız sınırı 5 s) karşıya gider ve kayda yazılır.
+    assert!(
+        wait_until(Duration::from_secs(15), || stored_addrs(&sb)
+            .contains(&mapped)),
+        "karşı taraf dış adresi kaydetmedi: {:?}",
+        stored_addrs(&sb)
+    );
+    // Bağlı olunan adres başta kalır.
+    assert_eq!(
+        stored_addrs(&sb).first().copied(),
+        Some(loopback(11, a.status().local_port))
+    );
+    assert_eq!(a.raw_datagrams_sent(), 1, "tek STUN isteği");
+    assert_eq!((b.stun_queries(), b.raw_datagrams_sent()), (0, 0));
+
+    // Onay geri alınır: bulunan adres unutulur, yeni aramada sorgu yok.
+    assert!(a.set_stun(None).unwrap());
+    assert!(wait_until(T10, || !a.status().stun_port_changed));
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    assert!(b.command(SessionCommand::CallPairedPeer));
+    wait_state(&a, SessionState::Connected);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        (a.stun_queries(), stun.seen()),
+        (1, 1),
+        "onay kapalıyken sorgu"
+    );
+    a.shutdown();
+    b.shutdown();
+
+    let out = logs.text();
+    assert!(
+        out.contains("log-yakalama-kanaryasi"),
+        "yakalama çalışmıyor"
+    );
+    for x in [mapped, stun.addr] {
+        assert!(!out.contains(&x.ip().to_string()), "STUN adresi logda");
+        assert!(!out.contains(&format!(":{}", x.port())), "STUN portu logda");
+    }
+}
+
+/// T016-A uyarı (a) ve (b) gerçek sürücüyle: davette yalnız ev içi adres + STUN kapalı →
+/// "yalnız ev içi" uyarısı; STUN açık ama sunucu yanıtsız → "dış adres bulunamadı" uyarısı.
+/// Ev içi aday yalnız davete yazılır; ona hiçbir paket gönderilmez.
+#[test]
+fn own_code_warnings_through_real_driver() {
+    use sv_engine::session::OwnCodeWarning;
+    let silent = FakeStun::start(13, None);
+    let sa = Arc::new(MemoryStore::new());
+    let mut cfg = runtime_cfg(11);
+    cfg.candidates = CandidateSource::Fixed(vec!["192.168.77.1:47820".parse().unwrap()]);
+    let a = SessionHandle::start(cfg, sa.clone(), None, None).unwrap();
+    let mut seen = Vec::new();
+    assert!(a.command(SessionCommand::CreateRoom));
+    wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::InviteReady(_)));
+    assert!(wait_until(T10, || a.status().own_code_warning
+        == Some(OwnCodeWarning::LanOnlyStunOff)));
+    assert!(a.command(SessionCommand::CancelInvite));
+    assert!(wait_until(T10, || a.status().own_code_warning.is_none()));
+    assert_eq!(a.raw_datagrams_sent(), 0);
+    // STUN açık, sunucu yanıtsız (3 deneme ≈ 3,5 s).
+    assert!(a.set_stun(Some(&silent.addr.to_string())).unwrap());
+    assert!(a.command(SessionCommand::CreateRoom));
+    wait_event(&a, &mut seen, |e| matches!(e, SessionEvent::InviteReady(_)));
+    assert!(wait_until(T10, || a.status().own_code_warning
+        == Some(OwnCodeWarning::StunFailed)));
+    assert_eq!(a.stun_queries(), 1);
+    assert!(silent.seen() >= 1);
+    a.shutdown();
+}

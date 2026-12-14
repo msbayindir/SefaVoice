@@ -160,7 +160,10 @@ pub struct VoiceSettings {
 }
 
 /// Ağ ayarları. STUN/UPnP **varsayılan kapalı** ve yalnızca açık kullanıcı onayıyla
-/// (ADR-002, SECURITY §6). Sunucu adresleri burada tutulmaz (T010 kararı).
+/// (ADR-002, SECURITY §6). Eş adresi tutulmaz. T016-A (kullanıcı kararı 2026-12-14): STUN
+/// onayı kalıcıdır ve geri alınabilir; onayın verildiği STUN sunucusu `stun_server`'da
+/// saklanır (eş adresi değil; `Debug`'da redakte; uygulama yüklerken `StunConfig`
+/// doğrulamasından geçirir, geçmezse onay yok sayılır).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
@@ -169,8 +172,10 @@ pub struct NetworkSettings {
     pub listen_port: Option<u16>,
     /// LAN'da mDNS keşfi (yalnızca etkin davetle hosting sırasında yayın).
     pub mdns_enabled: bool,
-    /// Kamu adresi için isteğe bağlı STUN.
+    /// Kamu adresi için isteğe bağlı STUN (kullanıcı onayı; varsayılan kapalı).
     pub stun_enabled: bool,
+    /// Onayın verildiği STUN sunucusu (`ad[:port]`); `None` = hiç onay verilmedi.
+    pub stun_server: Option<crate::redact::Redacted<String>>,
     /// UPnP/NAT-PMP port açma (her seferinde ayrıca onay istenir).
     pub upnp_enabled: bool,
 }
@@ -181,6 +186,7 @@ impl Default for NetworkSettings {
             listen_port: None,
             mdns_enabled: true,
             stun_enabled: false,
+            stun_server: None,
             upnp_enabled: false,
         }
     }

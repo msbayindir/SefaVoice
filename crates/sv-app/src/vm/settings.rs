@@ -198,10 +198,65 @@ pub const fn autostart_view(a: AutostartUi) -> AutostartView {
     }
 }
 
-/// STUN consent text (T010: off by default, enabled per run, never saved).
-pub const STUN_CONSENT: &str = "Açarsanız oda açarken ya da davete katılırken bu sunucuya tek \
-bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; ses oradan geçmez. \
-Bu seçim kaydedilmez, uygulama her açılışta kapalı başlar.";
+/// STUN consent text (T016-A: off by default; the choice is saved with the server it was given
+/// for and can be withdrawn at any time by unticking the box).
+pub const STUN_CONSENT: &str = "Açarsanız oda açarken, davete katılırken ya da kardeşinizi \
+ararken bu sunucuya tek bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; \
+ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.";
+
+/// The STUN server text could not be understood (the box stays unticked).
+pub const STUN_SERVER_INVALID: &str = "Sunucu adresi anlaşılamadı. Örnek: stun.cloudflare.com:3478";
+
+/// Persisted STUN consent (T016-A), read at start: `Some(server)` only when the box was ticked
+/// **and** the stored server passes the same validation as the engine (`StunConfig`, length and
+/// character limits). Anything else (never ticked, unticked, missing or invalid server) is no
+/// consent: the app starts with the box unticked and sends nothing.
+pub fn stun_consent(net: &sv_core::settings::NetworkSettings) -> Option<String> {
+    if !net.stun_enabled {
+        return None;
+    }
+    let server = net.stun_server.as_ref()?.expose();
+    if server.trim().is_empty() {
+        return None;
+    }
+    sv_net::discovery::stun::StunConfig::enabled(server)
+        .ok()
+        .and_then(|c| c.server().map(str::to_owned))
+}
+
+/// Text for the server field at start: the stored server if it is valid, else the default.
+pub fn stun_server_text(net: &sv_core::settings::NetworkSettings) -> String {
+    net.stun_server
+        .as_ref()
+        .and_then(|s| sv_net::discovery::stun::StunConfig::enabled(s.expose()).ok())
+        .and_then(|c| c.server().map(str::to_owned))
+        .unwrap_or_else(|| String::from(sv_net::discovery::stun::DEFAULT_STUN_SERVER))
+}
+
+/// Records the user's STUN choice in the settings (T016-A). Ticking validates the server text
+/// (empty = the suggested default) and stores the consent with the normalised server; an invalid
+/// server stores nothing and returns [`STUN_SERVER_INVALID`]. Unticking withdraws the consent
+/// (the server name is kept only to prefill the field; it is not a consent). Returns whether
+/// the settings changed (save needed).
+pub fn record_stun_choice(
+    net: &mut sv_core::settings::NetworkSettings,
+    on: bool,
+    server_text: &str,
+) -> Result<bool, &'static str> {
+    if !on {
+        let changed = net.stun_enabled;
+        net.stun_enabled = false;
+        return Ok(changed);
+    }
+    let cfg = sv_net::discovery::stun::StunConfig::enabled(server_text)
+        .map_err(|_| STUN_SERVER_INVALID)?;
+    let server = cfg.server().ok_or(STUN_SERVER_INVALID)?.to_owned();
+    let new = Some(sv_core::redact::Redacted::new(server));
+    let changed = !net.stun_enabled || net.stun_server != new;
+    net.stun_enabled = true;
+    net.stun_server = new;
+    Ok(changed)
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -271,7 +326,105 @@ mod tests {
         assert!(!f.settings.network.stun_enabled);
         assert!(!f.settings.voice.ptt.enabled);
         assert!(!f.settings.ui.start_hidden);
-        assert!(STUN_CONSENT.contains("kaydedilmez"));
+        assert!(f.settings.network.stun_server.is_none());
+        assert_eq!(stun_consent(&f.settings.network), None);
+        assert!(STUN_CONSENT.contains("kaydedilir"));
+        assert!(STUN_CONSENT.contains("geri alabilirsiniz"));
+        assert!(!STUN_CONSENT.contains("kaydedilmez"));
+    }
+
+    /// T016-A: the consent is saved with its server, survives a save/load round trip, and is
+    /// withdrawn by unticking; nothing but the server name is stored.
+    #[test]
+    fn stun_consent_round_trip_and_revocation() {
+        use sv_net::discovery::stun::DEFAULT_STUN_SERVER;
+        let mut f = SettingsFile::default();
+        let net = &mut f.settings.network;
+        assert_eq!(stun_server_text(net), DEFAULT_STUN_SERVER);
+        // Tick with the suggested default (empty field).
+        assert_eq!(record_stun_choice(net, true, ""), Ok(true));
+        assert_eq!(stun_consent(net).as_deref(), Some(DEFAULT_STUN_SERVER));
+        assert_eq!(record_stun_choice(net, true, ""), Ok(false), "no change");
+        let text = to_text(&f).unwrap();
+        assert!(text.contains("stun_enabled = true"), "{text}");
+        assert!(text.contains(DEFAULT_STUN_SERVER), "{text}");
+        let back = parse(&text);
+        assert_eq!(back.file, f);
+        assert_eq!(
+            stun_consent(&back.file.settings.network).as_deref(),
+            Some(DEFAULT_STUN_SERVER)
+        );
+        // Another server: stored with the consent.
+        let net = &mut f.settings.network;
+        assert_eq!(
+            record_stun_choice(net, true, " stun.example.org:3478 "),
+            Ok(true)
+        );
+        assert_eq!(stun_consent(net).as_deref(), Some("stun.example.org:3478"));
+        // Untick: consent gone (also after a round trip); the field keeps the server text.
+        assert_eq!(record_stun_choice(net, false, "ignored"), Ok(true));
+        assert_eq!(record_stun_choice(net, false, "ignored"), Ok(false));
+        assert_eq!(stun_consent(net), None);
+        let back = parse(&to_text(&f).unwrap());
+        assert_eq!(stun_consent(&back.file.settings.network), None);
+        assert_eq!(
+            stun_server_text(&back.file.settings.network),
+            "stun.example.org:3478"
+        );
+        // Invalid server: nothing stored, explicit error.
+        let mut net = sv_core::settings::NetworkSettings::default();
+        for bad in ["bad server name", "a/b:1", &"x".repeat(300)] {
+            assert_eq!(
+                record_stun_choice(&mut net, true, bad),
+                Err(STUN_SERVER_INVALID)
+            );
+            assert!(!net.stun_enabled && net.stun_server.is_none());
+        }
+        // The `Debug` of the settings does not show the server.
+        assert_eq!(
+            record_stun_choice(&mut net, true, "stun.example.org"),
+            Ok(true)
+        );
+        assert!(!format!("{net:?}").contains("example"));
+    }
+
+    /// T016-A: a hand-edited or damaged file cannot switch STUN on: a missing, empty, too long
+    /// or malformed server is no consent.
+    #[test]
+    fn invalid_stored_stun_server_is_no_consent() {
+        for server in [
+            None,
+            Some(String::new()),
+            Some("  ".to_owned()),
+            Some("x".repeat(400)),
+            Some("evil host:3478".to_owned()),
+            Some("a\"b".to_owned()),
+        ] {
+            let net = sv_core::settings::NetworkSettings {
+                stun_enabled: true,
+                stun_server: server.clone().map(sv_core::redact::Redacted::new),
+                ..sv_core::settings::NetworkSettings::default()
+            };
+            assert_eq!(stun_consent(&net), None, "{server:?}");
+            assert_eq!(
+                stun_server_text(&net),
+                sv_net::discovery::stun::DEFAULT_STUN_SERVER
+            );
+        }
+        // Server stored but box unticked: no consent.
+        let net = sv_core::settings::NetworkSettings {
+            stun_enabled: false,
+            stun_server: Some(sv_core::redact::Redacted::new(
+                "stun.example.org:3478".into(),
+            )),
+            ..sv_core::settings::NetworkSettings::default()
+        };
+        assert_eq!(stun_consent(&net), None);
+        // From TOML text as a user could write it.
+        let f = parse(
+            "version = 1\n[network]\nstun_enabled = true\nstun_server = \"no spaces allowed\"\n",
+        );
+        assert_eq!(stun_consent(&f.file.settings.network), None);
     }
 
     /// T012-E: the checkbox mirrors the registry (single source); default off; unknown state

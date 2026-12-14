@@ -1,6 +1,7 @@
 //! Warnings shown at the top of the window (from real state only) and the fixed help texts.
 
 use sv_engine::events::HotkeyStatus;
+use sv_engine::session::OwnCodeWarning;
 
 /// Bluetooth hands-free.
 pub const BLUETOOTH: &str = "Bluetooth mikrofon algılandı. Bluetooth kulaklıklar mikrofon \
@@ -32,6 +33,37 @@ yoruyor olabilir.";
 /// Settings could not be saved.
 pub const SAVE_FAILED: &str =
     "Ayarlar kaydedilemedi. Değişiklikler yalnız bu çalıştırmada geçerli.";
+
+/// T016-A: my invite/response code carries only home-network addresses and STUN is off.
+pub const OWN_CODE_LAN_ONLY: &str = "Kodunuzda yalnız ev içi adres var; ayrı evlerdeyseniz \
+bu kodla bağlanılamaz. \"Dış adresimi otomatik bul\"u açıp kodu yeniden oluşturun ya da \
+modeminizin dış IP adresini elle girin.";
+/// T016-A: STUN is on but the server did not answer (the code has no outside address from it).
+pub const STUN_FAILED: &str = "Dış adres bulunamadı: STUN sunucusu yanıt vermedi. İnternet \
+bağlantınızı ve sunucu adresini kontrol edip kodu yeniden oluşturun; ayrı evlerdeyseniz bu kodla \
+bağlanılamayabilir.";
+/// T016-A: the fixed port could not be used; this run listens on a random port.
+pub const PORT_FALLBACK: &str = "Ayarlardaki sabit port kullanılamadı (başka bir program \
+kullanıyor olabilir); bu çalıştırmada rastgele bir port kullanılıyor. Modeminizde port \
+yönlendirmesi yaptıysanız şimdilik çalışmaz. Uygulamayı kapatıp yeniden açmayı deneyin.";
+/// T016-A, Diagnostics only (not a warning): the port STUN saw differs from the local port.
+pub const DIAG_PORT_MAPPED_DIFFERS: &str = "Modeminiz dış portu değiştiriyor (STUN'un gördüğü \
+port yerel porttan farklı). Bu yalnız bilgi içindir; doğrudan bağlantı çoğu zaman yine kurulur.";
+
+/// Whether the session listens on another port than the one it asked for (T016-A). `wanted`
+/// is the configured port (`0` = any, never a fallback); `local` the port the engine reports
+/// (`0` = not known yet).
+pub const fn port_fell_back(wanted: u16, local: u16) -> bool {
+    wanted != 0 && local != 0 && wanted != local
+}
+
+/// Text for the engine's own-code warning.
+pub const fn own_code_text(w: OwnCodeWarning) -> &'static str {
+    match w {
+        OwnCodeWarning::LanOnlyStunOff => OWN_CODE_LAN_ONLY,
+        OwnCodeWarning::StunFailed => STUN_FAILED,
+    }
+}
 
 /// Help: firewall (fixed text; the app never changes firewall rules).
 pub const HELP_FIREWALL: &str = "Windows Güvenlik Duvarı ilk görüşmede SefaVoice için izin \
@@ -71,6 +103,10 @@ pub struct WarnInput {
     pub ns_fallback: bool,
     /// This build does not offer push-to-talk at all (macOS trial, `vm::caps`).
     pub ptt_not_offered: bool,
+    /// T016-A: warning about my current invite/response code (engine, while the code is in use).
+    pub own_code: Option<OwnCodeWarning>,
+    /// T016-A: the fixed port could not be used this run.
+    pub port_fallback: bool,
 }
 
 /// Active warnings, most important first.
@@ -88,6 +124,13 @@ pub fn active(i: &WarnInput) -> Vec<&'static str> {
         } else {
             PTT_UNAVAILABLE
         });
+    }
+    // Connection problems the user can still fix before sharing the code / calling.
+    if let Some(w) = i.own_code {
+        out.push(own_code_text(w));
+    }
+    if i.port_fallback {
+        out.push(PORT_FALLBACK);
     }
     if i.any_hotkey && i.hotkey.registration_failed {
         out.push(HOTKEYS_FAILED);
@@ -247,6 +290,43 @@ mod tests {
         assert!(t.update(true, 4, false), "event is sticky within the call");
         assert!(!t.update(false, 4, false));
         assert!(!t.update(true, 4, false));
+    }
+
+    /// T016-A: the connection warnings follow engine/app state only, in a fixed order, and
+    /// never contain an address or a port number.
+    #[test]
+    fn connection_warnings() {
+        let mut i = WarnInput {
+            own_code: Some(OwnCodeWarning::LanOnlyStunOff),
+            ..WarnInput::default()
+        };
+        assert_eq!(active(&i), [OWN_CODE_LAN_ONLY]);
+        i.own_code = Some(OwnCodeWarning::StunFailed);
+        assert_eq!(active(&i), [STUN_FAILED]);
+        i.port_fallback = true;
+        i.audio_lost = true;
+        i.bluetooth_capture = true;
+        assert_eq!(active(&i), [LOST, STUN_FAILED, PORT_FALLBACK, BLUETOOTH]);
+        i.own_code = None;
+        assert_eq!(active(&i), [LOST, PORT_FALLBACK, BLUETOOTH]);
+        for t in [
+            OWN_CODE_LAN_ONLY,
+            STUN_FAILED,
+            PORT_FALLBACK,
+            DIAG_PORT_MAPPED_DIFFERS,
+        ] {
+            assert!(!t.bytes().any(|b| b.is_ascii_digit()), "{t}");
+        }
+        assert!(OWN_CODE_LAN_ONLY.contains("Dış adresimi otomatik bul"));
+        assert!(STUN_FAILED.starts_with("Dış adres bulunamadı"));
+    }
+
+    #[test]
+    fn port_fallback_detection() {
+        assert!(!port_fell_back(47_820, 47_820));
+        assert!(port_fell_back(47_820, 51_234));
+        assert!(!port_fell_back(0, 51_234), "any port asked: no fallback");
+        assert!(!port_fell_back(47_820, 0), "unknown yet");
     }
 
     #[test]
