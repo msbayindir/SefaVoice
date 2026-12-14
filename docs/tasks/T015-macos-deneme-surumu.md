@@ -28,5 +28,7 @@ Ortak sözleşme: `sv_audio_io::cpal_backend::CpalBackend::default()`; cihaz kim
 ## Elle test (kullanıcı, M1 Mac — T015-GC)
 macOS sürümü ve ses aygıtı kaydedilerek: indir/aç (Gatekeeper adımları); mikrofon izni; mikrofon testi ve seviye çubuğu; Windows'taki eşle internet üzerinden görüşme (davet/yanıt kodu, dört kelime); 10 dk görüşme, istatistikler; AirPods/Bluetooth; yeniden açılışta eşin hatırlanması (Anahtar Zinciri); aynı ağda görüşme (Yerel Ağ izni).
 
+İnceleme sonrası ekler (2026-12-14): izin penceresi açıkken beklemek (5 sn sınırı ses hatası veriyor mu); akış açılınca Ses MIDI Ayarları'nda aygıt biçimi değişiyor mu (dahili, AirPods, USB kulaklık — T015-O3); görüşme sırasında kulaklığı çıkarıp takmak; yeni derleme kurulunca Anahtar Zinciri izni ve eşin hatırlanması; pencereyi kapatınca uygulamanın kapanması; açılmazsa `SEFAVOICE_RENDERER=glow` ile deneme; görüşme sırasında uyku/uyanma.
+
 ## Rapor formatı
 [README](README.md).

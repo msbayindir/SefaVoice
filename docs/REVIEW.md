@@ -561,3 +561,30 @@ Bilinen sınır: **NS geri düşüş uyarısı bugünkü derlemede hiç tetiklen
 | T012E-D9 | DÜŞÜK | Mikrofon testini durdurma çağrılarının (`app.rs`/`ui.rs` bağlama) birim testi yok | Ertelendi |
 | T012E-D10 | DÜŞÜK | `command_starts_call` `matches!` kullanıyor; yeni komut türü sessizce "arama başlatmaz" sayılır | Ertelendi (durum olayı yedek) |
 | T012-GC (ek) | — | Simge durumuna küçültülmüş pencere "gizli" sayılmıyor: yavaş hızda çizer, süren test devam eder | Elle bakılacak |
+
+## T015 — macOS (Apple Silicon) deneme sürümü — yalnız `main-mac-trial` dalı
+
+Birleştirmeler: `bec56d2` (T015-A ses), `01f6ac2` (T015-B uygulama). Entegratör onayları: yeni bağımlılık `security-framework =3.7.0` (yanında `security-framework-sys 2.17.0`, `core-foundation 0.10.1`; derleme anında indirme yok); `sv-app`'e macOS için doğrudan `objc2 =0.6.5`, `objc2-foundation =0.3.2`, `objc2-app-kit =0.3.2` (kilit dosyasında zaten vardı); `sv-audio-io`'ya macOS için `cpal` + `tracing`; `sv-secrets/lib.rs`'e `keychain` modül satırı; `deny.toml`/`about.toml`'a `aarch64-apple-darwin` hedefi.
+
+**1. inceleme (ayrı `sv-reviewer`, aralık `4891df2..01f6ac2`, 2026-12-14): FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 3, DÜŞÜK 8.** Neden: macOS CI işi kırmızı; paketleme hiç koşmadı.
+
+CI 49258581296 (`01f6ac2`):
+- **Windows işi yeşil** (868 test; `check-pe` tüm denetimler geçti) — gerileme yok. **supply-chain yeşil.**
+- **macOS işi (macos-15-arm64, macOS 15.8.3, Apple M1 sanal, Xcode 16.4) KIRMIZI.** Geçen adımlar: fmt, clippy `-D warnings`, sürüm derlemesi. İlk hata: `sv-dsp/tests/latency.rs` `hpf_matches_sonora`, fark 1.0166e-4 > 1e-4 (arm64 yuvarlama farkı; T015 öncesi test, mantık hatası değil). `cargo test` ilk hatada durduğu için `sv-engine`, `sv-net`, `sv-platform`, `sv-tools` testleri macOS'ta **ÇALIŞTIRILMADI**; arama testi, cargo-about, `build-app.sh`, codesign ve yükleme **ÇALIŞTIRILMADI** (çıktı dosyası yok).
+- macOS'ta gerçekten koşup geçenler: Anahtar Zinciri kaydet/oku/üzerine yaz/sil; pano gizli işareti + metin + uzunluk sınırı. CoreAudio duman testleri "ok" dedi ama çıktı gizli olduğundan gerçek akış mı atlama mı **DOĞRULANMADI**.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 852 test × 2 (1 yük altında); deny/audit 0; 17 mutasyon (16 öldü).
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-O1 | ORTA | macOS CI: tek test hatası sonraki tüm adımları ve kalan kasaları gizliyor | 1. düzeltme turu (`--no-fail-fast`, koşul düzeltmesi) |
+| T015-O2 | ORTA | CoreAudio testlerinde atlama görünmüyor | 1. düzeltme turu (`--nocapture` adımı) |
+| T015-O3 | ORTA | "Aygıt biçimi hiç değişmez" iddiası eksik: cpal akış açarken fiziksel biçimi (bit derinliği) ayarlayabilir; gerçekten değişip değişmediği **DOĞRULANMADI** | 1. düzeltme turu (belge) + T015-GC (Ses MIDI Ayarları'nda önce/sonra) |
+| T015-D1 | DÜŞÜK | Anahtar Zinciri hatasında "kayıt dosyası" diyen ileti | 1. düzeltme turu |
+| T015-D2 | DÜŞÜK | Mac'te sunulmayan özelliklerin kutuları kayıtlı ✓'yi gösteriyor | 1. düzeltme turu |
+| T015-D3 | DÜŞÜK | Pano yapıştırmada hata ayıklama derlemesinde panik yolu; yanlış yorum | 1. düzeltme turu |
+| T015-D4 | DÜŞÜK | Anahtar Zinciri testi başarısız olursa deneme kaydı kalıyor; boyut sınırı testle sabitlenmemiş | 1. düzeltme turu |
+| T015-D5 | DÜŞÜK | `main.rs` yorum yanlışı (ortam değişkeni Windows'ta da okunuyor, yok sayılıyor) | 1. düzeltme turu |
+| T015-D6 | DÜŞÜK | En düşük macOS sürümü 11.0 iddiası denenmedi (cpal 14.2+ API'lerine bağlanıyor olabilir) | 1. düzeltme turu: tanı çıktısı + BENIOKU'da DOĞRULANMADI |
+| T015-D7 | DÜŞÜK | `fatal_to_code`: `Backend(1..=5)` başka türe çözülür (bugün üretilmiyor) | Ertelendi |
+| T015-D8 | DÜŞÜK | `sv-dsp` `hpf_matches_sonora` arm64'te eşiği kıl payı aşıyor | 1. düzeltme turu (entegratör onayı: yalnız arm64'te eşik 3e-4; x86_64 aynı) |
