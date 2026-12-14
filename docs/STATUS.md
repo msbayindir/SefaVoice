@@ -23,7 +23,7 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T012 | Tam UI | ACCEPTED (kısmi) (2026-12-13; 2 inceleme, son baş `07764c4`, Windows CI 49055818855 yeşil; elle kontrol ve T012-E açık) | `sv-implementer` | — | — | — | Elle kontrol listesi T012-GC |
 | T012-E | Arayüz eksikleri (seviye çubuğu, mikrofon testi, Windows ile başlat) | ACCEPTED (kısmi) (2026-12-13; son baş `0db118f`, Windows CI 49071074494 yeşil) | `sv-implementer` | — | — | T012 | Elle testler T012-GC |
 | T013 | Sertleştirme, performans, paketleme | T013-A ACCEPTED (kısmi) (2026-12-13; 3 inceleme, son baş `0c523ec`, Windows CI 49065145927 yeşil); T013-GC (ölçüm + gerçek cihaz) ÇALIŞTIRILMADI | — | — | — | T012 | — |
-| T015 | macOS (Apple Silicon) deneme sürümü — yalnız `main-mac-trial` dalı | FIX_REQUIRED (3. inceleme 2026-12-14; macOS CI tek testte kırmızı — ENGEL kaydı ve plan REVIEW.md içinde; ADR-011) | `sv-implementer` ×2 (A ses, B uygulama) | — | — | — | Elle test T015-GC (kullanıcı, M1 Mac) |
+| T015 | macOS (Apple Silicon) deneme sürümü — yalnız `main-mac-trial` dalı | FIX_REQUIRED — ENGEL (4. inceleme 2026-12-14: fark kabul, macOS CI 2 oturum testinde kırmızı, T015-O7/O8 açık; kullanıcı kararı bekleniyor; ADR-011) | `sv-implementer` ×2 (A ses, B uygulama) | — | — | — | Elle test T015-GC (kullanıcı, M1 Mac) |
 | T014 | İki PC kabul testi + soak | PLANNED | — | — | — | T013 | — |
 
 ## Kullanıcıdan beklenenler

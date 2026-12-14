@@ -634,3 +634,21 @@ Kural gereği kör döngü yerine durum ve çözüm planı:
 - **Kalan:** ürün kodunda açık KRİTİK/YÜKSEK/ORTA yok. Kalan tek ORTA bulgu bir **test** varsayımı (T015-O6).
 - **Plan:** dar 3. düzeltme turu — yalnız `sv-engine/tests/pipeline_threads.rs` (koşulu bekle) ve `sv-engine/tests/mmcss.rs` + `pipeline.rs` kayıt kolu (T015-D12). Ürün eşiği, zamanlama değeri ya da başka dosya değişmez. Ardından dar inceleme + CI.
 - **Çıkış ölçütü:** macOS CI yeşil olursa T015 "ACCEPTED (kısmi)" olur (elle testler T015-GC açık kalır). Yine kırmızı olursa yeni tur açılmaz: macOS CI'da zamanlamaya duyarlı testlerin kapsamı kullanıcıyla konuşulur.
+
+**3. düzeltme turu (dar):** birleştirme `8ff1351`. **4. inceleme (ayrı `sv-reviewer`, aralık `0769961..8ff1351`, 2026-12-14): fark için ACCEPT — KRİTİK 0, YÜKSEK 0; T015-O6 ve D12 kapandı.** Ancak çıkış ölçütü (macOS CI yeşil) **karşılanmadı**.
+
+CI 49281622029 (`8ff1351`): **Windows yeşil** (875 test; öncelik kaydı iki iş parçacığında "Registered"; arama testleri 3 × 2/2 temiz; `check-pe` geçti); **supply-chain yeşil**; **macOS kırmızı — 872 geçti, 2 kaldı** (ikisi de bu turda dokunulmayan dosyalarda ve bir önceki koşuda geçmişti):
+- `session_quic::simultaneous_paired_calls_converge_over_real_quic` — 19. turda "Karşı taraf görüşmeyi kapattı." (`session_quic.rs:553`).
+- `session_adapt::adaptation_reacts_to_impairment_recovers_and_resets_per_call` — B tarafı 60 sn içinde "bozulmuş" durumda yakalanamadı (`session_adapt.rs:291`).
+- Diğer her şey geçti: düzeltilen iki test, öncelik testi, zamanlama ölçümü (öncekiyle aynı aralık), `call --expect-clean` 2/2 temiz (kesinti 0), paketleme (`minos 14.2`, imza geçerli, yerel yol yok), çıktı `sefavoice-macos-arm64-trial` 7.477.432 bayt.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 865 test × 2 (1 yük altında); `pipeline_threads` 20/20; 4 mutasyon, 4'ü öldü. Hedefler arası clippy yerelde **ÇALIŞTIRILMADI** (C çapraz derleyici yok); macOS kodu yalnız macOS CI'da derlendi.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-O7 | ORTA | Aynı anda arama testinde macOS CI'da bir tur "karşı taraf kapattı" ile bitti. Koşucunun geç zamanlaması mı, eşzamanlı arama ayıklamasında gerçek bir yarış mı: **DOĞRULANMADI** (gerçekse Windows'u da ilgilendirir) | Açık — kullanıcıya danışılacak (ENGEL planı) |
+| T015-O8 | ORTA | Uyarlama testinde B tarafı bozulmuş durumda yakalanamadı (uyarlama yaptı: 4 değişiklik); büyük olasılıkla yoklama zamanlaması, **DOĞRULANMADI** | Açık — aynı |
+| T015-D14 | DÜŞÜK | `mmcss.rs` macOS açıklaması negatif çekirdek kodunu yanlış sınıflayabilir (yalnız tanı metni) | Ertelendi |
+| T015-D15 | DÜŞÜK | macOS CI'da öncelik durumu satırları görünmüyor (`--nocapture` adımı yok) | Ertelendi |
+
+**ENGEL sürüyor (2026-12-14):** çıkış ölçütü tutmadı; plan gereği yeni düzeltme turu açılmadı. T015 kabul edilmedi. Deneme paketi CI'da üretiliyor ve ses yolu CI'da temiz; elle deneme (T015-GC) kabulden bağımsız yapılabilir.
