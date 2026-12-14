@@ -17,6 +17,10 @@
 //!   An unparsable file is kept as `settings.toml.invalid` on the next save (not silently lost).
 //! - Saving is atomic (write `settings.toml.tmp`, then rename over the old file).
 //! - Nothing in this module logs paths, device ids or hotkey codes.
+//! - **macOS trial (ADR-011, T015-B):** settings, logs and other non-secret data live in
+//!   `~/Library/Application Support/SefaVoice` ([`resolve_macos_dir`], from `HOME`); there is no
+//!   portable mode on macOS and the secret store is the login Keychain (no `secrets.bin`).
+//!   The Windows resolution above is unchanged.
 //!
 //! Pure std (no Win32): unit-tested on every OS.
 
@@ -120,11 +124,44 @@ pub fn resolve_secrets_dir(appdata: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 /// Secret store folder of this process (`%APPDATA%`). Never logged (contains the user name).
+/// On macOS there is no secret file (the Keychain holds the record): `None` unless `APPDATA`
+/// happens to be set; the macOS app uses [`data_location`] for its logs.
 pub fn secrets_dir() -> Option<PathBuf> {
     resolve_secrets_dir(std::env::var_os("APPDATA").as_deref())
 }
 
+/// `Application Support` path segments under `HOME` (macOS).
+pub const MACOS_SUPPORT_DIR: [&str; 2] = ["Library", "Application Support"];
+
+/// macOS data folder: `$HOME/Library/Application Support/SefaVoice`. `None` without a usable
+/// `HOME` (missing, empty or not absolute: a relative path would put user data next to
+/// whatever the current directory is). Never logged (contains the user name).
+pub fn resolve_macos_dir(home: Option<&OsStr>) -> Option<PathBuf> {
+    let home = Path::new(home.filter(|h| !h.is_empty())?);
+    if !home.has_root() {
+        return None;
+    }
+    let [library, support] = MACOS_SUPPORT_DIR;
+    Some(home.join(library).join(support).join(APPDATA_DIR))
+}
+
+/// macOS data location: settings, logs and the firewall-note marker in one folder; never
+/// portable (an app bundle is not a writable portable folder).
+pub fn resolve_macos_location(home: Option<&OsStr>) -> Option<DataLocation> {
+    Some(DataLocation {
+        dir: resolve_macos_dir(home)?,
+        portable: false,
+    })
+}
+
+/// Resolves the data folder of this process (macOS: `HOME`, see [`resolve_macos_location`]).
+#[cfg(target_os = "macos")]
+pub fn data_location() -> Option<DataLocation> {
+    resolve_macos_location(std::env::var_os("HOME").as_deref())
+}
+
 /// Resolves the data folder of this process (`current_exe`, marker, `%APPDATA%`).
+#[cfg(not(target_os = "macos"))]
 pub fn data_location() -> Option<DataLocation> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -603,6 +640,30 @@ mod tests {
         assert!(sanitize_hotkeys(&mut s));
         assert_eq!(s.voice.deafen_key, None, "deafen == ptt");
         assert!(!sanitize_hotkeys(&mut s), "already clean");
+    }
+
+    /// T015-B: macOS data folder from `HOME`; never portable; no usable `HOME` → `None`.
+    #[test]
+    fn macos_location_from_home() {
+        let home = OsStr::new("/Users/u");
+        let d = resolve_macos_dir(Some(home)).unwrap();
+        assert_eq!(
+            d,
+            Path::new("/Users/u/Library/Application Support/SefaVoice")
+        );
+        let l = resolve_macos_location(Some(home)).unwrap();
+        assert!(!l.portable, "no portable mode on macOS");
+        assert_eq!(l.dir, d);
+        assert_eq!(
+            l.settings_path(),
+            Path::new("/Users/u/Library/Application Support/SefaVoice/settings.toml")
+        );
+        // Trailing slash does not change the result.
+        assert_eq!(resolve_macos_dir(Some(OsStr::new("/Users/u/"))), Some(d));
+        for bad in [None, Some(""), Some("Users/u"), Some("."), Some("~")] {
+            assert_eq!(resolve_macos_dir(bad.map(OsStr::new)), None, "{bad:?}");
+            assert_eq!(resolve_macos_location(bad.map(OsStr::new)), None, "{bad:?}");
+        }
     }
 
     #[test]
