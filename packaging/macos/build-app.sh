@@ -31,7 +31,11 @@ set -euo pipefail
 TRIPLE="aarch64-apple-darwin"
 APP_NAME="SefaVoice"
 BUNDLE_ID="org.sefavoice.trial"
-MIN_MACOS="11.0"
+# En dusuk macOS 14.2 (T015 duzeltme 2, M2): CoreAudio'nun AudioHardwareCreateProcessTap
+# simgesi (macOS 14.2+) ikilide zayif OLMAYAN bicimde baglaniyor (CI tanilamasi), yani daha
+# eski macOS'ta program acilmaz. Info.plist LSMinimumSystemVersion ve
+# MACOSX_DEPLOYMENT_TARGET bu degeri kullanir.
+MIN_MACOS="14.2"
 ABOUT_VERSION="${CARGO_ABOUT_VERSION:-0.9.3}"
 
 die() { echo "HATA: $*" >&2; exit 1; }
@@ -145,11 +149,12 @@ if command -v lipo >/dev/null 2>&1; then
     [ "$archs" = "arm64" ] || die "beklenen mimari arm64, bulunan: $archs"
 fi
 
-# Tanilama (bilgi amacli; HICBIR ZAMAN betigi durdurmaz). ADR-011'in en dusuk macOS
-# surumu (11.0) DOGRULANMADI: ikilinin bildirdigi en dusuk surum ve daha yeni macOS'ta
-# gelen bir simgenin (AudioHardwareCreateProcessTap, macOS 14.2+) zayif (weak) baglanip
-# baglanmadigi ham satirlarla yazilir. Zayif olmayan bir baglama 11.0-14.1'de acilisi
-# bozabilir; karar elle verilir.
+# Tanilama (bilgi amacli; HICBIR ZAMAN betigi durdurmaz). Ikilinin bildirdigi en dusuk
+# surum ($MIN_MACOS beklenir) ve macOS 14.2'de gelen bir simgenin
+# (AudioHardwareCreateProcessTap) zayif (weak) baglanip baglanmadigi ham satirlarla
+# yazilir. Onceki CI calismasi "minos 11.0" ve zayif olmayan bir baglama gosterdi; en dusuk
+# surum bu yuzden 14.2'ye cekildi (M2). 14.2 alti macOS'ta acilmamasi beklenir; gercek
+# cihazda denenmedi (DOGRULANMADI).
 diagnose_binary() {
     echo "--- en dusuk macOS (LC_BUILD_VERSION / LC_VERSION_MIN_MACOSX)"
     if command -v vtool >/dev/null 2>&1; then

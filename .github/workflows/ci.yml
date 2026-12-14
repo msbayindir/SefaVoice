@@ -303,6 +303,9 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_ABOUT_VERSION: "0.9.3"
+      # T015 duzeltme 2 (M2): en dusuk macOS 14.2; bu isteki tum derlemeler (test, release,
+      # build-app.sh) ayni `minos` ile derlenir. build-app.sh de ayni degeri kendisi ayarlar.
+      MACOSX_DEPLOYMENT_TARGET: "14.2"
     defaults:
       run:
         shell: bash
@@ -345,6 +348,40 @@ jobs:
       - name: cargo clippy --workspace --all-targets --locked -- -D warnings (--offline)
         if: success() || failure()
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+
+      # T015 duzeltme 2 (H1 tanilama): zamanlayici olcumu, testlerden ONCE. Duz thread ile
+      # yeni oncelikli (QoS + time-constraint) thread'de park_timeout(10/50 ms) ve sleep(10 ms)
+      # asimi (min/median/p99/max, 300 tur): runner etkisi ile kod etkisini ayirir. Isi
+      # kirmizi yapmaz.
+      - name: Zamanlayici olcumu (mac_thread scheduler_probe, bilgi amacli)
+        if: success() || failure()
+        continue-on-error: true
+        run: cargo test -p sv-audio-io --lib --locked --offline mac_thread::tests::scheduler_probe -- --ignored --nocapture --test-threads=1
+
+      # T015 duzeltme 2 (M1): macOS lo0'da yalniz 127.0.0.1 var; testler baska 127/8 adreslerine
+      # baglanir (AddrNotAvailable). YALNIZ bu gecici CI runner'inda, testlerin kullandigi
+      # adresler lo0'a takma ad olarak eklenir; urun ve paketleme betigi ag ayarina dokunmaz.
+      # Liste: Linux'ta `strace -f -e bind,connect cargo test --workspace` ile olculen
+      # 127.0.0.1 disi tum adresler (2026-12-14). Kullanan test dosyalari:
+      #   sv-engine/tests/{session_quic,session_ptt,session_adapt,pipeline_quic}.rs,
+      #   sv-net/tests/{common/mod,invite,media,pinned,preauth,two_way}.rs (preauth: 127.1.0.10-73,
+      #   127.0.0.250).
+      - name: lo0 takma adlari (yalniz CI runner'i; test adresleri)
+        if: success() || failure()
+        run: |
+          addrs=()
+          for n in $(seq 2 22) 31 32 33 34 41 51 52 53 54 $(seq 61 67) 71 72 73 \
+                   81 82 83 84 $(seq 91 96) 250; do
+            addrs+=("127.0.0.$n")
+          done
+          for n in $(seq 10 73); do
+            addrs+=("127.1.0.$n")
+          done
+          for a in "${addrs[@]}"; do
+            sudo ifconfig lo0 alias "$a" up
+          done
+          echo "eklenen takma ad: ${#addrs[@]}"
+          ifconfig lo0
 
       # --no-fail-fast: bir test ikilisi kalsa da digerleri kosar; tum hatalar logda gorunur.
       # Herhangi bir test kalirsa adim (ve is) yine kirmizidir.

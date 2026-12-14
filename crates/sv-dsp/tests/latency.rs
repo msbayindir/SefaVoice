@@ -66,12 +66,18 @@ fn hpf_has_zero_latency_impulse() {
     assert_eq!(peak, Some(4_800 + 17));
 }
 
-/// `hpf_matches_sonora` için izin verilen en büyük örnek farkı (x86_64 ve diğerleri).
-#[cfg(not(target_arch = "aarch64"))]
+/// `hpf_matches_sonora` için izin verilen en büyük örnek farkı: donanım FMA'sı derlemede
+/// kullanılmayan hedeflerde (FMA'sız x86_64 vb.) iki süzgeç aynı işlemleri aynı sırayla
+/// yapar; ölçülen fark 0.
+#[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
 const HPF_MAX_ERR: f32 = 1e-4;
-/// aarch64: Apple M1 CI runner'ında (macos-15-arm64) ölçülen fark 1.0166e-4 (2026-12-14);
-/// referansa karşı yuvarlama/FMA farkı. Yalnız bu mimaride gevşek; x86_64 sınırı aynı.
-#[cfg(target_arch = "aarch64")]
+/// Donanım FMA'sının yerel olduğu hedefler (aarch64 her zaman; x86_64 `+fma` ile): sonora
+/// bu hedeflerde çarp-topla adımlarını tek yuvarlamalı FMA ile yapar, bizim süzgecimiz
+/// yapmaz; iki ayrı yuvarlama dizisi birikir. Apple M1 CI runner'ında (macos-15-arm64,
+/// 2026-12-14) fark 1.0166e-4 çıktı; gözden geçiren x86_64'te `-C target-feature=+fma`
+/// ile tam olarak 1.0165572e-4'ü yeniden üretti. f64 referansa karşı ikisi de 8.4e-5 içinde
+/// (biri diğerinden "yanlış" değil). Sınır yalnız bu hedeflerde gevşek; diğerlerinde aynı.
+#[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
 const HPF_MAX_ERR: f32 = 3e-4;
 
 /// Kendi HPF'miz sonora'nın süzgeciyle (aynı katsayılar) sayısal olarak eşdeğer.

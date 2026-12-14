@@ -449,11 +449,17 @@ impl SefaApp {
 
     /// macOS (T015-B): CoreAudio akışı kendiliğinden bittiyse (`CpalConfig::on_stream_lost`)
     /// oturuma `AudioStreamLost` gider; denetleyici akışı Windows'taki gibi yeniden açar.
-    /// Oturum yokken ya da mikrofon testi cihazı kullanırken atılır (test kendisi biter).
+    /// Yalnız oturumun pipeline'ı çalışırken iletilir; oturum yokken, pipeline durmuşken ya da
+    /// mikrofon testi cihazı kullanırken atılır (`vm::caps::forward_stream_lost`).
     #[cfg(target_os = "macos")]
     fn stream_lost_logic(&mut self, ctx: &egui::Context) {
         let lost = crate::stream_lost::MAILBOX.take();
-        let pending = match self.handle.as_ref().filter(|_| self.mic.test.is_none()) {
+        let open = vm::caps::forward_stream_lost(
+            self.handle.is_some(),
+            self.status.pipeline_running,
+            self.mic.test.is_some(),
+        );
+        let pending = match self.handle.as_ref().filter(|_| open) {
             Some(h) => {
                 let mut send = |e: EngineEvent| h.engine_event(e);
                 self.stream_lost.forward(lost, Some(&mut send))

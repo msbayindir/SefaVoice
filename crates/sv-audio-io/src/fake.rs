@@ -798,6 +798,10 @@ fn spawn_fake(
             let mut result = Ok(());
             match pacing {
                 FakePacing::RealTime => {
+                    // macOS (T015 düzeltme 2): bu thread CoreAudio IO thread'inin yerine geçer
+                    // (OS onu gerçek zamanlı öncelikte çalıştırır); aynı önceliği bir kez ister.
+                    #[cfg(target_os = "macos")]
+                    let _prio = crate::mac_thread::MacThreadGuard::promote_current(period).ok();
                     let _ = ready_tx.send(());
                     let mut next = Instant::now() + period;
                     while !stop_t.load(Ordering::Acquire) {
