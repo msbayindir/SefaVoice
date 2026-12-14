@@ -1,4 +1,4 @@
-//! Sabit kapasiteli sıra/zaman damgası halkası. Sahibi: T003.
+//! Sabit kapasiteli sıra/zaman damgası halkası. Sahibi: T003; uyarlama eklemeleri T009.
 //!
 //! **Model (ADR-006):** RX pipeline'ı render talebiyle sürülür; her frame periyodunda bir kez
 //! [`JitterBuffer::pop`] çağrılır. Zaman dışarıdan verilir (`arrival_us`, `now_us`: yerel
@@ -12,13 +12,24 @@
 //! - Geç (oynatılmış ya da gizlenmiş konuma ait) ve yinelenen paketler atılır; yeniden
 //!   sıralanan paketler kendi yuvalarına yerleşir.
 //! - **Taşma:** gecikmenin ölçüsü **açıklıktır** ([`JitterBuffer::depth_frames`]: oynatma
-//!   konumundan en uzak tamponlu pakete sıra farkı; politikaya bu verilir). Açıklık hedef +
-//!   fazlalığı aşarsa ([`PlayoutAdjust::Accelerate`]) **ve** bekleyen paket sayısı
-//!   ([`JitterBuffer::buffered_frames`]) hedefi aşıyorsa en eski konumlar atlanır; açıklık ya da
-//!   bekleyen sayısı hedefe inince durulur. Ses biriktirilmez; tek bir "çok ileri" paket tek
-//!   başına tetiklemez, ama bekleyenler hedefi aşıyorsa en eskiler hedefe kadar atılır.
-//!   Bilinen sınır: çok yüksek kayıpta (≈%80) kalan "hedef kadar" paket arasında büyük delik
-//!   olabilir; gecikme o kadar paket oynayana dek hedef + fazlalığı aşabilir.
+//!   konumundan en uzak tamponlu pakete sıra farkı; politikaya ve kayma denetleyicisine bu
+//!   verilir). Taşma kararı **etkin açıklıkla** verilir ([`JitterBuffer::effective_depth_frames`]:
+//!   en uzak paket, ikinci en uzaktan birden fazla ilerideyse sayılmaz — tek bir "gelecek" sıra
+//!   numaralı paket oynatmayı ileri itemez, T003-D3). Etkin açıklık hedef + fazlalığı aşarsa
+//!   ([`PlayoutAdjust::Accelerate`]) en eski konumlar atlanır, ta ki açıklık hedef + 1 frame'e
+//!   inene dek (T003'te bir frame fazla atılıyordu, T003-D5). Gerçek paket yalnız bekleyen paket
+//!   sayısı ([`JitterBuffer::buffered_frames`]) hedefi aşarken atılır; **boş delikler her zaman
+//!   atlanır** (yüksek kayıpta gecikme hedefe geri çekilir, T003-D1). Tarama pop başına bir kez
+//!   yapılır (T003-D5). Ses biriktirilmez.
+//! - **Genişletme (T009, yalnız politika `Decelerate` derse):** tampon boşken ve politika
+//!   hedefin altında olduğumuzu söylerken pop konumu ilerletmez, PLC frame'i döndürür
+//!   ([`Playout::Conceal`], `concealed` sayılmaz; [`TimeScaleStats::stretched`]). Böylece
+//!   gecikme adımında geç kalacak paketler kendi konumlarında çalınır. Beklenen paket gelince
+//!   eklenen gecikme kalıcıdır; paket gelmezse (gerçek kayıp) biriken genişletme kredisi
+//!   sonraki boş konumları sessizce atlayarak geri alınır (kayıp bir kez gizlenmiş olur,
+//!   [`TimeScaleStats::stretch_absorbed`]). [`FixedPolicy`](crate::policy::FixedPolicy)
+//!   varsayılanları hiç `Decelerate` demez: sabit davranış değişmez. Sürekli konuşmada
+//!   küçültme kayma denetleyicisinin (±%0.5) ve taşma kuralının işidir.
 //! - Ardışık [`JitterConfig::max_conceal_frames`] kayıptan sonra tampon boşsa akış durmuş
 //!   sayılır: `Idle`'a dönülür, sonraki paket yeniden tamponlanır.
 //!
@@ -286,6 +297,51 @@ impl JitterStats {
     }
 }
 
+/// Zaman ölçekleme sayaçları (T009). [`JitterStats`]'tan ayrıdır: o yapı `sv-engine`'de alan
+/// alan kopyalanır (sözleşme değişikliği gerektirmeden eklendi).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimeScaleStats {
+    /// Tampon boşken konum ilerletilmeden çalınan genişletme (PLC) frame'i. Kayıp sayılmaz
+    /// ([`JitterStats::concealed`]'a girmez); gecikmeyi bir frame büyütür.
+    pub stretched: u64,
+    /// Sonradan kayıp olduğu anlaşılan ve önceki genişletme frame'iyle zaten gizlenmiş olan
+    /// konum (ses üretmeden atlandı; [`JitterStats::concealed`]'a eklenir).
+    pub stretch_absorbed: u64,
+    /// Yüksek kayıpta (T003-D1) açıklık eşiği aşılınca ses üretmeden atlanan boş konum.
+    pub holes_skipped: u64,
+}
+
+impl TimeScaleStats {
+    /// Genişletmenin gecikmeye net etkisi (frame): genişletilen − kayba dönüşen.
+    pub const fn net_stretch_frames(&self) -> u64 {
+        self.stretched.saturating_sub(self.stretch_absorbed)
+    }
+}
+
+/// Tek geçişlik halka taraması sonucu (T003-D5).
+#[derive(Debug, Clone, Copy, Default)]
+struct SpanScan {
+    /// Oynatma konumundan itibaren dolu yuva sayısı.
+    buffered: u32,
+    /// En uzak paket (frame, +1).
+    far: u32,
+    /// İkinci en uzak paket (frame, +1).
+    second: u32,
+}
+
+impl SpanScan {
+    /// Taşma kararı için açıklık (T003-D3): tek bir "gelecek" paket açıklığı büyütmez. İki ya da
+    /// daha çok paket varken `min(en uzak, ikinci en uzak + 1)`; olağan akışta en uzakla aynıdır.
+    /// Tek paketle 0 (taşma kararı verilmez).
+    fn effective(&self) -> u32 {
+        if self.buffered >= 2 {
+            self.far.min(self.second.saturating_add(1))
+        } else {
+            0
+        }
+    }
+}
+
 /// Tampon durumu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferState {
@@ -351,6 +407,10 @@ pub struct JitterBuffer {
     last_arrival: Option<(u64, u32)>,
     jitter_q4: u64,
     stats: JitterStats,
+    /// Konum ilerletmeden çalınan genişletme (PLC) frame'i sayısı, son gerçek oynatmadan beri
+    /// (T009). Sonradan delik çıkan konumlar bu krediyle ses üretmeden atlanır.
+    stretch_credit: u16,
+    time_scale: TimeScaleStats,
 }
 
 impl fmt::Debug for JitterBuffer {
@@ -399,6 +459,8 @@ impl JitterBuffer {
             last_arrival: None,
             jitter_q4: 0,
             stats: JitterStats::default(),
+            stretch_credit: 0,
+            time_scale: TimeScaleStats::default(),
         })
     }
 
@@ -507,16 +569,37 @@ impl JitterBuffer {
             BufferState::Playing => {}
         }
 
-        let depth = self.depth_frames();
-        self.stats.max_depth_frames = self.stats.max_depth_frames.max(depth);
-        // Taşma: gecikmenin gerçek ölçüsü açıklıktır (kayıplı ağda dolu yuva sayısı gecikmeyi
-        // eksik gösterir); ama yalnız hedeften fazla paket bekliyorsa (tek aykırı ileri paket
-        // tek başına tetiklemez).
-        if self.exceeds_span(depth) {
-            let buffered = self.buffered_frames();
-            if buffered > self.target_frames() {
-                self.drop_to_target(depth, buffered);
-            }
+        let scan = self.scan();
+        self.stats.max_depth_frames = self.stats.max_depth_frames.max(scan.far);
+        // Taşma: gecikmenin ölçüsü açıklıktır (kayıplı ağda dolu yuva sayısı gecikmeyi eksik
+        // gösterir); tek bir "gelecek" paket açıklığa sayılmaz (T003-D3).
+        let mut buffered = scan.buffered;
+        let effective = scan.effective();
+        if self.exceeds_span(effective) {
+            buffered = self.drop_to_target(effective, buffered);
+        }
+        // T009: önceki genişletme frame'leri bu konumları zaten gizledi; arkada paket varken
+        // baştaki delikler ses üretmeden atlanır (gecikme geri alınır, PLC sayısı = kayıp).
+        while self.stretch_credit > 0 && buffered > 0 && !self.in_silence && !self.head_present() {
+            self.stretch_credit = self.stretch_credit.saturating_sub(1);
+            let seq = self.next_seq;
+            self.floor_seq = Some(seq);
+            self.consecutive_missing = self.consecutive_missing.saturating_add(1);
+            self.stats.concealed = self.stats.concealed.saturating_add(1);
+            self.time_scale.stretch_absorbed = self.time_scale.stretch_absorbed.saturating_add(1);
+            self.next_seq = seq.wrapping_add(1);
+            self.next_ts = self.next_ts.wrapping_add(self.frame_samples);
+        }
+        // T009 genişletme (NetEq "expand" benzeri): tampon tamamen boş ve politika daha çok
+        // gecikme istiyorsa (`Decelerate`) konum ilerletilmeden PLC çalınır. Paket gecikmişse
+        // geldiğinde çalınır (gecikme büyüdü); kaybolmuşsa yukarıdaki kural konumu atlar.
+        if buffered == 0 && self.may_stretch() {
+            self.stretch_credit = self.stretch_credit.saturating_add(1);
+            self.time_scale.stretched = self.time_scale.stretched.saturating_add(1);
+            return Playout::Conceal {
+                seq: self.next_seq,
+                timestamp: self.next_ts,
+            };
         }
 
         let seq = self.next_seq;
@@ -540,6 +623,8 @@ impl JitterBuffer {
             self.floor_seq = Some(seq);
             self.heard_seq = Some(seq);
             self.consecutive_missing = 0;
+            // Genişletmeyle beklenen paket geldi: eklenen gecikme kalıcıdır.
+            self.stretch_credit = 0;
             self.in_silence = flags.contains(AudioFlags::SILENCE);
             if len == 0 {
                 self.stats.silence_frames = self.stats.silence_frames.saturating_add(1);
@@ -572,6 +657,7 @@ impl JitterBuffer {
             // Akış durdu: sonraki paket yeniden tamponlanır. Gizlenen (hiç çalınmamış) konumlar
             // yeni çapaya açılır: taban, çıkışa verilen son frame'e geri çekilir (ORTA-1).
             self.state = BufferState::Idle;
+            self.stretch_credit = 0;
             self.stats.rebuffers = self.stats.rebuffers.saturating_add(1);
             self.floor_seq = Some(self.idle_floor(seq));
             self.stale_window_end = Some(seq);
@@ -593,27 +679,23 @@ impl JitterBuffer {
 
     /// Oynatma konumundan en uzak tamponlu pakete kadar frame sayısı (0: boş).
     pub fn depth_frames(&self) -> u32 {
-        let mut max = 0u32;
-        for slot in self.slots.iter().filter(|s| s.occupied) {
-            let d = seq_delta(slot.seq, self.next_seq);
-            if d >= 0 {
-                let ahead = u32::from(d.unsigned_abs()).saturating_add(1);
-                max = max.max(ahead);
-            }
-        }
-        max
+        self.scan().far
     }
 
     /// Oynatma konumundan itibaren tamponda bekleyen (dolu yuva) frame sayısı. Taşma
     /// kararı buna göre verilir: tek bir "çok ileri" paket birikim sayılmaz.
     pub fn buffered_frames(&self) -> u32 {
-        let mut n = 0u32;
-        for slot in self.slots.iter().filter(|s| s.occupied) {
-            if seq_delta(slot.seq, self.next_seq) >= 0 {
-                n = n.saturating_add(1);
-            }
-        }
-        n
+        self.scan().buffered
+    }
+
+    /// Taşma kararında kullanılan açıklık (frame): tek bir "gelecek" paket sayılmaz (T003-D3).
+    pub fn effective_depth_frames(&self) -> u32 {
+        self.scan().effective()
+    }
+
+    /// Zaman ölçekleme sayaçları (T009).
+    pub const fn time_scale_stats(&self) -> TimeScaleStats {
+        self.time_scale
     }
 
     /// Derinlik (ms).
@@ -660,6 +742,7 @@ impl JitterBuffer {
         self.consecutive_missing = 0;
         self.consecutive_late = 0;
         self.last_arrival = None;
+        self.stretch_credit = 0;
         self.policy.reset();
     }
 
@@ -688,6 +771,48 @@ impl JitterBuffer {
         i64::from(timestamp_delta(timestamp, self.next_ts)) == expected
     }
 
+    /// Tek geçişte dolu yuva sayısı, en uzak ve ikinci en uzak paket (T003-D5: pop başına
+    /// birden çok O(kapasite) tarama yerine bir tarama).
+    fn scan(&self) -> SpanScan {
+        let mut s = SpanScan::default();
+        for slot in self.slots.iter().filter(|s| s.occupied) {
+            let d = seq_delta(slot.seq, self.next_seq);
+            if d >= 0 {
+                let ahead = u32::from(d.unsigned_abs()).saturating_add(1);
+                s.buffered = s.buffered.saturating_add(1);
+                if ahead > s.far {
+                    s.second = s.far;
+                    s.far = ahead;
+                } else if ahead > s.second {
+                    s.second = ahead;
+                }
+            }
+        }
+        s
+    }
+
+    /// Oynatma konumundaki paket tamponda mı.
+    fn head_present(&self) -> bool {
+        let seq = self.next_seq;
+        self.slots
+            .get(self.slot_index(seq))
+            .is_some_and(|s| s.occupied && s.seq == seq)
+    }
+
+    /// T009: tampon boşken konum ilerletmeden genişletme yapılabilir mi? Yalnız oynatılırken,
+    /// sessizlik dışında, ses duyulmuşken ve politika şu ana kadarki genişletmeye rağmen hâlâ
+    /// `Decelerate` diyorsa (genişletme hedefle sınırlı; `FixedPolicy` varsayılanı hiç demez).
+    fn may_stretch(&self) -> bool {
+        if !self.is_playing() || self.in_silence || self.heard_seq.is_none() {
+            return false;
+        }
+        if i32::from(self.stretch_credit) >= self.capacity {
+            return false;
+        }
+        let stretched_ms = self.frames_to_ms(u32::from(self.stretch_credit));
+        self.policy.playout_adjust(stretched_ms) == PlayoutAdjust::Decelerate
+    }
+
     fn clear_slots(&mut self) {
         for slot in self.slots.iter_mut() {
             slot.occupied = false;
@@ -700,6 +825,7 @@ impl JitterBuffer {
         self.next_ts = packet.timestamp;
         self.in_silence = false;
         self.consecutive_missing = 0;
+        self.stretch_credit = 0;
         let delay_us = u64::from(self.policy.target_delay_ms()).saturating_mul(1_000);
         self.state = BufferState::Buffering {
             start_at_us: arrival_us.saturating_add(delay_us),
@@ -747,32 +873,46 @@ impl JitterBuffer {
         self.policy.playout_adjust(self.frames_to_ms(span)) == PlayoutAdjust::Accelerate
     }
 
-    /// En eski konumları atlar; açıklık **ya da** bekleyen paket sayısı hedefe inince durur.
-    /// Aradaki boş konumlar (kayıplar) da atlanır: `overflow_skipped` atlanan konumları,
-    /// `overflow_dropped` yalnız gerçekten atılan paketleri sayar.
-    fn drop_to_target(&mut self, mut span: u32, mut buffered: u32) {
-        let target_frames = self.target_frames();
+    /// En eski konumları atlar ve kalan bekleyen paket sayısını döndürür. Durma noktası olağan
+    /// akıştaki derinliktir: açıklık **hedef + 1** frame (çapadan `hedef` sonra çalan akışta
+    /// çalmadan hemen önceki derinlik; T003-D5: eskiden hedefe kadar atılıp bir frame fazla
+    /// atılıyordu). Gerçek paket yalnız bekleyen sayısı hedefi aşarken atılır; aradaki ve
+    /// baştaki boş konumlar (kayıplar) her durumda atlanır — yüksek kayıpta hedefe geri çekme
+    /// (T003-D1). `overflow_skipped` atlanan konumları, `overflow_dropped` yalnız gerçekten
+    /// atılan paketleri sayar.
+    fn drop_to_target(&mut self, mut span: u32, mut buffered: u32) -> u32 {
+        let keep = self.target_frames().saturating_add(1);
         let mut guard = self.slots.len();
-        while span > target_frames && buffered > target_frames && guard > 0 {
+        while span > keep && guard > 0 {
             guard = guard.saturating_sub(1);
-            span = span.saturating_sub(1);
             let seq = self.next_seq;
             let idx = self.slot_index(seq);
-            if let Some(slot) = self.slots.get_mut(idx)
-                && slot.occupied
-                && slot.seq == seq
-            {
-                slot.occupied = false;
-                self.in_silence = slot.flags.contains(AudioFlags::SILENCE);
+            let occupied = self
+                .slots
+                .get(idx)
+                .is_some_and(|s| s.occupied && s.seq == seq);
+            if occupied {
+                if buffered <= keep.saturating_sub(1) {
+                    break;
+                }
+                if let Some(slot) = self.slots.get_mut(idx) {
+                    slot.occupied = false;
+                    self.in_silence = slot.flags.contains(AudioFlags::SILENCE);
+                }
                 self.stats.overflow_dropped = self.stats.overflow_dropped.saturating_add(1);
                 buffered = buffered.saturating_sub(1);
+            } else {
+                self.time_scale.holes_skipped = self.time_scale.holes_skipped.saturating_add(1);
             }
+            span = span.saturating_sub(1);
             self.stats.overflow_skipped = self.stats.overflow_skipped.saturating_add(1);
+            // Taşmada bilinçli atlanan konum: asla yeniden çalınmaz.
             self.floor_seq = Some(seq);
             self.heard_seq = Some(seq);
             self.next_seq = seq.wrapping_add(1);
             self.next_ts = self.next_ts.wrapping_add(self.frame_samples);
         }
+        buffered
     }
 
     /// DÜŞÜK-B: oynatma başlamadan, çapa `Idle` öncesi gizlenmiş penceredeyken (kural 1) `d`
@@ -834,7 +974,11 @@ impl JitterBuffer {
     /// frame **ileri** sıçramış (gönderici susmada zamanı ilerletti). Gerçekten geç kalmış
     /// paketin zaman damgası tutarlıdır: yeniden eşleme yapmaz.
     fn is_talkspurt_resume(&self, packet: &AudioPacket<'_>) -> bool {
-        if self.state != BufferState::Playing || self.in_silence || self.consecutive_missing == 0 {
+        // Genişletme (T009) sırasında da gizleme koşusu sürüyor sayılır.
+        if self.state != BufferState::Playing
+            || self.in_silence
+            || (self.consecutive_missing == 0 && self.stretch_credit == 0)
+        {
             return false;
         }
         if self
@@ -1294,10 +1438,11 @@ mod tests {
             b.push(&pkt(s, AudioFlags::empty()), 1_000);
         }
         let first = kind(&b.pop(40_000));
-        // Hedef 40 ms = 2 frame: en eski 28 frame atılır, oynatma 28'den sürer.
-        assert_eq!(first, ("pkt", Some(28)));
-        assert_eq!(b.stats().overflow_dropped, 28);
-        assert_eq!(b.depth_frames(), 1);
+        // Hedef 40 ms = 2 frame: olağan akıştaki çalma öncesi derinliğe (hedef + 1 = 3 frame)
+        // kadar atılır (T003-D5: eskiden bir frame fazla, 28 atılıyordu); oynatma 27'den sürer.
+        assert_eq!(first, ("pkt", Some(27)));
+        assert_eq!(b.stats().overflow_dropped, 27);
+        assert_eq!(b.depth_frames(), 2);
         assert_eq!(b.stats().max_depth_frames, 30);
     }
 
@@ -1324,17 +1469,31 @@ mod tests {
         assert_eq!(b.stats().overflow_dropped, 0);
         assert_eq!(b.stats().overflow_skipped, 0);
 
-        // Hedef 40 ms = 2 frame: 0, 1, 2 ve aykırı 50 → 4 bekleyen; açıklık eşiği aşıldığı
-        // için en eski 2 paket atılır, bekleyen sayısı hedefin (2) altına inmez.
+        // T003-D3 (T009): hedef 40 ms = 2 frame: 0, 1, 2 ve aykırı 50 → 4 bekleyen. Açıklık
+        // ikinci en uzak paketle ölçülür (2 → 3 + 1 = 4 frame = 80 ms ≤ 40 + 60): tek "gelecek"
+        // paket oynatmayı öne itmez, hiçbir şey atılmaz. (T003'te en eski 2 paket atılıyordu.)
         let mut b = jb(40);
         for s in 0..3u16 {
             b.push(&pkt(s, AudioFlags::empty()), 0);
         }
         b.push(&pkt(50, AudioFlags::empty()), 0);
-        assert_eq!(kind(&b.pop(40_000)), ("pkt", Some(2)));
-        assert_eq!(b.stats().overflow_dropped, 2);
-        assert_eq!(b.stats().overflow_skipped, 2);
-        assert_eq!(b.buffered_frames(), 1);
+        assert_eq!(b.effective_depth_frames(), 4);
+        let got: Vec<_> = (0..3).map(|_| kind(&b.pop(40_000))).collect();
+        assert_eq!(
+            got,
+            vec![("pkt", Some(0)), ("pkt", Some(1)), ("pkt", Some(2))]
+        );
+        assert_eq!(b.stats().overflow_dropped, 0);
+        assert_eq!(b.stats().overflow_skipped, 0);
+        // Gerçek birikim (iki ya da daha çok uzak paket) yine taşma sayılır.
+        let mut b = jb(40);
+        for s in 0..3u16 {
+            b.push(&pkt(s, AudioFlags::empty()), 0);
+        }
+        b.push(&pkt(49, AudioFlags::empty()), 0);
+        b.push(&pkt(50, AudioFlags::empty()), 0);
+        assert_eq!(kind(&b.pop(40_000)), ("plc", Some(48)));
+        assert_eq!(b.stats().overflow_dropped, 3);
     }
 
     /// DÜŞÜK-3: gerçekten birikmişse en eski atılır; sayaç yalnız dolu yuvaları sayar.
@@ -1346,10 +1505,12 @@ mod tests {
             b.push(&pkt(s, AudioFlags::empty()), 0);
         }
         assert_eq!(b.buffered_frames(), 10);
-        // Hedef 2 frame: en eski 8 gerçek paket (0..=14) atılır, 16 ve 18 kalır.
+        // Hedef 2 frame: açıklık (ikinci en uzak + 1 = 18) hedef + 1'e inene dek en eski 8
+        // gerçek paket (0..=14) atılır, aradaki 7 boş konum atlanır; 16 ve 18 kalır.
         assert_eq!(kind(&b.pop(40_000)), ("plc", Some(15)));
         assert_eq!(b.stats().overflow_dropped, 8);
         assert_eq!(b.stats().overflow_skipped, 15);
+        assert_eq!(b.time_scale_stats().holes_skipped, 7);
         assert_eq!(kind(&b.pop(60_000)), ("pkt", Some(16)));
         assert_eq!(kind(&b.pop(80_000)), ("plc", Some(17)));
         assert_eq!(kind(&b.pop(100_000)), ("pkt", Some(18)));
@@ -1522,6 +1683,174 @@ mod tests {
         assert!(format!("{b:?}").contains("JitterBuffer"));
         let p = b.pop(200_000);
         assert!(format!("{p:?}").contains("payload_len"));
+    }
+
+    fn adaptive_jb(min_target_ms: u32) -> JitterBuffer {
+        use crate::policy::{AdaptiveConfig, AdaptivePolicy};
+        JitterBuffer::new(
+            JitterConfig::default(),
+            Box::new(AdaptivePolicy::new(AdaptiveConfig {
+                min_target_ms,
+                ..AdaptiveConfig::default()
+            })),
+        )
+        .unwrap()
+    }
+
+    /// Sahte saatle akış: `arrival(seq)` `None` ise paket kayıp. Her 20 ms'de önce varışlar,
+    /// sonra bir `pop`. Çalınan (tür, sıra) listesi döner.
+    fn run_stream(
+        b: &mut JitterBuffer,
+        frames: u16,
+        until_us: u64,
+        arrival: impl Fn(u16) -> Option<u64>,
+    ) -> Vec<(&'static str, Option<u16>)> {
+        let mut got = Vec::new();
+        let mut pushed = vec![false; usize::from(frames)];
+        let mut t = 0u64;
+        while t <= until_us {
+            for s in 0..frames {
+                if let Some(a) = arrival(s)
+                    && a <= t
+                    && !pushed[usize::from(s)]
+                {
+                    pushed[usize::from(s)] = true;
+                    b.push(&pkt(s, AudioFlags::empty()), a);
+                }
+            }
+            let p = b.pop(t);
+            got.push(kind(&p));
+            t += 20_000;
+        }
+        got
+    }
+
+    /// T009: kalıcı gecikme sıçraması (hedeften büyük) → tampon boşalınca konum ilerletilmeden
+    /// PLC ile genişletilir; beklenen paket gelince çalınır. Kayıp sayılmaz, geç paket yok.
+    #[test]
+    fn stretch_absorbs_delay_step_without_loss() {
+        let mut b = adaptive_jb(100);
+        let arrival = |s: u16| {
+            let base = u64::from(s) * 20_000;
+            Some(if s >= 10 { base + 150_000 } else { base })
+        };
+        let got = run_stream(&mut b, 40, 900_000, arrival);
+        let stretched: Vec<_> = got.iter().filter(|g| g.0 == "plc").collect();
+        assert_eq!(stretched.len(), 3, "{got:?}");
+        assert!(stretched.iter().all(|g| g.1 == Some(10)), "{got:?}");
+        // Hepsi sırayla, atlamasız çalınır.
+        let played: Vec<_> = got.iter().filter(|g| g.0 == "pkt").map(|g| g.1).collect();
+        assert_eq!(played, (0..=37u16).map(Some).collect::<Vec<_>>(), "{got:?}");
+        let s = b.stats();
+        assert_eq!((s.concealed, s.late, s.lost()), (0, 0, 0), "{s:?}");
+        let ts = b.time_scale_stats();
+        assert_eq!((ts.stretched, ts.stretch_absorbed), (3, 0));
+        assert_eq!(ts.net_stretch_frames(), 3);
+    }
+
+    /// T009: genişletme sonrası paketlerin kayıp olduğu anlaşılırsa (arkadan paket geldi)
+    /// delikler ses üretmeden atlanır: toplam PLC frame'i = kayıp; gecikme hedefe döner.
+    #[test]
+    fn stretch_credit_turns_into_loss_when_burst_was_lost() {
+        let mut b = adaptive_jb(100);
+        let arrival = |s: u16| (!(10..20).contains(&s)).then_some(u64::from(s) * 20_000);
+        let got = run_stream(&mut b, 40, 800_000, arrival);
+        let plc_frames = got.iter().filter(|g| g.0 == "plc").count();
+        assert_eq!(plc_frames, 10, "{got:?}");
+        let s = b.stats();
+        assert_eq!(s.concealed, 10, "{s:?}");
+        let ts = b.time_scale_stats();
+        assert_eq!(ts.stretched, 4, "{ts:?}");
+        assert_eq!(ts.stretch_absorbed, 4, "{ts:?}");
+        assert_eq!(ts.net_stretch_frames(), 0);
+        // 20, varışından hedef (100 ms) sonra çalınır: gecikme büyümedi.
+        let idx20 = got.iter().position(|g| *g == ("pkt", Some(20))).unwrap();
+        assert_eq!(idx20 as u64 * 20_000, 20 * 20_000 + 100_000, "{got:?}");
+        assert_eq!(s.late, 0);
+    }
+
+    /// L1: genişletme → beklenen gerçek paket çalındı (kredi sıfırlanır) → sonra gerçek bir
+    /// delik: delik PLC ile **duyulur** (sessizce emilmez); eski genişletme kredisi sonraki
+    /// kayıpları yutmaz.
+    #[test]
+    fn stretch_credit_resets_after_real_packet() {
+        let mut b = adaptive_jb(100);
+        // 10'dan itibaren +150 ms (genişletme), 20'den sonra gecikme 10 ms'lik adımlarla
+        // +100 ms'ye iner (tampon 2–3 frame dolar: delik anında arkada paket var, genişletme
+        // değil gerçek kayıp yolu). 25 kayıp.
+        let arrival = |s: u16| {
+            let base = u64::from(s) * 20_000;
+            let extra = match s {
+                0..=9 => 0,
+                10..=19 => 150_000,
+                _ => 150_000 - 10_000 * u64::from((s - 19).min(5)),
+            };
+            (s != 25).then_some(base + extra)
+        };
+        // Akış sonu (tampon boşalınca yeni genişletme) ölçüme girmesin: 38 çalınınca dur.
+        let got = run_stream(&mut b, 40, 900_000, arrival);
+        let ts = b.time_scale_stats();
+        assert_eq!(ts.stretched, 3, "{got:?}");
+        assert_eq!(ts.stretch_absorbed, 0, "{ts:?} {got:?}");
+        assert!(got.contains(&("plc", Some(25))), "{got:?}");
+        assert_eq!(b.stats().concealed, 1, "{:?}", b.stats());
+        // 26, 24'ten iki frame sonra çalınır (25'in yeri PLC ile doldu; gecikme korunur).
+        let i24 = got.iter().position(|g| *g == ("pkt", Some(24))).unwrap();
+        let i26 = got.iter().position(|g| *g == ("pkt", Some(26))).unwrap();
+        assert_eq!(i26 - i24, 2, "{got:?}");
+    }
+
+    /// Uyarlama kapalı (sabit politika, T003): aynı gecikme sıçramasında genişletme yok —
+    /// davranış T003 ile aynı (gizleme + geç paket). M2: hedef/fazlalık ne olursa olsun
+    /// (`Decelerate`'in eskiden tetiklendiği (100, 20) ve (80, 60) dahil) genişletme 0.
+    #[test]
+    fn fixed_policy_never_stretches() {
+        for (target, excess) in [(40u32, 60u32), (100, 60), (80, 60), (100, 20), (200, 20)] {
+            let mut b = JitterBuffer::new(
+                JitterConfig::default(),
+                Box::new(FixedPolicy::new(target, excess)),
+            )
+            .unwrap();
+            let arrival = |s: u16| {
+                let base = u64::from(s) * 20_000;
+                Some(if s >= 10 { base + 150_000 } else { base })
+            };
+            let _ = run_stream(&mut b, 40, 900_000, arrival);
+            // Akış sonunda tampon boşalırken de (gizleme koşusu) genişletme yok.
+            let ts = b.time_scale_stats();
+            assert_eq!(ts.stretched, 0, "FixedPolicy({target}, {excess}): {ts:?}");
+            assert_eq!(
+                ts,
+                TimeScaleStats::default(),
+                "FixedPolicy({target}, {excess})"
+            );
+            if target < 150 {
+                // Hedef sıçramayı karşılamıyor: T003 gibi gizleme (+ geç paket).
+                assert!(b.stats().concealed > 0, "FixedPolicy({target}, {excess})");
+            }
+        }
+    }
+
+    /// Genişletme sırasında yeni konuşma (zaman damgası sıçramış) reddedilmez, yeniden eşlenir.
+    #[test]
+    fn talkspurt_resume_during_stretch_resyncs() {
+        let mut b = adaptive_jb(100);
+        let mut t = 0u64;
+        for s in 0..6u16 {
+            b.push(&pkt(s, AudioFlags::empty()), t);
+            let _ = b.pop(t);
+            t += 20_000;
+        }
+        // Akış durur (son SILENCE kayboldu); tampon boşalınca genişletme başlar.
+        let mut kinds = Vec::new();
+        for _ in 0..8 {
+            kinds.push(kind(&b.pop(t)));
+            t += 20_000;
+        }
+        assert!(b.time_scale_stats().stretched > 0, "{kinds:?}");
+        let mut p = pkt(6, AudioFlags::empty());
+        p.timestamp = p.timestamp.wrapping_add(50 * F);
+        assert_eq!(b.push(&p, t), PushOutcome::Resynced);
     }
 
     #[test]

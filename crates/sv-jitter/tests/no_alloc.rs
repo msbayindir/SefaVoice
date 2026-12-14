@@ -17,7 +17,7 @@ use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use sv_core::net::datagram::{AudioFlags, AudioPacket, MAX_OPUS_PAYLOAD};
 use sv_jitter::buffer::{JitterBuffer, JitterConfig, Playout};
 use sv_jitter::drift::{DriftConfig, DriftController};
-use sv_jitter::policy::FixedPolicy;
+use sv_jitter::policy::{AdaptiveConfig, AdaptivePolicy, FixedPolicy};
 
 #[global_allocator]
 static ALLOC: AllocDisabler = AllocDisabler;
@@ -66,9 +66,43 @@ fn alloc_guard_is_armed() {
 
 #[test]
 fn hot_path_does_not_allocate() {
+    run_hot_path(Box::new(FixedPolicy::new(40, 60)));
+}
+
+/// T009: uyarlamalı politika (histogram, tekdüze kuyruk) ve genişletme yolu da allocation
+/// yapmaz.
+#[test]
+fn adaptive_hot_path_does_not_allocate() {
+    run_hot_path(Box::new(AdaptivePolicy::new(AdaptiveConfig::default())));
+}
+
+/// T009 H1: periyodik patlamalarda yeniden büyüme sayımı ve hızlı küçültme geri çekilmesi de
+/// allocation yapmaz (geri çekilme yolu gerçekten çalışır).
+#[test]
+fn adaptive_backoff_path_does_not_allocate() {
+    use sv_core::pipeline::{ArrivalSample, JitterPolicy};
+    let mut p = AdaptivePolicy::new(AdaptiveConfig::default());
+    assert_no_alloc(|| {
+        for k in 0..6_000u32 {
+            let burst = k >= 300 && k % 300 < 20;
+            p.on_arrival(&ArrivalSample {
+                seq: k as u16,
+                timestamp: k.wrapping_mul(960),
+                arrival_us: u64::from(k) * 20_000 + if burst { 120_000 } else { 0 },
+                silence: false,
+            });
+            let _ = p.target_delay_ms();
+            let _ = p.playout_adjust(60);
+        }
+        p.reset();
+    });
+    assert!(p.shrink_backoffs() >= 1, "geri çekilme yolu çalışmadı");
+    assert!(p.regrow_strikes() >= 2);
+}
+
+fn run_hot_path(policy: Box<dyn sv_core::pipeline::JitterPolicy>) {
     // Kurulum (RT dışı): allocation serbest.
-    let mut jb =
-        JitterBuffer::new(JitterConfig::default(), Box::new(FixedPolicy::new(40, 60))).unwrap();
+    let mut jb = JitterBuffer::new(JitterConfig::default(), policy).unwrap();
     let mut drift = DriftController::new(DriftConfig::default()).unwrap();
     let big = [0x11u8; MAX_OPUS_PAYLOAD + 10];
     let mut checksum = 0u64;
@@ -107,6 +141,7 @@ fn hot_path_does_not_allocate() {
             let depth = f64::from(jb.depth_ms());
             let _ = drift.update(depth, 50.0, 0.02);
             let _ = jb.stats();
+            let _ = jb.time_scale_stats();
         }
         jb.reset();
     });

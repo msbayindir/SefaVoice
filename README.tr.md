@@ -51,7 +51,10 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 | Dış adres bulma | İsteğe bağlı tek STUN sorgusu (varsayılan kapalı, her açılışta onay gerekir; varsayılan sunucu `stun.cloudflare.com:3478`, değiştirilebilir) |
 | Gürültü azaltma | Klasik DSP zinciri (yüksek geçiren filtre → gürültü bastırma → kazanç denetimi → sınırlayıcı), varsayılan açık, görüşme sırasında değiştirilebilir; şimdilik yalnız yapay sinyallerle ölçüldü |
 | Denetimler | Sustur ve sesi kapat; susturulmuşken yakalanan hiçbir ses gönderilmez |
-| Asgari arayüz | Küçük, yerel bir pencere (egui) |
+| Kötü ağlar | Uyarlamalı jitter buffer, bit hızı basamakları (64 → 24 kbit/s) ve Opus FEC; yalnız benzetimde ayarlandı, ayar dosyasından kapatılabilir |
+| Bas-konuş ve Windows kabuğu | Klavye tuşu ya da fare yan tuşuyla bas-konuş (odak yükseltilmiş pencereye ya da kilit ekranına geçince mikrofonu kapatır), sistem tepsisi, tek örnek, isteğe bağlı Windows ile başlama (varsayılan kapalı) |
+| Tam arayüz | Görüşme, ayarlar, güven, istatistik ve tanılama sayfaları olan yerel pencere (egui); cihaz seçimi, mikrofon seviye çubuğu, internetsiz mikrofon testi; ölçülmeyen değerler "—" olarak gösterilir |
+| Paketleme | CI'ın ürettiği taşınabilir klasör: statik bağlı exe, gömülü manifest (yükseltme istemez), sertleştirilmiş DLL araması, üçüncü taraf lisans bildirimleri, SHA-256 listesi; ikilide yerel derleme yolu yok |
 
 Şimdiye kadarki gerçek cihaz kanıtı tek bir makine: 30 dakikalık yerel döngü koşusu; kesinti, taşma ve kaçan süre sayısı sıfır. Ayrıntı ve yöntem: [docs/HANDOFF.md](docs/HANDOFF.md).
 
@@ -59,9 +62,9 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 
 - **İki ev arasında gerçek internet görüşmesi** (M1 kilometre taşı) — elle test bekliyor.
 - **Yapay zekâ destekli gürültü bastırma ve yankı önleme** — M1'den sonra. Klasik zincir henüz gerçek mikrofonla dinlenmedi.
-- Kötü ağlar için uyarlamalı jitter / bit hızı / FEC.
-- Bas-konuş, sistem tepsisi, Windows ile başlama.
-- Tam arayüz, sağlamlaştırma, paketleme ve kod imzalama.
+- **Tam arayüzün, bas-konuşun, tepsinin ve taşınabilir klasörün gerçek bir Windows bilgisayarda çalıştırılması.** Yalnız otomatik testlerde denendi; elle kontrol listeleri hâlâ açık.
+- Oyun etkisi (ping/FPS) ölçümü ve uyarlamalı ağ mantığının gerçek bağlantıda ayarlanması.
+- Kod imzalama ve yükleyici.
 
 ## ⚠️ Bilinen sınırlar
 
@@ -73,7 +76,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 
 ## 🚀 Denemek için
 
-Ön sürüm derlemelerini CI üretir: [Actions](../../actions) altındaki en son yeşil **ci** koşusunu açın ve `sefavoice-windows-x64` çıktısını indirin (`sefavoice.exe` ve `call.exe` test aracı). Çıktılar 30 gün sonra silinir ve indirmek için GitHub girişi gerekir.
+Ön sürüm derlemelerini CI üretir: [Actions](../../actions) altındaki en son yeşil **ci** koşusunu açın ve `sefavoice-portable-windows-x64` çıktısını indirin: içinde `SefaVoice.exe`, `BENİOKU.txt`, lisans bildirimleri ve `SHA256SUMS` dosyası olan bir klasör. (`sefavoice-dev-windows-x64`, `call.exe` test aracını içeren geliştirici derlemesidir.) Çıktılar 30 gün sonra silinir ve indirmek için GitHub girişi gerekir.
 
 İki kişi de aynı derlemeyi kullanmalı.
 

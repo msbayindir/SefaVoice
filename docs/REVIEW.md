@@ -381,3 +381,183 @@ Uygulama: `sv-implementer` (`f32abd7`, birleştirme `162e881`). **1. inceleme (a
 İncelemecinin çalıştırdıkları (Linux bulut kabı, 4 vCPU; sentetik): fmt/clippy 0 (özellikli ve özelliksiz); 570 test × 3 tur (1 yük altında); deny (çevrim içi)/audit 0; `call --ns none|raw|light --expect-clean` 9/9 CLEAN; `dsp_eval` özellikli/özelliksiz; kendi 3-thread'li `assert_no_alloc` sondası sonora için temiz; nnnoiseless ürün grafiğinde ve Linux release ikililerinde yok (`cargo tree` boş, `strings` 0); lisans dosyası kaynakla bayt bayt aynı; ±8 kırpma +18 dBFS altındaki sinyale dokunmuyor; 13 mutasyon. Windows: CI 49018963148 (`5fb5fe3`) build + supply-chain **yeşil**; yeni `--ns light` adımı koştu, 2/2 CLEAN, `deadline_miss=0`. Windows ikilileri ayrıca incelenmedi. Gerçek cihaz: ÇALIŞTIRILMADI (T008-GC).
 
 **Karar (entegratör, 2026-12-12): T008 kademe A ACCEPTED (kısmi).** Kademe B (AI bake-off, AEC, dinleme) M1'den sonra.
+
+## T009 — uyarlamalı ağ (2026-12-12)
+Uygulama: `sv-implementer` (`6f8259d`, birleştirme `facb0a6`); bağlama adımı T009-W (birleştirme `f1dfd9d`: `ChainFactories` jitter/adapt alanları, `call --adapt`, 2,5 s rapor tazelik penceresi). **1. inceleme (ayrı `sv-reviewer`, aralık `ad7babf..facb0a6`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 4, DÜŞÜK 4.**
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı, 4 vCPU; **benzetim**, gerçek ağ değil): fmt/clippy 0; 600 test (2. tur 4 çekirdek yük altında, T011 dahil 629); deny (çevrim içi)/audit 0; matris ve denetleyici testleri 11/11; sv-jitter 3 tur aynı çıktı (tohum sabit); 27 mutasyon (20 öldü, 7 yaşadı). Windows/gerçek ağ/dinleme: ÇALIŞTIRILMADI (T009-GC). Spike sonuçları (neteq, DRED) depoda değil; incelemeci doğrulayamadı.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| O1 | ORTA | Eski eş raporu her saniye yeniden kullanılıyor; rapor kesilirse hız 32 kbps'te takılı kalır | T009-W'de 2,5 s tazelik penceresiyle giderildi; 1. düzeltme turunda matrisin aynı kuralı modellemesi |
+| O2 | ORTA | "Sabit kip = T003 davranışı" yalnız varsayılan değerlerde doğru (`FixedPolicy(100,60)` esnetme yapıyor) | 1. düzeltme turu: esnetme açık tercih, `FixedPolicy` asla |
+| O3 | ORTA | Kabul kriteri 3 (5 s içinde toparlanma) uzun darboğazdan sonra sağlanmıyor (30 s) | **Entegratör kararı (plan sapması):** kriter "≈30 s'den kısa bozulmadan sonra ≤5 s; uzun darboğazdan sonra ≤ `up_hold_max_ms` + 3 s" olarak değişti; üst sınır 30 → 16 s; başarılı yoklama beklemeyi yarılar. Gerekçe: öncelik sırası (oyun pingi/gecikme > dayanıklılık); sık yoklama kalıcı darboğazda 100–250 ms kuyruk sıçraması üretir. Asıl değer T009-GC'de gerçek ağda ayarlanır |
+| O4 | ORTA | Tıkanıklık bittikten sonra jitter hedefi ≈40 s boyunca ≈+160 ms kalıyor | 1. düzeltme turu: farka orantılı hızlı küçültme |
+| D1–D4 | DÜŞÜK | Test boşlukları (bekleme süresi, 48 kbps ara basamak, esnetme kredisi, plp); esnetme artefaktı ölçülmüyor; kayma belgesindeki ±10 ms iddiası yalnız düşük jitter'da doğru; TX yeniden başlarsa parametre komutu kaybolabilir | 1. düzeltme turu |
+
+## T011 — Windows platformu (2026-12-12)
+Uygulama: `sv-implementer` (birleştirme `636f7f7`). **1. inceleme (ayrı `sv-reviewer`, aralık `facb0a6..636f7f7`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, ORTA 3, DÜŞÜK 7.**
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı): fmt/clippy 0; 658 test × 2; yeni testler 3× + 3× yük altında; `sv-platform`/`sv-audio-io` msvc hedefi için clippy (yalnız tür denetimi); deny (çevrim içi)/audit 0; 47 mutasyon (43 öldü, 1 eşdeğer, 4 gerçek boşluk). Windows CI 49031130590 (`636f7f7`) build + supply-chain **yeşil** (CI'da 667 test); **hiçbir test Win32 kabuğunu (pencere, Raw Input, kanal, tray) çalıştırmıyor**. Gerçek donanım/oyun: ÇALIŞTIRILMADI (T011-GC).
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| Y1 | YÜKSEK | PTT basılıyken yükseltilmiş pencereye ya da güvenli masaüstüne (UAC) geçilirse bırakma olayı gelmez; mikrofon açık kalır | 1. düzeltme turu: `InputLost` + masaüstü değişimi kancası + basılı tutma bekçisi; her girdi kaybı kapalı kapıyla biter |
+| O1 | ORTA | Tray simgesi oluşturulamasa da pencere gizlenebiliyor | 1. düzeltme turu |
+| O2 | ORTA | İkinci örneğin kanal istemcisi kimliğe bürünmeyi sınırlamıyor; adı her yerel kullanıcı önceden alabilir | 1. düzeltme turu (`SECURITY_IDENTIFICATION`) |
+| O3 | ORTA | Taşınabilir kip `secrets.bin`'i de exe klasörüne taşıyor (devralınan ACL) | **Entegratör kararı:** sırlar her zaman `%APPDATA%\SefaVoice` altında; taşınabilir kip yalnız sır içermeyen dosyaları taşır ([SECURITY §2](SECURITY.md)) |
+| D1–D7 | DÜŞÜK | Kapanış sırası; çıkışta kanal thread'i takılabilir; oturum thread'i ölürse 10 ms'lik döngü; Raw Input/winit sıra bağımlılığı; öne getirmede sahte Alt; yeniden eşitleme boşlukları; 4 test boşluğu | 1. düzeltme turu |
+
+**T011 — 1. düzeltme turu:** `b765480`, birleştirme `e344c2e`. **2. inceleme (ayrı `sv-reviewer`, aralık `b6ea0d1..e344c2e`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 5 (T011-D1…5).** Y1, O1–O3, D1–D7 kapandı (kod ve birim testi düzeyinde).
+
+İncelemecinin çalıştırdıkları (Linux bulut kabı, 4 vCPU): fmt/clippy 0; 695 test × 2 (1 yük altında); yeni testler 3×; msvc hedefi için `sv-platform`/`sv-audio-io` clippy (yalnız tür denetimi); deny (çevrim içi)/audit 0; 32 mutasyon (29 öldü, 3 yaşadı). Windows CI 49038419464 (`e344c2e`) build + supply-chain **yeşil** (704 test). Karışma olayı (başka ajanın mutasyon betiği bu worktree'de koştu) için artık arandı: kalıntı yok. **Win32 kabuğunu (pencere, kancalar, Raw Input, kanal, tray) yerelde de CI'da da hiçbir test çalıştırmıyor**; gerçek Windows davranışının tamamı ÇALIŞTIRILMADI (T011-GC).
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T011-D1 | DÜŞÜK | LL-hook yolunda "bırakma asla bastırılmaz" test edilmiyor | Ertelendi → T012 öncesi küçük tur |
+| T011-D2 | DÜŞÜK | `try_set_ptt_gate` `Full`/`Closed` eşlemesi testsiz | Ertelendi → aynı tur |
+| T011-D3 | DÜŞÜK (süreç) | `session.rs`'e görev dosyasındaki yasağa rağmen yazıldı | **Entegratör onayı vardı** (oturum içi, 2026-12-12): yalnız eklemeli `set_ptt_gate`/`set_ptt_config`/`try_set_ptt_gate`; görev dosyasına işlendi |
+| T011-D4 | DÜŞÜK | Kanal sunucusu PID denetimi kimlik doğrulama değil, derinlemesine savunma | Belge notu → aynı tur |
+| T011-D5 | DÜŞÜK | Bekçi/masaüstü/yükseltilmiş kaynaklı bırakmalar ayırt edilemiyor (sayaç yok) | Ertelendi → aynı tur (elle testte yanlış bırakmayı ölçmek için gerekli) |
+| T011-GC | — | Elle: fare yan tuşu PTT'si raw-input oyunda >5 s (bekçi kesmemeli); numpad tuşunda titreme; UAC/Win+L/yükseltilmiş pencerede kapanma; tray yokken gizlenmeme; ikinci örnek; çıkış süresi; taşınabilir kipte `secrets.bin` yeri; cihaz tak/çıkar, uyku, ağ değişimi | Kullanıcı (Windows'a dönünce) |
+
+**Karar (entegratör, 2026-12-12): T011 ACCEPTED (kısmi).**
+
+**T009 — bağlama + 1. düzeltme turu:** birleştirmeler `f1dfd9d`, `b6ea0d1`. **2. inceleme (ayrı `sv-reviewer`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, ORTA 3, DÜŞÜK 3.** O1–O4, D1, D3, D4 kapandı; D2 kısmen. Çalıştırdıkları: fmt/clippy 0; 670 test × 2 (1 yük altında); `call --adapt --expect-clean` 3/3 CLEAN (temiz yolda uyarlama hiçbir şey yapmıyor — uyarlamayı sınamaz); deny/audit 0; 24 mutasyon (11 öldü, 13 yaşadı); Windows CI 49036874464 (`b6ea0d1`) **yeşil**. Benzetim, gerçek ağ değil.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| Y1 | YÜKSEK | O4 düzeltmesinin (hızlı küçültme) getirdiği gerileme: 4,5–20 s aralıklı tekrarlayan gecikme patlamalarında hedef salınıyor; gizleme/atma/esnetme ≈10–60× artıyor (ör. 6 s'de bir +200 ms: 16 → 991) | 2. düzeltme turu. **Entegratör kararı:** önce doğal ses; hızlı toparlanma ancak buna zarar vermiyorsa kalır |
+| O1 | ORTA | Uygulamada uyarlama açık, çalışma zamanında kapatma anahtarı yok | Ayar dosyasına anahtar (T011 ayar deposu) — T009 2. turundan sonra küçük entegrasyon adımı |
+| O2 | ORTA | Yeni mantıkta 13 mutant yaşadı (10'u anlamlı) | 2. düzeltme turu |
+| O3 | ORTA | ≤5 s sınırında pay yok (birçok durumda tam 5000 ms) | 2. düzeltme turu |
+| D1–D3 | DÜŞÜK | Yeniden gönderme testi sabite ölçekleniyor; `path_stats` her tikte; uyumsuzluk yalnız bitrate'te aranıyor | 2. düzeltme turu |
+
+Yoklama maliyeti (kalıcı darboğaz, benzetim): 16 s üst sınır başlangıç değeri olarak kalır; her yoklamanın maliyeti düşürülür (ilk kuyruk örneğinde vazgeç). Bu, T009'un **ikinci** başarısız incelemesidir; üçüncüsü blocker + çözüm planı demektir.
+
+**T011-D + uyarlama anahtarı (küçük entegrasyon turu, 2026-12-13):** birleştirme `020ad18`. **Dar inceleme (ayrı `sv-reviewer`, aralık `12dcff0..020ad18`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 2.** T011-D1, D2, D4, D5 ve T009 2. inceleme O1 (kapatma anahtarı: `settings.toml` `[platform] adaptive_network`, varsayılan açık) kapandı. PTT bekçisi artık art arda 2 "basılı değil" okumasında bırakır (kaybolan bırakmada mikrofon en kötü ≈500 ms açık; önce ≈250 ms); masaüstü değişimi/oturum/yükseltilmiş pencere yine anında. Çalıştırdıkları (Linux): fmt/clippy 0; 721 test × 2 (1 yük altında); yeni testler 5×; msvc hedefi clippy; 15 mutasyon (14 öldü, 1 eşdeğer). **Windows CI 49045030738 (`020ad18`) KIRMIZI** — bu turun dokunmadığı bir T009 testi (`sv-tools` `call.rs` `adapt_disabled_by_default_and_reported_when_enabled`: `--adapt --loss 0.2` ile 6 s içinde FEC açılmadı, `steps_down=1 steps_up=1 fec_on=0`); diğer adımlar (fmt, check, clippy, release derleme, sv-app/sv-platform/session_ptt testleri, supply-chain) yeşildi; `call --expect-clean` adımları, dumpbin ve artifact atlandı. Nedeni T009 3. incelemesinde aranıyor; `020ad18` yeşil sayılmaz.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T011-D6 | DÜŞÜK | Ayar dosyasında tek yanlış tür tüm dosyayı geçersiz kılar → PTT kullanan kişi sessizce açık mikrofona düşer; kullanıcıya bildirim yok | T012: geçersiz/okunamayan ayar dosyası için görünür uyarı (ve mümkünse alan bazlı geri düşüş) |
+| T011-D7 | DÜŞÜK | Bekçi belgesi: "okunamayan durum" dalına bağlı tuşta ulaşılmaz; UIPI/masaüstü okuması "basılı değil" sayılır (2 okuma) | Belge düzeltmesi, T012 öncesi |
+| T011-D8 | DÜŞÜK | Bırakma nedeni sayaçlarını uygulamada gösteren yer yok; günlük düzeyi INFO olduğu için satır görünmez | T012: tanılama görünümü (elle test için gerekli) |
+
+**T009 — 2. düzeltme turu:** birleştirme `12dcff0`. **3. inceleme (ayrı `sv-reviewer`, aralık `5ff4544..12dcff0`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 3 (hepsi gerçek ağda ayar; biri bu turdan önce de vardı), DÜŞÜK birkaç.** Y1 (tekrarlayan patlamada salınım), O3, D1–D3 kapandı; O2 büyük ölçüde (32 mutant: 20 öldü, 12 yaşadı — sınır/temkinli yönde). Çalıştırdıkları (Linux bulut kabı, 4 vCPU; **benzetim**): fmt/clippy 0; 715 test × 2 (1 yük altında); uyarlama testleri × 3; `call --adapt --expect-clean` 3/3 CLEAN; deny (çevrim içi)/audit 0; kendi patlama desenleri (düzensiz aralık, eşik altı, değişen genlik, 121+ s aralık, patlama katarları, kayıpla birlikte, testere dişi, tıkanıklık + patlama): hiçbir desende yeni politika hem hızlı küçültme öncesi politikadan hem sabit T003'ten %0,2'den fazla kötü değil. Windows CI 49043532870 (`12dcff0`) **yeşil**.
+
+Kırmızı koşu 49045030738 (`020ad18`) için hüküm: **testteki zamanlama varsayımı** (koşucu takıldı: B 296 yerine 228 frame oynattı, derinlik 240 ms; `--local`'de kayıp B'nin alışında enjekte edilir, A yalnız saniyede bir üretilen rapordan öğrenir; 6 s'lik koşuda 3–4 rapor). FEC bloğu `decide` içinde ilk ve koşulsuz çalışır, 2. turda değişmedi → ürün hatası değil. Düzeltme: yalnız test (ayrı küçük tur).
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T009-D1 | ORTA | Yoklama vazgeçmesi 8 s'lik pencerenin tamamında tek RTT örneğiyle tetiklenir; sık takılan Wi-Fi'da (her saniye %20–30 olasılıkla +50–100 ms) hız 64 yerine 48 kbps'te kalır (benzetim: zamanın %27–65'i 64 kbps; önceki %80–97) | Ertelendi → T009-GC ayar turu (etki hafif: 48 kbps). Öneri: vazgeçmeyi yalnız ilk 2–3 örnekte kur |
+| T009-D2 | ORTA | Uzun darboğazdan (≥1 dk) sonra geri çekilme 120 s sürdüğünden jitter hedefi yavaş iner (≈+100 ms, ≈25 s) | Ertelendi → T009-GC. Bilinçli takas: önce doğal ses |
+| T009-D3 | ORTA | (Bu turdan önce de vardı) ≈65 kbps'lik dar bantta denetleyici 40 kbps'te 250 ms kalıcı kuyrukla takılır; oyun pingini etkiler | Ertelendi → T009-GC / T013 girdisi. Öneri: kuyruk boşalmıyorsa bir basamak daha in |
+| T009-D4 | DÜŞÜK | Yaşayan mutantlar (A9, A16, J9 için sabitleme testi); `reset()` geri çekilme durumunu korur (belgele); tek tük sıra dışı geç pakette derinlik hedefi izlemiyor | Ertelendi → T009-GC |
+| T009-GC | — | Elle (iki PC, gerçek ağ): 60 dk kayma; `clumsy` ile dinleme; gerçek tel bitrate; Wi-Fi'da `steps_down/steps_up` sayaçları; uzun yüklemeden sonra gecikme; neredeyse dolu çıkışta oyun pingi | Kullanıcı (Windows'a dönünce) |
+
+**Karar (entegratör, 2026-12-13): T009 ACCEPTED (kısmi).** Uygulamada uyarlama varsayılan açık; `settings.toml` `[platform] adaptive_network = false` ile kapatılır. Tüm sayılar benzetimdir.
+
+## T012 — Tam arayüz
+
+**1. inceleme (ayrı `sv-reviewer`, aralık `1419f65..b275844`, 2026-12-13): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 3, DÜŞÜK 8.** Çalıştırdıkları (Linux bulut kabı): fmt/clippy 0; 763 test × 2 (1 yük altında; `sv-app` 37); `sv-app` testleri ve SAS/istatistik testleri 5×; `sv-platform`/`sv-audio-io` msvc hedefi clippy 0 (`sv-app` msvc hedefi **ÇALIŞTIRILMADI** — `ring` için `lib.exe` yok); deny/audit 0; `Cargo.lock` aynı; 43 mutasyon (32 öldü, 11 yaşadı). Windows CI 49051625011 (`b275844`) **yeşil**. Arayüz hiçbir gerçek Windows makinede açılmadı (T012-GC, ÇALIŞTIRILMADI).
+
+Eski SAS onayının yeni bağlantıya gitmesi (T006-D3): denetçi motor durum makinesini izledi — onay yalnız etkin davetli bağlantıda işler; geçici bağlantı düşünce oturum `Idle`'a gider ve yeni yerel komut olmadan yeni bağlantı kurulamaz; komutlar tek FIFO kuyruğunda. **Pencere fiilen sıfır**; ancak değişmez örtük, gelecekteki bir motor değişikliği (otomatik yeniden dinleme vb.) sessizce açabilir.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| O1 | ORTA | Boru hattı yokken (cihaz açılamadı vb.) ölçülmeyen sayaçlar "—" yerine "0" | 1. düzeltme turu |
+| O2 | ORTA | Bağlantı değişiminden sonra tel bitrate'i ilk örnekte yanlış/"0" olabilir | 1. düzeltme turu |
+| O3 | ORTA | "Düşen kritik olay" yuvasının testi yok; dolu kuyrukta `InviteReady`/`ResponseReady` düşerse ekran "Davet hazırlanıyor…"da kalır | 1. düzeltme turu (test; yuva küçükse eklenir, değilse kalıntı olarak kaydedilir) |
+| D1 | DÜŞÜK | Geçici bağlantıda SAS kelimeleri her turda yeniden türetiliyor (≈50/s) | 1. düzeltme turu (önbellek) |
+| D2 | DÜŞÜK | Kimlik yenilenince Güven sayfası eski parmak izini gösteriyor | 1. düzeltme turu |
+| D3 | DÜŞÜK | Tuş atamada Escape testi eksik | 1. düzeltme turu |
+| D4 | DÜŞÜK | Çıkışta son ayar değişikliği sessizce kaybolabilir | 1. düzeltme turu |
+| D5 | DÜŞÜK | SAS ekranı yalnız Görüşme sayfasında | 1. düzeltme turu (sayfaya geç) |
+| D6 | DÜŞÜK | Platform iş parçacığı başarısızken "PTT açık mikrofona düştü" uyarısı yalnız Ayarlar'da | 1. düzeltme turu (üst şerit) |
+| D7 | DÜŞÜK | `SasView::for_tests` hata ayıklama derlemesinde görünür; `cargo test --release -p sv-app` derlenmez | Ertelendi (zararsız; CI debug koşar) |
+| D8 | DÜŞÜK | (Önceden de vardı) `start_session` ve küçük dosya/pano işleri arayüz iş parçacığında bekletiyor | Ertelendi → T013 |
+| T012-D9 | DÜŞÜK | SAS onayı komutunda bağlantı kimliği yok (`ConfirmSas(bool)`); şimdilik motor değişmezi koruyor | Motor regresyon testi 1. düzeltme turunda; `ConfirmSas { ok, epoch }` sv-core sözleşmesi ertelendi (entegratör sırası) |
+| T012-D10 | DÜŞÜK | DOĞRULANMADI: egui/winit Windows'ta sol/sağ Shift/Ctrl/Alt'ı tuş olayı olarak verir mi; CapsLock/NumLock/ScrollLock eşlemeleri ölü kod | T012-GC |
+| T012-E | — | Motorda karşılığı olmadığı için yok/kapalı: seviye çubuğu ve konuşma göstergesi, mikrofon testi ve ham/işlenmiş A/B (kabul kriteri **karşılanmadı**, kapsam kararıyla ertelendi), Windows ile başlat, `NsFallback` uyarısı, çalışırken cihaz/port değiştirme | Ayrı küçük görevler (entegratör sırası), T013'ten önce/sonra karar |
+| T012-GC | — | Elle: iki PC'de SAS (1,5 s, "Kelimeler farklı", gizliyken); tuş atama (yan tuşlar, sol/sağ değiştiriciler, basılıyken yeniden atama); gizli ve simge durumunda 5 dk CPU/GPU; ayarlar (cihaz, port, bozuk dosya, salt-okunur, çıkışta kayıt); istatistiklerin gerçek değerlerle karşılaştırılması; Güven sayfası; %100/%150 DPI; uyarı şeritleri | Kullanıcı (Windows'a dönünce) |
+
+**T012 — 1. düzeltme turu:** birleştirme `07764c4`. **2. inceleme (ayrı `sv-reviewer`, aralık `ac88880..07764c4`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 4.** O1–O3 ve D1–D6 kapandı; T012-D9 için motor regresyon testi eklendi. Çalıştırdıkları (Linux bulut kabı): fmt/clippy 0; 771 test × 2 (1 yük altında); dolu-kuyruk testi yük altında 12/12; 10 mutasyon (7 öldü, 3 yaşadı); `Cargo.lock` aynı. Yerelde **ÇALIŞTIRILMADI:** deny/audit (CI'da yeşil), `sv-app` msvc hedefi clippy. Windows CI 49055818855 (`07764c4`) **yeşil**.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T012-D11 | DÜŞÜK | `link_seq` artışının ve `pipeline_measured = true` atamasının motor tarafında testi yok (3 mutant yaşadı; kod doğru) | Ertelendi → T013 sonrası küçük test turu |
+| T012-D12 | DÜŞÜK | Kilit çekişmesi + aynı turda İptal/Yeni oda olursa kurtarılan eski oda kodu bir kare görünebilir (eski davet iptal edildiği için kabul edilemez; okuma ile bulundu, yeniden üretilmedi) | Ertelendi; öneri: yuvaya kuşak sayacı |
+| T012-D13 | DÜŞÜK | Çıkışta yazıcı ≈0,5 s meşgulse son ayar değişikliği kaybolur (artık tek satır uyarıyla) | Ertelendi; asıl düzeltme `settings_saver.rs` ister |
+| T012-D9 | DÜŞÜK | Geç onay testi yalnız "bağlantı düştükten sonra" durumunu sabitler; `ConfirmSas { ok, epoch }` açık kalır | Ertelendi (sv-core, entegratör sırası) |
+
+**Karar (entegratör, 2026-12-13): T012 ACCEPTED (kısmi).** Açık kalanlar: T012-D7…D13, T012-E (mikrofon testi/seviye çubuğu vb. — "mikrofon testi ağ olmadan çalışır" kabul kriteri **karşılanmadı**, ertelendi), T012-GC (tüm elle kontrol listesi — arayüz gerçek Windows'ta hiç açılmadı).
+
+## T013-A — Sertleştirme ve paketleme (bulutta yapılabilen kısım)
+
+Birleştirme `c101c3a`. Entegratör onayı: `cargo-about` 0.9.3 (MIT OR Apache-2.0) yalnız CI aracı, sürümü sabit, workspace bağımlılığı değil. Uygulayıcının kapattığı açık: `sefavoice.exe` panik kancası kurmuyordu ve üçüncü taraf log hedeflerini (IP içeren `quinn_udp` uyarıları) süzmüyordu → `applog.rs` (süzgeç, dönen dosya, yük okumayan panik kancası).
+
+**1. inceleme (ayrı `sv-reviewer`, aralık `3a8fdce..c101c3a`, 2026-12-13): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, ORTA 2, DÜŞÜK 7.** Çalıştırdıkları (Linux): fmt/clippy 0; 775 test × 2 (1 yük altında); T006-D5 testi yük altında 5/5 (uygulayıcı: 40/40 ve 30/30); deny (çevrim dışı)/audit 0; 9 mutasyon (7 öldü, 1 eşdeğer, 1 yaşadı). PowerShell betikleri ve MSVC bağlama yerelde **ÇALIŞTIRILMADI**. **Windows CI 49058680138 (`c101c3a`) KIRMIZI:** fmt/check/clippy/test/release derleme/`call --local` ve yeni `applog`/pano testleri yeşil; `cargo-about` kurulumu ve lisans üretimi yeşil; "Dagitim klasoru" adımı `check-pe` ile kaldı; dumpbin (dağıtım exe'si) ve artifact adımları atlandı.
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| Y1a | YÜKSEK | Dağıtım exe'sinde libopus `__FILE__` yolu (CI kullanıcısının `.cargo` yolu) kalıyor; `/pathmap` işe yaramadı | 1. düzeltme turu (`/d1trimfile` + tanılama çıktısı); denetim kuralı gevşetilmez |
+| Y1b | YÜKSEK | Manifestte `requestedExecutionLevel` sayımı 2 — büyük olasılıkla sayım hatası (DOĞRULANMADI) | 1. düzeltme turu (öğe sayımı + manifest metnini yazdır) |
+| O1 | ORTA | Gömülü yazı tiplerinin (Hack, emoji-icon-font) telif bildirimleri `licenses/` içinde olmayabilir (artifact üretilmediği için DOĞRULANMADI) | 1. düzeltme turu |
+| O2 | ORTA | `SetDefaultDllDirectories(SYSTEM32)` bazı ekran kartı sürücülerinde pencerenin açılmasını engelleyebilir — DOĞRULANMADI | T013-GC (iki PC'de ilk açılış); açılmazsa yedek: `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` |
+| D1–D3, D5, D6 | DÜŞÜK | `about.toml` kabul listesi genel; log dosyası yeniden açılamayınca kalıcı kapanma; panik yolunda `try_lock` testi yok; betikte göreli yol; eski artifact yeniden eşlenmemiş exe yayımlıyor | 1. düzeltme turu |
+| T013-D4 | DÜŞÜK | Dağıtım dışı derlemelerde panik satırındaki dosya yolu derleyenin `.cargo` yolunu içerebilir | Ertelendi (belge notu); dağıtım exe'sinde yeniden eşleniyor |
+| T013-D7 | DÜŞÜK | (Önceden de vardı, şimdi daha pahalı) WASAPI ses iş parçacıkları akış başı/sonunda doğrudan log yazıyor; artık dosya kilidi + eşzamanlı yazma (dönüş sırasında bekleyebilir). Kare başına değil | Ertelendi → küçük ayrı tur (ADR-010: kilitsiz kuyruk) |
+| T013-D8 | DÜŞÜK | `clipboard::paste_text` düz `String` döndürüyor (`app.rs` ister) | Ertelendi |
+
+**T013-A — 1. düzeltme turu:** birleştirme `cc644da` (+ README `50c13a1`). **2. inceleme (ayrı `sv-reviewer`, aralık `cc3971b..50c13a1`): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, DÜŞÜK 1.** Çalıştırdıkları (Linux): fmt/clippy 0; 777 test × 2 (1 yük altında); deny/audit 0; 4 mutasyon (4 öldü). **Windows CI 49062795312 (`50c13a1`) KIRMIZI:** paketleme adımı C derlemesinden önce kaldı; artifact yok. Log'dan öğrenilen: `/pathmap` `__FILE__`'ı **değiştirmiyor**; `/d1trimfile` (iki biçimi de) derleniyor ve kırpıyor (yalnız deneme dosyasında; gerçek derlemede **ÇALIŞTIRILMADI**).
+
+| Bulgu | Önem | Özet | Karar |
+|---|---|---|---|
+| Y1 | YÜKSEK | Deneme derlemesi `target\dist`'i cargo'dan önce oluşturuyor; cargo 1.100 `CACHEDIR.TAG` olmayan dizinde `cargo clean`'i reddediyor → taze her koşuda betik kalıyor | 2. düzeltme turu |
+| D1 | DÜŞÜK | Deneme, asıl derlemeden farklı (eski) bir `cl.exe` seçebiliyor | 2. düzeltme turu |
+
+Y1b, O1, D1 (`about.toml`), D5, D6 kodda düzeltildi ama Windows'ta **doğrulanmadı** (adıma ulaşılamadı); D2, D3 doğrulandı. Bu, T013-A'nın **ikinci** başarısız incelemesidir; üçüncüsü blocker + çözüm planı demektir. Kök neden her iki turda da aynı: PowerShell/MSVC adımları bulutta koşturulamıyor, her deneme bir Windows CI turu.
+
+**T013-A — 2. düzeltme turu:** birleştirme `0c523ec` (yalnız `packaging/build-dist.ps1`). **3. inceleme (ayrı `sv-reviewer`, aralık `a9789b3..0c523ec`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 5.** **Windows CI 49065145927 (`0c523ec`) yeşil** — paketleme yolu ilk kez uçtan uca koştu (pwsh 7.6.10, MSVC 14.52.37025, opusic-sys Ninja ile). Log'dan: `/d1trimfile` gerçek derlemeye ulaştı (ring 16/16, CMakeCache'te var; deneme ile aynı `cl.exe`); `check-pe` tüm denetimler geçti — DependentLoadFlags 0x0800, manifest `asInvoker`/`uiAccess=false`/PerMonitorV2 (öğe sayısı XML=1, regex=1), simge, 8 yasak yolun hiçbiri exe'de yok; `cargo about` + 4 yazı tipi bildirimi; dağıtım exe'sinde VC/UCRT çalışma zamanı DLL'i yok; artifact `sefavoice-portable-windows-x64` (12 dosya, `SefaVoice.exe` 20 123 136 bayt). Yerelde yalnız fmt koşuldu (bu turda Rust değişmedi); diğer kapılar **yalnız CI'da** doğrulandı. Y1a, Y1b, O1, D5, D6, CACHEDIR ve `cl.exe` seçimi Windows CI'da kapandı.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T013-D9 | DÜŞÜK | Betiğin "ikinci koşu / temizle / etiketsiz dizini kaldır" dalları Windows'ta hiç koşmadı (CI hep taze dizin) | T013-GC: betiği art arda iki kez çalıştır |
+| T013-D10 | DÜŞÜK | Etiketsiz hedef dizini kaldırmada dar köşe durumları (ad denetimi, junction, dosya) — yalnız kasıtlı tuhaf `-TargetDir` ile | Ertelendi → küçük betik turu |
+| T013-D11 | DÜŞÜK | Depo/kullanıcı profili dışındaki özel `-TargetDir` kırpılmıyor ve yasak listede değil | Ertelendi → aynı tur |
+| T013-D12 | DÜŞÜK | `-TargetDir` deneme dizinini içerirse kafa karıştıran "ic hata" | Ertelendi → aynı tur |
+| T013-D13 | DÜŞÜK | `check-pe` BILGI etiketi yanıltıcı (Rust panik konumlarını sayıyor) | Ertelendi → aynı tur |
+| T013-GC | — | Elle: taşınabilir klasörü indir, `SHA256SUMS` doğrula, iki PC'de aç (O2: pencere her ekran kartında açılıyor mu); temiz Windows 10/11 ilk çalıştırma, SmartScreen/güvenlik duvarı kaydı, **Smart App Control (kullanıcı kararı)**; Process Monitor DLL denemesi; oyun etkisi (PresentMon, K/S/T, A/A) ve 60 dk oyun yükü; ≥1 saat fuzz | Kullanıcı (Windows'a dönünce) |
+
+**Karar (entegratör, 2026-12-13): T013-A ACCEPTED (kısmi).** T013'ün ölçüm ve gerçek cihaz kriterleri (oyun etkisi, 60 dk yük, temiz Windows, DLL ele geçirme kanıtı) **ÇALIŞTIRILMADI**; T013-GC kapanmadan "geçti" yazılmaz. Açık: O2, T013-D4, D7…D13.
+
+## T012-E — Arayüz eksikleri (seviye çubuğu, mikrofon testi, NS uyarısı, Windows ile başlat)
+
+Birleştirme `0db118f`. Entegratör onayları: `sv-platform` `windows` kasasına `Win32_System_Registry` özelliği ve `autostart` modül satırı; `sv-engine/lib.rs`'e `meter` ve `mic_test` modül satırları. `sv-core`, `pipeline.rs`, `session.rs` değişmedi; `Cargo.lock` aynı.
+
+**1. inceleme (ayrı `sv-reviewer`, aralık `cd1c73e..0db118f`, 2026-12-13): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 8.** Çalıştırdıkları (Linux): fmt/clippy 0; 813 test × 2 (1 yük altında); yeni testler yük altında 10×; deny/audit 0; 20 mutasyon (17 öldü, 3 yaşadı; ayırma enjeksiyonu `assert_no_alloc` ile yakalandı). **Windows CI 49071074494 (`0db118f`) yeşil** (829 test; `autostart::tests::registry_round_trip_in_scratch_hkcu_key` geçti; paketleme ve `check-pe` geçti). Gerçek mikrofon/cihazla hiçbir şey denenmedi.
+
+Bilinen sınır: **NS geri düşüş uyarısı bugünkü derlemede hiç tetiklenmez** (sonora `DeadlineFallback` bildirmez; `EngineEvent::NsFallback` gönderen yok) — T008-B ile anlam kazanır.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T012E-D1 | DÜŞÜK | `WatchedNs::reset` iletimi test edilmiyor | Küçük düzeltme turu |
+| T012E-D2 | DÜŞÜK | Mikrofon testinde eski sesi atma test edilmiyor (halka sınırlı) | Ertelendi |
+| T012E-D3 | DÜŞÜK | Test sürerken gelen aramada kısa örtüşme penceresi (paylaşımlı kip, 10 s sınır) | T012-GC + küçük düzeltme turu (durum değişiminde doğrudan durdur) |
+| T012E-D4 | DÜŞÜK | Pencere tepsiye gizlenince/Ayarlar'dan çıkınca test (ve kendini duyma) 10 s'ye kadar sürebilir (DOĞRULANMADI) | Küçük düzeltme turu |
+| T012E-D5 | DÜŞÜK | Görüşme boyunca, pencere oyunun arkasındayken de ≈15 fps yeniden çizim (önce 4 fps); CPU/GPU etkisi ölçülmedi | Küçük düzeltme turu: odak yokken yavaş hıza düş (öncelik: oyun FPS'i) |
+| T012E-D6 | DÜŞÜK | Kayıt yazma başarısız olunca kutu yanlış durumda ve kilitli kalıyor | Küçük düzeltme turu |
+| T012E-D7 | DÜŞÜK | Kayıt testi boş üst anahtar bırakıyor; temizlikte `assert!` | Küçük düzeltme turu |
+| T012E-D8 | DÜŞÜK | Belge yanlışı (`sqrt` kullanılıyor); NS izleyici taban çizgisi; test iş parçacığı MMCSS'siz | Belge → küçük tur; kalanı ertelendi |
+| T012-GC (ek) | — | Gerçek mikrofonla çubuk ve kendini duyma; Bluetooth; hoparlörde ötme; test sürerken gelen arama; Windows ile başlat (yeniden açılış, boşluklu/Unicode yol, taşınmış klasör); çubuğun oyun sırasında CPU/GPU etkisi; "konuşuyor" eşiği (−40/−46 dBFS, DOĞRULANMADI) | Kullanıcı (Windows'a dönünce) |
+
+**Karar (entegratör, 2026-12-13): T012-E ACCEPTED (kısmi).**
+
+**Küçük düzeltme turu (T012-E ve T013 düşük bulguları):** birleştirme `a6101cc`. **Dar inceleme (ayrı `sv-reviewer`, aralık `54f0607..a6101cc`): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 3.** T012E-D1, D3, D4, D5, D6, D7, D8 (belge) ve T013-D10…D13 kodda kapandı. Çalıştırdıkları (Linux): fmt/clippy 0; 818 test × 2 (1 yük altında); 10 mutasyon (7 öldü, 3 yaşadı — hepsi `app.rs` bağlama satırları). Yerelde **ÇALIŞTIRILMADI:** deny/audit (CI'da yeşil). **Windows CI 49075154255 (`a6101cc`) yeşil** (834 test; kayıt testi geçti; `check-pe` tüm denetimler geçti, yeni hedef dizini girdisi dahil; libopus `__FILE__` kalıntıları kırpılmış biçimde 61 adet, kullanıcı yolu yok). Pencere odağı, testin durması ve çubuğun oyundaki etkisi gerçek Windows'ta **denenmedi**.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T013-D14 | DÜŞÜK | Kullanıcı profilinin **üst** dizini `-TargetDir` verilirse yeniden eşleme sırası yüzünden kullanıcı adı denetimden kaçabilir (yalnız kasıtlı tuhaf argümanla; varsayılan ve CI etkilenmez) | Ertelendi → sonraki betik turu (hedef eşlemesini başa al) |
+| T012E-D9 | DÜŞÜK | Mikrofon testini durdurma çağrılarının (`app.rs`/`ui.rs` bağlama) birim testi yok | Ertelendi |
+| T012E-D10 | DÜŞÜK | `command_starts_call` `matches!` kullanıyor; yeni komut türü sessizce "arama başlatmaz" sayılır | Ertelendi (durum olayı yedek) |
+| T012-GC (ek) | — | Simge durumuna küçültülmüş pencere "gizli" sayılmıyor: yavaş hızda çizer, süren test devam eder | Elle bakılacak |

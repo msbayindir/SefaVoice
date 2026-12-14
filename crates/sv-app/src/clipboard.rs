@@ -17,6 +17,10 @@
 //! belgeye göre ardından `SetClipboardData` başarısız olabilir. Bu yüzden her yazmada
 //! yalnız mesaj alan (`HWND_MESSAGE`) geçici bir pencere sahip yapılır.
 //!
+//! Bellek (T006-D4): panoya yazılan UTF-16 ara tamponu, panoya verilemeyen global blok ve
+//! okunan ara kopyalar `write_volatile` + `compiler_fence` ile sıfırlanır ([`WipeOnDrop`];
+//! hata ve panik yolunda da).
+//!
 //! Hata ayrıntısı loglanmaz (davet metni hiçbir yerde loglanmaz).
 
 /// Pano hatası (ayrıntısız; sır içermez).
@@ -34,9 +38,31 @@ pub enum ClipboardError {
     Unsupported,
 }
 
+/// Sır taşıyan tamponu sıfırlar (T006-D4). Her eleman `write_volatile` ile yazılır ve ardından
+/// `compiler_fence` konur: derleyici bu yazmaları, tampon hemen ardından serbest bırakılsa
+/// bile "ölü yazma" diye atamaz. (Kendi kriptografimiz değil; yalnız bellek temizliği.)
+fn wipe<T: Copy + Default>(buf: &mut [T]) {
+    for x in buf.iter_mut() {
+        // SAFETY: `x` geçerli, hizalı ve yazılabilir bir `&mut T`'den gelir; `T: Copy` olduğundan
+        // eski değerin `Drop`'u yoktur.
+        unsafe { core::ptr::write_volatile(x, T::default()) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Düşerken içeriğini [`wipe`] ile sıfırlayan bayt tamponu. Her çıkış yolunu kapsar: erken
+/// `?` dönüşü, hata, panik (unwind).
+struct WipeOnDrop<B: AsMut<[u8]>>(B);
+
+impl<B: AsMut<[u8]>> Drop for WipeOnDrop<B> {
+    fn drop(&mut self) {
+        wipe(self.0.as_mut());
+    }
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::ClipboardError;
+    use super::{ClipboardError, WipeOnDrop, wipe};
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
@@ -130,14 +156,29 @@ mod imp {
         Ok(h)
     }
 
+    /// Panoya verilemeyen global bloğu önce sıfırlar, sonra serbest bırakır (hata yolu:
+    /// sır kopyası serbest bellekte kalmasın).
+    fn wipe_and_free(h: HGLOBAL, len: usize) {
+        // SAFETY: `h` bizim ve panoya verilmedi; kilit başarısızsa null döner.
+        let p = unsafe { GlobalLock(h) }.cast::<u8>();
+        if !p.is_null() {
+            // SAFETY: `p`, `global_copy`'nin ayırdığı en az `len` baytlık kilitli bloğu gösterir;
+            // başka referans yok.
+            wipe(unsafe { core::slice::from_raw_parts_mut(p, len) });
+            // SAFETY: yukarıda kilitlendi.
+            let _ = unsafe { GlobalUnlock(h) };
+        }
+        // SAFETY: sistem sahiplenmedi; bizde kaldı.
+        let _ = unsafe { GlobalFree(Some(h)) };
+    }
+
     fn set(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
         let h = global_copy(bytes)?;
         // SAFETY: pano açık ve boşaltıldı; başarıda belleğin sahibi sistemdir.
         match unsafe { SetClipboardData(format, Some(HANDLE(h.0))) } {
             Ok(_) => Ok(()),
             Err(_) => {
-                // SAFETY: sistem sahiplenmedi; bizde kaldı.
-                let _ = unsafe { GlobalFree(Some(h)) };
+                wipe_and_free(h, bytes.len());
                 Err(ClipboardError::Data)
             }
         }
@@ -163,13 +204,15 @@ mod imp {
         let [exclude, history, cloud] = formats()?;
         // UTF-16LE + NUL, tek ayırmada (DÜŞÜK-G): kapasite önceden hesaplanır, yeniden ayırma
         // olmaz; böylece sıfırlanmamış ara kopya kalmaz. Ara `Vec<u16>` de yok.
+        // T006-D4: tampon `WipeOnDrop` içinde — `Owner::new()?` dahil her çıkış yolunda
+        // (hata, panik) `write_volatile` + `compiler_fence` ile sıfırlanır.
         let units = text.encode_utf16().count().saturating_add(1);
-        let mut bytes: Vec<u8> = Vec::with_capacity(units.saturating_mul(2));
-        let start = bytes.as_ptr();
+        let mut bytes = WipeOnDrop(Vec::<u8>::with_capacity(units.saturating_mul(2)));
+        let start = bytes.0.as_ptr();
         for u in text.encode_utf16().chain(core::iter::once(0)) {
-            bytes.extend_from_slice(&u.to_le_bytes());
+            bytes.0.extend_from_slice(&u.to_le_bytes());
         }
-        debug_assert_eq!(start, bytes.as_ptr(), "tampon yeniden ayrıldı");
+        debug_assert_eq!(start, bytes.0.as_ptr(), "tampon yeniden ayrıldı");
         let owner = Owner::new()?;
         let r = (|| {
             let _open = Open::new(Some(&owner))?;
@@ -179,9 +222,9 @@ mod imp {
             set(exclude, &[0u8])?;
             set(history, &0u32.to_le_bytes())?;
             set(cloud, &0u32.to_le_bytes())?;
-            set(CF_UNICODETEXT.0.into(), &bytes)
+            set(CF_UNICODETEXT.0.into(), &bytes.0)
         })();
-        bytes.iter_mut().for_each(|b| *b = 0);
+        drop(bytes);
         // Pano kapandıktan sonra sahip pencere yok edilir; gecikmeli işleme (delayed
         // rendering) kullanılmadığından veri panoda kalır.
         drop(owner);
@@ -213,15 +256,19 @@ mod imp {
     pub fn paste_text() -> Result<String, ClipboardError> {
         let _open = Open::new(None)?;
         // Davet metni ≤ 512 karakter; çok büyük pano içeriği okunmaz.
-        let raw = read_raw(CF_UNICODETEXT.0.into(), 8 * 1024)?;
-        let units: Vec<u16> = raw
+        // Panodaki metin davet/yanıt kodu olabilir: ara kopyalar dönüşte sıfırlanır (T006-D4).
+        let raw = WipeOnDrop(read_raw(CF_UNICODETEXT.0.into(), 8 * 1024)?);
+        let mut units: Vec<u16> = raw
+            .0
             .as_chunks::<2>()
             .0
             .iter()
             .map(|c| u16::from_le_bytes(*c))
             .collect();
         let end = units.iter().position(|c| *c == 0).unwrap_or(units.len());
-        Ok(String::from_utf16_lossy(units.get(..end).unwrap_or(&[])))
+        let text = String::from_utf16_lossy(units.get(..end).unwrap_or(&[]));
+        wipe(&mut units);
+        Ok(text)
     }
 }
 
@@ -311,5 +358,57 @@ mod tests {
         assert_eq!(String::from_utf16_lossy(&units), text);
         assert_eq!(Clipboard::paste_text().unwrap(), text);
         println!("pano testi: üç hariç tutma biçimi + DWORD 0 + metin doğrulandı");
+    }
+}
+
+/// T006-D4: sıfırlama yardımcıları (platformdan bağımsız mantık; modül yalnız Windows'ta
+/// derlendiğinden bu testler Windows CI'da koşar).
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod wipe_tests {
+    use super::{WipeOnDrop, wipe};
+
+    #[test]
+    fn wipe_zeroes_u8_and_u16() {
+        let mut a = [0xA5u8; 37];
+        wipe(&mut a);
+        assert!(a.iter().all(|b| *b == 0));
+        let mut u = [0xBEEFu16; 9];
+        wipe(&mut u);
+        assert!(u.iter().all(|x| *x == 0));
+        let mut empty: [u8; 0] = [];
+        wipe(&mut empty);
+    }
+
+    fn early_error(buf: &mut [u8], fail: bool) -> Result<(), ()> {
+        let g = WipeOnDrop(buf);
+        assert_eq!(g.0[0], 0x5A);
+        if fail {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// Hata yolunda (erken dönüş) ve normal yolda tampon sıfırlanır.
+    #[test]
+    fn guard_wipes_on_error_and_success_paths() {
+        let mut buf = [0x5Au8; 64];
+        assert!(early_error(&mut buf, true).is_err());
+        assert!(buf.iter().all(|b| *b == 0), "hata yolunda sıfırlanmadı");
+        let mut buf = [0x5Au8; 64];
+        assert!(early_error(&mut buf, false).is_ok());
+        assert!(buf.iter().all(|b| *b == 0), "normal yolda sıfırlanmadı");
+    }
+
+    /// Panik (unwind) yolunda da sıfırlanır.
+    #[test]
+    fn guard_wipes_on_panic_path() {
+        let mut buf = [0x77u8; 16];
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = WipeOnDrop(&mut buf[..]);
+            panic!("test");
+        }));
+        assert!(r.is_err());
+        assert!(buf.iter().all(|b| *b == 0));
     }
 }

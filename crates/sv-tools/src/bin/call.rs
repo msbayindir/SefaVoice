@@ -9,6 +9,7 @@
 //! call --listen --secs 600               # davet üretir (stdout), bağlantıyı bekler
 //! call --connect 127.0.0.1:PORT          # daveti stdin'den okur, bağlanır
 //! call --local --ns light                # gönderen tarafta gürültü azaltma zinciri (T008)
+//! call --local --adapt --loss 0.1        # uyarlamalı jitter + bitrate/FEC (T009; varsayılan kapalı)
 //! ```
 //! Ayrıntılar: `call --help`. Çıktının sonundaki `summary` satırları PERFORMANCE.md'ye
 //! girilecek biçimdedir (donanım/Windows sürümü/cihaz elle eklenir).
@@ -31,10 +32,14 @@ use sv_audio_io::fake::{FakeBackend, FakeConfig, FakePacing, FakeSignal};
 use sv_core::audio::{AudioFrame, AudioStreamCounters, Direction};
 use sv_core::net::CloseCode;
 use sv_core::net::control::{Candidate, CandidateList};
+use sv_core::net::datagram::ReceiverReport;
 use sv_core::net::transport::{PathStats, Transport};
 use sv_core::pipeline::{NsMode, PipelineCommand, StageStatus, TxChain, TxContext, TxStage};
 use sv_dsp::chain::{DspConfig, DspControl, populate_tx_chain};
-use sv_engine::controller::{Controller, busy_retry_delay, describe_net_error};
+use sv_engine::adapt::{AdaptSettings, EncoderAdapter, sanitize_report};
+use sv_engine::controller::{
+    Controller, build_receiver_report, busy_retry_delay, describe_net_error,
+};
 use sv_engine::pipeline::{DeviceBackend, Pipeline, PipelineConfig, PipelineSnapshot};
 use sv_net::error::NetError;
 use sv_net::identity::Identity;
@@ -74,6 +79,9 @@ KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
                              cikis gecikmeli ham ses; uygulamadaki onay kutusu kapali);
                              light = HPF+NS(sonora)+AGC2+limiter (uygulama varsayilani).
                              Esanlamlilar: ham = raw, hafif = light
+  --adapt                    uyarlama acik (T009): uyarlamali jitter + bitrate/FEC
+                             uyarlayicisi (uygulama varsayilani). Yoksa kapali: sabit
+                             jitter hedefi, encoder sabit (T005 davranisi)
   --expect-clean             CLEAN degilse cikis kodu 2
   --verbose                  sv_* loglari DEBUG
   --diag-third-party         YALNIZ GELISTIRICI: ucuncu taraf kutuphane loglarini (quinn,
@@ -114,6 +122,8 @@ struct Args {
     /// Gönderen taraf DSP zinciri (`--ns raw|light`): zincirin kipi; `None` = zincir yok
     /// (`--ns none`, varsayılan, T005 davranışı).
     ns: Option<NsMode>,
+    /// Uyarlama (`--adapt`, T009): varsayılan kapalı (T005 davranışı).
+    adapt: bool,
     verbose: bool,
     diag_third_party: bool,
 }
@@ -141,6 +151,7 @@ impl Default for Args {
             threshold: 0.1,
             expect_clean: false,
             ns: None,
+            adapt: false,
             verbose: false,
             diag_third_party: false,
         }
@@ -204,6 +215,7 @@ fn parse_args(it: impl Iterator<Item = String>) -> Result<Option<Args>, String> 
             }
             "--threshold" => a.threshold = num(&val(&mut it, "--threshold")?, "--threshold")?,
             "--expect-clean" => a.expect_clean = true,
+            "--adapt" => a.adapt = true,
             "--ns" => {
                 a.ns = match val(&mut it, "--ns")?.as_str() {
                     "none" => None,
@@ -628,8 +640,9 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
         Some(b) => &mut **b,
         None => &mut *dev,
     };
-    let pb = Pipeline::start_split(&mut *null_b, render_b, cb, tb.inner().tx_wake_signal(), cfg)
-        .map_err(|e| format!("B pipeline: {e}"))?;
+    let mut pb =
+        Pipeline::start_split(&mut *null_b, render_b, cb, tb.inner().tx_wake_signal(), cfg)
+            .map_err(|e| format!("B pipeline: {e}"))?;
 
     let log = Arc::new(LatencyLog::new());
     if a.latency || a.ns.is_some() {
@@ -663,6 +676,36 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
 
     let mut ctl_a = Controller::new();
     ctl_a.attach(pa).map_err(|e| e.to_string())?;
+    // `--adapt` (T009): A'nın encoder'ı B'nin alıcı raporu + A'nın QUIC yol istatistiğiyle
+    // uyarlanır; B'nin (çalan taraf) jitter politikası uyarlamalı olur.
+    let mut adapter = if a.adapt {
+        let settings = AdaptSettings::default();
+        ctl_a
+            .set_jitter_policy_factory(settings.jitter_policy_factory())
+            .map_err(|e| format!("jitter politikasi: {e}"))?;
+        if pb
+            .send(PipelineCommand::ReplaceJitterPolicy(
+                settings.build_jitter_policy(),
+            ))
+            .is_err()
+        {
+            return Err("B jitter politikasi kurulamadi".into());
+        }
+        settings.encoder_adapter()
+    } else {
+        None
+    };
+    eprintln!(
+        "call: uyarlama: {}",
+        if adapter.is_some() { "acik" } else { "kapali" }
+    );
+    // B'nin alıcı raporu (yalnız `--adapt`): B'nin denetleyicisi yok; rapor buradan kurulur.
+    let mut b_report: Option<(Instant, PipelineSnapshot)> = None;
+    let mut b_report_seq = 0u16;
+    // A'nın uyarlayıcısının karar turlarında gördüğü kayıplı (≥ %10) rapor sayısı (yalnız araç
+    // ölçümü; `summary.a.adapt lossy_reports=`). Sayım karar turundan hemen önce, A'nın son
+    // aldığı rapora bakılarak yapılır: değişmeyen rapor yeniden sayılmaz.
+    let mut lossy = LossyReportCounter::default();
     eprintln!(
         "call: yerel gorusme basladi ({} s); mikrofon -> A -> QUIC -> B -> kulaklik",
         a.secs
@@ -679,6 +722,26 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
         ctl_a.poll();
         if let Some((seq, r)) = ctl_a.receiver_report(Instant::now()) {
             let _ = ta.send_receiver_report(seq, &r);
+        }
+        if let Some(ad) = adapter.as_mut() {
+            let now = Instant::now();
+            let snap = pb.snapshot();
+            match b_report {
+                Some((t, ref prev))
+                    if now.saturating_duration_since(t) >= Duration::from_secs(1) =>
+                {
+                    let r = build_receiver_report(prev, &snap, now.saturating_duration_since(t));
+                    let _ = tb.inner().send_receiver_report(b_report_seq, &r);
+                    b_report_seq = b_report_seq.wrapping_add(1);
+                    b_report = Some((now, snap));
+                }
+                Some(_) => {}
+                None => b_report = Some((now, snap)),
+            }
+            if ad.is_due(now) {
+                lossy.observe(ctl_a.pipeline().and_then(|p| p.snapshot().peer_report));
+            }
+            ad.tick(now, &mut ctl_a, Some(ta.path_stats()));
         }
         if Instant::now() >= next_status {
             next_status += Duration::from_secs(5);
@@ -714,6 +777,9 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
     );
     if a.loss == 0.0 && a.jitter_ms == 0 && sb.rx_concealed > 0 {
         totals.clean = false;
+    }
+    if let Some(ad) = adapter.as_ref() {
+        totals.lines.push(adapt_line("a", ad, Some(lossy.count)));
     }
     if a.latency {
         latency_lines(&log, &mut totals);
@@ -823,14 +889,32 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
         .map_err(|e| format!("dsp zinciri: {e}"))?;
     }
     eprintln!("call: gurultu azaltma (gonderen): {}", ns_label(a.ns));
+    let mut adapter = if a.adapt {
+        let settings = AdaptSettings::default();
+        ctl.set_jitter_policy_factory(settings.jitter_policy_factory())
+            .map_err(|e| format!("jitter politikasi: {e}"))?;
+        settings.encoder_adapter()
+    } else {
+        None
+    };
+    eprintln!(
+        "call: uyarlama: {}",
+        if adapter.is_some() { "acik" } else { "kapali" }
+    );
     let _ = ctl.announce_media_state(&mut transport);
     let s0 = ctl.pipeline().map(Pipeline::snapshot).unwrap_or_default();
     let p0 = transport.path_stats();
     let t0 = Instant::now();
     let end = t0 + Duration::from_secs(a.secs);
-    let why = call_loop(&mut ctl, &mut transport, end, |t, seq, r| {
-        let _ = t.send_receiver_report(seq, r);
-    })
+    let why = call_loop(
+        &mut ctl,
+        &mut transport,
+        end,
+        adapter.as_mut(),
+        |t, seq, r| {
+            let _ = t.send_receiver_report(seq, r);
+        },
+    )
     .await;
     if why == LoopEnd::Closed {
         eprintln!("call: baglanti kapandi");
@@ -854,9 +938,63 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
         p.stream_counters(Direction::Render),
         &mut totals,
     );
+    if let Some(ad) = adapter.as_ref() {
+        totals.lines.push(adapt_line("self", ad, None));
+    }
     ctl.stop_pipeline();
     transport.close(CloseCode::Normal);
     Ok(totals)
+}
+
+/// Kayıplı rapor eşiği (binde): A'nın FEC'i tek örnekle açtığı değer (`RateConfig` varsayılanı
+/// `fec_on_instant_permille`).
+const LOSSY_REPORT_PERMILLE: u16 = 100;
+
+/// `--local --adapt`: A'nın uyarlayıcısına karar turunda sunulan, kaybı ≥ %10 gösteren alıcı
+/// raporlarını sayar (araç ölçümü; ürün sayacı değil). Aynı rapor iki kez sayılmaz.
+#[derive(Debug, Default)]
+struct LossyReportCounter {
+    last: Option<ReceiverReport>,
+    count: u64,
+}
+
+impl LossyReportCounter {
+    /// Karar turundan hemen önce A'nın son aldığı rapor (`PipelineSnapshot::peer_report`).
+    fn observe(&mut self, latest: Option<ReceiverReport>) {
+        let Some(r) = latest else { return };
+        if self.last == Some(r) {
+            return;
+        }
+        self.last = Some(r);
+        if sanitize_report(&r).is_some_and(|l| l >= LOSSY_REPORT_PERMILLE) {
+            self.count = self.count.saturating_add(1);
+        }
+    }
+}
+
+/// `--adapt` özeti: uyarlayıcının karar sayaçları ve son parametreleri. `lossy_reports`
+/// (yalnız `--local`): uyarlayıcıya ulaşan kayıplı rapor sayısı ([`LossyReportCounter`]).
+fn adapt_line(tag: &str, ad: &EncoderAdapter, lossy_reports: Option<u64>) -> String {
+    let c = ad.controller();
+    let st = c.stats();
+    let p = c.current();
+    let lossy = lossy_reports.map_or(String::new(), |n| format!(" lossy_reports={n}"));
+    format!(
+        "summary.{tag}.adapt changes={} steps_down={} steps_up={} fec_on={} fec_off={} \
+         reports_ignored={} stale_report_evals={} send_failures={} final_bitrate_bps={} \
+         final_fec={} final_plp={}{lossy}",
+        st.changes,
+        st.steps_down,
+        st.steps_up,
+        st.fec_on,
+        st.fec_off,
+        st.reports_ignored,
+        ad.stale_report_evals(),
+        ad.send_failures(),
+        p.bitrate_bps,
+        p.fec,
+        p.packet_loss_perc
+    )
 }
 
 /// Görüşme döngüsünün bitiş nedeni.
@@ -873,11 +1011,15 @@ async fn call_loop<T: Transport + ?Sized>(
     ctl: &mut Controller,
     transport: &mut T,
     end: Instant,
+    mut adapter: Option<&mut EncoderAdapter>,
     mut send_report: impl FnMut(&mut T, u16, &sv_core::net::datagram::ReceiverReport),
 ) -> LoopEnd {
     while Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(100)).await;
         ctl.poll();
+        if let Some(ad) = adapter.as_deref_mut() {
+            ad.tick(Instant::now(), ctl, Some(transport.path_stats()));
+        }
         while let Some(ev) = transport.poll_event() {
             if let Some(sv_core::net::transport::TransportEvent::Closed { .. }) =
                 ctl.handle_transport(ev)
@@ -997,6 +1139,9 @@ mod tests {
         assert!(args(&["--bogus"]).is_err());
         assert_eq!(args(&[]).unwrap().unwrap().ns, None);
         assert_eq!(args(&["--ns", "none"]).unwrap().unwrap().ns, None);
+        // T009-W: uyarlama yalnız `--adapt` ile açılır.
+        assert!(!args(&[]).unwrap().unwrap().adapt);
+        assert!(args(&["--adapt"]).unwrap().unwrap().adapt);
         for (v, m) in [
             ("raw", NsMode::Raw),
             ("ham", NsMode::Raw),
@@ -1093,7 +1238,7 @@ mod tests {
             .unwrap();
         let start = Instant::now();
         let end = start + Duration::from_secs(30);
-        let why = rt.block_on(call_loop(&mut ctl, &mut t, end, |_, _, _| {}));
+        let why = rt.block_on(call_loop(&mut ctl, &mut t, end, None, |_, _, _| {}));
         assert_eq!(why, LoopEnd::Closed);
         assert!(
             start.elapsed() < Duration::from_secs(5),
@@ -1107,6 +1252,7 @@ mod tests {
             &mut ctl,
             &mut t,
             Instant::now() + Duration::from_millis(150),
+            None,
             |_, _, _| {},
         ));
         assert_eq!(why, LoopEnd::Deadline);
@@ -1216,6 +1362,72 @@ mod tests {
             .and_then(|n| n.parse().ok())
             .unwrap();
         assert!(matched >= 3, "{line}");
+    }
+
+    #[test]
+    fn adapt_disabled_by_default_and_reported_when_enabled() {
+        // Varsayılan (bayraksız): uyarlama satırı yok (T005 davranışı).
+        let t = run_local_blocking(&fake_args(&["--secs", "2"]));
+        assert!(
+            !t.lines.iter().any(|l| l.contains(".adapt ")),
+            "{:?}",
+            t.lines
+        );
+        // `--adapt --loss 0.2`: B'nin raporu kaybı gösterir, A FEC'e geçer. Kayıp B'nin alımında
+        // enjekte edilir; A kaybı yalnız B'nin saniyede bir kurulan raporundan öğrenir. Yavaş
+        // (yük altındaki) koşucuda çok az rapor A'ya ulaşabilir (Windows CI 49045030738). Bu
+        // yüzden iddia, A'nın uyarlayıcısına gerçekten ulaşan kayıplı rapor sayısına bağlıdır:
+        // ≥ 2 ulaştıysa FEC açılmış olmalı; daha azsa deneme tekrarlanır (en çok 3).
+        let mut attempts = Vec::new();
+        for _ in 0..3 {
+            let t = run_local_blocking(&fake_args(&["--secs", "12", "--adapt", "--loss", "0.2"]));
+            let line = t
+                .lines
+                .iter()
+                .find(|l| l.starts_with("summary.a.adapt "))
+                .unwrap_or_else(|| panic!("adapt satırı yok: {:?}", t.lines))
+                .clone();
+            let lossy = field_u64(&line, "lossy_reports");
+            if lossy >= 2 {
+                assert!(
+                    field_u64(&line, "fec_on") >= 1,
+                    "rapor ulaştı, FEC açılmadı: {line}"
+                );
+                if field_u64(&line, "fec_off") == 0 {
+                    assert!(line.contains("final_fec=true"), "{line}");
+                }
+                return;
+            }
+            eprintln!("yetersiz kayıplı rapor ({lossy}), yeniden deneniyor: {line}");
+            attempts.push(line);
+        }
+        panic!("hiçbir denemede ≥ 2 kayıplı rapor A'ya ulaşmadı: {attempts:#?}");
+    }
+
+    /// `key=N` alanını okur (yoksa test başarısız).
+    fn field_u64(line: &str, key: &str) -> u64 {
+        line.split_whitespace()
+            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{key} yok: {line}"))
+    }
+
+    #[test]
+    fn lossy_report_counter_counts_each_lossy_report_once() {
+        let r = |expected, received| ReceiverReport {
+            interval_ms: 1000,
+            expected,
+            received,
+            ..ReceiverReport::default()
+        };
+        let mut c = LossyReportCounter::default();
+        c.observe(None);
+        c.observe(Some(r(100, 80))); // %20
+        c.observe(Some(r(100, 80))); // aynı rapor: sayılmaz
+        c.observe(Some(r(100, 95))); // %5: kayıplı değil
+        c.observe(Some(r(100, 90))); // %10: sınırda, sayılır
+        c.observe(Some(r(0, 0))); // bilgi taşımıyor
+        assert_eq!(c.count, 2);
     }
 
     #[test]

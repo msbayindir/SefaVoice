@@ -152,3 +152,13 @@ bildir; ACCEPTED kararını bağımsız inceleme sonrası Fable verir.
 - Commit kimliği bulut oturumunda `Claude <noreply@anthropic.com>`; kişisel e-posta, gerçek ad, yerel kullanıcı yolu depoya/loglara yazılmaz.
 
 **Kullanıcı kararları (kalıcı):** T000–T014 için toplu kodlama onayı (aşamalar arası sorulmaz); depo herkese açık + MIT; kullanıcıyla sade, teknik olmayan Türkçe konuşulur. Durulacak yerler: SAC, iki-PC/kardeş testleri, modem/firewall/UPnP, yeni dış servis, ücret.
+
+### 2026-12-12 — sıra değişikliği (kullanıcı kararı)
+Kullanıcı Windows PC'sine uzun süre erişemeyecek: "uygulamayı tamamlayalım, sonra test eder, ona göre düzenleriz". M1 (T007) kapısı kodlamayı **artık bloke etmiyor**; sıra: T009 ∥ T011 → T008 kademe B → T012 → T013. Her görev kod + CI ile "ACCEPTED (kısmi)" olur; elle kriterler `…-GC` kalemleri olarak birikir ve kullanıcı dönünce topluca koşulur (T014 ile birlikte). `main` = `d432393` (PR #2, CI 49023757823 yeşil).
+
+## Güncel devir — 2026-12-13 (bulut oturumu; üsttekilerle çelişirse bu geçerlidir)
+- **Durum:** T009, T011, T012 ve T013-A **ACCEPTED (kısmi)**; hepsi yalnız `main-rqaht3` üzerinde (`main` = `d432393`, T008 kademe A'da kaldı; `main`'e birleştirme kullanıcının açık isteğiyle, PR ile). Son yeşil Windows CI: 49065145927 (`0c523ec`); taşınabilir klasör artifact'i `sefavoice-portable-windows-x64`.
+- **Hiçbir şey gerçek Windows makinede denenmedi.** Kullanıcı Windows'a dönünce topluca: T007 (M1 iki ev), T008-GC, T009-GC, T010-GC, T011-GC, T012-GC, T013-GC. İlk bakılacak: taşınabilir klasördeki exe iki PC'de açılıyor mu (T013 O2).
+- **Kullanıcı kararı bekleyenler (dönünce):** Smart App Control; kardeşin ağ türü; T008 kademe B (yapay zekâlı bastırma, yankı önleme).
+- **Bulutta yapılabilecek kalan iş:** T012-E (seviye çubuğu/konuşma göstergesi, mikrofon testi, Windows ile başlat, `NsFallback` uyarısı — [görev dosyası](tasks/T012E-arayuz-eksikleri.md)); küçük ertelenmişler (T012-D9…D13, T013-D7…D13, T009-D1…D4). Gerçek ağ ayarı gerektirenler (T009-D1…D3) ölçüm olmadan değiştirilmez.
+- **Süreç dersi:** PowerShell/MSVC adımları bulutta koşmaz; her deneme bir Windows CI turudur (≈25 dk). Betikler tanılama çıktısıyla yazılır; uygulayıcı `pwsh`'ı yalnız paket depolarından, sistem dışı kurar.

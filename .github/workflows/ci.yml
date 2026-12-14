@@ -26,6 +26,9 @@ jobs:
     name: build (windows)
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      # T013-A: lisans metni araci (dagitim klasoru); supply-chain'deki araclar gibi sabit surum.
+      CARGO_ABOUT_VERSION: "0.9.3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,15 +155,42 @@ jobs:
           "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
           exit 1
 
-      - name: dumpbin /dependents (VC runtime DLL olmamali)
+      # T009: ayni adim, uyarlama acikken (uyarlamali jitter + bitrate/FEC; temiz yerel yol).
+      - name: call --local --backend fake --adapt --expect-clean (3 denemede en az 2 CLEAN)
         if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $clean = 0
+          for ($i = 1; $i -le 3; $i++) {
+            "=== deneme $i/3"
+            $out = & cargo run --release --locked --offline -p sv-tools --bin call -- --local --backend fake --secs 10 --adapt --expect-clean 2>&1
+            $rc = $LASTEXITCODE
+            $out | ForEach-Object { "$_" } | Where-Object { $_ -like 'summary.*' }
+            "cikis kodu: $rc"
+            if ($rc -eq 0) {
+              $clean++
+              "CLEAN (deneme $i/3)"
+            } else {
+              "::warning title=call --adapt DIRTY::deneme $i/3 CLEAN degil (cikis kodu $rc); summary.* satirlari yukarida"
+            }
+            if ($clean -ge 2) { "GECTI: $clean CLEAN / $i deneme"; exit 0 }
+            if (($clean + (3 - $i)) -lt 2) { break }
+          }
+          "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
+          exit 1
+
+      # Statik CRT dogrulamasi (gelistirici derlemesi target/release/*.exe). Paketleme
+      # adimindan BAGIMSIZ: o kalsa da bu kapi kosar ve kendi sonucunu verir.
+      - name: dumpbin /dependents (VC runtime DLL olmamali; target/release)
+        if: (success() || failure()) && steps.release.outcome == 'success'
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
           if (-not $dumpbin) { throw "dumpbin bulunamadi" }
           $bad = 0
-          $exes = Get-ChildItem target/release -Filter *.exe
+          $exes = @(Get-ChildItem target/release -Filter *.exe)
           if ($exes.Count -eq 0) { throw "release exe yok" }
           foreach ($exe in $exes) {
             "=== $($exe.Name) ($($exe.Length) bayt)"
@@ -176,15 +206,91 @@ jobs:
           }
           if ($bad -gt 0) { exit 1 }
 
+      # T013-A: cargo-about yalniz lisans metni uretir; workspace bagimliligi degildir. Ayri,
+      # acik, surumu sabit kurulum adimi (supply-chain'deki cargo-deny/cargo-audit gibi);
+      # paketleme betigi hicbir sey indirmez.
+      - name: cargo-about onbellegi
+        if: steps.release.outcome == 'success'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-about.exe
+          key: ci-tools-${{ runner.os }}-about-${{ env.CARGO_ABOUT_VERSION }}
+
+      - name: cargo-about kur (cargo install --locked, sabit surum)
+        if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          $have = (& cargo about --version 2>$null | Out-String).Trim()
+          if ($have -notmatch ([regex]::Escape($env:CARGO_ABOUT_VERSION) + '$')) {
+            cargo install --locked --force --features cli "cargo-about@$env:CARGO_ABOUT_VERSION"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          cargo about --version
+
+      # T013-A: tasinabilir dagitim klasoru. Betik `cargo build --release --locked --offline`
+      # (+ --remap-path-prefix, ayri hedef dizini target/dist), `cargo about generate --frozen`,
+      # SHA256SUMS ve packaging/check-pe.ps1 calistirir: DependentLoadFlags 0x800, gomulu
+      # manifest (asInvoker, PerMonitorV2, Windows 10/11), simge ve exe'de runner'in
+      # profil/calisma alani/CARGO_HOME yolunun OLMADIGI. Herhangi biri kalirsa adim kirmizi.
+      - name: Dagitim klasoru (packaging/build-dist.ps1, ag erisimi yok)
+        id: dist
+        if: steps.release.outcome == 'success'
+        shell: pwsh
+        run: |
+          "pwsh $($PSVersionTable.PSVersion) / $($PSVersionTable.OS)"
+          ./packaging/build-dist.ps1 -OutDir dist
+
+      # Dagitim exe'si (dist/SefaVoice/SefaVoice.exe): statik CRT + load config ozeti. Yalniz
+      # paketleme adimi basariliysa (exe ancak o zaman var).
+      - name: dumpbin /dependents + /loadconfig (dagitim exe'si)
+        if: steps.dist.outcome == 'success'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin bulunamadi" }
+          $distExe = 'dist/SefaVoice/SefaVoice.exe'
+          if (-not (Test-Path -LiteralPath $distExe)) { throw "$distExe yok" }
+          $bad = 0
+          "=== SefaVoice.exe ($((Get-Item -LiteralPath $distExe).Length) bayt)"
+          $out = & $dumpbin /nologo /dependents $distExe
+          $rc = $LASTEXITCODE
+          $out
+          if ($rc -ne 0) { "HATA: dumpbin cikis kodu $rc"; $bad++ }
+          elseif (-not ($out | Select-String -SimpleMatch 'Image has the following dependencies')) {
+            "HATA: bagimlilik listesi okunamadi"; $bad++
+          } elseif ($out | Select-String -Pattern '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)') {
+            "HATA: dagitim exe'si VC/UCRT calisma zamanina bagli"; $bad++
+          }
+          # Load config ozeti (bilgi amacli; dumpbin metin bicimine baglanmamak icin asil
+          # DependentLoadFlags denetimi check-pe.ps1'de PE'den okunur).
+          "=== dumpbin /loadconfig (Dependent/Guard satirlari)"
+          $lc = & $dumpbin /nologo /loadconfig $distExe
+          if ($LASTEXITCODE -ne 0) { "HATA: dumpbin /loadconfig cikis kodu $LASTEXITCODE"; $bad++ }
+          $lc | Select-String -Pattern '(?i)(depend|guard flags)' | ForEach-Object { "$_" }
+          if ($bad -gt 0) { exit 1 }
+
       # T007 hazirligi: derlenmis programlar indirilebilsin. Yalniz onceki tum adimlar
       # basariliysa (varsayilan `success()`): kirmizi derleme dagitilmaz.
-      - name: Derlenmis programlari yukle (sefavoice.exe, call.exe)
+      # GELISTIRICI derlemesi (T013-A): yol yeniden eslemesi yok, hash'i dagitim exe'sinden
+      # farkli; kullaniciya verilecek olan `sefavoice-portable-windows-x64`'tur.
+      - name: Gelistirici derlemesini yukle (sefavoice.exe, call.exe; dagitim icin DEGIL)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sefavoice-windows-x64
+          name: sefavoice-dev-windows-x64
           path: |
             target/release/sefavoice.exe
             target/release/call.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      # T013-A: kullaniciya verilecek tasinabilir klasor (SefaVoice.exe, licenses/, BENIOKU,
+      # SHA256SUMS). Yalniz tum onceki adimlar basariliysa.
+      - name: Tasinabilir dagitim klasorunu yukle (dist/SefaVoice)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sefavoice-portable-windows-x64
+          path: dist/
           if-no-files-found: error
           retention-days: 30
 

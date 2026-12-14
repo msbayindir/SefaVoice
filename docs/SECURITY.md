@@ -19,7 +19,7 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 | Eşin son bilinen adresleri (en çok 4; kullanıcı onayı 2026-12-07) | Aynı DPAPI dosyası (kayıt v2) | Loglanmaz; "eşi unut", kimlik yenileme ve eş değişimi siler. Aynı Windows kullanıcısı altındaki yazılım okuyabilir (#11 ile aynı sınır) → eşin IP geçmişi açığa çıkar |
 | Davet sırrı (16 B) | Yalnızca bellek | 5 dk ömür, tek katılımcı anahtarına bağlanır, yeniden başlatmada yok olur |
 | Ses içeriği | Yalnızca bellek, aktarımda TLS | Diske yazılmaz |
-| Ayarlar | `%APPDATA%\SefaVoice` | Sır içermez |
+| Ayarlar | `%APPDATA%\SefaVoice` | Sır içermez. Taşınabilir kipte (exe yanında `SefaVoice.portable`) yalnız **sır içermeyen** dosyalar `SefaVoice-data\` altına taşınır; `secrets.bin` (kimlik anahtarı, sabitlenmiş eş, son adresler) her zaman `%APPDATA%\SefaVoice` altında kalır (T011 O3, 2026-12-12) |
 
 **Güven çıpası:** davetin paylaşıldığı bant dışı kanal (ör. WhatsApp) ve kardeşlerin birbirinin sesini tanıması. Bu açıkça kullanıcıya söylenir.
 

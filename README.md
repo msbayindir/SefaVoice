@@ -51,7 +51,10 @@ Each item below is implemented, independently reviewed, and green on Windows CI.
 | External address lookup | Optional single STUN query (off by default, opt-in each launch; default server `stun.cloudflare.com:3478`, editable) |
 | Noise reduction | Classical DSP chain (high-pass → noise suppression → gain control → limiter), on by default, switchable during a call; measured on synthetic signals only so far |
 | Controls | Mute and deafen, with the rule that nothing captured while muted is ever sent |
-| Minimal UI | A small native window (egui) |
+| Bad networks | Adaptive jitter buffer, bitrate steps (64 → 24 kbit/s) and Opus FEC; tuned in simulation only, can be switched off in the settings file |
+| Push-to-talk & Windows shell | Push-to-talk on a keyboard key or mouse side button (closes the microphone when focus moves to an elevated window or the lock screen), system tray, single instance, optional start with Windows (off by default) |
+| Full UI | Native window (egui) with call, settings, trust, statistics and diagnostics pages; device selection, microphone level meter, offline microphone test; unmeasured values are shown as "—" |
+| Packaging | Portable folder built by CI: statically linked exe, embedded manifest (no elevation), hardened DLL search, third-party license notices, SHA-256 list; no local build paths in the binary |
 
 Real-device evidence so far is a single machine: a 30-minute local loopback run with zero underruns, overruns, or missed deadlines. Details and method: [docs/HANDOFF.md](docs/HANDOFF.md).
 
@@ -59,9 +62,9 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 
 - **A real two-home internet call** (milestone M1) — pending manual testing.
 - **AI-assisted noise suppression and echo cancellation** — after M1. The classical chain has not been listened to on a real microphone yet.
-- Adaptive jitter / bitrate / FEC for bad networks.
-- Push-to-talk, system tray, start with Windows.
-- The full UI, hardening, packaging, and code signing.
+- **Any run of the full UI, push-to-talk, tray or the portable folder on a real Windows PC.** They are tested in automation only; the manual checklists are still open.
+- Game impact (ping/FPS) measurement, and tuning of the adaptive network logic on a real connection.
+- Code signing and an installer.
 
 ## ⚠️ Known limits
 
@@ -73,7 +76,7 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 
 ## 🚀 Try it
 
-Pre-release builds are produced by CI: open the latest green **ci** run under [Actions](../../actions) and download the `sefavoice-windows-x64` artifact (`sefavoice.exe` and the `call.exe` test tool). Artifacts expire after 30 days and need a GitHub login.
+Pre-release builds are produced by CI: open the latest green **ci** run under [Actions](../../actions) and download the `sefavoice-portable-windows-x64` artifact: a folder with `SefaVoice.exe`, a read-me (`BENİOKU.txt`, Turkish), license notices and a `SHA256SUMS` file. (`sefavoice-dev-windows-x64` is a developer build with the `call.exe` test tool.) Artifacts expire after 30 days and need a GitHub login.
 
 Both people must use the same build.
 

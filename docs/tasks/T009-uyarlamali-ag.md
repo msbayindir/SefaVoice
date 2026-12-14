@@ -1,6 +1,6 @@
 # T009 — Uyarlamalı jitter buffer, bitrate/FEC ve saat kayması
 
-**Durum:** PLANNED
+**Durum:** ACCEPTED (kısmi) — 2026-12-13, `main-rqaht3` `12dcff0` (+ kapatma anahtarı `020ad18`), CI 49043532870; iki-PC/gerçek ağ kriterleri ÇALIŞTIRILMADI ([REVIEW](../REVIEW.md) T009-GC, T009-D1…4)
 
 ## Amaç
 Ağ koşullarına göre jitter buffer hedefini, Opus profilini/bitrate'ini ve FEC'i uyarlamak; iki makinenin saat kaymasını telafi etmek; oyun pingini korumak için trafiği sınırlı tutmak.
@@ -16,6 +16,14 @@ T007. T012 bunu bekler. T008, T010, T011 ile paralel.
 
 ## Yetkili dosyalar/modüller
 `crates/sv-jitter/**`, `crates/sv-codec/**`, `crates/sv-dsp-core/**`, `crates/sv-engine/src/adapt.rs`. `sv-net`'e ve `pipeline.rs`'e **yazılmaz**; `Transport` API'si, `EncoderControl` ve `JitterPolicy` kullanılır.
+
+### Kapsam ve sıra kararı (entegratör, 2026-12-12 — bağlayıcı)
+Kullanıcı kararı (2026-12-12): Windows PC'ye uzun süre erişim yok; uygulama önce tamamlanır, gerçek cihaz/iki-PC testleri sonra topluca yapılır ve ona göre ayar çekilir. Bu yüzden "T007 kabul edilmiş" önkoşulu **kaldırıldı** (plan sapması).
+- Kabul: kod + CI (tohumlu bozma matrisi, sahte saat). İki-PC kriterleri (60 dk kayma, `clumsy` dinleme, gerçek tel bitrate) **T009-GC** olarak kullanıcıya kalır; `ÇALIŞTIRILMADI` yazılır.
+- Kayma denetleyicisinin "gerçek iki-makine verisiyle ayarı" yapılamaz: yalnız benzetimle sağlamlık gösterilir, katsayılar bir ayar noktasında toplanır (sonradan kolay değişsin).
+- ViSQOL yok (araç/veri yok): eşik önerisi yalnız sentetik SI-SDR / PLC oranı üzerinden; gerçek konuşma eşiği T009-GC.
+- Spike'lar (neteq, DRED): yalnız scratch dizininde, depoya bağımlılık **eklenmez**; `Cargo.lock` değişmemeli. Sonuç rapora.
+- Ek yetkili dosya: `crates/sv-engine/tests/**` (yalnız yeni uyarlama testleri). `crates/sv-app/src/**` yalnız politika fabrikasının bağlanması için (tek çağrı); T011 de `sv-app`'e yazdığından bu bağlama **entegratör sırasıyla** yapılır: implementer diff önerir, uygulamaz.
 
 ## İlgili ADR
 [004](../adr/ADR-004-codec.md), [006](../adr/ADR-006-jitter-ve-saat.md), [001](../adr/ADR-001-transport.md); [ARCHITECTURE §7](../ARCHITECTURE.md)
@@ -43,7 +51,7 @@ Karşıdan gelen rapor güvenilmeyen girdidir: değerler sınırlandırılır, k
 ## Kabul kriterleri
 - [ ] %1/3/5/10 rastgele ve burst kayıpta PLC oranı ≤ enjekte kayıp + 1 puan; FEC açıkken daha düşük (sayılarla).
 - [ ] Underrun 0; hiçbir kuyruk yapılandırılmış sınırını aşmıyor (iddia testleri).
-- [ ] Bozma kalkınca 5 s içinde bitrate toparlanmaya başlıyor; salınım yok (histerezis testi).
+- [ ] Bozma kalkınca bitrate toparlanmaya başlıyor: ≈30 s'den kısa bozulmadan sonra ≤5 s; uzun darboğazdan sonra ≤ `up_hold_max_ms` (16 s) + 3 s; salınım yok (histerezis testi). *(Entegratör kararı 2026-12-12, plan sapması — gerekçe [REVIEW](../REVIEW.md) T009 O3.)*
 - [ ] 60 dk iki-PC testinde jitter buffer derinliği hedefin ±10 ms içinde.
 - [ ] Ölçülen tel bitrate her profilde raporlandı; oyun pingine etkisi için T013'e girdi sağlandı.
 - [ ] ViSQOL/SI-SDR alt eşik önerisi sayıyla teslim edildi.
