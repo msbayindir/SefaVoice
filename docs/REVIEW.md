@@ -561,3 +561,127 @@ Bilinen sınır: **NS geri düşüş uyarısı bugünkü derlemede hiç tetiklen
 | T012E-D9 | DÜŞÜK | Mikrofon testini durdurma çağrılarının (`app.rs`/`ui.rs` bağlama) birim testi yok | Ertelendi |
 | T012E-D10 | DÜŞÜK | `command_starts_call` `matches!` kullanıyor; yeni komut türü sessizce "arama başlatmaz" sayılır | Ertelendi (durum olayı yedek) |
 | T012-GC (ek) | — | Simge durumuna küçültülmüş pencere "gizli" sayılmıyor: yavaş hızda çizer, süren test devam eder | Elle bakılacak |
+
+## T015 — macOS (Apple Silicon) deneme sürümü — yalnız `main-mac-trial` dalı
+
+Birleştirmeler: `bec56d2` (T015-A ses), `01f6ac2` (T015-B uygulama). Entegratör onayları: yeni bağımlılık `security-framework =3.7.0` (yanında `security-framework-sys 2.17.0`, `core-foundation 0.10.1`; derleme anında indirme yok); `sv-app`'e macOS için doğrudan `objc2 =0.6.5`, `objc2-foundation =0.3.2`, `objc2-app-kit =0.3.2` (kilit dosyasında zaten vardı); `sv-audio-io`'ya macOS için `cpal` + `tracing`; `sv-secrets/lib.rs`'e `keychain` modül satırı; `deny.toml`/`about.toml`'a `aarch64-apple-darwin` hedefi.
+
+**1. inceleme (ayrı `sv-reviewer`, aralık `4891df2..01f6ac2`, 2026-12-14): FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 3, DÜŞÜK 8.** Neden: macOS CI işi kırmızı; paketleme hiç koşmadı.
+
+CI 49258581296 (`01f6ac2`):
+- **Windows işi yeşil** (868 test; `check-pe` tüm denetimler geçti) — gerileme yok. **supply-chain yeşil.**
+- **macOS işi (macos-15-arm64, macOS 15.8.3, Apple M1 sanal, Xcode 16.4) KIRMIZI.** Geçen adımlar: fmt, clippy `-D warnings`, sürüm derlemesi. İlk hata: `sv-dsp/tests/latency.rs` `hpf_matches_sonora`, fark 1.0166e-4 > 1e-4 (arm64 yuvarlama farkı; T015 öncesi test, mantık hatası değil). `cargo test` ilk hatada durduğu için `sv-engine`, `sv-net`, `sv-platform`, `sv-tools` testleri macOS'ta **ÇALIŞTIRILMADI**; arama testi, cargo-about, `build-app.sh`, codesign ve yükleme **ÇALIŞTIRILMADI** (çıktı dosyası yok).
+- macOS'ta gerçekten koşup geçenler: Anahtar Zinciri kaydet/oku/üzerine yaz/sil; pano gizli işareti + metin + uzunluk sınırı. CoreAudio duman testleri "ok" dedi ama çıktı gizli olduğundan gerçek akış mı atlama mı **DOĞRULANMADI**.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 852 test × 2 (1 yük altında); deny/audit 0; 17 mutasyon (16 öldü).
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-O1 | ORTA | macOS CI: tek test hatası sonraki tüm adımları ve kalan kasaları gizliyor | 1. düzeltme turu (`--no-fail-fast`, koşul düzeltmesi) |
+| T015-O2 | ORTA | CoreAudio testlerinde atlama görünmüyor | 1. düzeltme turu (`--nocapture` adımı) |
+| T015-O3 | ORTA | "Aygıt biçimi hiç değişmez" iddiası eksik: cpal akış açarken fiziksel biçimi (bit derinliği) ayarlayabilir; gerçekten değişip değişmediği **DOĞRULANMADI** | 1. düzeltme turu (belge) + T015-GC (Ses MIDI Ayarları'nda önce/sonra) |
+| T015-D1 | DÜŞÜK | Anahtar Zinciri hatasında "kayıt dosyası" diyen ileti | 1. düzeltme turu |
+| T015-D2 | DÜŞÜK | Mac'te sunulmayan özelliklerin kutuları kayıtlı ✓'yi gösteriyor | 1. düzeltme turu |
+| T015-D3 | DÜŞÜK | Pano yapıştırmada hata ayıklama derlemesinde panik yolu; yanlış yorum | 1. düzeltme turu |
+| T015-D4 | DÜŞÜK | Anahtar Zinciri testi başarısız olursa deneme kaydı kalıyor; boyut sınırı testle sabitlenmemiş | 1. düzeltme turu |
+| T015-D5 | DÜŞÜK | `main.rs` yorum yanlışı (ortam değişkeni Windows'ta da okunuyor, yok sayılıyor) | 1. düzeltme turu |
+| T015-D6 | DÜŞÜK | En düşük macOS sürümü 11.0 iddiası denenmedi (cpal 14.2+ API'lerine bağlanıyor olabilir) | 1. düzeltme turu: tanı çıktısı + BENIOKU'da DOĞRULANMADI |
+| T015-D7 | DÜŞÜK | `fatal_to_code`: `Backend(1..=5)` başka türe çözülür (bugün üretilmiyor) | Ertelendi |
+| T015-D8 | DÜŞÜK | `sv-dsp` `hpf_matches_sonora` arm64'te eşiği kıl payı aşıyor | 1. düzeltme turu (entegratör onayı: yalnız arm64'te eşik 3e-4; x86_64 aynı) |
+
+**1. düzeltme turu:** birleştirme `b048eb4` (bekleyen kulaklık/akış-kaybı eki `b876ed9` + düzeltmeler `8ed9d7a`). **2. inceleme (ayrı `sv-reviewer`, aralık `01f6ac2..b048eb4`, 2026-12-14): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, ORTA 2, DÜŞÜK 3.** T015-O1, O2, O3 (belge), D1…D5, D8 kapandı; D6 tanı çıktısı T015-O5'i ortaya çıkardı.
+
+CI 49265224287 (`b048eb4`): **Windows yeşil** (869 test, arama testleri 2/2 temiz, paketleme geçti); **supply-chain yeşil**; **macOS KIRMIZI**:
+- Geçenler: fmt, clippy, sürüm derlemesi; CoreAudio duman testleri **gerçek akışla** (sanal aygıt, 20/21 geri çağrı, 0 kesinti); Anahtar Zinciri ve pano; cargo-about; `build-app.sh` baştan sona (Info.plist, ad-hoc imza `codesign -v --strict`, yerel yol yok, SHA256SUMS); çıktı `sefavoice-macos-arm64-trial` yüklendi (7.480.373 bayt).
+- Testler: 818 geçti, **50 kaldı** — 42'si `127.0.0.N` (N≠1) adresleri macOS'ta olmadığı için (test ortamı), 8'i zamanlama.
+- `call --local --backend fake --expect-clean`: **2/2 KİRLİ** (çalma kesintisi ≈%35, canlılık zaman aşımı 9, bayat/atlanan gönderim çerçeveleri; süre aşımı 0). Aynı ikili Linux'ta temiz.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 859 test × 2 (1 yük altında); deny/audit 0; sürüm `call` 2/2 temiz; 11 mutasyon koşuldu, hepsi öldü (2 pano mutasyonu Linux'ta derlenmediği için **ÇALIŞTIRILMADI**).
+
+HPF farkının nedeni bulundu ve yeniden üretildi: başvuru kitaplığı (sonora) arm64'te birleşik çarp-topla (FMA) kullanıyor, bizim süzgeç kullanmıyor; x86_64'te `+fma` ile aynı 1.0165572e-4 çıktı. f64 başvuruya göre ikisi de ≤ 8.4e-5 (≈ −80 dBFS); duyulabilirlik **denenmedi**, beklenmiyor.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-Y1 | YÜKSEK | macOS'ta işlem hattı iş parçacıklarının önceliği yok; CI'da ses yolu kirli (uyku süreleri 100 ms+ aşıyor). Sanal koşucu etkisi mi gerçek M1'de de mi: **DOĞRULANMADI** | 2. düzeltme turu: QoS + zaman kısıtlı zamanlama (MMCSS'in macOS karşılığı, yalnız iki işlem hattı iş parçacığı), zamanlama tanı çıktısı; ADR-011 güncellenir |
+| T015-O4 | ORTA | 42 ağ testi macOS'ta koşamadı (geri döngü takma adresleri yok) | 2. düzeltme turu: yalnız CI koşucusunda `lo0` takma adları (ürün ve paketleme betiği ağ ayarına dokunmaz) |
+| T015-O5 | ORTA | İkili, macOS 14.2 API'sine zayıf olmayan bağla bağlı; en düşük sürüm 11.0 yazıyordu | 2. düzeltme turu: en düşük sürüm 14.2 |
+| T015-D9 | DÜŞÜK | Mikrofon testi akışı ölünce boşta "ses kayboldu" uyarısı takılı kalabilir | 2. düzeltme turu |
+| T015-D10 | DÜŞÜK | macOS'ta yeniden açma başarısız olursa otomatik yeniden deneme yok; uyarı metni deneme vaat ediyor | 2. düzeltme turu: metin; otomatik deneme ertelendi |
+| T015-D11 | DÜŞÜK | HPF test eşiği mimariye göre seçiliyor, FMA'ya göre değil | 2. düzeltme turu |
+
+Bu, T015'in 2. başarısız incelemesi; 3.'sü olursa kör döngü yerine engel + çözüm planı yazılır.
+
+**2. düzeltme turu:** birleştirme `0769961`. Entegratör onayları: `sv-audio-io`'ya macOS için doğrudan `libc =0.2.191` (kilit dosyasında vardı; tek kenar eklendi), `mac_thread` modül satırı, `pipeline.rs`'te yalnız öncelik kayıt kolu, `fake.rs`'te sahte aygıt iş parçacığına macOS'ta öncelik (gerçek CoreAudio iş parçacığının yerine geçtiği için). **3. inceleme (ayrı `sv-reviewer`, aralık `b048eb4..0769961`, 2026-12-14): FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 1, DÜŞÜK 2.** T015-Y1 (CI koşucusunda), O4, O5, D9 (mantık + birim testi), D10, D11 kapandı.
+
+CI 49275577126 (`0769961`): **Windows yeşil**, **supply-chain yeşil**, **macOS kırmızı — yalnız 1 test**:
+- Zamanlama ölçümü (macOS 15 arm64 sanal koşucu, 300 tekrar): düz iş parçacığında 10 ms bekleme ortanca 25,7 ms / en çok 50 ms, 50 ms bekleme ortanca 38,8 ms / en çok 85 ms **geç** uyanıyor; öncelikli iş parçacığında (`TimeConstraint` kabul edildi) ortanca 0,3–1,4 ms, en çok ≈10 ms. Yani Y1'in koşucudaki nedeni düz iş parçacığı zamanlaması. Gerçek M1'de durum **DOĞRULANMADI**.
+- `call --local --backend fake --expect-clean`: **2/2 temiz** (kesinti 0, canlılık zaman aşımı 0, süre aşımı 0; öncelik iki uçta da kayıtlı).
+- Testler: 872 geçti, **1 kaldı** (`pipeline_threads::rx_produces_only_on_render_wake`, "canlılık turları: 2", beklenen ≥ 3). Ağ testlerinin 42'si artık geçiyor (115 takma adres).
+- Paket: `minos 14.2`, imza geçerli, yerel yol yok, çıktı 7.477.265 bayt.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 865 test × 2 (1 yük altında); deny/audit 0; 13 mutasyon (12 öldü, 1 eşdeğer). FFI imzaları `libc` kasası kaynağıyla karşılaştırıldı (Apple SDK başlıklarıyla değil).
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-O6 | ORTA | `rx_produces_only_on_render_wake` sabit 300 ms uyuyup ≥ 3 canlılık turu bekliyor; test önceliği bilerek kapalı, koşucuda düz iş parçacığı 39–83 ms geç uyanıyor | 3. düzeltme turu: sabit uyku yerine koşulu bekle (ürün eşiği değişmez) |
+| T015-D12 | DÜŞÜK | macOS'ta öncelik durumunu doğrulayan test yok; `QosOnly` yolunda durum kısa süre "kayıtlı" görünüp sonra düzeliyor | 3. düzeltme turu |
+| T015-D13 | DÜŞÜK | Zaman kısıtı değerleri (hesap %75, kısıt %85, dönem 10 ms) kaynaktan okunmadı; ses çalışma grubuna (`os_workgroup`) katılım yok | **DOĞRULANMADI** olarak açık; T015-GC'de gerçek M1'de kesinti dinlenir |
+
+### ENGEL — T015 üç kez incelemeden geçemedi (2026-12-14)
+
+Kural gereği kör döngü yerine durum ve çözüm planı:
+- **Neden üç tur sürdü:** macOS kodu bulutta çalıştırılamıyor; her tur CI'ın ilk kez gösterdiği bir katmanı açtı (1: tek test hatası her şeyi gizliyordu; 2: ağ testleri + iş parçacığı önceliği; 3: tek test varsayımı). Bulgular her turda azaldı ve hiçbiri tekrar etmedi.
+- **Kalan:** ürün kodunda açık KRİTİK/YÜKSEK/ORTA yok. Kalan tek ORTA bulgu bir **test** varsayımı (T015-O6).
+- **Plan:** dar 3. düzeltme turu — yalnız `sv-engine/tests/pipeline_threads.rs` (koşulu bekle) ve `sv-engine/tests/mmcss.rs` + `pipeline.rs` kayıt kolu (T015-D12). Ürün eşiği, zamanlama değeri ya da başka dosya değişmez. Ardından dar inceleme + CI.
+- **Çıkış ölçütü:** macOS CI yeşil olursa T015 "ACCEPTED (kısmi)" olur (elle testler T015-GC açık kalır). Yine kırmızı olursa yeni tur açılmaz: macOS CI'da zamanlamaya duyarlı testlerin kapsamı kullanıcıyla konuşulur.
+
+**3. düzeltme turu (dar):** birleştirme `8ff1351`. **4. inceleme (ayrı `sv-reviewer`, aralık `0769961..8ff1351`, 2026-12-14): fark için ACCEPT — KRİTİK 0, YÜKSEK 0; T015-O6 ve D12 kapandı.** Ancak çıkış ölçütü (macOS CI yeşil) **karşılanmadı**.
+
+CI 49281622029 (`8ff1351`): **Windows yeşil** (875 test; öncelik kaydı iki iş parçacığında "Registered"; arama testleri 3 × 2/2 temiz; `check-pe` geçti); **supply-chain yeşil**; **macOS kırmızı — 872 geçti, 2 kaldı** (ikisi de bu turda dokunulmayan dosyalarda ve bir önceki koşuda geçmişti):
+- `session_quic::simultaneous_paired_calls_converge_over_real_quic` — 19. turda "Karşı taraf görüşmeyi kapattı." (`session_quic.rs:553`).
+- `session_adapt::adaptation_reacts_to_impairment_recovers_and_resets_per_call` — B tarafı 60 sn içinde "bozulmuş" durumda yakalanamadı (`session_adapt.rs:291`).
+- Diğer her şey geçti: düzeltilen iki test, öncelik testi, zamanlama ölçümü (öncekiyle aynı aralık), `call --expect-clean` 2/2 temiz (kesinti 0), paketleme (`minos 14.2`, imza geçerli, yerel yol yok), çıktı `sefavoice-macos-arm64-trial` 7.477.432 bayt.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 865 test × 2 (1 yük altında); `pipeline_threads` 20/20; 4 mutasyon, 4'ü öldü. Hedefler arası clippy yerelde **ÇALIŞTIRILMADI** (C çapraz derleyici yok); macOS kodu yalnız macOS CI'da derlendi.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-O7 | ORTA | Aynı anda arama testinde macOS CI'da bir tur "karşı taraf kapattı" ile bitti. Koşucunun geç zamanlaması mı, eşzamanlı arama ayıklamasında gerçek bir yarış mı: **DOĞRULANMADI** (gerçekse Windows'u da ilgilendirir) | Açık — kullanıcıya danışılacak (ENGEL planı) |
+| T015-O8 | ORTA | Uyarlama testinde B tarafı bozulmuş durumda yakalanamadı (uyarlama yaptı: 4 değişiklik); büyük olasılıkla yoklama zamanlaması, **DOĞRULANMADI** | Açık — aynı |
+| T015-D14 | DÜŞÜK | `mmcss.rs` macOS açıklaması negatif çekirdek kodunu yanlış sınıflayabilir (yalnız tanı metni) | Ertelendi |
+| T015-D15 | DÜŞÜK | macOS CI'da öncelik durumu satırları görünmüyor (`--nocapture` adımı yok) | Ertelendi |
+
+**ENGEL sürüyor (2026-12-14):** çıkış ölçütü tutmadı; plan gereği yeni düzeltme turu açılmadı. T015 kabul edilmedi. Deneme paketi CI'da üretiliyor ve ses yolu CI'da temiz; elle deneme (T015-GC) kabulden bağımsız yapılabilir.
+
+**Kök neden araştırması (kullanıcı onayı 2026-12-14; ayrı `sv-reviewer`, salt okunur, kod `8ff1351`):**
+- **T015-O7 → TEST YAPAYLIĞI (güven yüksek), ürün yarışı değil.** Oturum iş parçacığı durumu olaylardan önce yayımlıyor (bilerek). Test iki taraf "boşta" görünür görünmez olay kuyruğunu boşaltıyor; önceki turun olağan "karşı taraf kapattı" olayı boşaltmadan sonra gelirse sonraki tur onu kendi hatası sayıyor. Yeniden üretim: durum yayımından sonra 60 ms gecikme eklenince 3/3 kaldı, 20. kapanışa eklenince CI'daki iletiyle birebir aynı hata; önerilen test düzeltmesiyle 3/3 ve 25/25 geçti. Doğal koşullarda (Linux, tek çekirdek + yük + düşük öncelik) 10 koşuda 1 kez aynı kalıpla görüldü. Üründe etkisi yok.
+- **T015-O8 → gerçek ama DÜŞÜK bir ürün boşluğu (uyarlayıcı, T009) + yoklama yapaylığı değil.** Tam kesintiden sonra QUIC ≈75 kayıp paketi yol açılınca bildiriyor; o karar aralığında 10'dan az paket gönderilmişse kayıp oranı 0 sayılıyor ve taban yine ilerletiliyor, yani kayıp bilgisi siliniyor. Karar anı yolun açılmasından sonraki ≈200 ms'ye denk gelirse o taraf FEC'i hiç açmıyor (hız yine düşüp toparlanıyor). Yeniden üretim (Linux, kesinti evresi 150–300 ms kaydırılarak): düzeltmesiz 4/15 kaldı, düzeltmeyle 15/15 geçti; iki koşu CI'daki sayılarla birebir aynı. İşletim sisteminden bağımsız (Windows dahil). Gerçek kullanımda sıklığı **DOĞRULANMADI**; etkisi küçük (kesinti zaten bitmiş; kayıp sürerse ≈1 sn sonra FEC açılıyor).
+- Yüz kez tekrar hedefine ulaşılamadı (koşu başına 35–138 sn); ana kanıt gecikme/evre enjeksiyonu. macOS'ta hiçbir şey çalıştırılmadı.
+
+**Karar (entegratör):** O7 — yalnız test düzeltmesi (kapanışın kendi olaylarını bekle, sonra boşalt); ürün sırası değişmez. O8 — **ürün düzeltmesi** (az paketli aralıkta kayıp arttıysa tabanı ilerletme) + birim testleri; oturum testinin sıkı denetimi gevşetilmez. Ek olarak tanı: iki test hata anında iz basıyor, macOS CI iki testi 20'şer kez koşturuyor (birleştirme `1215b85`, engelleyici olmayan adımlar).
+
+**O7/O8 düzeltme turu:** birleştirme `3d63d24` (tanı `1215b85` dahil). Entegratör onayı: `sv-engine/src/adapt.rs`'te yalnız kayıp tabanı mantığı (T009 kodu; Windows'u da etkiler). **5. inceleme (ayrı `sv-reviewer`, aralık `8ff1351..3d63d24`, 2026-12-14): ACCEPT — KRİTİK 0, YÜKSEK 0, ORTA 0, DÜŞÜK 3.** T015-O7, O8, D15 kapandı.
+
+**CI 49306097476 (`3d63d24`): üç iş de yeşil.**
+- macOS (macos-15 arm64 sanal koşucu): 877 test geçti, 0 kaldı, 12 yok sayıldı; tekrar döngüleri `simultaneous_paired_calls…` 20/20 ve `adaptation_reacts…` 20/20; öncelik iki iş parçacığında kayıtlı (QoS + zaman kısıtı); `call --expect-clean` 2/2 temiz; CoreAudio duman testleri gerçek akışla (sanal aygıt); Anahtar Zinciri testi geçti; paket: `minos 14.2`, ad-hoc imza geçerli, yerel yol yok; çıktı `sefavoice-macos-arm64-trial` 7.476.773 bayt.
+- Windows: 886 test geçti, 0 kaldı; yeni uyarlayıcı testleri, `adapt_controller` 20/20, `session_adapt` 3/3; arama testleri 3 × 2/2 temiz; `check-pe` geçti; çıktılar `sefavoice-portable-windows-x64` 8.498.638 bayt, `sefavoice-dev-windows-x64` 10.815.306 bayt.
+- supply-chain yeşil.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 868 test × 2 (1 yük altında); uyarlayıcı birim testleri, `adapt_controller`, `session_adapt` 10'ar kez 10/10; 8 mutasyon (7 öldü). Yerelde **ÇALIŞTIRILMADI:** deny/audit (kilit dosyası değişmedi; CI'da yeşil), hedefler arası clippy.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-D16 | DÜŞÜK | Yeni davranışın yan etkisi: iki taraf sessizken (saniyede 1–2 paket) tek bir kayıp artık atılmıyor; ≈10 paket birikince FEC açılıp hız ≈5 sn 40–48 kbps'ye inebiliyor (kademe düşmesi ve gecikme yok). Gerçek kullanımda sıklığı **DOĞRULANMADI** | Ertelendi → T009-GC ayarı (taşınan taban için süre sınırı ya da daha büyük payda) |
+| T015-D17 | DÜŞÜK | Yalnız gönderilen/kayıp sayaçlarının taşındığını sabitleyen test yok (mutasyon yaşadı; kod doğru) | Ertelendi → küçük test turu |
+| T015-D18 | DÜŞÜK | Kesinti sonrası kayıp oranı tek aralıkta %100 okunuyor (eski davranış, artık daha çok evrede); FEC + iki kademe düşüş, ≈9 sn'de toparlanma | Ertelendi → T009-GC ayarı |
+
+**Karar (entegratör, 2026-12-14): T015 ACCEPTED (kısmi). ENGEL kapandı** (çıkış ölçütü: macOS CI yeşil — karşılandı). Açık: T015-D7, D13, D14, D16, D17, D18 ve bilinen sınırlar (varsayılan aygıt değişimini izlemez; izin penceresi ile 5 sn açılış sınırı; yeniden açma başarısız olursa otomatik deneme yok; akış açılırken aygıtın fiziksel biçimi değişebilir — T015-O3). **Gerçek Mac'te hiçbir şey çalıştırılmadı; T015-GC (elle test) ÇALIŞTIRILMADI.**
+
+### T015-GC / M1 — ilk gerçek görüşme (elle, kullanıcı bildirimi, 2026-12-14)
+
+Kullanıcının bildirdiği (entegratör tarafından gözlenmedi; ölçüm değil): M1 Mac (`sefavoice-macos-arm64-trial`) ↔ ağabeyinin Windows PC'si (`sefavoice-portable-windows-x64`), CI 49306097476 çıktıları, **ayrı evler**, modem ayarına dokunulmadan.
+- Mac'te uygulama açıldı; mikrofon testi ve seviye çubuğu çalıştı.
+- İlk deneme başarısız: "Yanıt kodundaki adreslere ulaşılamadı" — Windows tarafında STUN seçeneği kapalıydı (yanıt kodu yalnız ev içi adres taşıyordu). İki tarafta STUN açılınca bağlandı.
+- Ekran: "Eşleşme tamamlandı", "Durum: Görüşmede", "Bağlantı: doğrudan (NAT delindi)". Kullanıcı: konuşma sorunsuz, "gecikme neredeyse yok".
+- **Kaydedilmeyenler (DOĞRULANMADI):** macOS ve Windows sürümleri, ses aygıtları, internet sağlayıcıları/NAT türü, görüşme süresi, istatistik değerleri, gürültü engelleme kipi. Gecikme ölçülmedi (kulak izlenimi).
+- Bulgu (kullanılabilirlik, DÜŞÜK, T015-D19): ayrı evlerde STUN kapalıyken katılan tarafa "dış adres yok, karşı taraf ulaşamayabilir" uyarısı yok; hata iletisi nedeni söylemiyor. Ertelendi → arayüz turu.

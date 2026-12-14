@@ -26,7 +26,7 @@ use sv_engine::controller::Controller;
 use sv_engine::pipeline::PipelineConfig;
 use sv_engine::session::{
     AdaptView, BackendFactory, CandidateSource, ChainFactories, ChainFactoryMaker, RuntimeConfig,
-    SessionConfig, SessionEvent, SessionHandle,
+    SessionConfig, SessionEvent, SessionHandle, text,
 };
 use sv_net::impair::{ImpairConfig, ImpairProxy};
 use sv_secrets::memory::MemoryStore;
@@ -133,6 +133,23 @@ fn wait_event(h: &SessionHandle, mut pred: impl FnMut(&SessionEvent) -> bool) {
     panic!("event did not arrive");
 }
 
+/// T015-O7: the session thread publishes its status before its events, so when both sides
+/// read `Idle` the hang-up's own `Ended` may not be queued yet. Wait for it before draining;
+/// otherwise it leaks into the next call's "no call end" check. Other events on the way (they
+/// would be drained anyway) are dropped. Fails loudly when the deadline passes.
+fn wait_ended(h: &SessionHandle, want: &'static str) {
+    let end = Instant::now() + T10;
+    while Instant::now() < end {
+        while let Some(e) = h.try_event() {
+            if matches!(e, SessionEvent::Ended(m) if m == want) {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("hang-up event did not arrive: Ended({want:?})");
+}
+
 /// Pairs the two handles with an invite (both confirm the SAS), then hangs up.
 fn pair(a: &SessionHandle, b: &SessionHandle) {
     assert!(b.command(SessionCommand::CreateRoom));
@@ -156,6 +173,8 @@ fn pair(a: &SessionHandle, b: &SessionHandle) {
     assert!(a.command(SessionCommand::HangUp));
     wait_state(a, SessionState::Idle);
     wait_state(b, SessionState::Idle);
+    wait_ended(a, text::HUNG_UP);
+    wait_ended(b, text::PEER_HUNG_UP);
     while a.try_event().is_some() || b.try_event().is_some() {}
 }
 
@@ -186,6 +205,8 @@ fn hang_up(a: &SessionHandle, b: &SessionHandle) {
     assert!(a.command(SessionCommand::HangUp));
     wait_state(a, SessionState::Idle);
     wait_state(b, SessionState::Idle);
+    wait_ended(a, text::HUNG_UP);
+    wait_ended(b, text::PEER_HUNG_UP);
     while a.try_event().is_some() || b.try_event().is_some() {}
 }
 
@@ -249,6 +270,18 @@ impl Proxies {
         self.to_b.set_blackhole(false);
         self.to_a.set_blackhole(false);
     }
+
+    /// [`Self::black_out`] with the wait sampled into a diagnostic timeline (same steps and
+    /// duration).
+    fn black_out_traced(&self, d: Duration, tl: &mut AdaptTimeline<'_>) {
+        self.to_b.set_blackhole(true);
+        self.to_a.set_blackhole(true);
+        tl.note("black-out start");
+        tl.sleep(d);
+        self.to_b.set_blackhole(false);
+        self.to_a.set_blackhole(false);
+        tl.note("black-out end (path clean)");
+    }
 }
 
 fn degraded(v: &AdaptView) -> bool {
@@ -257,6 +290,99 @@ fn degraded(v: &AdaptView) -> bool {
 
 fn at_default(v: &AdaptView) -> bool {
     !v.fec && v.bitrate_bps == QUALITY_BPS && v.encoder_bitrate_bps == QUALITY_BPS
+}
+
+/// T015 diagnostic (printed only when the test fails): a timeline of both sides' `AdaptView`
+/// plus session state / `pipeline_running`, one line per change, with ms since the call phase
+/// started, and the test's phase notes (calls, black-outs). Sampled on the test thread
+/// (`SessionHandle` is not `Sync`) wherever the test already waits: inside the polled waits,
+/// the fixed sleep and the black-outs (every 2 ms there). Bounded (`TIMELINE_CAP` lines, oldest
+/// dropped and counted). Only adapter values, states and notes are written: no address, port,
+/// key, invite or device name. Printed from `Drop` when the test thread is panicking.
+const TIMELINE_CAP: usize = 2_000;
+
+struct AdaptTimeline<'h> {
+    sides: [(&'static str, &'h SessionHandle); 2],
+    t0: Instant,
+    lines: std::collections::VecDeque<String>,
+    dropped: usize,
+    last: [Option<String>; 2],
+}
+
+impl<'h> AdaptTimeline<'h> {
+    fn new(a: &'h SessionHandle, b: &'h SessionHandle) -> Self {
+        let mut t = Self {
+            sides: [("A", a), ("B", b)],
+            t0: Instant::now(),
+            lines: std::collections::VecDeque::with_capacity(TIMELINE_CAP),
+            dropped: 0,
+            last: [None, None],
+        };
+        t.sample();
+        t
+    }
+
+    fn push(&mut self, side: &str, what: String) {
+        if self.lines.len() == TIMELINE_CAP {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        let ms = self.t0.elapsed().as_millis();
+        self.lines.push_back(format!("{ms:>6} ms {side} {what}"));
+    }
+
+    fn note(&mut self, what: &str) {
+        self.sample();
+        self.push("-", format!("note: {what}"));
+    }
+
+    fn sample(&mut self) {
+        for i in 0..2 {
+            let (label, h) = self.sides[i];
+            let st = h.status();
+            let line = format!(
+                "{:?} state={:?} pipeline={}",
+                h.adapt_view(),
+                st.state,
+                st.pipeline_running
+            );
+            if self.last[i].as_deref() != Some(line.as_str()) {
+                self.last[i] = Some(line.clone());
+                self.push(label, line);
+            }
+        }
+    }
+
+    /// `thread::sleep(d)` with sampling every 2 ms (same total duration).
+    fn sleep(&mut self, d: Duration) {
+        let end = Instant::now() + d;
+        loop {
+            self.sample();
+            let now = Instant::now();
+            if now >= end {
+                return;
+            }
+            std::thread::sleep((end - now).min(Duration::from_millis(2)));
+        }
+    }
+}
+
+impl Drop for AdaptTimeline<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut out = format!(
+            "--- AdaptView timeline (both sides, ms since call phase start; dropped oldest: {}) ---\n",
+            self.dropped
+        );
+        for line in &self.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("--- end of timeline ---");
+        eprintln!("{out}");
+    }
 }
 
 /// Adaptation on (app default): a 1.5 s black-out on the path makes both encoders go to FEC /
@@ -272,24 +398,30 @@ fn adaptation_reacts_to_impairment_recovers_and_resets_per_call() {
     let px = Proxies::new(&a, 81, &b, 82, (83, 84));
 
     // --- call 1: change and recover ---
+    let mut tl = AdaptTimeline::new(&a, &b);
+    tl.note("call 1 starting");
     let (va, vb) = call(&a, &b);
+    tl.note("call 1: both pipelines running");
     assert!(va.enabled && vb.enabled, "{va:?} {vb:?}");
     // Polled (not a fixed window): a loaded machine may lose packets at call start, so the
     // adapter may leave and come back to 64 kbps before the test starts the black-out.
     assert!(
-        wait_for(LOAD_DEADLINE, || at_default(&a.adapt_view())
-            && at_default(&b.adapt_view())),
+        wait_for(LOAD_DEADLINE, || {
+            tl.sample();
+            at_default(&a.adapt_view()) && at_default(&b.adapt_view())
+        }),
         "clean start not at 64 kbps: {:?} {:?}",
         a.adapt_view(),
         b.adapt_view()
     );
-    std::thread::sleep(Duration::from_millis(1500));
-    px.black_out(Duration::from_millis(1500));
+    tl.sleep(Duration::from_millis(1500));
+    px.black_out_traced(Duration::from_millis(1500), &mut tl);
     // Each side must be seen degraded at least once; both are polled together so a side that
     // degrades and recovers while the test waits for the other one is not missed.
     let (mut seen_a, mut seen_b) = (false, false);
     assert!(
         wait_for(LOAD_DEADLINE, || {
+            tl.sample();
             seen_a |= degraded(&a.adapt_view());
             seen_b |= degraded(&b.adapt_view());
             seen_a && seen_b
@@ -300,8 +432,10 @@ fn adaptation_reacts_to_impairment_recovers_and_resets_per_call() {
     );
     let t_clean = Instant::now();
     assert!(
-        wait_for(Duration::from_secs(120), || at_default(&a.adapt_view())
-            && at_default(&b.adapt_view())),
+        wait_for(Duration::from_secs(120), || {
+            tl.sample();
+            at_default(&a.adapt_view()) && at_default(&b.adapt_view())
+        }),
         "no recovery to 64 kbps: {:?} {:?}",
         a.adapt_view(),
         b.adapt_view()
@@ -319,16 +453,22 @@ fn adaptation_reacts_to_impairment_recovers_and_resets_per_call() {
     no_call_end(&b, "call 1");
 
     // --- call 1 ends while degraded ---
-    px.black_out(Duration::from_millis(1500));
+    px.black_out_traced(Duration::from_millis(1500), &mut tl);
     assert!(
-        wait_for(LOAD_DEADLINE, || degraded(&a.adapt_view())),
+        wait_for(LOAD_DEADLINE, || {
+            tl.sample();
+            degraded(&a.adapt_view())
+        }),
         "A did not adapt the second time: {:?}",
         a.adapt_view()
     );
+    tl.note("call 1 hanging up");
     hang_up(&a, &b);
 
     // --- call 2 starts from the default rung ---
+    tl.note("call 2 starting");
     let (va, vb) = call(&a, &b);
+    tl.note("call 2: both pipelines running");
     for (v, who) in [(va, "A"), (vb, "B")] {
         assert!(v.enabled, "{who}: {v:?}");
         assert!(!v.fec, "{who}: FEC carried over into the new call: {v:?}");
@@ -336,11 +476,15 @@ fn adaptation_reacts_to_impairment_recovers_and_resets_per_call() {
         assert_eq!(v.changes, 0, "{who}: decision state carried over: {v:?}");
     }
     assert!(
-        wait_for(LOAD_DEADLINE, || at_default(&a.adapt_view())),
+        wait_for(LOAD_DEADLINE, || {
+            tl.sample();
+            at_default(&a.adapt_view())
+        }),
         "{:?}",
         a.adapt_view()
     );
     hang_up(&a, &b);
+    drop(tl);
     a.shutdown();
     b.shutdown();
 }

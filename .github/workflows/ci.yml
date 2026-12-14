@@ -294,6 +294,250 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # T015-B (ADR-011): macOS Apple Silicon DENEME derlemesi. Windows isinden bagimsiz; Windows
+  # adimlari degismedi. Gercek mikrofon/hoparlor/Keychain/Gatekeeper denemesi runner'da
+  # YAPILAMAZ: elle M1 testi ayri kaydedilir.
+  build-macos:
+    name: build (macos arm64, deneme)
+    runs-on: macos-15
+    # T015 tani adimi: sona eklenen tekrar dongulerine (en cok ~20 + ~25 dk) yer acmak icin
+    # 60'tan 110'a. Dongu adimlari paketlemeden SONRA kosar; paketleme sureleri degismez.
+    timeout-minutes: 110
+    env:
+      CARGO_ABOUT_VERSION: "0.9.3"
+      # T015 duzeltme 2 (M2): en dusuk macOS 14.2; bu isteki tum derlemeler (test, release,
+      # build-app.sh) ayni `minos` ile derlenir. build-app.sh de ayni degeri kendisi ayarlar.
+      MACOSX_DEPLOYMENT_TARGET: "14.2"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ortam kaydi
+        run: |
+          echo "donanim: GitHub-hosted macos-15 runner (kullanicinin M1'i degil)"
+          echo "cpu: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo '?') | ncpu=$(sysctl -n hw.ncpu)"
+          echo "ram_gb: $(( $(sysctl -n hw.memsize) / 1073741824 ))"
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+          rustc -Vv
+          rustup show
+          cargo -V
+          cargo clippy -V
+          cargo fmt --version
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ci-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            ci-build-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: cargo fetch
+        run: cargo fetch --locked
+
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy --workspace --all-targets --locked -- -D warnings (--offline)
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+
+      # T015 duzeltme 2 (H1 tanilama): zamanlayici olcumu, testlerden ONCE. Duz thread ile
+      # yeni oncelikli (QoS + time-constraint) thread'de park_timeout(10/50 ms) ve sleep(10 ms)
+      # asimi (min/median/p99/max, 300 tur): runner etkisi ile kod etkisini ayirir. Isi
+      # kirmizi yapmaz.
+      - name: Zamanlayici olcumu (mac_thread scheduler_probe, bilgi amacli)
+        if: success() || failure()
+        continue-on-error: true
+        run: cargo test -p sv-audio-io --lib --locked --offline mac_thread::tests::scheduler_probe -- --ignored --nocapture --test-threads=1
+
+      # T015 duzeltme 2 (M1): macOS lo0'da yalniz 127.0.0.1 var; testler baska 127/8 adreslerine
+      # baglanir (AddrNotAvailable). YALNIZ bu gecici CI runner'inda, testlerin kullandigi
+      # adresler lo0'a takma ad olarak eklenir; urun ve paketleme betigi ag ayarina dokunmaz.
+      # Liste: Linux'ta `strace -f -e bind,connect cargo test --workspace` ile olculen
+      # 127.0.0.1 disi tum adresler (2026-12-14). Kullanan test dosyalari:
+      #   sv-engine/tests/{session_quic,session_ptt,session_adapt,pipeline_quic}.rs,
+      #   sv-net/tests/{common/mod,invite,media,pinned,preauth,two_way}.rs (preauth: 127.1.0.10-73,
+      #   127.0.0.250).
+      - name: lo0 takma adlari (yalniz CI runner'i; test adresleri)
+        if: success() || failure()
+        run: |
+          addrs=()
+          for n in $(seq 2 22) 31 32 33 34 41 51 52 53 54 $(seq 61 67) 71 72 73 \
+                   81 82 83 84 $(seq 91 96) 250; do
+            addrs+=("127.0.0.$n")
+          done
+          for n in $(seq 10 73); do
+            addrs+=("127.1.0.$n")
+          done
+          for a in "${addrs[@]}"; do
+            sudo ifconfig lo0 alias "$a" up
+          done
+          echo "eklenen takma ad: ${#addrs[@]}"
+          ifconfig lo0
+
+      # --no-fail-fast: bir test ikilisi kalsa da digerleri kosar; tum hatalar logda gorunur.
+      # Herhangi bir test kalirsa adim (ve is) yine kirmizidir.
+      - name: cargo test --workspace --locked --no-fail-fast (--offline)
+        if: success() || failure()
+        run: cargo test --workspace --locked --offline --no-fail-fast
+
+      # T015-D15: pipeline thread onceligi (QoS + time-constraint) durumu ve hata kodu logda
+      # gorunsun diye ayri, --nocapture ile (test `cargo test` adiminda da kosar). Bilgi amacli.
+      - name: Pipeline oncelik raporu (sv-engine tests/mmcss.rs --nocapture)
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 5
+        run: cargo test -p sv-engine --test mmcss --locked --offline -- --nocapture
+
+      # T015-A: gercek CoreAudio aygit testleri; runner'da aygit yoksa SKIP/NOTE satirlari
+      # logda gorunsun diye ayri, --nocapture ve tek thread ile.
+      - name: CoreAudio aygit raporu (sv-audio-io coreaudio_device --nocapture)
+        if: success() || failure()
+        run: cargo test -p sv-audio-io --locked --offline --test coreaudio_device -- --nocapture --test-threads=1
+
+      # Pano (NSPasteboard + ConcealedType) ve Keychain gidis-donus testlerinin sonucu ya da
+      # "ATLANDI: neden" satiri logda gorunsun diye ayri, --nocapture ile.
+      - name: Pano ve Keychain raporu (--nocapture)
+        if: success() || failure()
+        run: |
+          cargo test -p sv-app --locked --offline clipboard -- --nocapture
+          cargo test -p sv-secrets --locked --offline keychain -- --nocapture
+
+      - name: cargo build --release --locked (--offline)
+        id: release
+        if: success() || failure()
+        run: cargo build --release --locked --offline
+
+      # Windows'taki kuralin aynisi: 3 denemede en az 2 CLEAN (paylasimli runner gurultusu).
+      - name: call --local --backend fake --expect-clean (3 denemede en az 2 CLEAN)
+        if: (success() || failure()) && steps.release.outcome == 'success'
+        run: |
+          clean=0
+          for i in 1 2 3; do
+            echo "=== deneme $i/3"
+            set +e
+            out="$(cargo run --release --locked --offline -p sv-tools --bin call -- --local --backend fake --secs 10 --expect-clean 2>&1)"
+            rc=$?
+            set -e
+            printf '%s\n' "$out" | grep '^summary\.' || true
+            echo "cikis kodu: $rc"
+            if [ "$rc" -eq 0 ]; then
+              clean=$((clean + 1))
+              echo "CLEAN (deneme $i/3)"
+            else
+              echo "::warning title=call DIRTY (macos)::deneme $i/3 CLEAN degil (cikis kodu $rc); summary.* satirlari yukarida"
+            fi
+            if [ "$clean" -ge 2 ]; then echo "GECTI: $clean CLEAN / $i deneme"; exit 0; fi
+            if [ $((clean + 3 - i)) -lt 2 ]; then break; fi
+          done
+          echo "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
+          exit 1
+
+      - name: cargo-about onbellegi
+        if: (success() || failure()) && steps.release.outcome == 'success'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-about
+          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-about-${{ env.CARGO_ABOUT_VERSION }}
+
+      - name: cargo-about kur (cargo install --locked, sabit surum)
+        if: (success() || failure()) && steps.release.outcome == 'success'
+        run: |
+          if ! cargo about --version 2>/dev/null | grep -q " ${CARGO_ABOUT_VERSION}$"; then
+            cargo install --locked --force --features cli "cargo-about@${CARGO_ABOUT_VERSION}"
+          fi
+          cargo about --version
+
+      # .app + ad-hoc imza + ikilide yerel yol denetimi + SHA256SUMS + tar.gz. Betik ag
+      # erisimi yapmaz (cargo --offline); cargo-about burada ZORUNLU.
+      - name: macOS paketi (packaging/macos/build-app.sh, ag erisimi yok)
+        id: app
+        if: (success() || failure()) && steps.release.outcome == 'success'
+        env:
+          SEFAVOICE_REQUIRE_ABOUT: "1"
+        run: bash packaging/macos/build-app.sh --out dist-macos
+
+      - name: codesign -dv (imza ozeti)
+        if: (success() || failure()) && steps.app.outcome == 'success'
+        run: |
+          codesign -dv --verbose=4 dist-macos/SefaVoice-macos-arm64/SefaVoice.app
+          codesign -v --strict --verbose=2 dist-macos/SefaVoice-macos-arm64/SefaVoice.app
+
+      # Bilgi amacli: runner'da ses aygiti olmayabilir; adim hicbir zaman isi kirmizi yapmaz.
+      - name: Ses aygitlari (system_profiler SPAudioDataType, bilgi amacli)
+        if: success() || failure()
+        continue-on-error: true
+        run: system_profiler SPAudioDataType || true
+
+      # Tek dosya: tar.gz (yurutme biti ve .app yapisi korunur). upload-artifact bunu bir zip
+      # icine koyar; kullanici zip'i acip tar.gz'yi cift tiklar.
+      # Testler kalsa da paket uretildiyse yuklenir (elle deneme icin); is yine kirmizi kalir.
+      - name: macOS deneme paketini yukle (tar.gz)
+        if: (success() || failure()) && steps.app.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sefavoice-macos-arm64-trial
+          path: dist-macos/SefaVoice-macos-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      # T015 tani adimi (yalniz bilgi; isi durdurmaz): macOS'ta bir kez kalan iki oturum
+      # testini tekrar kosar ve basarisizlik oranini olcer. Paketleme ve yuklemeden SONRA
+      # calisir, paket korumalarini geciktirmez. Basarisiz kosuda test kendi izini basar
+      # (session_quic: turun iki tarafli olay/durum izi; session_adapt: AdaptView zaman cizelgesi).
+      - name: Tekrar dongusu - session_quic eszamanli arama (20 kez, bilgi amacli)
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          t=simultaneous_paired_calls_converge_over_real_quic
+          cargo test -p sv-engine --test session_quic --locked --offline --no-run
+          ok=0; fail=0; n=20
+          for i in $(seq 1 "$n"); do
+            start=$SECONDS
+            if cargo test -p sv-engine --test session_quic --locked --offline -- --exact "$t" --nocapture --test-threads=1; then
+              ok=$((ok+1)); echo "ITER $i PASS ($((SECONDS-start)) s)"
+            else
+              fail=$((fail+1)); echo "ITER $i FAIL ($((SECONDS-start)) s)"
+            fi
+          done
+          echo "LOOP $t ok=$ok fail=$fail ($n kosu)"
+
+      # session_adapt testi kosu basina ~60 s surer: en cok 20 kosu, ama 20 dakikadan sonra
+      # yeni kosu baslatilmaz (adim ~25 dk altinda kalir); ozet satiri kac kosu yapildigini yazar.
+      - name: Tekrar dongusu - session_adapt uyarlama (en cok 20 kosu / 20 dk, bilgi amacli)
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          t=adaptation_reacts_to_impairment_recovers_and_resets_per_call
+          cargo test -p sv-engine --test session_adapt --locked --offline --no-run
+          ok=0; fail=0; runs=0; budget=1200; begin=$SECONDS
+          for i in $(seq 1 20); do
+            if [ $((SECONDS-begin)) -ge "$budget" ]; then
+              echo "zaman siniri: $((SECONDS-begin)) s sonra yeni kosu baslatilmadi"
+              break
+            fi
+            start=$SECONDS
+            runs=$((runs+1))
+            if cargo test -p sv-engine --test session_adapt --locked --offline -- --exact "$t" --nocapture --test-threads=1; then
+              ok=$((ok+1)); echo "ITER $i PASS ($((SECONDS-start)) s)"
+            else
+              fail=$((fail+1)); echo "ITER $i FAIL ($((SECONDS-start)) s)"
+            fi
+          done
+          echo "LOOP $t ok=$ok fail=$fail ($runs kosu; sinir 20 kosu ya da 20 dk)"
+
   supply-chain:
     name: supply-chain (cargo-deny, cargo-audit)
     runs-on: ubuntu-latest

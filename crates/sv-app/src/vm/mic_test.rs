@@ -76,13 +76,24 @@ pub const fn phase_text(phase: MicTestPhase) -> &'static str {
         MicTestPhase::Finished(MicTestEnd::NoBackend) => {
             "Ses sistemi başlatılamadı. Uygulamayı yeniden açmayı deneyin."
         }
-        MicTestPhase::Finished(MicTestEnd::CaptureFailed) => {
-            "Mikrofon açılamadı. Seçili mikrofonun takılı olduğunu ve Windows gizlilik \
-             ayarlarında mikrofon iznini kontrol edin."
-        }
+        MicTestPhase::Finished(MicTestEnd::CaptureFailed) => super::caps::pick(
+            super::caps::CURRENT,
+            CAPTURE_FAILED_WINDOWS,
+            CAPTURE_FAILED_MAC,
+        ),
         MicTestPhase::Finished(MicTestEnd::Failed) => "Test sırasında ses cihazı hata verdi.",
     }
 }
+
+/// The microphone could not be opened (Windows).
+pub const CAPTURE_FAILED_WINDOWS: &str = "Mikrofon açılamadı. Seçili mikrofonun takılı \
+olduğunu ve Windows gizlilik ayarlarında mikrofon iznini kontrol edin.";
+/// The microphone could not be opened (macOS trial, T015-B).
+/// The first open can fail or time out while the macOS permission prompt is still on screen.
+pub const CAPTURE_FAILED_MAC: &str = "Mikrofon açılamadı. macOS mikrofon izni sorduysa \
+\"İzin Ver\"e basın ve testi yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → \
+Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Seçili \
+mikrofonun takılı olduğunu da kontrol edin.";
 
 /// Shown when the output could not be opened (level only).
 pub const NO_LOOPBACK: &str = "Kulaklık/hoparlör açılamadı; yalnız mikrofon seviyesi gösteriliyor.";
@@ -200,6 +211,19 @@ mod tests {
         ] {
             assert!(!phase_text(p).is_empty());
         }
+    }
+
+    /// T015-B: the "microphone could not be opened" text names the right settings place.
+    #[test]
+    fn capture_failed_text_per_platform() {
+        let t = phase_text(MicTestPhase::Finished(MicTestEnd::CaptureFailed));
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(t == CAPTURE_FAILED_MAC, mac);
+        assert_eq!(t == CAPTURE_FAILED_WINDOWS, !mac);
+        assert!(!CAPTURE_FAILED_MAC.contains("Windows"));
+        assert!(CAPTURE_FAILED_MAC.contains("Sistem Ayarları"));
+        assert!(CAPTURE_FAILED_MAC.contains("İzin Ver"));
+        assert!(CAPTURE_FAILED_MAC.contains("yeniden deneyin"));
     }
 
     #[test]

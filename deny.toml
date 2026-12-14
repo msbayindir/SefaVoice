@@ -2,8 +2,8 @@
 # Sürüm: cargo-deny 0.22.3 (CI'da `cargo install --locked` ile sabit).
 
 [graph]
-# Yalnızca hedef platform: Windows x64 MSVC.
-targets = ["x86_64-pc-windows-msvc"]
+# Hedef platformlar: Windows x64 MSVC (ürün) + macOS Apple Silicon (T015-B deneme, ADR-011).
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
 # İsteğe bağlı bağımlılıklar da (ör. sv-audio-io `cpal-fallback`) denetlensin.
 all-features = true
 

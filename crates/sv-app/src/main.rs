@@ -16,28 +16,36 @@
 //!   uygulama içi ön açıklama gösterir (`ui::FIREWALL_NOTE`).
 //! - Telemetri yok; davet metni, anahtar, SAS ve IP loglanmaz.
 //! - T012: bütün arayüz kararları [`vm`] görünüm-modellerindedir (her işletim sisteminde
-//!   derlenir ve test edilir); pencere, WASAPI ve Win32 kodu yalnız Windows'ta derlenir.
+//!   derlenir ve test edilir); pencere Windows'ta ve macOS deneme sürümünde, WASAPI ve Win32
+//!   kodu yalnız Windows'ta derlenir.
+//! - T015-B / ADR-011 — macOS (Apple Silicon) deneme sürümü: veri ve log
+//!   `~/Library/Application Support/SefaVoice`, sırlar oturum anahtar zincirinde
+//!   (`sv_secrets::keychain`), ses `sv_audio_io::cpal_backend` (CoreAudio), arayüz wgpu
+//!   (Metal; `SEFAVOICE_RENDERER=glow` ile yedek). Tek örnek denetimi, tepsi, kısayollar,
+//!   bas-konuş, otomatik başlatma ve güç/ağ bildirimleri yok ([`vm::caps`]); pencereyi
+//!   kapatmak uygulamayı kapatır. `SetDefaultDllDirectories` yalnız Windows'tadır.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod app;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod applog;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod clipboard;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod platform;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod settings_saver;
-#[cfg(windows)]
+mod stream_lost;
+#[cfg(any(windows, target_os = "macos"))]
 mod ui;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod vm;
 
-/// Windows dışı: pencere yok (yalnız görünüm-modeli testleri derlenir).
-#[cfg(not(windows))]
+/// Windows ve macOS dışı: pencere yok (yalnız görünüm-modeli testleri derlenir).
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
-    eprintln!("SefaVoice yalnız Windows'ta çalışır.");
+    eprintln!("SefaVoice yalnız Windows'ta (ve macOS deneme sürümünde) çalışır.");
 }
 
 #[cfg(windows)]
@@ -47,11 +55,18 @@ fn main() {
     // bakmaz, yalnız System32'ye. Statik içe aktarımlar için aynı kural bağlayıcıdaki
     // `/DEPENDENTLOADFLAG:0x800` ile uygulanır (`build.rs`).
     harden_dll_search();
-    win_main::run();
+    desktop::run();
+}
+
+/// macOS deneme sürümü (ADR-011): `eframe::run_native` bu (ana) iş parçacığında çalışır —
+/// winit olay döngüsü macOS'ta ana iş parçacığında olmak zorundadır.
+#[cfg(target_os = "macos")]
+fn main() {
+    desktop::run();
 }
 
 /// `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`. Başarısızlık (çok eski Windows)
-/// uygulamayı durdurmaz; sonuç loglanır (log henüz kurulmadığından `win_main::run` içinde).
+/// uygulamayı durdurmaz; sonuç loglanır (log henüz kurulmadığından `desktop::run` içinde).
 #[cfg(windows)]
 fn harden_dll_search() -> bool {
     use windows::Win32::System::LibraryLoader::{
@@ -68,8 +83,10 @@ fn harden_dll_search() -> bool {
 static DLL_SEARCH_HARDENED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(windows)]
-mod win_main {
+/// Pencereli uygulama (Windows ürünü ve macOS deneme sürümü). Platforma özgü kısımlar
+/// `cfg` kollarındadır; Windows yolu T013'teki gibidir.
+#[cfg(any(windows, target_os = "macos"))]
+mod desktop {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -80,10 +97,20 @@ mod win_main {
     use sv_platform::settings_store::{self, DataLocation, LoadNote, Loaded, SettingsFile};
     use sv_secrets::store::SecretStore;
 
-    use crate::{app, platform, settings_saver};
+    #[cfg(windows)]
+    use crate::platform;
+    use crate::{app, settings_saver};
+
+    /// Ses arka ucu: Windows'ta WASAPI, macOS deneme sürümünde CoreAudio (`cpal`; T015-A).
+    #[cfg(windows)]
+    pub type DeviceBackendImpl = sv_audio_io::wasapi_backend::WasapiBackend;
+    /// Ses arka ucu: Windows'ta WASAPI, macOS deneme sürümünde CoreAudio (`cpal`; T015-A).
+    #[cfg(target_os = "macos")]
+    pub type DeviceBackendImpl = sv_audio_io::cpal_backend::CpalBackend;
 
     /// Veri dizini: `%APPDATA%\SefaVoice` ya da taşınabilir kipte exe yanındaki
-    /// `SefaVoice-data`. Yol loglanmaz (kullanıcı adı).
+    /// `SefaVoice-data`; macOS'ta `~/Library/Application Support/SefaVoice`. Yol loglanmaz
+    /// (kullanıcı adı).
     fn data_location() -> Option<DataLocation> {
         settings_store::data_location()
     }
@@ -130,6 +157,7 @@ mod win_main {
     }
 
     /// Sır deposu her zaman `%APPDATA%\SefaVoice` altındadır (taşınabilir kipte de; T011 M3).
+    #[cfg(windows)]
     fn secret_store() -> Option<Arc<dyn SecretStore>> {
         let dir = settings_store::secrets_dir()?;
         std::fs::create_dir_all(&dir).ok()?;
@@ -138,13 +166,42 @@ mod win_main {
         )))
     }
 
+    /// macOS deneme sürümü (ADR-011): oturum anahtar zinciri; düz dosyaya yedek yok.
+    #[cfg(target_os = "macos")]
+    fn secret_store() -> Option<Arc<dyn SecretStore>> {
+        Some(Arc::new(sv_secrets::keychain::KeychainStore::new()))
+    }
+
+    #[cfg(windows)]
     fn backend() -> BackendFactory {
         Box::new(|| {
-            Some(
-                Box::new(sv_audio_io::wasapi_backend::WasapiBackend::default())
-                    as Box<dyn sv_engine::pipeline::DeviceBackend>,
-            )
+            Some(Box::new(DeviceBackendImpl::default())
+                as Box<dyn sv_engine::pipeline::DeviceBackend>)
         })
+    }
+
+    /// macOS: no device watcher; a stream that ends by itself is reported through
+    /// `on_stream_lost` (owner thread, not real-time) to [`crate::stream_lost::MAILBOX`], and
+    /// the UI thread forwards `EngineEvent::AudioStreamLost` to the session (the controller
+    /// reopens the stream, as on Windows). The hook logs nothing and carries no device id.
+    #[cfg(target_os = "macos")]
+    fn backend() -> BackendFactory {
+        use sv_audio_io::cpal_backend::{CpalConfig, StreamLostHook};
+        Box::new(|| {
+            let hook: StreamLostHook =
+                Arc::new(|direction, _error| crate::stream_lost::MAILBOX.post(direction));
+            let config = CpalConfig {
+                on_stream_lost: Some(hook),
+                ..CpalConfig::default()
+            };
+            Some(Box::new(DeviceBackendImpl::new(config))
+                as Box<dyn sv_engine::pipeline::DeviceBackend>)
+        })
+    }
+
+    /// Ayarlar sayfasının cihaz listesi için arka uç (kısa ömürlü yardımcı thread'de kurulur).
+    pub fn device_lister() -> DeviceBackendImpl {
+        DeviceBackendImpl::default()
     }
 
     /// Oturum yapılandırması: port ve ses cihazları ayar dosyasından (T012; boş = Windows
@@ -165,8 +222,21 @@ mod win_main {
         cfg
     }
 
+    /// Çizici: Windows'ta her zaman glow (T013'teki gibi; `SEFAVOICE_RENDERER` okunur ama
+    /// yok sayılır), macOS'ta wgpu (Metal), `SEFAVOICE_RENDERER=glow` ise glow
+    /// ([`crate::vm::caps::renderer`]).
+    fn renderer() -> eframe::Renderer {
+        use crate::vm::caps;
+        let env = std::env::var_os(caps::RENDERER_ENV);
+        match caps::renderer(caps::CURRENT, env.as_deref()) {
+            caps::Renderer::Glow => eframe::Renderer::Glow,
+            caps::Renderer::Wgpu => eframe::Renderer::Wgpu,
+        }
+    }
+
     /// Platform thread'i (tray, kısayollar, cihaz/güç/ağ olayları). Posta kutusu UI'yi tek
     /// `request_repaint` ile uyandırır.
+    #[cfg(windows)]
     fn start_platform(
         ctx: &egui::Context,
         settings: &SettingsFile,
@@ -176,6 +246,7 @@ mod win_main {
         platform::PlatformBridge::start(settings, Arc::new(move || c.request_repaint()), show)
     }
 
+    #[cfg(windows)]
     pub fn run() {
         // T013 / ADR-010: dosyaya döndürmeli log (`%APPDATA%\SefaVoice\logs`, yalnız kendi
         // hedeflerimiz) + yükü ayıklayan panik kancası. Yol loglanmaz.
@@ -233,7 +304,7 @@ mod win_main {
             tracing::info!("app: adaptive network behaviour off (settings file)");
         }
         let options = eframe::NativeOptions {
-            renderer: eframe::Renderer::Glow,
+            renderer: renderer(),
             viewport: egui::ViewportBuilder::default()
                 .with_title("SefaVoice")
                 .with_inner_size([620.0, 560.0])
@@ -247,6 +318,60 @@ mod win_main {
                 let bridge = start_platform(&cc.egui_ctx, &settings, &show_slot);
                 Ok(Box::new(app::SefaApp::new(&cc.egui_ctx, startup, bridge)))
             }),
+        );
+        if let Err(e) = r {
+            tracing::error!(error = %e, "app: ui failed");
+        }
+    }
+
+    /// macOS deneme sürümü (ADR-011): tek örnek denetimi, tepsi, kısayollar ve platform
+    /// thread'i yok (`SefaApp`'e köprü verilmez); pencereyi kapatmak uygulamayı kapatır.
+    #[cfg(target_os = "macos")]
+    pub fn run() {
+        // ADR-010: dosyaya döndürmeli log `~/Library/Application Support/SefaVoice/logs`
+        // (yalnız kendi hedeflerimiz) + yükü ayıklayan panik kancası. Yol loglanmaz.
+        let location = data_location();
+        crate::applog::init(location.as_ref().map(|l| l.dir.as_path()));
+        tracing::info!("app: macOS trial build (no hotkeys, tray, autostart, single instance)");
+
+        let loaded = load_settings(location.as_ref());
+        let saver = settings_saver::SettingsSaver::start(
+            location.as_ref().map(DataLocation::settings_path),
+            loaded.note,
+            loaded.read_only,
+        );
+        let settings = loaded.file.clone();
+        let Some(store) = secret_store() else {
+            tracing::error!("app: secret store unavailable");
+            return;
+        };
+        let startup = app::Startup {
+            store,
+            backend: Some(backend),
+            firewall_note_seen: firewall_marker().is_some_and(|p| p.exists()),
+            mark_firewall_note_seen,
+            settings,
+            load_note: loaded.note,
+            read_only: loaded.read_only,
+            saver,
+        };
+        if !startup.settings.platform.adaptive_network {
+            tracing::info!("app: adaptive network behaviour off (settings file)");
+        }
+        let renderer = renderer();
+        tracing::info!(?renderer, "app: renderer");
+        let options = eframe::NativeOptions {
+            renderer,
+            viewport: egui::ViewportBuilder::default()
+                .with_title("SefaVoice")
+                .with_inner_size([620.0, 560.0])
+                .with_min_inner_size([460.0, 360.0]),
+            ..eframe::NativeOptions::default()
+        };
+        let r = eframe::run_native(
+            "SefaVoice",
+            options,
+            Box::new(move |cc| Ok(Box::new(app::SefaApp::new(&cc.egui_ctx, startup, None)))),
         );
         if let Err(e) = r {
             tracing::error!(error = %e, "app: ui failed");

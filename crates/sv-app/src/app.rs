@@ -197,6 +197,9 @@ pub struct SefaApp {
     pub ctx: egui::Context,
     /// Platform köprüsü (T011; yoksa tray/kısayol yok).
     pub platform: Option<PlatformBridge>,
+    /// macOS (T015-B): kendiliğinden biten ses akışları → oturum (`AudioStreamLost`).
+    #[cfg(target_os = "macos")]
+    stream_lost: crate::stream_lost::StreamLostForwarder,
     /// Pencere uygulama tarafından gizlendi (tray). Gizliyken çizim/yeniden çizim yok.
     pub hidden: bool,
     /// Kapatma isteği tray'e gizlemek yerine uygulamayı kapatsın (tray "Çıkış").
@@ -300,6 +303,12 @@ impl SefaApp {
             dsp: DspControl::new(mode),
             ctx: ctx.clone(),
             platform,
+            #[cfg(target_os = "macos")]
+            stream_lost: {
+                let c = ctx.clone();
+                crate::stream_lost::MAILBOX.set_wake(Arc::new(move || c.request_repaint()));
+                crate::stream_lost::StreamLostForwarder::new()
+            },
             hidden,
             quitting: false,
             mute_toggle: MediaToggle::default(),
@@ -350,7 +359,11 @@ impl SefaApp {
                 meter: Arc::new(LevelMeter::new()),
                 watch: MeterWatch::default(),
             },
-            autostart: vm::settings::AutostartUi::loaded(crate::platform::autostart_state()),
+            // T015-B: macOS reads nothing (not offered; `vm::caps`).
+            autostart: vm::caps::autostart_initial(
+                vm::caps::CURRENT,
+                crate::platform::autostart_state,
+            ),
             startup: Some(startup),
         }
     }
@@ -432,6 +445,30 @@ impl SefaApp {
         self.platform
             .as_ref()
             .is_some_and(PlatformBridge::tray_active)
+    }
+
+    /// macOS (T015-B): CoreAudio akışı kendiliğinden bittiyse (`CpalConfig::on_stream_lost`)
+    /// oturuma `AudioStreamLost` gider; denetleyici akışı Windows'taki gibi yeniden açar.
+    /// Yalnız oturumun pipeline'ı çalışırken iletilir; oturum yokken, pipeline durmuşken ya da
+    /// mikrofon testi cihazı kullanırken atılır (`vm::caps::forward_stream_lost`).
+    #[cfg(target_os = "macos")]
+    fn stream_lost_logic(&mut self, ctx: &egui::Context) {
+        let lost = crate::stream_lost::MAILBOX.take();
+        let open = vm::caps::forward_stream_lost(
+            self.handle.is_some(),
+            self.status.pipeline_running,
+            self.mic.test.is_some(),
+        );
+        let pending = match self.handle.as_ref().filter(|_| open) {
+            Some(h) => {
+                let mut send = |e: EngineEvent| h.engine_event(e);
+                self.stream_lost.forward(lost, Some(&mut send))
+            }
+            None => self.stream_lost.forward(lost, None),
+        };
+        if pending {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     fn platform_logic(&mut self, ctx: &egui::Context) {
@@ -531,8 +568,8 @@ impl SefaApp {
         let adapt = crate::platform::effective_adapt(&self.settings);
         let chains = chain_maker(self.dsp.clone(), adapt, &self.probes);
         let port = vm::settings::effective_port(self.settings.settings.network.listen_port);
-        let runtime: RuntimeConfig = crate::win_main::runtime(port, &self.settings);
-        let fallback = crate::win_main::runtime(0, &self.settings);
+        let runtime: RuntimeConfig = crate::desktop::runtime(port, &self.settings);
+        let fallback = crate::desktop::runtime(0, &self.settings);
         let started = SessionHandle::start_with_chains(
             runtime,
             s.store.clone(),
@@ -577,7 +614,10 @@ impl SefaApp {
                 tracing::error!(error = %e, "app: session start failed");
                 self.pending = None;
                 self.start_error = Some(match e {
-                    SessionError::Store(_) => sv_engine::session::text::STORE_FAILED,
+                    SessionError::Store(_) => vm::caps::engine_text(
+                        vm::caps::CURRENT,
+                        sv_engine::session::text::STORE_FAILED,
+                    ),
                     SessionError::Net(ref n) => sv_engine::session::net_error_text(n),
                     _ => "Uygulama başlatılamadı. Yeniden başlatmayı deneyin.",
                 });
@@ -638,7 +678,7 @@ impl SefaApp {
                 return;
             }
         };
-        let rt = crate::win_main::runtime(0, &self.settings);
+        let rt = crate::desktop::runtime(0, &self.settings);
         let cfg = MicTestConfig {
             capture: rt.session.pipeline.capture,
             render: rt.session.pipeline.render,
@@ -725,6 +765,10 @@ impl SefaApp {
 
     /// "Windows ile başlat": yalnız kullanıcının bu kutuyu değiştirmesiyle yazılır/silinir.
     pub fn set_autostart(&mut self, on: bool) {
+        // T015-B: the macOS trial offers no autostart (the checkbox is disabled there).
+        if !vm::caps::CURRENT.autostart {
+            return;
+        }
         self.autostart = crate::platform::set_autostart(on);
     }
 
@@ -792,7 +836,8 @@ impl SefaApp {
         self.settings_changed();
     }
 
-    /// Cihazları kısa ömürlü bir thread'de listeler (WASAPI; UI thread'i beklemez).
+    /// Cihazları kısa ömürlü bir thread'de listeler (WASAPI / macOS'ta CoreAudio; UI thread'i
+    /// beklemez).
     pub fn list_devices(&mut self) {
         if self.device_rx.is_some() {
             return;
@@ -802,7 +847,7 @@ impl SefaApp {
         let spawned = std::thread::Builder::new()
             .name("sv-devices".into())
             .spawn(move || {
-                let b = sv_audio_io::wasapi_backend::WasapiBackend::default();
+                let b = crate::desktop::device_lister();
                 let r = match (
                     b.list_devices(Direction::Capture),
                     b.list_devices(Direction::Render),
@@ -1036,6 +1081,8 @@ impl SefaApp {
 
     /// Motorun sabit iletisi (olaydan ya da dolu kuyrukta atılan ileti yuvasından).
     fn show_engine_text(&mut self, m: &'static str, is_error: bool) {
+        // T015-B: motorun Windows'a özgü metinleri macOS'ta karşılığıyla gösterilir.
+        let m = vm::caps::engine_text(vm::caps::CURRENT, m);
         if vm::confirm::renews_identity(m) {
             self.identity_renewed = true;
         }
@@ -1269,6 +1316,8 @@ impl eframe::App for SefaApp {
         }
         self.poll_devices();
         self.platform_logic(ctx);
+        #[cfg(target_os = "macos")]
+        self.stream_lost_logic(ctx);
         self.close_to_tray(ctx);
         self.flush_settings(ctx);
     }

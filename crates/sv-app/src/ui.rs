@@ -14,6 +14,7 @@ use sv_engine::controller::MediaIndicator;
 
 use crate::app::{Page, SefaApp};
 use crate::vm;
+use crate::vm::caps::{self, CURRENT};
 use crate::vm::confirm::Destructive;
 use crate::vm::hotkey::{AssignInput, KeySlot};
 use crate::vm::meter::MeterLine;
@@ -22,7 +23,7 @@ const WARN: Color32 = Color32::from_rgb(220, 80, 60);
 /// Level bar while speech is detected.
 const TALK: Color32 = Color32::from_rgb(70, 170, 90);
 
-/// Güvenlik duvarı ön açıklaması (ilk dinlemeden önce).
+/// Güvenlik duvarı ön açıklaması (ilk dinlemeden önce; macOS: [`caps::MAC_FIRST_USE_NOTE`]).
 pub const FIREWALL_NOTE: &str = "SefaVoice görüşme için bu bilgisayarda bir UDP portu açar. \
 Windows birazdan \"Windows Güvenlik Duvarı bu uygulamanın bazı özelliklerini engelledi\" \
 penceresini gösterebilir.\n\n\
@@ -124,7 +125,7 @@ fn capture_key(app: &mut SefaApp, ui: &egui::Ui) {
 
 fn firewall_note(app: &mut SefaApp, ui: &mut egui::Ui) {
     ui.label(RichText::new("Başlamadan önce").strong());
-    ui.label(FIREWALL_NOTE);
+    ui.label(caps::pick(CURRENT, FIREWALL_NOTE, caps::MAC_FIRST_USE_NOTE));
     ui.horizontal(|ui| {
         if ui.button("Anladım, devam et").clicked() {
             app.firewall_note_accepted();
@@ -179,6 +180,7 @@ fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
         ptt_configured: crate::platform::effective_ptt(&app.settings).enabled,
         hotkeys_running: app.platform.is_some(),
         ns_fallback: app.ns_fallback,
+        ptt_not_offered: !CURRENT.hotkeys,
     };
     for w in vm::warnings::active(&input) {
         ui.colored_label(WARN, w);
@@ -350,7 +352,7 @@ fn listening(app: &mut SefaApp, ui: &mut egui::Ui) {
                 app.copy_invite();
             }
             if app.invite_copied {
-                ui.label("Kopyalandı (pano geçmişine ve buluta alınmaz).");
+                ui.label(caps::pick(CURRENT, caps::COPIED_WINDOWS, caps::COPIED_MAC));
             }
         });
         ui.colored_label(WARN, vm::connection::INVITE_HAS_ADDRESS);
@@ -392,7 +394,7 @@ fn response_out(app: &mut SefaApp, ui: &mut egui::Ui) {
             app.copy_response();
         }
         if app.response_copied {
-            ui.label("Kopyalandı (pano geçmişine ve buluta alınmaz).");
+            ui.label(caps::pick(CURRENT, caps::COPIED_WINDOWS, caps::COPIED_MAC));
         }
     });
     ui.colored_label(
@@ -670,8 +672,12 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     ui.add_space(8.0);
 
     ui.label(RichText::new("Pencere").strong());
-    let tray = app.tray_active();
-    let mut close_to_tray = app.settings.settings.ui.close_to_tray;
+    let tray_view = caps::tray_view(CURRENT, app.tray_active());
+    let tray = tray_view.enabled;
+    // T015-B: sunulmayan özellik (macOS) her zaman işaretsiz görünür; kayıtlı ayar korunur
+    // (kutu kapalı olduğundan değişmez, ayar yeniden yazılmaz).
+    let mut close_to_tray =
+        caps::shown_checked(CURRENT.tray, app.settings.settings.ui.close_to_tray);
     if ui
         .add_enabled(
             tray,
@@ -681,16 +687,18 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
             ),
         )
         .changed()
+        && tray
     {
         app.set_close_to_tray(close_to_tray);
     }
-    let mut start_hidden = app.settings.settings.ui.start_hidden;
+    let mut start_hidden = caps::shown_checked(CURRENT.tray, app.settings.settings.ui.start_hidden);
     if ui
         .add_enabled(
             tray,
             egui::Checkbox::new(&mut start_hidden, "Tepside gizli başla"),
         )
         .changed()
+        && tray
     {
         app.set_start_hidden(start_hidden);
     }
@@ -698,20 +706,27 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         app.hide_to_tray(&ctx);
     }
+    if let Some(n) = tray_view.note {
+        ui.label(n);
+    }
     // T012-E: varsayılan kapalı; yalnız kullanıcı işaretleyince yazılır, kaldırınca silinir.
     // T012E-D6: after a failed change the box shows the state read back and stays usable.
-    let view = vm::settings::autostart_view(app.autostart);
+    // T015-B: macOS deneme sürümünde kapalı ve "Mac deneme sürümünde yok" (`vm::caps`).
+    let view = caps::autostart_view(CURRENT, app.autostart);
     let mut autostart = view.checked;
     if ui
         .add_enabled(
             view.enabled,
-            egui::Checkbox::new(&mut autostart, vm::settings::AUTOSTART_LABEL),
+            egui::Checkbox::new(&mut autostart, caps::autostart_label(CURRENT)),
         )
         .changed()
+        && view.enabled
     {
         app.set_autostart(autostart);
     }
-    ui.label(vm::settings::AUTOSTART_HINT);
+    if let Some(h) = caps::autostart_hint(CURRENT) {
+        ui.label(h);
+    }
     for n in [view.note, view.change_note].into_iter().flatten() {
         ui.colored_label(WARN, n);
     }
@@ -783,18 +798,23 @@ fn devices(app: &mut SefaApp, ui: &mut egui::Ui) {
 }
 
 fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
-    let mut ptt = app.settings.settings.voice.ptt.enabled;
+    // T015-B: macOS deneme sürümünde kapalı ve "Mac deneme sürümünde yok"; Windows'ta önceki
+    // davranış (platform thread'i başlamadıysa uyarı).
+    let view = caps::hotkeys_view(CURRENT, app.platform.is_some());
+    // T015-B: sunulmayan özellik (macOS) işaretsiz görünür; kayıtlı ayar korunur.
+    let mut ptt = caps::shown_checked(CURRENT.hotkeys, app.settings.settings.voice.ptt.enabled);
     if ui
-        .checkbox(&mut ptt, "Bas-konuş (tuşa basılıyken konuş)")
+        .add_enabled(
+            view.enabled,
+            egui::Checkbox::new(&mut ptt, "Bas-konuş (tuşa basılıyken konuş)"),
+        )
         .changed()
+        && view.enabled
     {
         app.set_ptt_enabled(ptt);
     }
-    if app.platform.is_none() {
-        ui.colored_label(
-            WARN,
-            "Kısayol altyapısı başlatılamadı: kısayollar ve bas-konuş bu çalıştırmada çalışmaz.",
-        );
+    if let Some(n) = view.note {
+        ui.colored_label(WARN, n);
     }
     let waiting = app.key_assign.waiting();
     egui::Grid::new("sv-keys").num_columns(3).show(ui, |ui| {
@@ -811,7 +831,10 @@ fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
             }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(waiting.is_none(), egui::Button::new("Tuş ata"))
+                    .add_enabled(
+                        view.enabled && waiting.is_none(),
+                        egui::Button::new("Tuş ata"),
+                    )
                     .clicked()
                 {
                     app.start_key_assign(slot);
@@ -819,7 +842,8 @@ fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
                 if waiting == Some(slot) && ui.button("Vazgeç").clicked() {
                     app.key_assign.cancel();
                 }
-                if waiting.is_none()
+                if view.enabled
+                    && waiting.is_none()
                     && vm::hotkey::key_of(&app.settings.settings.voice, slot).is_some()
                     && ui.button("Kaldır").clicked()
                 {
@@ -938,16 +962,13 @@ fn diag_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         load_note: app.load_note,
         save_failed: app.saver.failed(),
         dropped_events: app.dropped_events,
+        hotkeys_offered: CURRENT.hotkeys,
     };
     rows_grid(ui, "sv-diag", &vm::diag::rows(&input));
     ui.add_space(8.0);
     ui.label(RichText::new("Yardım").strong());
-    for t in [
-        vm::warnings::HELP_FIREWALL,
-        vm::warnings::HELP_SMART_APP_CONTROL,
-        vm::warnings::HELP_ELEVATED_GAME,
-    ] {
-        ui.label(t);
+    for t in caps::help_texts(CURRENT) {
+        ui.label(*t);
         ui.add_space(4.0);
     }
 }

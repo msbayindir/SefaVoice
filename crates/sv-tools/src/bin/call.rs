@@ -6,6 +6,7 @@
 //! call --local --secs 60                 # tek süreç: mikrofon → A → QUIC → B → kulaklık
 //! call --local --latency --secs 20       # + klik ile ağızdan-kulağa ölçüm (akustik/kablo dönüşü)
 //! call --local --backend fake --latency  # sahte cihaz + 30 ms sahte kablo (araç sınaması)
+//! call --local --backend coreaudio      # macOS: CoreAudio (cihazın kendi hızı; T015-A)
 //! call --listen --secs 600               # davet üretir (stdout), bağlantıyı bekler
 //! call --connect 127.0.0.1:PORT          # daveti stdin'den okur, bağlanır
 //! call --local --ns light                # gönderen tarafta gürültü azaltma zinciri (T008)
@@ -65,7 +66,8 @@ KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
   --connect ADRES            daveti stdin'den oku, ADRES:PORT'a baglan
   --bind ADRES               --listen yerel adresi (varsayilan 127.0.0.1:0; yalniz loopback
                              disi bir adres verirseniz ag disina acilir)
-  --backend wasapi|fake      arka uc (varsayilan: Windows'ta wasapi, digerlerinde fake)
+  --backend wasapi|coreaudio|fake   arka uc (varsayilan: Windows'ta wasapi, macOS'ta
+                             coreaudio, digerlerinde fake)
   --secs N                   sure, 1..=86400 (varsayilan 10)
   --profile quality|resilient   codec profili (varsayilan quality)
   --loss P                   --local: B alimina bagimsiz kayip olasiligi 0..0.5
@@ -96,7 +98,28 @@ KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackendKind {
     Wasapi,
+    /// macOS CoreAudio (cpal; T015-A).
+    CoreAudio,
     Fake,
+}
+
+impl BackendKind {
+    /// Platformun gerçek cihaz arka ucu: Windows'ta wasapi, macOS'ta coreaudio, başka yerde
+    /// sahte cihaz.
+    const fn platform_default() -> Self {
+        if cfg!(windows) {
+            Self::Wasapi
+        } else if cfg!(target_os = "macos") {
+            Self::CoreAudio
+        } else {
+            Self::Fake
+        }
+    }
+
+    /// Gerçek ses cihazı mı (yakalama ve render aynı arka uçtan).
+    const fn is_real(self) -> bool {
+        matches!(self, Self::Wasapi | Self::CoreAudio)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,11 +160,7 @@ impl Default for Args {
         Self {
             mode: Mode::Local,
             bind: loopback_any(),
-            backend: if cfg!(windows) {
-                BackendKind::Wasapi
-            } else {
-                BackendKind::Fake
-            },
+            backend: BackendKind::platform_default(),
             secs: 10,
             resilient: false,
             loss: 0.0,
@@ -194,8 +213,9 @@ fn parse_args(it: impl Iterator<Item = String>) -> Result<Option<Args>, String> 
             "--backend" => {
                 a.backend = match val(&mut it, "--backend")?.as_str() {
                     "wasapi" => BackendKind::Wasapi,
+                    "coreaudio" => BackendKind::CoreAudio,
                     "fake" => BackendKind::Fake,
-                    _ => return Err("--backend: wasapi|fake".into()),
+                    _ => return Err("--backend: wasapi|coreaudio|fake".into()),
                 }
             }
             "--secs" => a.secs = num(&val(&mut it, "--secs")?, "--secs")?,
@@ -284,6 +304,17 @@ fn device_backend(
             {
                 let _ = fake_signal;
                 Err("wasapi arka ucu yalniz Windows'ta; --backend fake kullanin".into())
+            }
+        }
+        BackendKind::CoreAudio => {
+            let _ = fake_signal;
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Box::new(sv_audio_io::cpal_backend::CpalBackend::default()))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("coreaudio arka ucu yalniz macOS'ta; --backend fake kullanin".into())
             }
         }
         BackendKind::Fake => fake_backend(fake_signal),
@@ -615,7 +646,7 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
             },
         )?
     };
-    let mut dev_b = if shared_fake || a.backend == BackendKind::Wasapi {
+    let mut dev_b = if shared_fake || a.backend.is_real() {
         None
     } else {
         Some(fake_backend(FakeSignal::Silence)?)
@@ -1123,6 +1154,32 @@ mod tests {
 
     fn args(v: &[&str]) -> Result<Option<Args>, String> {
         parse_args(v.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn backend_choice_per_platform() {
+        let pick = |v: &[&str]| args(v).unwrap().unwrap().backend;
+        assert_eq!(pick(&["--backend", "coreaudio"]), BackendKind::CoreAudio);
+        assert_eq!(pick(&["--backend", "wasapi"]), BackendKind::Wasapi);
+        assert_eq!(pick(&["--backend", "fake"]), BackendKind::Fake);
+        assert!(args(&["--backend", "alsa"]).is_err());
+        let want = if cfg!(windows) {
+            BackendKind::Wasapi
+        } else if cfg!(target_os = "macos") {
+            BackendKind::CoreAudio
+        } else {
+            BackendKind::Fake
+        };
+        assert_eq!(pick(&[]), want);
+        assert!(BackendKind::Wasapi.is_real() && BackendKind::CoreAudio.is_real());
+        assert!(!BackendKind::Fake.is_real());
+        // A backend of another platform is a clean error, not a panic.
+        let foreign = if cfg!(target_os = "macos") {
+            BackendKind::Wasapi
+        } else {
+            BackendKind::CoreAudio
+        };
+        assert!(device_backend(foreign, FakeSignal::Silence).is_err());
     }
 
     #[test]

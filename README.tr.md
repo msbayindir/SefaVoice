@@ -24,7 +24,7 @@
 
 Hesap yok. Telemetri yok. Ses kaydı yok. Uygulama varsayılan olarak hiçbir dış sunucuya istek atmaz.
 
-> **Durum: erken geliştirme (ön sürüm).** Çekirdek, otomatik testlerde ve tek bir gerçek bilgisayarda yerel döngüde çalışıyor. İki gerçek ev arasında internet üzerinden görüşme **henüz denenmedi**. Günlük kullanıma hazır değil. Güncel durum: [docs/STATUS.md](docs/STATUS.md).
+> **Durum: erken geliştirme (ön sürüm).** Çekirdek, otomatik testlerde ve tek bir gerçek bilgisayarda yerel döngüde çalışıyor. İlk gerçek görüşme 2026-12-14'te yapıldı: iki ayrı evdeki bir Apple Silicon Mac ile bir Windows bilgisayar doğrudan bağlandı (NAT delme, modem ayarına dokunmadan) ve iki kullanıcının bildirdiğine göre yaklaşık 10 dakika sorunsuz konuşuldu. O görüşmede hiçbir şey ölçülmedi ve bu yalnızca tek bir ağ çifti. Günlük kullanıma hazır değil. Güncel durum: [docs/STATUS.md](docs/STATUS.md).
 
 ## 🎯 Neden?
 
@@ -60,9 +60,9 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 
 ## 🚧 Henüz yapılmayanlar
 
-- **İki ev arasında gerçek internet görüşmesi** (M1 kilometre taşı) — elle test bekliyor.
-- **Yapay zekâ destekli gürültü bastırma ve yankı önleme** — M1'den sonra. Klasik zincir henüz gerçek mikrofonla dinlenmedi.
-- **Tam arayüzün, bas-konuşun, tepsinin ve taşınabilir klasörün gerçek bir Windows bilgisayarda çalıştırılması.** Yalnız otomatik testlerde denendi; elle kontrol listeleri hâlâ açık.
+- **Daha fazla gerçek görüşme.** İki ev arasında bir görüşme çalıştı (yukarıdaki duruma bakın); başka ağlar, uzun görüşmeler, kötü bağlantı, kulaklık değişimi ve elle test listelerinin kalanı açık.
+- **Yapay zekâ destekli gürültü bastırma ve yankı önleme** — sırada. İlk gerçek görüşmede hafif klasik zincir temiz duyuldu, ama klavye ve fare sesleri karşıya geçti.
+- **Gerçek bir Windows bilgisayarda sistemli kontroller.** Taşınabilir klasör ve arayüz ilk gerçek görüşmede kullanıldı; ama bas-konuş, tepsi, Windows ile başlatma ve elle kontrol listeleri gözden geçirilmedi.
 - Oyun etkisi (ping/FPS) ölçümü ve uyarlamalı ağ mantığının gerçek bağlantıda ayarlanması.
 - Kod imzalama ve yükleyici.
 
@@ -79,6 +79,8 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 Ön sürüm derlemelerini CI üretir: [Actions](../../actions) altındaki en son yeşil **ci** koşusunu açın ve `sefavoice-portable-windows-x64` çıktısını indirin: içinde `SefaVoice.exe`, `BENİOKU.txt`, lisans bildirimleri ve `SHA256SUMS` dosyası olan bir klasör. (`sefavoice-dev-windows-x64`, `call.exe` test aracını içeren geliştirici derlemesidir.) Çıktılar 30 gün sonra silinir ve indirmek için GitHub girişi gerekir.
 
 İki kişi de aynı derlemeyi kullanmalı.
+
+**macOS deneme sürümü (Apple Silicon):** CI koşuları ayrıca `sefavoice-macos-arm64-trial` çıktısını üretir: macOS 14.2 ve sonrası için imzasız (ad-hoc imzalı) bir `SefaVoice.app` ve Gatekeeper adımlarını anlatan `BENIOKU.txt`. Bas-konuş, genel kısayollar, tepsi simgesi ve bilgisayarla başlatma yoktur. Gerçek bir M1 Mac'te şimdilik yalnızca mikrofon testi ve ilk gerçek görüşme için kullanıldı; elle test listesinin kalanı açık. Mac–Windows görüşmesi için iki çıktıyı da aynı koşudan alın. Ayrıntı: [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
 
 ## 🛠️ Kaynaktan derleme
 

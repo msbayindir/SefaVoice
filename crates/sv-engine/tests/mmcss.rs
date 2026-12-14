@@ -1,11 +1,14 @@
-//! MMCSS kaydı gerçek Windows'ta (REVIEW T005-B10). Platformdan bağımsız kısım (istenmedi /
-//! başarı / başarısızlık / bırakma) `pipeline.rs` birim testindedir.
+//! MMCSS kaydı gerçek Windows'ta (REVIEW T005-B10) ve macOS'taki karşılığı (QoS +
+//! time-constraint, `sv_audio_io::mac_thread`, T015-D12). Platformdan bağımsız kısım
+//! (istenmedi / başarı / başarısızlık / bırakma) `pipeline.rs` birim testindedir.
 //!
 //! Bu test sessizce geçmez: iki thread'in durumu `Registered` ya da `Failed` olmalıdır
 //! (`NotRequested` = kayıt hiç denenmedi = hata). `Failed` ise (ör. CI runner'ında MMCSS
 //! servisi kapalı ya da izin yok) ham HRESULT ve olası neden yazdırılır; test bunu
-//! başarısızlık saymaz, çünkü pipeline normal öncelikle sürmek üzere tasarlanmıştır.
-#![cfg(windows)]
+//! başarısızlık saymaz, çünkü pipeline normal öncelikle sürmek üzere tasarlanmıştır. macOS'ta
+//! `Failed` = azaltılmış (yalnız QoS; kod = time-constraint'in `kern_return_t`'si) ya da QoS de
+//! olmadı (kod = `mac_thread::QOS_FAILED | errno`); aynı biçimde yazdırılır.
+#![cfg(any(windows, target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -16,6 +19,7 @@ use common::*;
 use sv_audio_io::fake::{FakeBackend, FakeConfig, FakePacing};
 use sv_engine::pipeline::{MmcssStatus, Pipeline, PipelineConfig};
 
+#[cfg(windows)]
 fn reason(hresult: u32) -> &'static str {
     match hresult {
         0x8007_0005 => "erişim reddedildi (E_ACCESSDENIED)",
@@ -25,8 +29,23 @@ fn reason(hresult: u32) -> &'static str {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn reason(code: u32) -> &'static str {
+    let flag = sv_audio_io::mac_thread::QOS_FAILED as u32;
+    if code & flag != 0 {
+        "QoS sınıfı da ayarlanamadı (düşük bitler: errno); normal öncelik"
+    } else {
+        "time-constraint reddedildi (kern_return_t); QoS user-interactive etkin"
+    }
+}
+
+#[cfg(windows)]
+const REGISTERED: &str = "Pro Audio";
+#[cfg(target_os = "macos")]
+const REGISTERED: &str = "QoS user-interactive + time-constraint";
+
 #[test]
-fn mmcss_registration_is_reported_on_windows() {
+fn mmcss_registration_is_reported() {
     let mut backend = FakeBackend::new(FakeConfig {
         pacing: FakePacing::RealTime,
         ..FakeConfig::default()
@@ -47,9 +66,9 @@ fn mmcss_registration_is_reported_on_windows() {
         ("RX", s.rx_mmcss, s.rx_mmcss_error),
     ] {
         match status {
-            MmcssStatus::Registered => eprintln!("MMCSS {name}: Registered (Pro Audio)"),
+            MmcssStatus::Registered => eprintln!("MMCSS {name}: Registered ({REGISTERED})"),
             MmcssStatus::Failed => eprintln!(
-                "MMCSS {name}: Failed, HRESULT 0x{err:08X} — {}; pipeline normal öncelikle sürer",
+                "MMCSS {name}: Failed, kod 0x{err:08X} — {}; pipeline sürer",
                 reason(err)
             ),
             MmcssStatus::NotRequested => panic!("MMCSS {name}: kayıt denenmedi"),

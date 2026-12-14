@@ -2,17 +2,19 @@
 //!
 //! The list comes from `AudioBackend::list_devices` (WASAPI, run on a short-lived worker
 //! thread — never on the UI thread). The choice is stored in `audio.input_device` /
-//! `audio.output_device` (`None` = follow the Windows default) and given to the session's
+//! `audio.output_device` (`None` = follow the system default) and given to the session's
 //! pipeline configuration when the session starts (the engine has no "switch device during a
 //! call" command; a change applies at the next start, [`super::settings::restart_note`]).
 //! Device names are shown, never logged; ids never leave this process.
 
 use sv_core::audio::{DeviceId, DeviceInfo, Direction};
 
+use super::caps::{CURRENT, pick};
+
 /// One entry of the combo box.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeviceChoice {
-    /// `None`: the Windows default.
+    /// `None`: the system default.
     pub id: Option<DeviceId>,
     /// Text shown.
     pub label: String,
@@ -24,13 +26,28 @@ impl core::fmt::Debug for DeviceChoice {
     }
 }
 
-/// First entry.
-pub const FOLLOW_DEFAULT: &str = "Windows varsayılanı (önerilen)";
+/// First entry (Windows).
+pub const FOLLOW_DEFAULT_WINDOWS: &str = "Windows varsayılanı (önerilen)";
+/// First entry (macOS trial, T015-B).
+pub const FOLLOW_DEFAULT_MAC: &str = "Sistem varsayılanı (önerilen)";
+/// First entry of this build.
+pub const FOLLOW_DEFAULT: &str = pick(CURRENT, FOLLOW_DEFAULT_WINDOWS, FOLLOW_DEFAULT_MAC);
 /// The stored device is not connected now.
 pub const MISSING: &str = "Seçili cihaz (şu an bağlı değil)";
-/// Warning for a missing stored device.
-pub const MISSING_WARNING: &str = "Seçtiğiniz cihaz şu an bağlı değil. Bağlayın ya da \
-\"Windows varsayılanı\"nı seçin; yoksa ses açılamayabilir.";
+/// Warning for a missing stored device (Windows).
+pub const MISSING_WARNING_WINDOWS: &str = "Seçtiğiniz cihaz şu an bağlı değil. Bağlayın ya \
+da \"Windows varsayılanı\"nı seçin; yoksa ses açılamayabilir.";
+/// Warning for a missing stored device (macOS trial).
+pub const MISSING_WARNING_MAC: &str = "Seçtiğiniz cihaz şu an bağlı değil. Bağlayın ya da \
+\"Sistem varsayılanı\"nı seçin; yoksa ses açılamayabilir.";
+/// Warning for a missing stored device (this build).
+pub const MISSING_WARNING: &str = pick(CURRENT, MISSING_WARNING_WINDOWS, MISSING_WARNING_MAC);
+/// No microphone found (Windows).
+pub const NO_MIC_WINDOWS: &str = "Mikrofon bulunamadı. Bağlı olduğundan ve Windows gizlilik \
+ayarlarında mikrofon izninin açık olduğundan emin olun.";
+/// No microphone found (macOS trial): the permission lives in System Settings.
+pub const NO_MIC_MAC: &str = "Mikrofon bulunamadı. Bağlı olduğundan ve Sistem Ayarları → \
+Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'a izin verildiğinden emin olun.";
 
 /// Combo box model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,10 +116,7 @@ pub fn menu(list: Option<&[DeviceInfo]>, dir: Direction, stored: Option<&DeviceI
 /// Text when no device of a direction was found.
 pub const fn none_found(dir: Direction) -> &'static str {
     match dir {
-        Direction::Capture => {
-            "Mikrofon bulunamadı. Bağlı olduğundan ve Windows gizlilik \
-                               ayarlarında mikrofon izninin açık olduğundan emin olun."
-        }
+        Direction::Capture => pick(CURRENT, NO_MIC_WINDOWS, NO_MIC_MAC),
         _ => "Kulaklık/hoparlör bulunamadı.",
     }
 }
@@ -155,6 +169,23 @@ mod tests {
         let m = menu(None, Direction::Capture, Some(&id));
         assert!(!m.missing, "not listed yet: no claim");
         assert_eq!(m.selected, 1);
+    }
+
+    /// T015-B: the Windows texts are unchanged; the macOS variants name the system default
+    /// and System Settings, never Windows; this build picks by target.
+    #[test]
+    fn texts_per_platform() {
+        assert_eq!(FOLLOW_DEFAULT_WINDOWS, "Windows varsayılanı (önerilen)");
+        for t in [FOLLOW_DEFAULT_MAC, MISSING_WARNING_MAC, NO_MIC_MAC] {
+            assert!(!t.contains("Windows"), "{t}");
+        }
+        assert!(MISSING_WARNING_MAC.contains("Sistem varsayılanı"));
+        assert!(NO_MIC_MAC.contains("Sistem Ayarları"));
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(FOLLOW_DEFAULT == FOLLOW_DEFAULT_MAC, mac);
+        assert_eq!(MISSING_WARNING == MISSING_WARNING_MAC, mac);
+        assert_eq!(none_found(Direction::Capture) == NO_MIC_MAC, mac);
+        assert_eq!(none_found(Direction::Capture) == NO_MIC_WINDOWS, !mac);
     }
 
     #[test]
