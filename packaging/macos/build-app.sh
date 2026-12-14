@@ -145,6 +145,45 @@ if command -v lipo >/dev/null 2>&1; then
     [ "$archs" = "arm64" ] || die "beklenen mimari arm64, bulunan: $archs"
 fi
 
+# Tanilama (bilgi amacli; HICBIR ZAMAN betigi durdurmaz). ADR-011'in en dusuk macOS
+# surumu (11.0) DOGRULANMADI: ikilinin bildirdigi en dusuk surum ve daha yeni macOS'ta
+# gelen bir simgenin (AudioHardwareCreateProcessTap, macOS 14.2+) zayif (weak) baglanip
+# baglanmadigi ham satirlarla yazilir. Zayif olmayan bir baglama 11.0-14.1'de acilisi
+# bozabilir; karar elle verilir.
+diagnose_binary() {
+    echo "--- en dusuk macOS (LC_BUILD_VERSION / LC_VERSION_MIN_MACOSX)"
+    if command -v vtool >/dev/null 2>&1; then
+        vtool -show-build "$BIN" 2>&1 || echo "(vtool calismadi)"
+    fi
+    if command -v otool >/dev/null 2>&1; then
+        otool -l "$BIN" 2>/dev/null | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' \
+            || echo "(otool -l: yukleme komutu bulunamadi)"
+    else
+        echo "(otool yok)"
+    fi
+    echo "--- AudioHardwareCreateProcessTap icin ice aktarma (ham satirlar)"
+    local found=0
+    if command -v nm >/dev/null 2>&1; then
+        # nm -m: tanimsiz simgelerde "(weak external)" / "(from CoreAudio)" bilgisi.
+        if nm -um "$BIN" 2>/dev/null | grep -F AudioHardwareCreateProcessTap; then
+            found=1
+        fi
+    else
+        echo "(nm yok)"
+    fi
+    if command -v dyld_info >/dev/null 2>&1; then
+        # dyld_info -imports: "[weak-import]" isareti.
+        if dyld_info -imports "$BIN" 2>/dev/null | grep -F AudioHardwareCreateProcessTap; then
+            found=1
+        fi
+    fi
+    if [ "$found" -eq 0 ]; then
+        echo "AudioHardwareCreateProcessTap ice aktarilmiyor (ya da araclar okuyamadi)"
+    fi
+}
+step "tanilama: en dusuk macOS surumu ve zayif baglama (bilgi amacli)"
+diagnose_binary || echo "(tanilama tamamlanamadi; betik devam ediyor)"
+
 # --- 2. Paket ----------------------------------------------------------------------------
 STAGE="$OUT_DIR/$APP_NAME-macos-arm64"
 APP="$STAGE/$APP_NAME.app"

@@ -9,6 +9,11 @@ Sorun çıkabilir.
 Bu dosyadaki macOS adımları (özellikle 2. bölüm) sizin macOS sürümünüzde henüz
 DENENMEDİ (DOĞRULANMADI). Bir adım farklı görünürse ekranda gördüğünüzü not edin.
 
+Gereken en eski macOS sürümü: program macOS 11 (Big Sur) için derlenir, ama bu
+şimdiye kadar yalnız kâğıt üzerinde bir iddiadır — eski macOS sürümlerinde hiç
+denenmedi (DOĞRULANMADI). Yeni bir macOS'ta (14 ve sonrası) denemeniz en
+güvenlisidir; eski bir sürümde açılmazsa bunu bize bildirin.
+
 
 1. Arşivde neler var?
 ---------------------

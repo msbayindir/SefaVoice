@@ -223,6 +223,31 @@ mod tests {
         );
     }
 
+    /// Boyut sınırı çözmeden önce uygulanır: bilinmeyen sürümlü (çözücünün
+    /// `UnsupportedVersion` döndüreceği) bir başlık sınırı aşınca `Corrupt` olur.
+    #[test]
+    fn oversized_blob_is_rejected_before_decode() {
+        let mut b = blob(0x33).to_vec();
+        b[4] = 0xEE; // sürüm baytı (magic'ten sonra): bilinmeyen sürüm
+        assert_eq!(
+            load_result(Ok(Zeroizing::new(b.clone()))).unwrap_err(),
+            SecretsError::UnsupportedVersion(0xEE),
+            "sınır içinde: çözücünün hatası"
+        );
+        b.resize(MAX_BLOB_LEN, 0);
+        assert_eq!(
+            load_result(Ok(Zeroizing::new(b.clone()))).unwrap_err(),
+            SecretsError::UnsupportedVersion(0xEE),
+            "tam sınırda hâlâ çözücüye gider"
+        );
+        b.push(0);
+        assert_eq!(
+            load_result(Ok(Zeroizing::new(b))).unwrap_err(),
+            SecretsError::Corrupt,
+            "sınırı aşan blob çözülmeden reddedilir"
+        );
+    }
+
     #[test]
     fn unavailable_statuses_are_not_not_found() {
         assert!(keychain_unavailable(-25308));
@@ -262,6 +287,14 @@ mod tests {
         let service = format!("SefaVoice-test-{}-{nanos}", std::process::id());
         let store = KeychainStore::with_service(service.clone());
         assert_ne!(service, SERVICE);
+        // Test hangi noktada düşerse düşsün (panik dahil) geçici öğe silinir.
+        struct EraseOnDrop<'a>(&'a KeychainStore);
+        impl Drop for EraseOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.erase();
+            }
+        }
+        let _guard = EraseOnDrop(&store);
 
         match store.load() {
             Ok(None) => {}
@@ -276,31 +309,18 @@ mod tests {
             Ok(()) => {}
             Err(SecretsError::Platform(c)) if keychain_unavailable(c) => {
                 println!("ATLANDI: anahtar zincirine yazılamadı (OSStatus {c})");
-                let _ = store.erase();
                 return;
             }
             Err(e) => panic!("kaydet: {e:?}"),
         }
-        let r = store.load();
-        // Başarısız bir doğrulamada da öğe kalmasın.
-        let cleanup = || {
-            let _ = store.erase();
-        };
-        let Ok(Some(back)) = r else {
-            cleanup();
-            panic!("okuma: {r:?}");
-        };
+        let back = store.load().unwrap().unwrap();
         assert_eq!(back.identity_seed().expose(), &[0x11; IDENTITY_SEED_LEN]);
         // Üzerine yazma (öğe var → güncelleme).
         let second = SecretRecord::new(IdentitySeed::new([0x22; IDENTITY_SEED_LEN]));
-        if let Err(e) = store.save(&second) {
-            cleanup();
-            panic!("üzerine yaz: {e:?}");
-        }
-        let back = store.load();
-        cleanup();
-        let back = back.unwrap().unwrap();
+        store.save(&second).unwrap();
+        let back = store.load().unwrap().unwrap();
         assert_eq!(back.identity_seed().expose(), &[0x22; IDENTITY_SEED_LEN]);
+        assert_eq!(store.erase(), Ok(()));
         assert!(store.load().unwrap().is_none(), "silindikten sonra öğe yok");
         assert_eq!(store.erase(), Ok(()), "olmayan öğeyi silmek de Ok");
         println!("anahtar zinciri testi: kaydet/oku/üzerine yaz/sil doğrulandı");

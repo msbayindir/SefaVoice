@@ -36,6 +36,7 @@ mod clipboard;
 mod platform;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod settings_saver;
+mod stream_lost;
 #[cfg(any(windows, target_os = "macos"))]
 mod ui;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -171,9 +172,29 @@ mod desktop {
         Some(Arc::new(sv_secrets::keychain::KeychainStore::new()))
     }
 
+    #[cfg(windows)]
     fn backend() -> BackendFactory {
         Box::new(|| {
             Some(Box::new(DeviceBackendImpl::default())
+                as Box<dyn sv_engine::pipeline::DeviceBackend>)
+        })
+    }
+
+    /// macOS: no device watcher; a stream that ends by itself is reported through
+    /// `on_stream_lost` (owner thread, not real-time) to [`crate::stream_lost::MAILBOX`], and
+    /// the UI thread forwards `EngineEvent::AudioStreamLost` to the session (the controller
+    /// reopens the stream, as on Windows). The hook logs nothing and carries no device id.
+    #[cfg(target_os = "macos")]
+    fn backend() -> BackendFactory {
+        use sv_audio_io::cpal_backend::{CpalConfig, StreamLostHook};
+        Box::new(|| {
+            let hook: StreamLostHook =
+                Arc::new(|direction, _error| crate::stream_lost::MAILBOX.post(direction));
+            let config = CpalConfig {
+                on_stream_lost: Some(hook),
+                ..CpalConfig::default()
+            };
+            Some(Box::new(DeviceBackendImpl::new(config))
                 as Box<dyn sv_engine::pipeline::DeviceBackend>)
         })
     }
@@ -201,8 +222,9 @@ mod desktop {
         cfg
     }
 
-    /// Çizici: Windows'ta her zaman glow (T013'teki gibi; ortam değişkeni okunmaz), macOS'ta
-    /// wgpu (Metal), `SEFAVOICE_RENDERER=glow` ise glow ([`crate::vm::caps::renderer`]).
+    /// Çizici: Windows'ta her zaman glow (T013'teki gibi; `SEFAVOICE_RENDERER` okunur ama
+    /// yok sayılır), macOS'ta wgpu (Metal), `SEFAVOICE_RENDERER=glow` ise glow
+    /// ([`crate::vm::caps::renderer`]).
     fn renderer() -> eframe::Renderer {
         use crate::vm::caps;
         let env = std::env::var_os(caps::RENDERER_ENV);

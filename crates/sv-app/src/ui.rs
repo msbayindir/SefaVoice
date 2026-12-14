@@ -674,7 +674,10 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     ui.label(RichText::new("Pencere").strong());
     let tray_view = caps::tray_view(CURRENT, app.tray_active());
     let tray = tray_view.enabled;
-    let mut close_to_tray = app.settings.settings.ui.close_to_tray;
+    // T015-B: sunulmayan özellik (macOS) her zaman işaretsiz görünür; kayıtlı ayar korunur
+    // (kutu kapalı olduğundan değişmez, ayar yeniden yazılmaz).
+    let mut close_to_tray =
+        caps::shown_checked(CURRENT.tray, app.settings.settings.ui.close_to_tray);
     if ui
         .add_enabled(
             tray,
@@ -684,16 +687,18 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
             ),
         )
         .changed()
+        && tray
     {
         app.set_close_to_tray(close_to_tray);
     }
-    let mut start_hidden = app.settings.settings.ui.start_hidden;
+    let mut start_hidden = caps::shown_checked(CURRENT.tray, app.settings.settings.ui.start_hidden);
     if ui
         .add_enabled(
             tray,
             egui::Checkbox::new(&mut start_hidden, "Tepside gizli başla"),
         )
         .changed()
+        && tray
     {
         app.set_start_hidden(start_hidden);
     }
@@ -715,6 +720,7 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
             egui::Checkbox::new(&mut autostart, caps::autostart_label(CURRENT)),
         )
         .changed()
+        && view.enabled
     {
         app.set_autostart(autostart);
     }
@@ -795,13 +801,15 @@ fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
     // T015-B: macOS deneme sürümünde kapalı ve "Mac deneme sürümünde yok"; Windows'ta önceki
     // davranış (platform thread'i başlamadıysa uyarı).
     let view = caps::hotkeys_view(CURRENT, app.platform.is_some());
-    let mut ptt = app.settings.settings.voice.ptt.enabled;
+    // T015-B: sunulmayan özellik (macOS) işaretsiz görünür; kayıtlı ayar korunur.
+    let mut ptt = caps::shown_checked(CURRENT.hotkeys, app.settings.settings.voice.ptt.enabled);
     if ui
         .add_enabled(
             view.enabled,
             egui::Checkbox::new(&mut ptt, "Bas-konuş (tuşa basılıyken konuş)"),
         )
         .changed()
+        && view.enabled
     {
         app.set_ptt_enabled(ptt);
     }

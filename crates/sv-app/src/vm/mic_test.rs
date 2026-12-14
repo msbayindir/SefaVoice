@@ -89,9 +89,11 @@ pub const fn phase_text(phase: MicTestPhase) -> &'static str {
 pub const CAPTURE_FAILED_WINDOWS: &str = "Mikrofon açılamadı. Seçili mikrofonun takılı \
 olduğunu ve Windows gizlilik ayarlarında mikrofon iznini kontrol edin.";
 /// The microphone could not be opened (macOS trial, T015-B).
-pub const CAPTURE_FAILED_MAC: &str = "Mikrofon açılamadı. Seçili mikrofonun takılı olduğunu \
-ve Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'un açık olduğunu \
-kontrol edin.";
+/// The first open can fail or time out while the macOS permission prompt is still on screen.
+pub const CAPTURE_FAILED_MAC: &str = "Mikrofon açılamadı. macOS mikrofon izni sorduysa \
+\"İzin Ver\"e basın ve testi yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → \
+Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Seçili \
+mikrofonun takılı olduğunu da kontrol edin.";
 
 /// Shown when the output could not be opened (level only).
 pub const NO_LOOPBACK: &str = "Kulaklık/hoparlör açılamadı; yalnız mikrofon seviyesi gösteriliyor.";
@@ -220,6 +222,8 @@ mod tests {
         assert_eq!(t == CAPTURE_FAILED_WINDOWS, !mac);
         assert!(!CAPTURE_FAILED_MAC.contains("Windows"));
         assert!(CAPTURE_FAILED_MAC.contains("Sistem Ayarları"));
+        assert!(CAPTURE_FAILED_MAC.contains("İzin Ver"));
+        assert!(CAPTURE_FAILED_MAC.contains("yeniden deneyin"));
     }
 
     #[test]

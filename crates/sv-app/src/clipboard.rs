@@ -28,9 +28,14 @@
 //! metinle birlikte `org.nspasteboard.ConcealedType` türü de yazılır (nspasteboard.org
 //! sözleşmesi): buna uyan pano yöneticileri içeriği geçmişe almaz/göstermez — Windows'taki
 //! hariç tutma biçimlerinin karşılığı. Uymayan bir program ve iCloud "Evrensel Pano" için bir
-//! garanti yoktur (DOĞRULANMADI). Bellek: macOS yolunda Rust'a ait ara tampon yoktur;
-//! `NSString` kopyaları Foundation'ın belleğindedir ve buradan sıfırlanamaz. Okunan metin tek
-//! ayırmada (önceden hesaplanan kapasite, yeniden ayırma yok) `String`'e yazılır.
+//! garanti yoktur (DOĞRULANMADI).
+//!
+//! Bellek (macOS): Rust tarafında ara tampon yoktur — okunan metin tek ayırmada, tam
+//! uzunlukta `String`'e kopyalanır (yeniden ayırma yok). Ancak sıfırlanmayan kopyalar
+//! **vardır** ve buradan sıfırlanamaz: panodaki ve `NSString` içindeki metin, ayrıca
+//! `UTF8String`'in gerekirse ürettiği UTF-8 kopyası (Foundation belleği; autorelease havuzu
+//! boşalınca sıfırlanmadan serbest bırakılır). Kopyalarken `NSString::from_str` da Foundation
+//! belleğinde sıfırlanmayan bir kopya yapar.
 
 /// Pano hatası (ayrıntısız; sır içermez).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,7 +295,7 @@ mod imp {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     use objc2_foundation::{NSString, NSUTF8StringEncoding};
 
-    use super::ClipboardError;
+    use super::{ClipboardError, PasteLen, paste_len};
 
     /// nspasteboard.org: "bu içerik gizli (parola vb.); pano yöneticileri kaydetmesin".
     pub const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
@@ -323,25 +328,86 @@ mod imp {
     }
 
     pub fn paste_text() -> Result<String, ClipboardError> {
-        autoreleasepool(|_| {
+        autoreleasepool(|pool| {
             let pb = NSPasteboard::generalPasteboard();
             let ns = pb
                 .stringForType(string_type())
                 .ok_or(ClipboardError::Data)?;
-            // Davet metni ≤ 512 karakter; çok büyük pano içeriği okunmaz.
-            if ns.length() > MAX_PASTE_UTF16 {
-                return Err(ClipboardError::Data);
+            // UTF-8'e çevrilemeyen metinde `lengthOfBytesUsingEncoding` 0 döner (ve
+            // `UTF8String` NULL olabilir): `to_str` çağrılmadan önce ayrılır.
+            match paste_len(
+                ns.length(),
+                ns.lengthOfBytesUsingEncoding(NSUTF8StringEncoding),
+                MAX_PASTE_UTF16,
+            )? {
+                PasteLen::Empty => Ok(String::new()),
+                PasteLen::Utf8(_) => {
+                    // SAFETY: `ns` bir `NSString` örneğidir (`stringForType`'ın dönüşü),
+                    // değişmez ve eşzamanlı değiştirilmez; dönen `&str` yalnız bu havuz
+                    // kapanışı içinde kullanılır (hemen kopyalanır). UTF-8 uzunluğu 0'dan
+                    // büyük olduğundan çevrilebilir: `UTF8String` NULL değildir.
+                    let s = unsafe { ns.to_str(pool) };
+                    // Tek ayırma, tam uzunluk: yeniden ayırma yok.
+                    Ok(String::from(s))
+                }
             }
-            // Tek ayırma: kapasite UTF-8 uzunluğu kadar; yazarken yeniden ayırma olmaz, böylece
-            // serbest bırakılmış (sıfırlanmamış) ara kopya kalmaz.
-            let mut out =
-                String::with_capacity(ns.lengthOfBytesUsingEncoding(NSUTF8StringEncoding));
-            let start = out.as_ptr();
-            core::fmt::Write::write_fmt(&mut out, format_args!("{ns}"))
-                .map_err(|_| ClipboardError::Data)?;
-            debug_assert_eq!(start, out.as_ptr(), "tampon yeniden ayrıldı");
-            Ok(out)
         })
+    }
+}
+
+/// Pano metninin okunabilirliği (macOS `paste_text`; saf, test edilebilir).
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteLen {
+    /// Boş metin (ayırma yok).
+    Empty,
+    /// Bu kadar UTF-8 baytı kopyalanacak.
+    Utf8(usize),
+}
+
+/// `utf16_len` (`NSString::length`) ve `utf8_len` (`lengthOfBytesUsingEncoding(UTF8)`;
+/// çevrilemeyen metinde 0) → okunacak mı. Sınırı aşan ya da UTF-8'e çevrilemeyen metin
+/// `Data` hatasıdır.
+#[cfg(any(test, target_os = "macos"))]
+const fn paste_len(
+    utf16_len: usize,
+    utf8_len: usize,
+    max_utf16: usize,
+) -> Result<PasteLen, ClipboardError> {
+    if utf16_len > max_utf16 {
+        Err(ClipboardError::Data)
+    } else if utf16_len == 0 {
+        Ok(PasteLen::Empty)
+    } else if utf8_len == 0 {
+        Err(ClipboardError::Data)
+    } else {
+        Ok(PasteLen::Utf8(utf8_len))
+    }
+}
+
+#[cfg(test)]
+mod paste_len_tests {
+    use super::{ClipboardError, PasteLen, paste_len};
+
+    #[test]
+    fn empty_unconvertible_and_oversized() {
+        assert_eq!(paste_len(0, 0, 10), Ok(PasteLen::Empty));
+        assert_eq!(
+            paste_len(3, 0, 10),
+            Err(ClipboardError::Data),
+            "not convertible"
+        );
+        assert_eq!(paste_len(3, 5, 10), Ok(PasteLen::Utf8(5)));
+        assert_eq!(
+            paste_len(10, 30, 10),
+            Ok(PasteLen::Utf8(30)),
+            "at the limit"
+        );
+        assert_eq!(
+            paste_len(11, 11, 10),
+            Err(ClipboardError::Data),
+            "over the limit"
+        );
     }
 }
 
@@ -467,6 +533,9 @@ mod mac_tests {
         let long = "x".repeat(imp::MAX_PASTE_UTF16 + 1);
         Clipboard::copy_secret(&long).unwrap();
         assert_eq!(Clipboard::paste_text(), Err(ClipboardError::Data));
+        // Boş metin: hata ya da panik yok, boş dize.
+        Clipboard::copy_secret("").unwrap();
+        assert_eq!(Clipboard::paste_text().unwrap(), "");
         println!("pano testi: ConcealedType işareti + metin + uzunluk sınırı doğrulandı");
     }
 }

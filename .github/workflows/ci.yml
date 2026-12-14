@@ -346,9 +346,17 @@ jobs:
         if: success() || failure()
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
-      - name: cargo test --workspace --locked (--offline)
+      # --no-fail-fast: bir test ikilisi kalsa da digerleri kosar; tum hatalar logda gorunur.
+      # Herhangi bir test kalirsa adim (ve is) yine kirmizidir.
+      - name: cargo test --workspace --locked --no-fail-fast (--offline)
         if: success() || failure()
-        run: cargo test --workspace --locked --offline
+        run: cargo test --workspace --locked --offline --no-fail-fast
+
+      # T015-A: gercek CoreAudio aygit testleri; runner'da aygit yoksa SKIP/NOTE satirlari
+      # logda gorunsun diye ayri, --nocapture ve tek thread ile.
+      - name: CoreAudio aygit raporu (sv-audio-io coreaudio_device --nocapture)
+        if: success() || failure()
+        run: cargo test -p sv-audio-io --locked --offline --test coreaudio_device -- --nocapture --test-threads=1
 
       # Pano (NSPasteboard + ConcealedType) ve Keychain gidis-donus testlerinin sonucu ya da
       # "ATLANDI: neden" satiri logda gorunsun diye ayri, --nocapture ile.
@@ -365,7 +373,7 @@ jobs:
 
       # Windows'taki kuralin aynisi: 3 denemede en az 2 CLEAN (paylasimli runner gurultusu).
       - name: call --local --backend fake --expect-clean (3 denemede en az 2 CLEAN)
-        if: steps.release.outcome == 'success'
+        if: (success() || failure()) && steps.release.outcome == 'success'
         run: |
           clean=0
           for i in 1 2 3; do
@@ -389,14 +397,14 @@ jobs:
           exit 1
 
       - name: cargo-about onbellegi
-        if: steps.release.outcome == 'success'
+        if: (success() || failure()) && steps.release.outcome == 'success'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-about
           key: ci-tools-${{ runner.os }}-${{ runner.arch }}-about-${{ env.CARGO_ABOUT_VERSION }}
 
       - name: cargo-about kur (cargo install --locked, sabit surum)
-        if: steps.release.outcome == 'success'
+        if: (success() || failure()) && steps.release.outcome == 'success'
         run: |
           if ! cargo about --version 2>/dev/null | grep -q " ${CARGO_ABOUT_VERSION}$"; then
             cargo install --locked --force --features cli "cargo-about@${CARGO_ABOUT_VERSION}"
@@ -407,13 +415,13 @@ jobs:
       # erisimi yapmaz (cargo --offline); cargo-about burada ZORUNLU.
       - name: macOS paketi (packaging/macos/build-app.sh, ag erisimi yok)
         id: app
-        if: steps.release.outcome == 'success'
+        if: (success() || failure()) && steps.release.outcome == 'success'
         env:
           SEFAVOICE_REQUIRE_ABOUT: "1"
         run: bash packaging/macos/build-app.sh --out dist-macos
 
       - name: codesign -dv (imza ozeti)
-        if: steps.app.outcome == 'success'
+        if: (success() || failure()) && steps.app.outcome == 'success'
         run: |
           codesign -dv --verbose=4 dist-macos/SefaVoice-macos-arm64/SefaVoice.app
           codesign -v --strict --verbose=2 dist-macos/SefaVoice-macos-arm64/SefaVoice.app
@@ -426,7 +434,9 @@ jobs:
 
       # Tek dosya: tar.gz (yurutme biti ve .app yapisi korunur). upload-artifact bunu bir zip
       # icine koyar; kullanici zip'i acip tar.gz'yi cift tiklar.
+      # Testler kalsa da paket uretildiyse yuklenir (elle deneme icin); is yine kirmizi kalir.
       - name: macOS deneme paketini yukle (tar.gz)
+        if: (success() || failure()) && steps.app.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sefavoice-macos-arm64-trial
