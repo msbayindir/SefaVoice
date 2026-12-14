@@ -73,3 +73,22 @@ Bağlam: ilk gerçek görüşmede (M1 Mac ↔ Windows) `Hafif` temiz duyuldu ama
 1. **Önce `Güçlü` (klasik) kip:** sonora NS VeryHigh + RNN-VAD güdümlü aşağı genişletici (taban −20…−30 dB, tut ≈150–300 ms, hızlı açılış; VAD NS girişinde, kazanç NS çıkışında). Ek gecikme 0, yeni kasa yok (`sonora-agc2` zaten kilitte; `sv-dsp`'ye doğrudan bağımlılık entegratör onaylı). Varsayılan **`Hafif` kalır**; `Güçlü` kullanıcının kulakla seçeceği bir seçenektir. Beklenti dürüstçe: yalnız konuşma aralarındaki tıklar.
 2. **AI (`Yüksek`) hâlâ ürüne girmez.** DFN3-LL umut verici (≈10 ms) ama tek çalıştırıcısı (`sew-noise`) genç ve kanıtsız; önce `spikes/` içinde ölçülür (CPU p99, üst akımla sadakat, ayırma, iki hedefte derleme, `cargo deny`/`audit`). Ölçüt (3) "tract'te çalışır" şöyle okunur: "saf Rust'ta çalışır **ve** üst akım çıktısıyla sadakat testinden geçer". AI kipleri için gecikme tavanı: algoritmik ≤ 10 ms. Harici model dosyası (gömülü SHA-256 + boyut sınırı) kabul edilebilir.
 3. WebRTC geçici ses bastırıcısı taşınmaz (tuş kancası ister).
+
+### Ek D — düzeltme (2026-12-14, akşam): `Güçlü` kipte +10 ms ileri bakış
+
+**Karar (entegratör):** `Güçlü` kipin ses yolu 480 örnek (10 ms) geciktirilir; `Ham` ve `Hafif` 334 örnekte kalır. Ek D'deki "sıfır ek gecikme" hedefi `Güçlü` için bırakıldı.
+
+**Gerekçe:** bağımsız inceleme (REVIEW T008B-Y1), sıfır gecikmeli kapının duraklamadan sonraki kelimenin ilk 5–10 ms'sini −24 dB'e indirdiğini ölçtü. Yazarın seçenek ölçümü (bulut VM, yapay sinyal, 40 sn; gerçek konuşma/klavye DEĞİL):
+
+| Seçenek | Kelime başı kaybı | Sessiz aradaki tıkırtı (Hafif'e göre) | Ek gecikme |
+|---|---|---|---|
+| A: −24 dB taban, ileri bakış yok | çoğu hizalamada 24 dB; ötümsüz/patlamalı başlangıç 24 dB | ≈ 25 dB daha kısık | 0 |
+| B: sığ taban (−15 / −12 dB) | 15 / 12 dB | 16 / 13 dB | 0 |
+| C: enerjiyle geçici açma (−6 / −10 dB) | 6–10 dB | 7 / 11 dB | 0 |
+| F: sıfır gecikme + süreklilik denetimi | ≈ 0 dB | tıkırtıların çoğu sızıyor (17/21) | 0 |
+| **G: +480 örnek + süreklilik denetimi** | **≈ 0 dB (ünlü, ötümsüz, patlamalı)** | **≈ 25 dB, sızan yok (0/21)** | **10 ms** |
+
+Sıfır gecikmeli seçeneklerin hepsi kelime başını tıkırtı bastırmayla bire bir takas ediyor. Öncelik sırasında doğal ses gecikmeden önce gelir ve `Güçlü` kullanıcının seçtiği bir kiptir → G.
+
+**Sonuçlar:** `Hafif`↔`Güçlü` geçişinde (kullanıcının elle yaptığı değişiklik) 20 ms'lik geçiş sırasında tek seferlik hafif tarak etkisi ve 10 ms atlama/tekrar kabul edildi; zaman hizalama düzeneği kurulmayacak. Zincirin bildirdiği gecikme kipe göre doğru olmalı (334 / 814). Bilinen sınır: sürekli yüksek gürültüde (pembe −35/−40 dBFS) konuşma algılayıcı "konuşma" durumunda kilitlenebiliyor; kapı açık kalır (ses kesilmez, tıkırtı bastırılmaz). Tüm değerler gerçek dinlemeyle (T008-GC) doğrulanana kadar DOĞRULANMADI.
+
