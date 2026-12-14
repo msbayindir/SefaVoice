@@ -18,6 +18,9 @@ Kullanıcı geri bildirimi (ilk gerçek görüşme, 2026-12-14): "arayüz çok k
 4. **Dil:** ana ekranlarda "NAT", "STUN", "IP", "port" geçmez; bunlar yalnız Gelişmiş'te. Her hata iletisi **ne olduğunu ve ne yapılacağını** söyler. Platformda olmayan özellik (Mac'te bas-konuş vb.) gri kutu yerine tek satırlık not olarak gösterilir.
 5. **Görünüm:** daha büyük yazı ve boşluk, tek belirgin birincil düğme, tutarlı renkler (yeşil = bağlı, sarı = uyarı, kırmızı = bitir/hata), makul varsayılan pencere boyutu. Yalnız egui stil ayarları; yeni tema/ikon kasası yok.
 
+## T019 — İngilizce arayüz (kullanıcı kararı 2026-12-14; bu görevle birlikte yürür)
+Dünyaya açık kaynak tanıtım hedefi için arayüz iki dilli olur: **Türkçe** ve **English**. Tüm kullanıcı metinleri (arayüz, uyarılar, motorun kullanıcıya gösterilen hata/bilgi metinleri, tepsi) tek bir metin tablosundan gelir; koda dağılmış sabit metin kalmaz. Ayar: `ui.language` = otomatik (işletim sistemi dili Türkçe ise Türkçe, değilse İngilizce) / Türkçe / English; Ayarlar → Genel'den değiştirilir, yeniden başlatma gerektirmemesi tercih edilir. Yeni çeviri kasası yok (iki dil için basit tablo yeter). Test: her anahtarın iki dilde de dolu olduğu, yer tutucuların (`{…}`) iki dilde eşleştiği. İngilizce metinler sade ve kısa; güvenlik uyarıları anlam kaybı olmadan çevrilir. `BENIOKU` dosyalarının İngilizce karşılığı (`README.txt`) pakete eklenir. Motor kasasındaki metin sabitleri için gereken değişiklik yazar tarafından raporlanır, entegratör sırasından geçer.
+
 ## Korunacaklar (inceleme reddi nedeni)
 - Güvenlik adımları görünür kalır: davet/yanıt kodunun ağ adresi içerdiği ve yalnız kardeşle paylaşılacağı; dört kelimenin **sesli** karşılaştırılması; eşleşme değiştirme/silme onayları; pano gizliliği.
 - Arayüz ses yolunda değildir; gizliyken çizmez; yeniden çizim hızları (odakta 66 ms seviye çubuğu, odak dışında yavaş) kötüleşmez.

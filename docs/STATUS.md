@@ -28,6 +28,7 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T016 | Bağlanma kolaylığı: STUN onayını hatırla, kapalıyken uyar, eşleşmiş kardeşi tek tuşla ara ([görev](tasks/T016-baglanma-kolayligi.md)) | T016-A IN_PROGRESS (2026-12-14); T016-B PLANNED (kullanıcı kararları alındı 2026-12-14; A'dan sonra) | — | `main-ns-ui` | — | — | İki evde elle |
 | T017 | Arayüzü sadeleştirme ("daha insancıl") — kullanıcı isteği 2026-12-14 ([görev](tasks/T017-arayuz-sadelestirme.md)) | PLANNED (T016'dan sonra; aynı dosyalar) | — | `main-ns-ui` | — | — | Kullanıcı |
 | T018 | macOS bas-konuş (Girdi İzleme izni) | PLANNED (T017'den sonra) | — | `main-ns-ui` | — | — | Kullanıcı, M1 |
+| T019 | İngilizce arayüz (dil seçimi: Türkçe / English) — kullanıcı kararı 2026-12-14 | PLANNED (T017 ile birlikte: tüm metinler tek tablodan, iki dilde) | — | `main-ns-ui` | — | — | Kullanıcı |
 | T014 | İki PC kabul testi + soak | PLANNED | — | — | — | T013 | — |
 
 ## Kullanıcıdan beklenenler
