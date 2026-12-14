@@ -709,9 +709,25 @@ Bağımsız inceleyici (yazardan ayrı ajan). KRİTİK/YÜKSEK yok; 4 ORTA, 6 D�
 
 ## T008-B1 — `Güçlü` gürültü engelleme kipi — `main-ns-ui`
 
-Uygulama `fbf994e` (birleştirme `c48a54c`). Bağımsız inceleme sürüyor; sonuç buraya yazılacak. Yazarın bildirdiği (Linux, bulut VM, yapay sinyal — gerçek dinleme ÇALIŞTIRILMADI): 912 test geçti; sessiz aralarda tıkırtı Hafif'e göre 25–31 dB düşük, konuşma sırasında 0–3 dB; gecikme üç kipte de 334 örnek.
+Uygulama `fbf994e` (birleştirme `c48a54c`). Yazarın bildirdiği (Linux, bulut VM, yapay sinyal — gerçek dinleme ÇALIŞTIRILMADI): 912 test geçti; sessiz aralarda tıkırtı Hafif'e göre 25–31 dB düşük, konuşma sırasında 0–3 dB; gecikme üç kipte de 334 örnek.
 
 Entegratör notları (inceleme sonucundan bağımsız kayıt):
 - **İşlemci yükü:** kip geçişi pürüzsüz olsun diye iki motor her blokta, her kipte çalışıyor; 10 ms'lik blok başına ortanca ~45 µs → ~88 µs (bulut Xeon 2.1 GHz; gerçek donanımda ÖLÇÜLMEDİ). İnceleyiciden görüş istendi.
 - **Eski sürüme dönüş:** ayar dosyasında `ns_mode = "Strong"` varken bu değişiklikten ÖNCEKİ bir sürüm açılırsa dosyanın tamamını reddedip varsayılanlara döner (bas-konuş ve kısayollar kapalı, mikrofon hep açık). Yeni sürüm bilinmeyen değeri `Light` olarak yükler. Yayın notuna yazılacak.
+
+### İnceleme 1 (2026-12-14) — `d97fecc..fbf994e` — FIX_REQUIRED (1 YÜKSEK)
+
+Bağımsız inceleyici (yazardan ayrı ajan). Linux'ta (bulut Xeon 2.1 GHz, 4 vCPU): `fmt`/`check`/`clippy -D warnings` 0; `cargo test --workspace --locked` iki kez 912 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny check` ok; `cargo audit` 421 crate, açık yok; `call --ns strong --expect-clean` 2/2 CLEAN; 14 mutasyon (3 gerçek test boşluğu, 1 eşdeğer). Windows/macOS CI inceleme sırasında ÇALIŞTIRILMADI (henüz push edilmemişti; sonradan koşan CI 49417174035 sonucu aşağıya yazılacak). `ui.rs` Linux'ta derlenmiyor: yalnız okundu. Gerçek konuşma, gerçek klavye/fare, dinleme: ÇALIŞTIRILMADI.
+
+Gerçek zaman kuralları, sıfır ek gecikme, bit-birebir uç noktalar, tıkırtısız geçiş, sessize alma/gizlilik, bağımlılık kuralları: karşılandı (inceleyici sonora-agc2 kaynağını okudu: VAD sıfırlama yolu ayırma/kilit/log içermiyor). Blok süresi (µs, p50/p99/en çok): Hafif 8.4/18.8/157.7; Güçlü 41.6/84.5/1062 (en çok değerler büyük olasılıkla VM zamanlaması — DOĞRULANMADI).
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T008B-Y1 | YÜKSEK | Kapı, duraklamadan sonraki kelimenin ilk 5–10 ms'sini çoğu hizalamada −24 dB tabana indiriyor; kelime başındaki ötümsüz ünsüz (yapay "s/f") 21–24 dB kayboluyor. Yazarın testi bunu göremiyor (başlangıçlar hep blok sınırında, ölçü 30 ms enerji). Arayüzdeki "çok hafif yumuşatabilir" ifadesi ölçümle uyuşmuyor. | Düzeltme turu 1: önce dürüst ölçüm, sonra çare seçenekleri ölçülecek (sığ taban; enerjiyle geçici açma; yalnız Güçlü yolunda ek ileri bakış); seçimi entegratör tablo üzerinden yapacak. Metin, sayılara göre sonra düzeltilecek. |
+| T008B-O1 | ORTA | Eski sürüme dönüşte `ns_mode = "Strong"` dosyanın tamamını geçersiz kılıyor → varsayılanlar (açık mikrofon). | Düzeltme turu 1: Güçlü ayrı bir alanda saklanacak, eski sürüm Hafif görecek. |
+| T008B-D1 | DÜŞÜK | Bilinmeyen kip değeri sessizce `Light` oluyor, yükleme notu `Ok` kalıyor. | Düzeltme turu 1 (küçükse) |
+| T008B-D2 | DÜŞÜK | Mutasyonla bulunan test boşlukları (geçiş yolundaki sonlu-değer denetimi, kapı sıfırlama, VAD yolu NaN süzme, Güçlü durum bildirimi). | Düzeltme turu 1 |
+| T008B-D3 | DÜŞÜK | "Klavye ve fare sesini kısar" iddiası yalnız yapay tıkırtıya dayanıyor. | T008-GC'de gerçek klavye/fare ile dinlenene kadar DOĞRULANMADI |
+
+İşlemci yükü kararı (entegratör, inceleyici görüşüyle): iki motor sıcak tutulacak — yalnız seçilince kurmak, geçişten sonraki ilk kelimeleri keser ve mikrofon testindeki karşılaştırmayı haksız kılar (doğal ses 1. öncelik). Maliyet ≈ bir çekirdeğin %0,5'i; oyun FPS'ine etkisi ÖLÇÜLMEDİ. Koşul: T008-GC'de gerçek Windows PC'de oyun açıkken p99/en çok kaydedilecek; maliyet görülürse yeniden değerlendirilecek.
 
