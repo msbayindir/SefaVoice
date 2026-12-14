@@ -300,7 +300,9 @@ jobs:
   build-macos:
     name: build (macos arm64, deneme)
     runs-on: macos-15
-    timeout-minutes: 60
+    # T015 tani adimi: sona eklenen tekrar dongulerine (en cok ~20 + ~25 dk) yer acmak icin
+    # 60'tan 110'a. Dongu adimlari paketlemeden SONRA kosar; paketleme sureleri degismez.
+    timeout-minutes: 110
     env:
       CARGO_ABOUT_VERSION: "0.9.3"
       # T015 duzeltme 2 (M2): en dusuk macOS 14.2; bu isteki tum derlemeler (test, release,
@@ -388,6 +390,14 @@ jobs:
       - name: cargo test --workspace --locked --no-fail-fast (--offline)
         if: success() || failure()
         run: cargo test --workspace --locked --offline --no-fail-fast
+
+      # T015-D15: pipeline thread onceligi (QoS + time-constraint) durumu ve hata kodu logda
+      # gorunsun diye ayri, --nocapture ile (test `cargo test` adiminda da kosar). Bilgi amacli.
+      - name: Pipeline oncelik raporu (sv-engine tests/mmcss.rs --nocapture)
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 5
+        run: cargo test -p sv-engine --test mmcss --locked --offline -- --nocapture
 
       # T015-A: gercek CoreAudio aygit testleri; runner'da aygit yoksa SKIP/NOTE satirlari
       # logda gorunsun diye ayri, --nocapture ve tek thread ile.
@@ -480,6 +490,53 @@ jobs:
           path: dist-macos/SefaVoice-macos-arm64.tar.gz
           if-no-files-found: error
           retention-days: 30
+
+      # T015 tani adimi (yalniz bilgi; isi durdurmaz): macOS'ta bir kez kalan iki oturum
+      # testini tekrar kosar ve basarisizlik oranini olcer. Paketleme ve yuklemeden SONRA
+      # calisir, paket korumalarini geciktirmez. Basarisiz kosuda test kendi izini basar
+      # (session_quic: turun iki tarafli olay/durum izi; session_adapt: AdaptView zaman cizelgesi).
+      - name: Tekrar dongusu - session_quic eszamanli arama (20 kez, bilgi amacli)
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          t=simultaneous_paired_calls_converge_over_real_quic
+          cargo test -p sv-engine --test session_quic --locked --offline --no-run
+          ok=0; fail=0; n=20
+          for i in $(seq 1 "$n"); do
+            start=$SECONDS
+            if cargo test -p sv-engine --test session_quic --locked --offline -- --exact "$t" --nocapture --test-threads=1; then
+              ok=$((ok+1)); echo "ITER $i PASS ($((SECONDS-start)) s)"
+            else
+              fail=$((fail+1)); echo "ITER $i FAIL ($((SECONDS-start)) s)"
+            fi
+          done
+          echo "LOOP $t ok=$ok fail=$fail ($n kosu)"
+
+      # session_adapt testi kosu basina ~60 s surer: en cok 20 kosu, ama 20 dakikadan sonra
+      # yeni kosu baslatilmaz (adim ~25 dk altinda kalir); ozet satiri kac kosu yapildigini yazar.
+      - name: Tekrar dongusu - session_adapt uyarlama (en cok 20 kosu / 20 dk, bilgi amacli)
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          t=adaptation_reacts_to_impairment_recovers_and_resets_per_call
+          cargo test -p sv-engine --test session_adapt --locked --offline --no-run
+          ok=0; fail=0; runs=0; budget=1200; begin=$SECONDS
+          for i in $(seq 1 20); do
+            if [ $((SECONDS-begin)) -ge "$budget" ]; then
+              echo "zaman siniri: $((SECONDS-begin)) s sonra yeni kosu baslatilmadi"
+              break
+            fi
+            start=$SECONDS
+            runs=$((runs+1))
+            if cargo test -p sv-engine --test session_adapt --locked --offline -- --exact "$t" --nocapture --test-threads=1; then
+              ok=$((ok+1)); echo "ITER $i PASS ($((SECONDS-start)) s)"
+            else
+              fail=$((fail+1)); echo "ITER $i FAIL ($((SECONDS-start)) s)"
+            fi
+          done
+          echo "LOOP $t ok=$ok fail=$fail ($runs kosu; sinir 20 kosu ya da 20 dk)"
 
   supply-chain:
     name: supply-chain (cargo-deny, cargo-audit)
