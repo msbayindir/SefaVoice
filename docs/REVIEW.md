@@ -610,3 +610,51 @@ HPF farkının nedeni bulundu ve yeniden üretildi: başvuru kitaplığı (sonor
 | T015-D11 | DÜŞÜK | HPF test eşiği mimariye göre seçiliyor, FMA'ya göre değil | 2. düzeltme turu |
 
 Bu, T015'in 2. başarısız incelemesi; 3.'sü olursa kör döngü yerine engel + çözüm planı yazılır.
+
+**2. düzeltme turu:** birleştirme `0769961`. Entegratör onayları: `sv-audio-io`'ya macOS için doğrudan `libc =0.2.191` (kilit dosyasında vardı; tek kenar eklendi), `mac_thread` modül satırı, `pipeline.rs`'te yalnız öncelik kayıt kolu, `fake.rs`'te sahte aygıt iş parçacığına macOS'ta öncelik (gerçek CoreAudio iş parçacığının yerine geçtiği için). **3. inceleme (ayrı `sv-reviewer`, aralık `b048eb4..0769961`, 2026-12-14): FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 1, DÜŞÜK 2.** T015-Y1 (CI koşucusunda), O4, O5, D9 (mantık + birim testi), D10, D11 kapandı.
+
+CI 49275577126 (`0769961`): **Windows yeşil**, **supply-chain yeşil**, **macOS kırmızı — yalnız 1 test**:
+- Zamanlama ölçümü (macOS 15 arm64 sanal koşucu, 300 tekrar): düz iş parçacığında 10 ms bekleme ortanca 25,7 ms / en çok 50 ms, 50 ms bekleme ortanca 38,8 ms / en çok 85 ms **geç** uyanıyor; öncelikli iş parçacığında (`TimeConstraint` kabul edildi) ortanca 0,3–1,4 ms, en çok ≈10 ms. Yani Y1'in koşucudaki nedeni düz iş parçacığı zamanlaması. Gerçek M1'de durum **DOĞRULANMADI**.
+- `call --local --backend fake --expect-clean`: **2/2 temiz** (kesinti 0, canlılık zaman aşımı 0, süre aşımı 0; öncelik iki uçta da kayıtlı).
+- Testler: 872 geçti, **1 kaldı** (`pipeline_threads::rx_produces_only_on_render_wake`, "canlılık turları: 2", beklenen ≥ 3). Ağ testlerinin 42'si artık geçiyor (115 takma adres).
+- Paket: `minos 14.2`, imza geçerli, yerel yol yok, çıktı 7.477.265 bayt.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 865 test × 2 (1 yük altında); deny/audit 0; 13 mutasyon (12 öldü, 1 eşdeğer). FFI imzaları `libc` kasası kaynağıyla karşılaştırıldı (Apple SDK başlıklarıyla değil).
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-O6 | ORTA | `rx_produces_only_on_render_wake` sabit 300 ms uyuyup ≥ 3 canlılık turu bekliyor; test önceliği bilerek kapalı, koşucuda düz iş parçacığı 39–83 ms geç uyanıyor | 3. düzeltme turu: sabit uyku yerine koşulu bekle (ürün eşiği değişmez) |
+| T015-D12 | DÜŞÜK | macOS'ta öncelik durumunu doğrulayan test yok; `QosOnly` yolunda durum kısa süre "kayıtlı" görünüp sonra düzeliyor | 3. düzeltme turu |
+| T015-D13 | DÜŞÜK | Zaman kısıtı değerleri (hesap %75, kısıt %85, dönem 10 ms) kaynaktan okunmadı; ses çalışma grubuna (`os_workgroup`) katılım yok | **DOĞRULANMADI** olarak açık; T015-GC'de gerçek M1'de kesinti dinlenir |
+
+### ENGEL — T015 üç kez incelemeden geçemedi (2026-12-14)
+
+Kural gereği kör döngü yerine durum ve çözüm planı:
+- **Neden üç tur sürdü:** macOS kodu bulutta çalıştırılamıyor; her tur CI'ın ilk kez gösterdiği bir katmanı açtı (1: tek test hatası her şeyi gizliyordu; 2: ağ testleri + iş parçacığı önceliği; 3: tek test varsayımı). Bulgular her turda azaldı ve hiçbiri tekrar etmedi.
+- **Kalan:** ürün kodunda açık KRİTİK/YÜKSEK/ORTA yok. Kalan tek ORTA bulgu bir **test** varsayımı (T015-O6).
+- **Plan:** dar 3. düzeltme turu — yalnız `sv-engine/tests/pipeline_threads.rs` (koşulu bekle) ve `sv-engine/tests/mmcss.rs` + `pipeline.rs` kayıt kolu (T015-D12). Ürün eşiği, zamanlama değeri ya da başka dosya değişmez. Ardından dar inceleme + CI.
+- **Çıkış ölçütü:** macOS CI yeşil olursa T015 "ACCEPTED (kısmi)" olur (elle testler T015-GC açık kalır). Yine kırmızı olursa yeni tur açılmaz: macOS CI'da zamanlamaya duyarlı testlerin kapsamı kullanıcıyla konuşulur.
+
+**2. düzeltme turu:** birleştirme `0769961`. Entegratör onayları: `sv-audio-io`'ya macOS için doğrudan `libc =0.2.191` (kilit dosyasında vardı; tek kenar eklendi), `mac_thread` modül satırı, `pipeline.rs`'te yalnız öncelik kayıt kolu, `fake.rs`'te sahte aygıt iş parçacığına macOS'ta öncelik (gerçek CoreAudio iş parçacığının yerine geçtiği için). **3. inceleme (ayrı `sv-reviewer`, aralık `b048eb4..0769961`, 2026-12-14): FIX_REQUIRED — KRİTİK 0, YÜKSEK 0, ORTA 1, DÜŞÜK 2.** T015-Y1 (CI koşucusunda), O4, O5, D9 (mantık + birim testi), D10, D11 kapandı.
+
+CI 49275577126 (`0769961`): **Windows yeşil**, **supply-chain yeşil**, **macOS kırmızı — yalnız 1 test**:
+- Zamanlama ölçümü (macOS 15 arm64 sanal koşucu, 300 tekrar): düz iş parçacığında 10 ms bekleme ortanca 25,7 ms / en çok 50 ms, 50 ms bekleme ortanca 38,8 ms / en çok 85 ms **geç** uyanıyor; öncelikli iş parçacığında (`TimeConstraint` kabul edildi) ortanca 0,3–1,4 ms, en çok ≈10 ms. Yani Y1'in koşucudaki nedeni düz iş parçacığı zamanlaması. Gerçek M1'de durum **DOĞRULANMADI**.
+- `call --local --backend fake --expect-clean`: **2/2 temiz** (kesinti 0, canlılık zaman aşımı 0, süre aşımı 0; öncelik iki uçta da kayıtlı).
+- Testler: 872 geçti, **1 kaldı** (`pipeline_threads::rx_produces_only_on_render_wake`, "canlılık turları: 2", beklenen ≥ 3). Ağ testlerinin 42'si artık geçiyor (115 takma adres).
+- Paket: `minos 14.2`, imza geçerli, yerel yol yok, çıktı 7.477.265 bayt.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 865 test × 2 (1 yük altında); deny/audit 0; 13 mutasyon (12 öldü, 1 eşdeğer). FFI imzaları `libc` kasası kaynağıyla karşılaştırıldı (Apple SDK başlıklarıyla değil).
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-O6 | ORTA | `rx_produces_only_on_render_wake` sabit 300 ms uyuyup ≥ 3 canlılık turu bekliyor; test önceliği bilerek kapalı, koşucuda düz iş parçacığı 39–83 ms geç uyanıyor | 3. düzeltme turu: sabit uyku yerine koşulu bekle (ürün eşiği değişmez) |
+| T015-D12 | DÜŞÜK | macOS'ta öncelik durumunu doğrulayan test yok; `QosOnly` yolunda durum kısa süre "kayıtlı" görünüp sonra düzeliyor | 3. düzeltme turu |
+| T015-D13 | DÜŞÜK | Zaman kısıtı değerleri (hesap %75, kısıt %85, dönem 10 ms) kaynaktan okunmadı; ses çalışma grubuna (`os_workgroup`) katılım yok | **DOĞRULANMADI** olarak açık; T015-GC'de gerçek M1'de kesinti dinlenir |
+
+### ENGEL — T015 üç kez incelemeden geçemedi (2026-12-14)
+
+Kural gereği kör döngü yerine durum ve çözüm planı:
+- **Neden üç tur sürdü:** macOS kodu bulutta çalıştırılamıyor; her tur CI'ın ilk kez gösterdiği bir katmanı açtı (1: tek test hatası her şeyi gizliyordu; 2: ağ testleri + iş parçacığı önceliği; 3: tek test varsayımı). Bulgular her turda azaldı ve hiçbiri tekrar etmedi.
+- **Kalan:** ürün kodunda açık KRİTİK/YÜKSEK/ORTA yok. Kalan tek ORTA bulgu bir **test** varsayımı (T015-O6).
+- **Plan:** dar 3. düzeltme turu — yalnız `sv-engine/tests/pipeline_threads.rs` (koşulu bekle) ve `sv-engine/tests/mmcss.rs` + `pipeline.rs` kayıt kolu (T015-D12). Ürün eşiği, zamanlama değeri ya da başka dosya değişmez. Ardından dar inceleme + CI.
+- **Çıkış ölçütü:** macOS CI yeşil olursa T015 "ACCEPTED (kısmi)" olur (elle testler T015-GC açık kalır). Yine kırmızı olursa yeni tur açılmaz: macOS CI'da zamanlamaya duyarlı testlerin kapsamı kullanıcıyla konuşulur.
