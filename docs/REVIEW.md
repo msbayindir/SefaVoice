@@ -588,3 +588,25 @@ Denetçinin yerel koşuları (Linux): fmt/clippy 0; 852 test × 2 (1 yük altın
 | T015-D6 | DÜŞÜK | En düşük macOS sürümü 11.0 iddiası denenmedi (cpal 14.2+ API'lerine bağlanıyor olabilir) | 1. düzeltme turu: tanı çıktısı + BENIOKU'da DOĞRULANMADI |
 | T015-D7 | DÜŞÜK | `fatal_to_code`: `Backend(1..=5)` başka türe çözülür (bugün üretilmiyor) | Ertelendi |
 | T015-D8 | DÜŞÜK | `sv-dsp` `hpf_matches_sonora` arm64'te eşiği kıl payı aşıyor | 1. düzeltme turu (entegratör onayı: yalnız arm64'te eşik 3e-4; x86_64 aynı) |
+
+**1. düzeltme turu:** birleştirme `b048eb4` (bekleyen kulaklık/akış-kaybı eki `b876ed9` + düzeltmeler `8ed9d7a`). **2. inceleme (ayrı `sv-reviewer`, aralık `01f6ac2..b048eb4`, 2026-12-14): FIX_REQUIRED — KRİTİK 0, YÜKSEK 1, ORTA 2, DÜŞÜK 3.** T015-O1, O2, O3 (belge), D1…D5, D8 kapandı; D6 tanı çıktısı T015-O5'i ortaya çıkardı.
+
+CI 49265224287 (`b048eb4`): **Windows yeşil** (869 test, arama testleri 2/2 temiz, paketleme geçti); **supply-chain yeşil**; **macOS KIRMIZI**:
+- Geçenler: fmt, clippy, sürüm derlemesi; CoreAudio duman testleri **gerçek akışla** (sanal aygıt, 20/21 geri çağrı, 0 kesinti); Anahtar Zinciri ve pano; cargo-about; `build-app.sh` baştan sona (Info.plist, ad-hoc imza `codesign -v --strict`, yerel yol yok, SHA256SUMS); çıktı `sefavoice-macos-arm64-trial` yüklendi (7.480.373 bayt).
+- Testler: 818 geçti, **50 kaldı** — 42'si `127.0.0.N` (N≠1) adresleri macOS'ta olmadığı için (test ortamı), 8'i zamanlama.
+- `call --local --backend fake --expect-clean`: **2/2 KİRLİ** (çalma kesintisi ≈%35, canlılık zaman aşımı 9, bayat/atlanan gönderim çerçeveleri; süre aşımı 0). Aynı ikili Linux'ta temiz.
+
+Denetçinin yerel koşuları (Linux): fmt/clippy 0; 859 test × 2 (1 yük altında); deny/audit 0; sürüm `call` 2/2 temiz; 11 mutasyon koşuldu, hepsi öldü (2 pano mutasyonu Linux'ta derlenmediği için **ÇALIŞTIRILMADI**).
+
+HPF farkının nedeni bulundu ve yeniden üretildi: başvuru kitaplığı (sonora) arm64'te birleşik çarp-topla (FMA) kullanıyor, bizim süzgeç kullanmıyor; x86_64'te `+fma` ile aynı 1.0165572e-4 çıktı. f64 başvuruya göre ikisi de ≤ 8.4e-5 (≈ −80 dBFS); duyulabilirlik **denenmedi**, beklenmiyor.
+
+| Kalem | Önem | Özet | Karar |
+|---|---|---|---|
+| T015-Y1 | YÜKSEK | macOS'ta işlem hattı iş parçacıklarının önceliği yok; CI'da ses yolu kirli (uyku süreleri 100 ms+ aşıyor). Sanal koşucu etkisi mi gerçek M1'de de mi: **DOĞRULANMADI** | 2. düzeltme turu: QoS + zaman kısıtlı zamanlama (MMCSS'in macOS karşılığı, yalnız iki işlem hattı iş parçacığı), zamanlama tanı çıktısı; ADR-011 güncellenir |
+| T015-O4 | ORTA | 42 ağ testi macOS'ta koşamadı (geri döngü takma adresleri yok) | 2. düzeltme turu: yalnız CI koşucusunda `lo0` takma adları (ürün ve paketleme betiği ağ ayarına dokunmaz) |
+| T015-O5 | ORTA | İkili, macOS 14.2 API'sine zayıf olmayan bağla bağlı; en düşük sürüm 11.0 yazıyordu | 2. düzeltme turu: en düşük sürüm 14.2 |
+| T015-D9 | DÜŞÜK | Mikrofon testi akışı ölünce boşta "ses kayboldu" uyarısı takılı kalabilir | 2. düzeltme turu |
+| T015-D10 | DÜŞÜK | macOS'ta yeniden açma başarısız olursa otomatik yeniden deneme yok; uyarı metni deneme vaat ediyor | 2. düzeltme turu: metin; otomatik deneme ertelendi |
+| T015-D11 | DÜŞÜK | HPF test eşiği mimariye göre seçiliyor, FMA'ya göre değil | 2. düzeltme turu |
+
+Bu, T015'in 2. başarısız incelemesi; 3.'sü olursa kör döngü yerine engel + çözüm planı yazılır.

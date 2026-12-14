@@ -8,7 +8,7 @@ Kullanıcının uzun süre Windows erişimi yok; kendisi M1 Mac'te, kardeşi Win
 ## Karar
 - Birincil hedef **Windows x64 olarak kalır**. `aarch64-apple-darwin` yalnız **deneme** hedefidir: imzasız (ad-hoc), noter onaysız, tek kullanıcı için.
 - **Gelenler:** ses (CoreAudio, `cpal` 0.18.2 — zaten sabitlenmiş), görüşme/eşleşme/SAS, ayarlar, istatistik, seviye çubuğu, mikrofon testi, davet kodu için pano.
-- **Gelmeyenler (Mac'te kapalı, "bu sürümde yok"):** bas-konuş ve genel kısayollar (Girdi İzleme izni ister), sistem tepsisi/gizleme, Windows ile başlat, tek örnek denetimi, güç/ağ değişimi bildirimleri, ses iş parçacıkları için MMCSS karşılığı.
+- **Gelmeyenler (Mac'te kapalı, "bu sürümde yok"):** bas-konuş ve genel kısayollar (Girdi İzleme izni ister), sistem tepsisi/gizleme, Windows ile başlat, tek örnek denetimi, güç/ağ değişimi bildirimleri.
 - **Ses:** cihazın **kendi** örnekleme hızı ve kanal sayısı kullanılır (cihaz hızı değiştirilmez — başka uygulamaları etkiler ve cpal 0.18.2'de hız değiştirme hataları var); 48 kHz'e dönüşüm motordaki mevcut `rubato` yeniden örnekleyicisiyle.
 - **Sırlar:** macOS Anahtar Zinciri (oturum anahtar zinciri, `security-framework`; yeni bağımlılık — entegratör onayı verildi, lisans MIT OR Apache-2.0). Düz dosyaya yedek **yazılmaz** (ADR-008'i zayıflatır; gerekirse ayrı kullanıcı kararı).
 - **Veri yeri:** `~/Library/Application Support/SefaVoice`.
@@ -21,3 +21,9 @@ Kullanıcının uzun süre Windows erişimi yok; kendisi M1 Mac'te, kardeşi Win
 - Bulutta ve CI'da gerçek ses denenemez (CI'da ses aygıtı güvenilir değil, mikrofon izni yok): ilk gerçek deneme kullanıcıdadır.
 - Mac denemesi Windows'un ses katmanını (WASAPI), bas-konuşu, oyun etkisini ve Windows paketini **doğrulamaz**.
 - Kaynak: [RESEARCH](../RESEARCH.md) "macOS deneme sürümü araştırması" (2026-12-14).
+
+## Ek karar — 2026-12-14: işlem hattı iş parçacıklarına öncelik
+
+İlk karar "MMCSS karşılığı yok" diyordu. 2. incelemede macOS CI'da ses yolu kirli çıktı (T015-Y1: uyku süreleri 100 ms'yi aşıyor, çalma kesintisi ≈%35). Karar değişti: **yalnız iki işlem hattı iş parçacığı** (gönderim/alım) macOS'ta yüksek QoS ve zaman kısıtlı zamanlama ister; süreç ve arayüz önceliği normal kalır (CLAUDE.md "yalnız ses/işlem hattı iş parçacıkları" kuralıyla aynı). İstek başarısız olursa görüşme sürer, durum ölçümlere yazılır. Gerçek M1'de etkisi **DOĞRULANMADI**.
+
+Aynı gün: en düşük macOS sürümü **14.2** (ikili, 14.2'de gelen bir CoreAudio işlevine zorunlu bağlı; T015-O5).
