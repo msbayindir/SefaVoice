@@ -685,3 +685,33 @@ Kullanıcının bildirdiği (entegratör tarafından gözlenmedi; ölçüm deği
 - Ekran: "Eşleşme tamamlandı", "Durum: Görüşmede", "Bağlantı: doğrudan (NAT delindi)". Kullanıcı: konuşma sorunsuz, "gecikme neredeyse yok".
 - **Kaydedilmeyenler (DOĞRULANMADI):** macOS ve Windows sürümleri, ses aygıtları, internet sağlayıcıları/NAT türü, görüşme süresi, istatistik değerleri, gürültü engelleme kipi. Gecikme ölçülmedi (kulak izlenimi).
 - Bulgu (kullanılabilirlik, DÜŞÜK, T015-D19): ayrı evlerde STUN kapalıyken katılan tarafa "dış adres yok, karşı taraf ulaşamayabilir" uyarısı yok; hata iletisi nedeni söylemiyor. Ertelendi → arayüz turu.
+
+## T016-A — Bağlanma kolaylığı, ilk kısım (STUN onayı, uyarılar, adres tazeliği) — `main-ns-ui`
+
+### İnceleme 1 (2026-12-14) — `1d23964..d97fecc` — FIX_REQUIRED
+
+Bağımsız inceleyici (yazardan ayrı ajan). KRİTİK/YÜKSEK yok; 4 ORTA, 6 DÜŞÜK.
+
+Çalıştırılanlar (inceleyicinin bildirdiği gerçek çıktı): Linux'ta `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace --locked` iki kez 887 geçti / 0 kaldı (ikincisi CPU yükü altında), yeni testler 10×, 12 mutasyon (9 yakalandı, 3 kaldı: ikisi eşdeğer, biri gerçek test boşluğu). `deny`/`audit` yerelde ÇALIŞTIRILMADI (Cargo.lock değişmedi); CI supply-chain yeşil. CI 49409598798 (`d97fecc`): Windows 897 geçti / 0 kaldı, çağrı testi 2/2 CLEAN, paketler yüklendi; macOS arm64 896 geçti / 0 kaldı, çağrı 2/2 CLEAN, tekrar döngüleri 20/20 ve 20/20. Arayüz (ui.rs/app.rs) yalnız okundu; gerçek cihaz, iki PC ve gerçek STUN sunucusu testi ÇALIŞTIRILMADI.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T016-O1 | ORTA | Onay kutusu kaldırıldığında dar bir yarış penceresinde bir STUN sorgusu (ve DNS) yine çıkabiliyor (`query_stun` dönemi ilk yoklamada okuyor). Yeniden üretildi. | Düzeltme turu 1 |
+| T016-O2 | ORTA | Karşı tarafın duyurduğu adres listesi, şu an çalışan adresi ve saklı tüm adresleri kayıttan itebiliyor (`persist_learned`). Yeniden üretildi. | Düzeltme turu 1 |
+| T016-O3 | ORTA | Geçersiz sunucu yazılınca kutu kapalı görünüyor ama dosyada onay kalıyor, yeniden açılışta geri geliyor (okuyarak bulundu). | Düzeltme turu 1 |
+| T016-O4 | ORTA | Yeni "yalnız ev ağı adresi" hata metinleri güvenlik duvarı ipucunu düşürüyor; aynı evdekileri yanıltır. | Düzeltme turu 1 |
+| T016-D1 | DÜŞÜK | Motora kayıtlı sunucu yerine metin kutusundaki değer gidiyor. | Düzeltme turu 1 |
+| T016-D2 | DÜŞÜK | Listesini sürekli değiştiren eş, gizli depoya 5 sn'de bir yazdırabiliyor. | Düzeltme turu 1 (60 sn'de en çok bir yazma) |
+| T016-D3 | DÜŞÜK | Kullanılamaz aralıklar (0/8, 240/4, 198.18/15, belge aralıkları) kaydedilip aranıyor; eşleşmiş eş bize 4 keyfi adres kaydettirebilir ve bu artık yeniden başlatmada da kalıyor (SECURITY.md'deki 60 sn sınırı notu artık tutmuyor). | Aralık süzgeci: düzeltme turu 1. "Yalnız el sıkışması tamamlanmış adresi kaydet/yokla": T016-B'ye ertelendi (T016-B başlamadan önce şart). SECURITY.md güncellemesi: Fable. |
+| T016-D4 | DÜŞÜK | Ağ değişince eski STUN adresinin silinmesini sınayan test yok. | Düzeltme turu 1 |
+| T016-D5 | DÜŞÜK | Metinler: "bağlanılamaz" fazla kesin; modemin dış IP'sini elle girme önerisi kullanıcının "modeme dokunmayalım" kararıyla uyumsuz; "çoğu zaman yine kurulur" ölçülmemiş. | Düzeltme turu 1 |
+| T016-D6 | DÜŞÜK | Ürün kodunda yalnız debug derlemede var olan test kancası. | Kabul edildi (release'te yok; hiçbir ayar tetiklemiyor) |
+
+## T008-B1 — `Güçlü` gürültü engelleme kipi — `main-ns-ui`
+
+Uygulama `fbf994e` (birleştirme `c48a54c`). Bağımsız inceleme sürüyor; sonuç buraya yazılacak. Yazarın bildirdiği (Linux, bulut VM, yapay sinyal — gerçek dinleme ÇALIŞTIRILMADI): 912 test geçti; sessiz aralarda tıkırtı Hafif'e göre 25–31 dB düşük, konuşma sırasında 0–3 dB; gecikme üç kipte de 334 örnek.
+
+Entegratör notları (inceleme sonucundan bağımsız kayıt):
+- **İşlemci yükü:** kip geçişi pürüzsüz olsun diye iki motor her blokta, her kipte çalışıyor; 10 ms'lik blok başına ortanca ~45 µs → ~88 µs (bulut Xeon 2.1 GHz; gerçek donanımda ÖLÇÜLMEDİ). İnceleyiciden görüş istendi.
+- **Eski sürüme dönüş:** ayar dosyasında `ns_mode = "Strong"` varken bu değişiklikten ÖNCEKİ bir sürüm açılırsa dosyanın tamamını reddedip varsayılanlara döner (bas-konuş ve kısayollar kapalı, mikrofon hep açık). Yeni sürüm bilinmeyen değeri `Light` olarak yükler. Yayın notuna yazılacak.
+
