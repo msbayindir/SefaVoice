@@ -28,7 +28,7 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T016 | Bağlanma kolaylığı: STUN onayını hatırla, kapalıyken uyar, eşleşmiş kardeşi tek tuşla ara ([görev](tasks/T016-baglanma-kolayligi.md)) | T016-A ACCEPTED (kısmi) (2026-12-15; inceleme 2 ACCEPT, `b64e295`; 4 düşük bulgu T016-B'ye ertelendi; iki evde elle deneme ÇALIŞTIRILMADI); T016-B ACCEPTED (kısmi) (2026-12-15; inceleme 2 ACCEPT, `7104e73`, CI 49459152388 Windows+macOS yeşil; iki evde elle deneme ÇALIŞTIRILMADI); T016-C ACCEPTED (kısmi) (2026-12-15; inceleme 2 ACCEPT, `4b03fb7`, CI 49482434839 Windows+macOS yeşil; bip sesi ve adres kodu gerçek cihazda/iki evde ÇALIŞTIRILMADI → T016-GC) | — | `main-ns-ui` | — | — | İki evde elle |
 | T017 | Arayüzü sadeleştirme ("daha insancıl") — kullanıcı isteği 2026-12-14 ([görev](tasks/T017-arayuz-sadelestirme.md)) | PLANNED (T016'dan sonra; aynı dosyalar) | — | `main-ns-ui` | — | — | Kullanıcı |
 | T018 | macOS bas-konuş (Girdi İzleme izni) | PLANNED (T017'den sonra) | — | `main-ns-ui` | — | — | Kullanıcı, M1 |
-| T019 | İngilizce arayüz (dil seçimi: Türkçe / English) — kullanıcı kararı 2026-12-14 | adım 1 (metin tablosu) FIX_REQUIRED (2026-12-15, inceleme 1: CI 49499148884 Windows testleri kırmızı — T019-Y1; düzeltme turu 1 sürüyor); sonra T017 görünümü | — | `main-ns-ui` | — | — | Kullanıcı |
+| T019 | İngilizce arayüz (dil seçimi: Türkçe / English) — kullanıcı kararı 2026-12-14 | adım 1 (metin tablosu) FIX_REQUIRED (2026-12-15, inceleme 1: CI 49499148884 Windows testleri kırmızı — T019-Y1; düzeltme turu 1 `a8a9c86` birleşti, inceleme 2 + CI bekleniyor); sonra T017 görünümü | — | `main-ns-ui` | — | — | Kullanıcı |
 | T014 | İki PC kabul testi + soak | PLANNED | — | — | — | T013 | — |
 
 ## Kullanıcıdan beklenenler
