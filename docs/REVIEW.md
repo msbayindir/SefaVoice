@@ -738,6 +738,8 @@ Yazarın bildirdiği (Linux, yalnız loopback ve sahte saat): `fmt` 0, `check`, 
 
 YAPILMADI (yazar bildirdi): (1) "adres kodu" yedeği — plan var, ayrı iş; (2) sistem bip sesi — `windows` ve `objc2-app-kit` crate'lerinde yeni özellik bayrağı gerekir (entegratör kuyruğu). İkisi **T016-C** olarak ayrıldı; kullanıcı kararı "bildirim bip olsun" T016-C bitene kadar karşılanmış sayılmaz (şimdilik yalnız pencere dikkat isteği var).
 
+CI 49443948253 (`b0bd2e9`): supply-chain başarılı; **macOS arm64 başarılı** (sv-app orada derlendi); **Windows BAŞARISIZ** — `cargo test` adımında `session_quic::paired_call_with_consent_queries_stun_once_and_peer_stores_found_address` kaldı: `raw_datagrams_sent` 2, beklenen 1 ("tek STUN isteği"). T016-B'nin yeniden yazdığı test; gerçek bir ikinci dış istek mi (onay kuralı açısından önemli) yoksa sayaç/yeniden gönderim mi — DOĞRULANMADI, inceleyiciden beklenecek.
+
 Plandan sapmalar (inceleyiciye soruldu): oda açıkken gelen eşleşmiş arama artık otomatik bağlanmıyor, çalıyor; kanıtlı adres öne alındığı için bazı `session_fsm` beklentileri değişti; görüşme/yeniden bağlanma sırasındaki bacak yenilemede çalma kapısı yok; gizli kayıt biçimi v3'e taşınıyor (eski sürüm v3'ü okuyamaz); hazır bekleme açıkken oturum uygulama açılışında başlıyor (güvenlik duvarı notu görülmüşse).
 
 DOĞRULANMADI: gerçek modemlerin UDP zaman aşımı (20 sn yeter mi), port koruması, gerçek NAT'ta eşzamanlı arama; quinn'in 20 baytlık yoklamayı sessizce atması yalnız loopback'te ve quinn 0.11 kaynağı okunarak görüldü.
@@ -790,4 +792,12 @@ Kapananlar: T008B-Y1 (kapsamı içinde: ünlü başlangıçları her hizalamada,
 | T008B-D6 | DÜŞÜK | Arayüz ipucu Y3/O2 ışığında eksik. | Tur 2 sayılarıyla, T016-B birleşince. |
 
 **Not (süreç):** bu, T008-B1'in ikinci başarısız incelemesi. Üçüncüsü olursa kör döngü yerine engel + çözüm planı yazılacak (olası plan: geçici açmayı kaldırıp salt ileri bakışlı kipi "deneysel" etiketiyle kullanıcının gerçek dinlemesine sunmak).
+
+### Düzeltme turu 2 (2026-12-15) — `64da97c` (birleştirme `64d25f0`) — inceleme 3 sürüyor
+
+Yazarın bildirdiği (Linux, bulut VM, yapay sinyal; tohum 7/11/13/17): `fmt` 0, `clippy` 0, `cargo test --workspace --locked` iki kez 944 geçti / 0 kaldı, release derleme 0, `call --ns strong` 2/2 ve `--ns light` CLEAN. `deny`/`audit` ÇALIŞTIRILMADI (Cargo değişmedi). Seçim kuralı uygulandı; kazanan: +480 örnek ileri bakış, geçici açma yalnız **−6 dB**'e kadar, tam açma yalnız konuşma algılayıcı onayıyla, tabandan bağımsız süreklilik denetimi.
+
+Ölçülen (Hafif'e göre): sessiz aradaki tek/çift/çınlayan tıklar her tabanda (−50/−60/−70 dBFS) ≥ 24 dB kısık — bir istisna: tohum 17'de −70 dBFS'te bir çift tık konuşma algılayıcının kendisini tetikledi ve **bütün** seçeneklerde (ileri bakışsız A ve geçici açmasız D dahil) 2.3–3.3 dB ile geçti. Kalan sınırlar: yazma patlaması −70 dBFS'te 64 olayda 1 kez yalnız ≈ 12–14 dB; 20–50 ms'lik patlamalar ve 30 ms'lik çınlamalar yalnız ≈ 6–7 dB kısılıyor; ötümlü başlangıç ≈ 0 dB; ötümsüz başlangıç −20 dBFS'te ≈ 6 dB, −35 dBFS'te ≈ 15–18 dB; soluklu "h" ≈ 12 dB; 50 ms'de yükselen kısık başlangıcın ilk 10 ms'si ≈ 24 dB.
+
+Entegratör kararı: tık ölçütü, **konuşma algılayıcının kendisinin tetiklendiği olaylar ayrı sayılarak** uygulanır (bu olay geçici açmadan değil algılayıcıdan kaynaklanıyor ve hiçbir seçenekte düzelmiyor; sınır olarak belgelenir). `call` özeti artık en uzun çerçevenin ~100 ms'lik penceresini ve yavaş çerçeve sayılarını yazıyor (kesin çerçeve sırası `sv-core` değişikliği gerektirir — ertelendi); macOS CI'a `--ns light` adımı eklendi (T008B-O3 için).
 
