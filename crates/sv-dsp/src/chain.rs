@@ -441,7 +441,7 @@ impl<P: BlockProcessor> NoiseSuppressor for Moded<P> {
     }
 }
 
-// Ürün `Güçlü` motoru 480 örnek ileri bakışlıdır (T008-B1 düzeltme 1, değişken G; Fable
+// Ürün `Güçlü` motoru 480 örnek ileri bakışlıdır (T008-B1 düzeltme 1 ve 2; Fable
 // kararı). Kip başına gecikme beyanı ve `Güçlü` kuru yedek hattı buna dayanır.
 const _: () = assert!(crate::strong::StrongParams::SHIPPED.extra_delay == 480);
 const _: () =

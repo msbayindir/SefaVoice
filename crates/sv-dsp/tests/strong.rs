@@ -20,14 +20,15 @@ use std::time::Instant;
 
 use common::run_chain;
 use common::synth::{
-    Rng, SR, WordStart, add, best_lag, hum, masked_dbfs, percentile, pink, speech_like, white,
-    word_starts,
+    Event, Rng, SR, WordStart, add, best_lag, event_scene, hum, masked_dbfs, percentile, pink,
+    random_offsets, speech_like, white, word_starts,
 };
 use sonora_agc2::vad_wrapper::VoiceActivityDetectorWrapper;
 use sv_core::audio::BLOCK_10MS;
 use sv_core::pipeline::{NoiseSuppressor, NsMode, TxStage};
 use sv_dsp::chain::{
-    BlockProcessor, DspConfig, DspControl, Moded, NsEngineKind, SonoraSwitch, build_tx_chain,
+    BlockProcessor, DspConfig, DspControl, INPUT_CLAMP, Moded, NsEngineKind, SonoraSwitch,
+    build_tx_chain,
 };
 use sv_dsp::sonora_stage::{SONORA_NS_LATENCY, SonoraHpf, SonoraNs, SonoraNsLevel};
 use sv_dsp::strong::{
@@ -748,185 +749,453 @@ fn loss_at(r: &[f32], y: &[f32], yl: usize, starts: &[usize], skip: usize, win: 
         .collect()
 }
 
-/// Onsets inside the 480-sample block (the gate decides once per block).
-const OFFSETS: [usize; 4] = [0, 120, 240, 360];
+/// Median of `v` (empty → NaN).
+fn median(v: &[f32]) -> f32 {
+    let mut s = v.to_vec();
+    s.sort_by(f32::total_cmp);
+    s.get(s.len() / 2).copied().unwrap_or(f32::NAN)
+}
 
-/// (c, fix round 1 HIGH-1) Word starts survive the gate **at any position inside the
-/// block**, measured over the first 5, 10 and 30 ms (the first version measured 30 ms on
-/// block-aligned onsets only and could not see the loss), for vowels at −20/−35 dBFS with
-/// 1 ms and 5 ms attacks, a fricative-like start (60 ms high-passed noise, then the vowel)
-/// and a plosive-like start (3 ms burst + 25 ms aspiration, then the vowel). Two numbers:
-/// **gate only** (`Güçlü` vs the same NS `VeryHigh` without the gate) and **vs `Hafif`**.
-///
-/// The thresholds apply to the **shipped** engine (`StrongParams::SHIPPED` =
-/// `LOOKAHEAD_480`, variant G: 480 samples of extra look-ahead + sustain-checked provisional
-/// opening). The zero-latency engine as first merged (`StrongParams::MERGED`, variant A) is
-/// measured on the same signals to keep the reason for the extra delay documented.
-///
-/// Thresholds (shipped, fixed after the first measurement run, printed below):
-/// - vowels, gate only, 10 ms: median ≤ 0.5 dB and per block offset median ≤ 1 dB; at most
-///   5 % of all vowel onsets lose more than 6 dB over their first 10 ms (measured 0/128 in
-///   `dsp_eval`);
-/// - vowels, 30 ms: gate only median ≤ 0.5 dB, vs `Hafif` median ≤ 1.5 dB (the rest is the
-///   `VeryHigh` NS taking more of a soft start than `Moderate`; printed);
-/// - fricative, whole 60 ms, gate only: median ≤ 1 dB, worst ≤ 3 dB;
-/// - plosive, burst + aspiration 28 ms, gate only: median ≤ 1 dB, worst ≤ 6 dB.
-///
-/// Teeth and the documented reason for the delay: the zero-latency engine as first merged
-/// (`StrongParams::MERGED`) must show the reviewer's finding (HIGH-1) on the same signals
-/// (onset at offset 120: ≥ 20 dB lost over 10 ms; fricative: ≥ 20 dB lost) — otherwise
-/// the metric is blind again.
-#[test]
-fn word_starts_at_any_block_offset() {
-    let n = 40 * 48_000;
-    let noise = pink(n, 37, -50.0);
-    let mut kinds: Vec<(String, WordStart, f32)> = Vec::new();
-    for db in [-20.0f32, -35.0] {
-        for (a, an) in [(240usize, "5 ms"), (48, "1 ms")] {
-            kinds.push((
-                format!("vowel {db} dBFS, attack {an}"),
-                WordStart::Vowel { attack: a },
-                db,
-            ));
-        }
-    }
-    kinds.push(("fricative + vowel -20".into(), WordStart::Fricative, -20.0));
-    kinds.push(("plosive + vowel -20".into(), WordStart::Plosive, -20.0));
+/// One word-start case: name, kind, vowel level (dBFS) and, per measured window
+/// `(skip, len, name)`, the allowed range of the **median gate-only loss** (dB) of the
+/// shipped engine. Thresholds were set from the first measurement run of fix round 2
+/// (`dsp_eval --strong-only`, seed 7; the values are printed by the tests) with a margin.
+type StartCase = (
+    &'static str,
+    WordStart,
+    f32,
+    Vec<(usize, usize, &'static str, f32, f32)>,
+);
+
+/// Runs word-start cases at random positions inside the block (and sub-block): 30 s of
+/// words in pink noise −50 dBFS, gate-only loss (shipped engine vs NS `VeryHigh` without the
+/// gate) per window; returns the failures. `teeth`: also run the zero-latency engine as
+/// first merged on the case named so and return its 10 ms losses.
+fn word_start_cases(cases: Vec<StartCase>, seed: u64) -> (Vec<String>, Vec<(String, Vec<f32>)>) {
+    let n = 30 * 48_000;
+    let offs = random_offsets(48, seed);
     let mut failures = Vec::new();
-    let (mut missed, mut total) = (0usize, 0usize);
-    for (name, kind, db) in kinds {
-        let (s, starts) = word_starts(n, 38, db, kind, &OFFSETS);
-        let x = add(&s, &noise);
+    let mut merged = Vec::new();
+    for (k, (name, kind, db, wins)) in cases.into_iter().enumerate() {
+        let (sig, starts) = word_starts(n, seed + 10 + k as u64, db, kind, &offs);
+        let x = add(&sig, &pink(n, seed + 40 + k as u64, -50.0));
         let vh = bare(&mut SonoraNs::new(SonoraNsLevel::VeryHigh), &x);
-        let h = bare(&mut SonoraNs::new(SonoraNsLevel::Moderate), &x);
         let mut shipped = StrongNs::new();
         let sl = shipped.latency_samples() as usize;
         assert_eq!(sl, DS);
         let y = bare(&mut shipped, &x);
-        let merged = bare(&mut StrongNs::with_params(StrongParams::MERGED), &x);
-        let wins: &[(usize, &str)] = match kind {
-            WordStart::Vowel { .. } => &[(240, "5 ms"), (480, "10 ms"), (1_440, "30 ms")],
-            WordStart::Fricative => &[(480, "first 10 ms"), (2_880, "60 ms")],
-            WordStart::Plosive => &[(144, "burst 3 ms"), (1_344, "burst+aspiration 28 ms")],
-        };
-        for (w, wn) in wins {
-            let g = loss_at(&vh, &y, sl, &starts, 0, *w);
-            let t = loss_at(&h, &y, sl, &starts, 0, *w);
-            let m = loss_at(&vh, &merged, D, &starts, 0, *w);
+        for (skip, w, wn, lo, hi) in wins {
+            let g = loss_at(&vh, &y, sl, &starts, skip, w);
             let (gmn, gmd, gmx) = stats(&g);
-            let (_, tmd, tmx) = stats(&t);
-            let (_, mmd, _) = stats(&m);
-            let per_off: Vec<String> = (0..OFFSETS.len())
-                .map(|k| {
-                    let v: Vec<f32> = g.iter().skip(k).step_by(OFFSETS.len()).copied().collect();
-                    format!("{:.1}", stats(&v).1)
-                })
-                .collect();
             println!(
-                "{name}, {wn} ({} starts): SHIPPED gate only min/median/max \
-                 {gmn:.1}/{gmd:.1}/{gmx:.1} dB (per offset {OFFSETS:?}: {}); vs Hafif median/max \
-                 {tmd:.1}/{tmx:.1}; zero-latency A (merged) gate only median {mmd:.1}",
-                starts.len(),
-                per_off.join("/")
+                "{name}, {wn} ({} starts, random block offsets): shipped gate-only loss \
+                 min/median/max {gmn:.1}/{gmd:.1}/{gmx:.1} dB (allowed median {lo}..{hi})",
+                starts.len()
             );
-            match (kind, *w) {
-                (WordStart::Vowel { .. }, 480) => {
-                    missed += g.iter().filter(|v| **v > 6.0).count();
-                    total += g.len();
-                    if gmd > 0.5 {
-                        failures.push(format!("{name} 10 ms median {gmd:.1}"));
-                    }
-                    for (k, v) in per_off.iter().enumerate() {
-                        if v.parse::<f32>().unwrap_or(f32::MAX) > 1.0 {
-                            failures.push(format!("{name} offset {} median {v}", OFFSETS[k]));
-                        }
-                    }
-                    if db == -20.0 && kind == (WordStart::Vowel { attack: 240 }) {
-                        let at120: Vec<f32> =
-                            m.iter().skip(1).step_by(OFFSETS.len()).copied().collect();
-                        assert!(stats(&at120).1 >= 20.0, "metric blind: merged {at120:?}");
-                    }
-                }
-                (WordStart::Vowel { .. }, 1_440) => {
-                    if gmd > 0.5 || tmd > 1.5 {
-                        failures.push(format!("{name} 30 ms gate {gmd:.1} vs Hafif {tmd:.1}"));
-                    }
-                }
-                (WordStart::Fricative, 2_880) => {
-                    assert!(mmd >= 20.0, "metric blind: merged fricative {mmd:.1}");
-                    if gmd > 1.0 || gmx > 3.0 {
-                        failures.push(format!("{name} {gmd:.1}/{gmx:.1}"));
-                    }
-                }
-                (WordStart::Plosive, 1_344) if gmd > 1.0 || gmx > 6.0 => {
-                    failures.push(format!("{name} {gmd:.1}/{gmx:.1}"));
-                }
-                _ => {}
+            if !(lo..=hi).contains(&gmd) {
+                failures.push(format!("{name} {wn}: median {gmd:.1} not in {lo}..{hi}"));
+            }
+            if wn == "10 ms" || wn == "60 ms" {
+                let m = bare(&mut StrongNs::with_params(StrongParams::MERGED), &x);
+                merged.push((
+                    format!("{name} {wn}"),
+                    loss_at(&vh, &m, D, &starts, skip, w),
+                ));
             }
         }
     }
-    println!("vowel onsets losing > 6 dB over 10 ms: {missed}/{total}");
-    if missed * 20 > total {
-        failures.push(format!("missed onsets {missed}/{total}"));
-    }
+    (failures, merged)
+}
+
+/// (c, fix round 2) **Voiced** word starts at random positions inside the block: vowels
+/// with 1/5/20/50 ms attacks at −20/−35/−45 dBFS, gate-only loss over their first 10 and
+/// 30 ms. The look-ahead (480 samples) lets the speech detector open the gate before the
+/// vowel reaches the output; the provisional opening plays no part here.
+///
+/// Thresholds (median, shipped; measured median in brackets: this test / `dsp_eval` seed 7):
+/// 1/5/20 ms attacks at −20 dBFS, 1/5 ms at −35 and 5 ms at −45: 10 ms and 30 ms ≤ 0.5 dB
+/// [0.0]; 20 ms attack at −35: 10 ms ≤ 1 dB [0.3 / 0.2]. Documented limits (review 2 O2,
+/// accepted): a 50 ms attack at −20 dBFS loses ≤ 4 dB over 10 ms [2.8 / 0.7]; at −35/−45
+/// dBFS its first 10 ms are not recognised in time (≈ 24 dB, the floor) but its first 30 ms
+/// are kept (≤ 0.5 [0.1 / 0.1] and ≤ 3 dB [2.3 / 1.7]); a 20 ms attack at −45 dBFS loses
+/// ≤ 3 dB over 10 ms [1.6 / 1.7].
+///
+/// Teeth and the reason for the delay: the zero-latency engine as first merged
+/// (`StrongParams::MERGED`) must lose ≥ 20 dB over the first 10 ms of at least one in eight
+/// of the −20 dBFS/5 ms vowels at these random offsets [4/23].
+#[test]
+fn voiced_word_starts_at_random_block_offsets() {
+    let v = |a: usize| WordStart::Vowel { attack: a };
+    let ok10 = || vec![(0, 480, "10 ms", -0.5, 0.5), (0, 1_440, "30 ms", -0.5, 0.5)];
+    let cases: Vec<StartCase> = vec![
+        ("vowel -20 dBFS, attack 1 ms", v(48), -20.0, ok10()),
+        ("vowel -20 dBFS, attack 5 ms", v(240), -20.0, ok10()),
+        ("vowel -20 dBFS, attack 20 ms", v(960), -20.0, ok10()),
+        (
+            "vowel -20 dBFS, attack 50 ms (limit)",
+            v(2_400),
+            -20.0,
+            vec![(0, 480, "10 ms", -0.5, 4.0), (0, 1_440, "30 ms", -0.5, 0.5)],
+        ),
+        ("vowel -35 dBFS, attack 1 ms", v(48), -35.0, ok10()),
+        ("vowel -35 dBFS, attack 5 ms", v(240), -35.0, ok10()),
+        (
+            "vowel -35 dBFS, attack 20 ms",
+            v(960),
+            -35.0,
+            vec![(0, 480, "10 ms", -0.5, 1.0), (0, 1_440, "30 ms", -0.5, 0.5)],
+        ),
+        (
+            "vowel -35 dBFS, attack 50 ms (limit)",
+            v(2_400),
+            -35.0,
+            vec![(0, 1_440, "30 ms", -0.5, 0.5)],
+        ),
+        ("vowel -45 dBFS, attack 5 ms", v(240), -45.0, ok10()),
+        (
+            "vowel -45 dBFS, attack 20 ms (limit)",
+            v(960),
+            -45.0,
+            vec![(0, 480, "10 ms", -0.5, 3.0), (0, 1_440, "30 ms", -0.5, 0.5)],
+        ),
+        (
+            "vowel -45 dBFS, attack 50 ms (limit)",
+            v(2_400),
+            -45.0,
+            vec![(0, 1_440, "30 ms", -0.5, 3.0)],
+        ),
+    ];
+    let (failures, merged) = word_start_cases(cases, 701);
+    let (_, m) = merged
+        .iter()
+        .find(|(n, _)| n.starts_with("vowel -20 dBFS, attack 5 ms"))
+        .unwrap();
+    let lost = m.iter().filter(|v| **v >= 20.0).count();
+    println!(
+        "zero-latency A (merged), vowel -20/5 ms: {lost}/{} onsets lose >= 20 dB over 10 ms",
+        m.len()
+    );
+    assert!(
+        lost * 8 >= m.len(),
+        "metric blind: merged lost {lost}/{}",
+        m.len()
+    );
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-/// (a, fix round 1) Clicks in pauses at every position inside the block, vs `Hafif`
-/// (bare engines), for the shipped engine (G) and the zero-latency engine as first merged
-/// (A). The shipped provisional opening must not let them through: a click is two decaying transients and
-/// fails the 10 ms sustain check (a 5 ms check, possible without extra delay, did not:
-/// measured 17/21 loud clicks leaked). Thresholds (fixed after the first
-/// measurement, printed): median ≥ 23 dB quieter than `Hafif`, at least 90 % of the clicks
-/// ≥ 20 dB quieter. A click whose ringing lasts longer than ≈7 ms passes the sustain check
-/// by design (it is then indistinguishable from a consonant at this look-ahead): real
-/// keyboards are NOT measured (T008-GC).
+/// (c, fix round 2) **Unvoiced** starts (synthetic fricative, plosive, breathy "h") at
+/// random block positions. These are what the provisional opening is for: it lets them
+/// through at the intermediate gain (−6 dB) until the speech detector confirms the word.
+///
+/// Thresholds (median gate-only loss, shipped; measured in brackets, `dsp_eval` seed 7):
+/// - fricative −20 dBFS, whole 60 ms and first 10 ms: 4.5…7 dB [5.7 / 6.0] — ≈ the −6 dB
+///   provisional gain, not more (a smaller loss would mean a fuller provisional opening than
+///   decided, a larger one a missed provisional opening);
+/// - plosive −20 dBFS, burst + aspiration 28 ms: 4.5…7 dB [5.9];
+/// - documented limits (review 2 O2): at −35 dBFS (only 3 dB above the −50 dBFS noise for
+///   the fricative) nothing triggers the provisional opening; fricative 60 ms ≤ 18 dB [15.5],
+///   plosive 28 ms ≤ 20 dB [17.6]; breathy "h" 25 dB below a −20 dBFS vowel: whole 80 ms
+///   ≤ 15 dB [12.4], the vowel after it ≤ 0.5 dB over 10 ms [0.0].
+///
+/// Teeth: the zero-latency engine as first merged loses ≥ 20 dB of the fricative.
 #[test]
-fn clicks_in_pauses_stay_attenuated_at_any_block_offset() {
-    let n = 40 * 48_000;
-    let sp = speech_like(n, 7, -23.0);
-    let base = add(&sp.x, &pink(n, 9, -50.0));
-    for amp in [0.3f32, 0.05] {
-        let mut x = base.clone();
-        let mut clicks = Vec::new();
-        for (k, (s, e)) in inactive_runs(&sp.active, WARM, 24_000)
-            .into_iter()
-            .enumerate()
-        {
-            // 450 ms after the last word, snapped to a block, then the chosen offset (+ a
-            // per-click jitter of 0..120 so every sub-block position occurs).
-            let at = (s + 21_600) / BLOCK_10MS * BLOCK_10MS + OFFSETS[k % 4] + (k * 37) % 120;
-            if at + CLICK_WIN + 4_800 < e {
-                add_click(&mut x, at, amp, 100 + k as u64);
-                clicks.push(at);
+fn unvoiced_word_starts_at_random_block_offsets() {
+    let cases: Vec<StartCase> = vec![
+        (
+            "fricative -20",
+            WordStart::Fricative,
+            -20.0,
+            vec![
+                (0, 480, "first 10 ms", 4.5, 7.0),
+                (0, 2_880, "60 ms", 4.5, 7.0),
+            ],
+        ),
+        (
+            "plosive -20",
+            WordStart::Plosive,
+            -20.0,
+            vec![(0, 1_344, "burst+aspiration 28 ms", 4.5, 7.0)],
+        ),
+        (
+            "fricative -35 (limit)",
+            WordStart::Fricative,
+            -35.0,
+            vec![(0, 2_880, "60 ms", -0.5, 18.0)],
+        ),
+        (
+            "plosive -35 (limit)",
+            WordStart::Plosive,
+            -35.0,
+            vec![(0, 1_344, "burst+aspiration 28 ms", -0.5, 20.0)],
+        ),
+        (
+            "breathy h -20 (limit)",
+            WordStart::Breathy,
+            -20.0,
+            vec![
+                (0, 3_840, "h 80 ms", -0.5, 15.0),
+                (3_840, 480, "vowel 10 ms", -0.5, 0.5),
+            ],
+        ),
+    ];
+    let (failures, merged) = word_start_cases(cases, 702);
+    let (_, m) = merged
+        .iter()
+        .find(|(n, _)| n == "fricative -20 60 ms")
+        .unwrap();
+    let md = median(m);
+    println!("zero-latency A (merged), fricative -20 60 ms: median loss {md:.1} dB");
+    assert!(md >= 20.0, "metric blind: merged fricative {md:.1}");
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// (c, fix round 2) A click 3 or 30 ms before a word does not cost the word its start
+/// (the click fails the sustain check; the word is a new rise the speech detector catches
+/// through the look-ahead). Vowel −20 dBFS, 5 ms attack, click peak 4 × the vowel RMS.
+/// Threshold: vowel's first 10 and 30 ms, median gate-only loss ≤ 0.5 dB [0.0].
+#[test]
+fn word_after_a_click_keeps_its_start() {
+    let w = |gap: usize| {
+        vec![
+            (gap, 480, "vowel 10 ms", -0.5, 0.5),
+            (gap, 1_440, "vowel 30 ms", -0.5, 0.5),
+        ]
+    };
+    let cases: Vec<StartCase> = vec![
+        (
+            "click 3 ms before",
+            WordStart::ClickBefore { gap: 144 },
+            -20.0,
+            w(144),
+        ),
+        (
+            "click 30 ms before",
+            WordStart::ClickBefore { gap: 1_440 },
+            -20.0,
+            w(1_440),
+        ),
+    ];
+    let (failures, _) = word_start_cases(cases, 703);
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Quiet-room noise floors of the click tests (pink noise, dBFS RMS).
+const FLOORS: [f32; 3] = [-50.0, -60.0, -70.0];
+/// Events per kind (the review measured 73; the selection rule asks for ≥ 60).
+const EVENTS: usize = 64;
+
+/// Per-event attenuation (dB) of the engine `p` relative to `Hafif` (bare engines, each
+/// aligned with its own latency), window = event + 5 ms.
+fn event_attenuation(x: &[f32], ev: &[(usize, usize)], h: &[f32], p: StrongParams) -> Vec<f32> {
+    let mut s = StrongNs::with_params(p);
+    let l = s.latency_samples() as usize;
+    let y = bare(&mut s, x);
+    ev.iter()
+        .map(|(a, e)| win_db(h, a + D, e - a + 240) - win_db(&y, a + l, e - a + 240))
+        .collect()
+}
+
+/// The quiet-room event test at one noise floor (fix round 2, review 2 T008B-Y3). The same
+/// scenes as `dsp_eval --strong-only` (seed 7): 64 events per kind at random positions in
+/// the block and sub-block; click/ring peaks −34…−10 dBFS, burst RMS −40…−20 dBFS.
+///
+/// Thresholds (shipped):
+/// - single click, double click (15 and 60 ms apart), ringing clicks (τ = 3 and 5 ms): the
+///   integrator's selection rule (≥ 95 % of the events ≥ 12 dB quieter than `Hafif`, none
+///   < 8 dB) **and**, as measured on seeds 7/11/13 (minimum 24.0 dB at every floor), every
+///   event ≥ 20 dB quieter;
+/// - 20 and 50 ms noise bursts (a sustained non-speech sound passes the sustain check, by
+///   design): median attenuation 4.5…8 dB, i.e. the −6 dB provisional gain and not more
+///   [measured 6.1–7.0]; the 50 ms burst's minimum is not asserted (the speech detector
+///   itself sometimes takes it for speech; the engine without a provisional opening shows
+///   the same).
+fn quiet_room_events(fi: usize) -> Vec<String> {
+    let floor = FLOORS[fi];
+    let mut failures = Vec::new();
+    for (ei, kind) in Event::all().into_iter().enumerate() {
+        let checked = matches!(
+            kind,
+            Event::Click
+                | Event::DoubleClick { gap_ms: 15 | 60 }
+                | Event::Ring { .. }
+                | Event::Burst { ms: 20 | 50 }
+        );
+        if !checked {
+            continue;
+        }
+        let (x, ev) = event_scene(EVENTS, 7 + 1_000 + (fi * 100 + ei) as u64, floor, kind);
+        let h = bare(&mut SonoraNs::new(SonoraNsLevel::Moderate), &x);
+        let att = event_attenuation(&x, &ev, &h, StrongParams::SHIPPED);
+        let (mn, md, _) = stats(&att);
+        let ge12 = att.iter().filter(|a| **a >= 12.0).count();
+        println!(
+            "pink {floor} dBFS, {} ({} events): shipped vs Hafif min/median {mn:.1}/{md:.1} dB, \
+             >= 12 dB: {ge12}",
+            kind.name(),
+            att.len()
+        );
+        match kind {
+            Event::Burst { .. } => {
+                if !(4.5..=8.0).contains(&md) {
+                    failures.push(format!("{floor} {}: median {md:.1}", kind.name()));
+                }
+            }
+            _ => {
+                if ge12 * 100 < 95 * att.len() || mn < 8.0 {
+                    failures.push(format!(
+                        "{floor} {}: selection rule ({ge12}, {mn:.1})",
+                        kind.name()
+                    ));
+                }
+                if mn < 20.0 {
+                    failures.push(format!("{floor} {}: weakest {mn:.1} dB", kind.name()));
+                }
             }
         }
-        let h = bare(&mut SonoraNs::new(SonoraNsLevel::Moderate), &x);
-        assert!(clicks.len() >= 16);
-        for (name, p) in [
-            ("shipped (G)", StrongParams::SHIPPED),
-            ("zero-latency A", StrongParams::MERGED),
-        ] {
-            let mut e = StrongNs::with_params(p);
-            let el = e.latency_samples() as usize;
-            let y = bare(&mut e, &x);
-            // Align with Hafif (the shipped engine is `extra_delay` samples later).
-            let y = &y[el - D..];
-            let att = click_attenuation(&h, y, &clicks);
-            let (mn, md, mx) = stats(&att);
-            let weak = att.iter().filter(|a| **a < 20.0).count();
+        // Teeth (quietest floor): the round 1 engine leaks double clicks there, and without
+        // any provisional opening a 20 ms burst is attenuated like a click.
+        if fi == 2 && kind == (Event::DoubleClick { gap_ms: 15 }) {
+            let r1 = event_attenuation(&x, &ev, &h, StrongParams::LOOKAHEAD_480);
+            let leaks = r1.iter().filter(|a| **a < 12.0).count();
             println!(
-                "{name}: clicks {amp} at all block offsets ({}): attenuation vs Hafif \
-                 min/median/max {mn:.1}/{md:.1}/{mx:.1} dB; < 20 dB: {weak}",
-                clicks.len()
+                "round 1 engine (teeth), {}: {leaks} events < 12 dB",
+                kind.name()
             );
-            assert!(md >= 23.0, "{name} {amp}: median {md:.1}");
-            assert!(
-                weak * 10 <= clicks.len(),
-                "{name} {amp}: {weak} clicks leaked"
+            assert!(leaks >= 1, "metric blind: round 1 engine did not leak");
+        }
+        if fi == 2 && kind == (Event::Burst { ms: 20 }) {
+            let d = StrongParams {
+                provisional: None,
+                ..StrongParams::SHIPPED
+            };
+            let dm = median(&event_attenuation(&x, &ev, &h, d));
+            println!(
+                "no provisional opening (teeth), {}: median {dm:.1} dB",
+                kind.name()
             );
+            assert!(dm >= 20.0, "metric blind: {dm:.1}");
         }
     }
+    failures
+}
+
+#[test]
+fn quiet_room_clicks_and_bursts_at_minus_50_dbfs() {
+    let f = quiet_room_events(0);
+    assert!(f.is_empty(), "{f:?}");
+}
+
+#[test]
+fn quiet_room_clicks_and_bursts_at_minus_60_dbfs() {
+    let f = quiet_room_events(1);
+    assert!(f.is_empty(), "{f:?}");
+}
+
+#[test]
+fn quiet_room_clicks_and_bursts_at_minus_70_dbfs() {
+    let f = quiet_room_events(2);
+    assert!(f.is_empty(), "{f:?}");
+}
+
+/// (fix round 2, review 2 D5 mutant R3) A step in the noise (pink −80 → −50 dBFS, held for
+/// 4 s) is a sustained non-speech sound: it may open the gate provisionally once (−6 dB for
+/// 50 ms) but must not keep it open — from 250 ms after the step (provisional 50 ms +
+/// release 150 ms + one block) the gate is back at its floor for the rest.
+#[test]
+fn noise_step_opens_the_gate_at_most_once() {
+    let n = 6 * 48_000;
+    let step = 2 * 48_000;
+    let lo = pink(n, 61, -80.0);
+    let hi = pink(n, 62, -50.0);
+    let x: Vec<f32> = (0..n)
+        .map(|i| if i < step { lo[i] } else { hi[i] })
+        .collect();
+    let mut s = StrongNs::new();
+    let (_, g) = run_strong_raw(&mut s, &x);
+    let from = (step + 12_000) / BLOCK_10MS + 1;
+    let open: Vec<usize> = (from..g.len())
+        .filter(|k| g[*k] > EXPANDER_FLOOR_GAIN)
+        .collect();
+    let max_before = g[step / BLOCK_10MS..from]
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
+    println!(
+        "noise step: highest gain in the first 250 ms {max_before:.3}; blocks above the floor \
+         afterwards: {}",
+        open.len()
+    );
+    assert!(open.is_empty(), "gate re-opened at blocks {open:?}");
+    assert!(
+        max_before <= 0.502,
+        "provisional opening above -6 dB: {max_before}"
+    );
+}
+
+/// (fix round 2, review 2 D5 mutant R8) `reset` empties the 480-sample look-ahead delay
+/// line: the block right after a reset (fed with silence) is exactly zero, while without
+/// the reset it still carries the speech from before.
+#[test]
+fn reset_empties_the_lookahead_delay_line() {
+    let n = 3 * 48_000;
+    let sp = speech_like(n, 7, -23.0);
+    let x = add(&sp.x, &pink(n, 9, -50.0));
+    let zeros = [0.0f32; BLOCK_10MS];
+    let mut out = [0.0f32; BLOCK_10MS];
+    let mut first_after = |reset: bool| {
+        let mut s = StrongNs::new();
+        // Up to a block where the gate is fully open in the middle of speech.
+        let mut fed = 0;
+        for c in x.as_chunks::<BLOCK_10MS>().0 {
+            assert!(s.process(c, &mut out));
+            fed += 1;
+            if fed > 100 && s.expander().gain() == 1.0 && s.expander().speech() {
+                break;
+            }
+        }
+        if reset {
+            s.reset();
+        }
+        assert!(s.process(&zeros, &mut out));
+        out.iter().map(|v| v * v).sum::<f32>()
+    };
+    let without = first_after(false);
+    let with = first_after(true);
+    println!("first block after reset: energy {with:e} (without reset {without:e})");
+    assert!(without > 1e-4, "control carries no audio: {without:e}");
+    assert_eq!(with, 0.0, "delay line not emptied by reset");
+}
+
+/// (fix round 2, review 2 D5 mutant R11) The bare engine on finite but huge input (±1e3):
+/// the output stays bounded (≤ 2 × `INPUT_CLAMP`) and finite, and speech afterwards still
+/// opens the gate. This end-to-end check does NOT kill R11 by itself: sonora 0.3.0 clamps
+/// its float input to ±1.0, so the output is identical with or without the engine's own
+/// ±`INPUT_CLAMP` clamp (measured, peak 0.47 both ways). The clamp itself is pinned by the
+/// unit test `strong::tests::ns_input_is_clamped_on_huge_finite_input`.
+#[test]
+fn bare_engine_clamps_huge_finite_input() {
+    let n = 4 * 48_000;
+    let sp = speech_like(n, 7, -23.0);
+    let x = add(&sp.x, &pink(n, 9, -50.0));
+    let mut s = StrongNs::new();
+    let mut out = [0.0f32; BLOCK_10MS];
+    let mut rng = Rng::new(5);
+    let mut peak = 0.0f32;
+    for _ in 0..30 {
+        let b: [f32; BLOCK_10MS] = core::array::from_fn(|_| 1.0e3 * rng.bipolar());
+        assert!(s.process(&b, &mut out));
+        peak = out.iter().fold(peak, |m, v| m.max(v.abs()));
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+    let mut opened = false;
+    for c in x.as_chunks::<BLOCK_10MS>().0 {
+        assert!(s.process(c, &mut out));
+        peak = out.iter().fold(peak, |m, v| m.max(v.abs()));
+        opened |= s.expander().speech() && s.expander().gain() == 1.0;
+    }
+    println!("±1e3 input: output peak {peak:.2} (clamp {INPUT_CLAMP})");
+    assert!(peak <= 2.0 * INPUT_CLAMP, "output peak {peak}");
+    assert!(opened, "speech did not open the gate afterwards");
 }
 
 /// (fix round 1 LOW-2) The product stage's reset closes an **open** gate (the first test

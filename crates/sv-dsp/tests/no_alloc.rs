@@ -238,22 +238,28 @@ fn strong_engine_cross_thread_with_vad_resets_does_not_allocate() {
     }
 }
 
-/// Fix round 1: the new internal state (onset detector with sustain check, provisional
-/// opening, extra delay line, computed floor) does not allocate either. Every remedy shape
+/// Fix rounds 1 and 2: the new internal state (onset detector with either sustain rule,
+/// provisional opening, extra delay line, computed floor) does not allocate either. Every remedy shape
 /// is built on this thread and processed on a new one, with garbage blocks (NaN/±inf/±1e30, subnormals),
 /// silence, a mid-run reset, and a sharp click to fire the onset detector.
 #[test]
 fn strong_engine_param_variants_cross_thread_do_not_allocate() {
     use sv_dsp::chain::BlockProcessor;
-    use sv_dsp::strong::{MAX_EXTRA_DELAY, Provisional, StrongNs, StrongParams};
+    use sv_dsp::strong::{MAX_EXTRA_DELAY, Provisional, StrongNs, StrongParams, SustainRule};
     let x = test_signal();
-    let prov = |sustain| {
+    let prov = |sustain, rule| {
         Some(Provisional {
             gain_db: -6.0,
             confirm_ms: 30,
             rise_db: 12.0,
             sustain,
+            rule,
         })
+    };
+    let anchored = |restarts| SustainRule::Anchored {
+        drop_db: 12.0,
+        restarts,
+        mask_db: 20.0,
     };
     let variants = [
         StrongParams::SHIPPED,
@@ -261,13 +267,18 @@ fn strong_engine_param_variants_cross_thread_do_not_allocate() {
         StrongParams::LOOKAHEAD_480,
         StrongParams {
             floor_db: -12.0,
-            provisional: prov(0),
+            provisional: prov(0, SustainRule::PeakRestart),
             extra_delay: 0,
         },
         StrongParams {
             floor_db: -15.0,
-            provisional: prov(8),
+            provisional: prov(8, anchored(3)),
             extra_delay: MAX_EXTRA_DELAY,
+        },
+        StrongParams {
+            floor_db: -24.0,
+            provisional: prov(4, anchored(0)),
+            extra_delay: 480,
         },
     ];
     for p in variants {
