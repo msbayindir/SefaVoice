@@ -732,7 +732,7 @@ Ertelenen DÜŞÜK bulgular (hepsi T016-B'de aynı koda dokunulurken ele alınac
 
 ## T016-B — Hazır bekleme + çalma (tek tuşla arama) — `main-ns-ui`
 
-Uygulama `a29364e` (birleştirme `b0bd2e9`). Bağımsız inceleme 1 sürüyor; sonuç buraya yazılacak.
+Uygulama `a29364e` (birleştirme `b0bd2e9`).
 
 Yazarın bildirdiği (Linux, yalnız loopback ve sahte saat): `fmt` 0, `check`, `clippy` 0, `cargo test --workspace --locked` iki kez 967 geçti / 0 kaldı / 9 yok sayıldı, release derleme 0, eşzamanlı arama testi 20/20, fuzz (control_frame, secrets_record) 120'şer sn çökme yok, 13 mutasyon (12 yakalandı, 1 eşdeğer). ÇALIŞTIRILMADI: `cargo deny` advisories, `cargo audit`, Windows/macOS hedefli clippy, `sv-app/app.rs` ve `ui.rs` derlemesi (ilk kez CI'da derlenecek), gerçek cihaz / iki ev.
 
@@ -743,6 +743,29 @@ CI 49443948253 (`b0bd2e9`): supply-chain başarılı; **macOS arm64 başarılı*
 Plandan sapmalar (inceleyiciye soruldu): oda açıkken gelen eşleşmiş arama artık otomatik bağlanmıyor, çalıyor; kanıtlı adres öne alındığı için bazı `session_fsm` beklentileri değişti; görüşme/yeniden bağlanma sırasındaki bacak yenilemede çalma kapısı yok; gizli kayıt biçimi v3'e taşınıyor (eski sürüm v3'ü okuyamaz); hazır bekleme açıkken oturum uygulama açılışında başlıyor (güvenlik duvarı notu görülmüşse).
 
 DOĞRULANMADI: gerçek modemlerin UDP zaman aşımı (20 sn yeter mi), port koruması, gerçek NAT'ta eşzamanlı arama; quinn'in 20 baytlık yoklamayı sessizce atması yalnız loopback'te ve quinn 0.11 kaynağı okunarak görüldü.
+
+### İnceleme 1 (2026-12-15) — `22153a5..a29364e` — FIX_REQUIRED (1 YÜKSEK, 3 ORTA)
+
+Bağımsız inceleyici. Linux (4 çekirdekli VM): `fmt`/`check`/`clippy` 0; `cargo test --workspace --locked` iki kez 967 geçti / 0 kaldı / 9 yok sayıldı (ikincisi CPU yükü altında); release derleme 0; yeni testler 10×; eşzamanlı arama testi 20/20; `cargo deny check` ok; `cargo audit` 421 crate, açık yok; 15 mutasyon (12 yakalandı, 3 kaldı). Fuzz inceleyicide ÇALIŞTIRILMADI. `app.rs`/`ui.rs` yalnız okundu (CI'da derlendi, clippy temiz). Gerçek cihaz / iki ev / gerçek STUN: ÇALIŞTIRILMADI.
+
+CI 49443948253: **Windows BAŞARISIZ** (623 geçti / 1 kaldı; adım ilk hatada durduğu için sonraki crate'ler ve Windows çağrı testleri ÇALIŞTIRILMADI); **macOS başarılı** (1032 geçti / 0 kaldı, çağrı 2/2 CLEAN, `--ns strong` 2/2 CLEAN, tekrar döngüleri 20/20 ve 20/20); supply-chain başarılı.
+
+Çalma kapısı sağlam bulundu: iki taraf kabul etmeden sesin yakalandığı, gönderildiği ya da çalındığı bir yol yok (RING bilen eşler için); mikrofon kabulden önce açılmıyor; yoklama tam 20 bayt, yanıtlanmıyor; kanıt yalnız tamamlanmış sabit-anahtarlı el sıkışmasının adresine yazılıyor (taşıma hariç, O2); log'da anahtar/kod/adres yok. T016-D7, D8, D9 kapandı; D3 kalanı kısmen (D6).
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T016B-Y1 | YÜKSEK | Windows CI kırmızı: `paired_call_with_consent_queries_stun_once_and_peer_stores_found_address` — ham datagram sayısı 2, beklenen 1. Olası neden (DOĞRULANMADI): aynı STUN sorgusunun 500 ms sonra yeniden gönderimi. | Düzeltme turu 1: önce gerçek neden bulunacak (ikinci bir **sorgu** ise onay kuralı kusuru → motor düzeltilir; aynı sorgunun yeniden gönderimi ise test kuralın anlamını sınayacak). Windows test adımına `--no-fail-fast`. |
+| T016B-O1 | ORTA | Otomatik kabul yolu kalmış: oda açıkken RING bildirmeyen (eski sürüm ya da biti silen) eşleşmiş eş doğrudan bağlanıyor, mikrofon "Kabul et" olmadan açılıyor. Kullanıcı kararına aykırı. | Düzeltme turu 1: eşleşmiş gelen bağlantı, karşının yeteneği ne olursa olsun yerelde hep çalar; ses yalnız yerel kabulden sonra. |
+| T016B-O2 | ORTA | v2→v3 taşıma tüm eski adresleri "kanıtlı" sayıyor; oysa v2'de eşin duyurduğu ve davet adresleri de vardı → 14 gün yoklanırlardı. | Düzeltme turu 1: taşımada kanıt zamanı 0. Sonuç: güncellemeden sonra hazır bekleme ilk normal aramadan sonra çalışır. |
+| T016B-O3 | ORTA | SECURITY.md güncel değil (v2 atıfları, kalan riskler). | Fable (bu commit'te). |
+| T016B-D1 | DÜŞÜK | Gelecek tarihli kanıt zamanı 14 günü aşan yoklamaya yol açar. | Düzeltme turu 1 |
+| T016B-D2 | DÜŞÜK | macOS'ta uyku sırasında saat ilerlemiyor; 14 gün "uyanık süre" oluyor. | Düzeltme turu 1 |
+| T016B-D3 | DÜŞÜK | 5 sn yeniden çaldırma sınırı oda açıkken uygulanmıyor; çalma, kullanıcı reddetse bile açık daveti kapatıyor. | Düzeltme turu 1 |
+| T016B-D4 | DÜŞÜK | Mutasyon boşlukları (çalarken ikinci bacak; taşıma katmanında `CallAccepted` kapıları). | Düzeltme turu 1 |
+| T016B-D5 | DÜŞÜK | Arayüz: "Kabul et" taşınan klavye odağıyla yanlışlıkla tetiklenebilir; açıklama STUN'un açılışta/ağ değişiminde sorulduğunu söylemiyor; "arayınca çalar" fazla vaat. | Düzeltme turu 1 |
+| T016B-D6 | DÜŞÜK | Kanıtsız duyurulan/davet adresleri hâlâ saklanıyor ve kullanıcının başlattığı aramada deneniyor (yoklanmıyor, başa geçmiyor). | Kabul edilen kalan risk (SECURITY.md'de). |
+
+Süreç notu (inceleyici sordu): T016-B'nin `sv-core` değişiklikleri entegratör onaylıdır (görev özetinde tek tek sayıldı: `Ringing`, `AcceptCall/RejectCall`, `CallAccepted` 0x0B, `RING`, `PROTOCOL_MINOR = 2`, `standby` ayarı, yeni kapanış nedenleri). Yetkili dosya listesi görev dosyasına işlenmedi — eksiklik Fable'da.
 
 ## T008-B1 — `Güçlü` gürültü engelleme kipi — `main-ns-ui`
 
