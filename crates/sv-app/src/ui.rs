@@ -422,7 +422,7 @@ fn stun_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
                 .hint_text(sv_net::discovery::stun::DEFAULT_STUN_SERVER)
                 .desired_width(260.0),
         );
-        // Sunucu değişince onay yeni sunucuyla kaydedilir (geçersizse kutu kapanır).
+        // Sunucu değişince onay yeni sunucuyla kaydedilir (geçersizse kayıtlı onay kalır).
         if r.lost_focus() {
             app.set_stun_enabled(true);
         }

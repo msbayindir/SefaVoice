@@ -1730,27 +1730,27 @@ fn paired_call_with_consent_queries_stun_once_and_peer_stores_found_address() {
         stun.seen()
     );
     assert!(wait_until(T10, || a.status().stun_port_changed));
-    // Bulunan adres aday güncellemesiyle (hız sınırı 5 s) karşıya gider ve kayda yazılır.
+    // Bulunan adres aday güncellemesiyle (hız sınırı 5 s) karşıya gider. Karşının kalıcı
+    // yazımı görüşme sırasında en çok 60 s'de bir (T016-A DÜŞÜK-2; bağlanınca gelen ilk
+    // güncelleme zaten yazıldı), görüşme bitince bekleyen değişiklik bir kez yazılır.
+    std::thread::sleep(Duration::from_secs(8));
+    let a_addr = loopback(11, a.status().local_port);
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
     assert!(
-        wait_until(Duration::from_secs(15), || stored_addrs(&sb)
-            .contains(&mapped)),
+        wait_until(T10, || stored_addrs(&sb).contains(&mapped)),
         "karşı taraf dış adresi kaydetmedi: {:?}",
         stored_addrs(&sb)
     );
     // Bağlı olunan adres başta kalır.
-    assert_eq!(
-        stored_addrs(&sb).first().copied(),
-        Some(loopback(11, a.status().local_port))
-    );
+    assert_eq!(stored_addrs(&sb).first().copied(), Some(a_addr));
     assert_eq!(a.raw_datagrams_sent(), 1, "tek STUN isteği");
     assert_eq!((b.stun_queries(), b.raw_datagrams_sent()), (0, 0));
 
     // Onay geri alınır: bulunan adres unutulur, yeni aramada sorgu yok.
     assert!(a.set_stun(None).unwrap());
     assert!(wait_until(T10, || !a.status().stun_port_changed));
-    assert!(a.command(SessionCommand::HangUp));
-    wait_state(&a, SessionState::Idle);
-    wait_state(&b, SessionState::Idle);
     assert!(a.command(SessionCommand::CallPairedPeer));
     assert!(b.command(SessionCommand::CallPairedPeer));
     wait_state(&a, SessionState::Connected);

@@ -266,6 +266,57 @@ pub fn record_stun_choice(
     Ok(changed)
 }
 
+/// What the screen shows after a STUN box change (T016-A M3): the screen, the settings file and
+/// the engine always agree on the consent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StunBoxOutcome {
+    /// Whether the box is ticked (= a consent is saved in the settings).
+    pub enabled: bool,
+    /// Text for the server field.
+    pub server_field: String,
+    /// The settings changed (save needed).
+    pub save: bool,
+    /// Error to show, if any.
+    pub error: Option<&'static str>,
+}
+
+/// Applies a STUN box change (T016-A M3). Valid choice: recorded as [`record_stun_choice`] does.
+/// Invalid server while a consent is saved: the saved consent stays as it is (box ticked, the
+/// saved server back in the field, the engine keeps using it, nothing written) and
+/// [`STUN_SERVER_INVALID`] is shown. Invalid server without a saved consent: the box stays
+/// unticked, nothing saved, the typed text stays in the field so it can be corrected.
+pub fn stun_box_change(
+    net: &mut sv_core::settings::NetworkSettings,
+    on: bool,
+    server_text: &str,
+) -> StunBoxOutcome {
+    match record_stun_choice(net, on, server_text) {
+        Ok(save) => {
+            let consent = stun_consent(net);
+            StunBoxOutcome {
+                enabled: consent.is_some(),
+                server_field: consent.unwrap_or_else(|| server_text.to_owned()),
+                save,
+                error: None,
+            }
+        }
+        Err(msg) => match stun_consent(net) {
+            Some(saved) => StunBoxOutcome {
+                enabled: true,
+                server_field: saved,
+                save: false,
+                error: Some(msg),
+            },
+            None => StunBoxOutcome {
+                enabled: false,
+                server_field: server_text.to_owned(),
+                save: false,
+                error: Some(msg),
+            },
+        },
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -450,6 +501,61 @@ mod tests {
             Ok(true)
         );
         assert!(!format!("{net:?}").contains("example"));
+    }
+
+    /// T016-A M3: an invalid server never makes the screen and the file disagree. With a saved
+    /// consent it stays (box ticked, saved server back in the field, nothing written, the file
+    /// still holds the same consent after a restart); without one the box stays off.
+    #[test]
+    fn invalid_server_keeps_saved_consent_and_screen_in_step() {
+        let mut net = sv_core::settings::NetworkSettings::default();
+        let o = stun_box_change(&mut net, true, "stun.example.org:3478");
+        assert!(o.enabled && o.save && o.error.is_none());
+        assert_eq!(o.server_field, "stun.example.org:3478");
+        let saved = net.clone();
+        for bad in ["bad server name", "a/b:1", &"x".repeat(300)] {
+            let o = stun_box_change(&mut net, true, bad);
+            assert_eq!(
+                o,
+                StunBoxOutcome {
+                    enabled: true,
+                    server_field: "stun.example.org:3478".into(),
+                    save: false,
+                    error: Some(STUN_SERVER_INVALID),
+                }
+            );
+            assert_eq!(net, saved, "settings changed on an invalid server");
+            // What the engine is given and what a restart reads: the saved consent.
+            assert_eq!(stun_consent(&net).as_deref(), Some("stun.example.org:3478"));
+        }
+        // The file round trip agrees with the screen (box ticked).
+        let mut file = SettingsFile::default();
+        file.settings.network = net.clone();
+        let back = parse(&to_text(&file).unwrap());
+        assert_eq!(
+            stun_consent(&back.file.settings.network).as_deref(),
+            Some("stun.example.org:3478")
+        );
+        // Unticking still withdraws the consent.
+        let o = stun_box_change(&mut net, false, "stun.example.org:3478");
+        assert!(!o.enabled && o.save && o.error.is_none());
+        assert_eq!(stun_consent(&net), None);
+        // No saved consent: an invalid server leaves the box off and saves nothing; the typed
+        // text stays so it can be corrected.
+        let mut net = sv_core::settings::NetworkSettings::default();
+        let before = net.clone();
+        let o = stun_box_change(&mut net, true, "bad server name");
+        assert_eq!(
+            o,
+            StunBoxOutcome {
+                enabled: false,
+                server_field: "bad server name".into(),
+                save: false,
+                error: Some(STUN_SERVER_INVALID),
+            }
+        );
+        assert_eq!(net, before);
+        assert_eq!(stun_consent(&net), None);
     }
 
     /// T016-A: a hand-edited or damaged file cannot switch STUN on: a missing, empty, too long
