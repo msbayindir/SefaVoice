@@ -80,6 +80,8 @@ struct FakeLink {
     addr: PeerAddr,
     rings: bool,
     leg: Option<LegId>,
+    /// T016-C: davetle gelen (katılan) bağlantı sınaması için.
+    kind: LinkKind,
     st: Probe,
 }
 
@@ -93,6 +95,7 @@ impl FakeLink {
                 addr: PeerAddr::new(sock(at)),
                 rings,
                 leg: None,
+                kind: LinkKind::Pinned,
                 st: st.clone(),
             },
             st,
@@ -132,7 +135,7 @@ impl Transport for FakeLink {
 
 impl PeerLink for FakeLink {
     fn link_kind(&self) -> LinkKind {
-        LinkKind::Pinned
+        self.kind
     }
     fn sas_words(&self) -> Option<SasWords> {
         None
@@ -941,17 +944,17 @@ fn old_peer_ring_reject_and_timeout_close_with_codes_it_knows() {
     r.incoming(l);
     assert_eq!(r.s.state(), SessionState::Ringing { incoming: true });
     r.cmd(SessionCommand::RejectCall);
-    assert_eq!(r.s.state(), SessionState::Idle);
+    // T016-C (T016B-D3b): açık odadan gelen çalma reddedilince oda korunur.
+    assert_eq!(r.s.state(), SessionState::Listening);
     assert!(p.sent_bye(ByeReason::Hangup));
     assert!(!p.sent_bye(ByeReason::CallRejected));
     assert!(!p.media());
     r.advance(RERING_BLOCK);
-    r.cmd(SessionCommand::CreateRoom);
     let (l, p) = FakeLink::new(key(PEER), false, false, PUB_A);
     r.incoming(l);
     assert_eq!(r.s.state(), SessionState::Ringing { incoming: true });
     r.advance(RING_TIMEOUT);
-    assert_eq!(r.s.state(), SessionState::Idle);
+    assert_eq!(r.s.state(), SessionState::Listening);
     assert!(p.sent_bye(ByeReason::Hangup));
     assert!(!p.sent_bye(ByeReason::NoAnswer));
     assert!(!p.media());
@@ -966,7 +969,7 @@ fn rering_block_applies_in_open_room_too() {
     let (l, _p) = FakeLink::new(key(PEER), false, true, PUB_A);
     r.incoming(l);
     r.cmd(SessionCommand::RejectCall);
-    r.cmd(SessionCommand::CreateRoom);
+    // T016-C (T016B-D3b): ret odayı kapatmaz; yeniden açmaya gerek yok.
     assert_eq!(r.s.state(), SessionState::Listening);
     r.advance(Duration::from_millis(4900));
     let (l, p2) = FakeLink::new(key(PEER), false, true, PUB_A);
@@ -980,12 +983,16 @@ fn rering_block_applies_in_open_room_too() {
     assert_eq!(p3.closed(), None);
 }
 
-/// DÜŞÜK-1: gelecekteki kanıt zamanı (saat ileri ayarlıyken yazılmış) yüklemede "şimdi"ye
-/// kırpılır: 14 gün sonra yoklama durur (aksi halde süresiz sürerdi).
+/// DÜŞÜK-1 + T016-C (T016B-D1): küçük saat kaymasıyla (≤ 5 dk) ileride kalan kanıt "şimdi"ye
+/// kırpılır ve 14 gün sonra yoklama durur; çok ilerideki (saat ileri ayarlıyken yazılmış) kanıt
+/// ise kanıtsız sayılır: hiç yoklanmaz.
 #[test]
 fn future_proof_timestamp_does_not_extend_probing() {
     let year = 365 * 24 * 3600;
     let mut r = Rig::new(store_proven(&[(PUB_A, unix_now() + year)]));
+    r.standby(true);
+    assert!(r.probes().is_empty(), "çok ilerideki kanıt yoklandı");
+    let mut r = Rig::new(store_proven(&[(PUB_A, unix_now() + 60)]));
     r.standby(true);
     assert_eq!(r.probes(), vec![vec![sock(PUB_A)]]);
     r.advance(Duration::from_secs(14 * 24 * 3600 + 60));
@@ -994,6 +1001,177 @@ fn future_proof_timestamp_does_not_extend_probing() {
         r.advance(Duration::from_secs(20));
     }
     assert!(r.probes().is_empty(), "gelecekteki kanıt süreyi uzattı");
+}
+
+static D1_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn d1_clock() -> u64 {
+    D1_CLOCK.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// T016-C (T016B-D1): ileri tarihli kanıt yeniden başlatmalardan sağ çıkmaz. Saat (kanca)
+/// geri alınıp oturum yeniden açılınca çok ilerideki kanıt kayda **bir kez** 0 (kanıtsız)
+/// yazılır; sonraki açılışlarda da (saat yine ileri gitse bile) kanıtsız kalır ve yoklanmaz.
+/// Küçük kaymalı kanıt kırpılmadan korunur.
+#[test]
+fn future_dated_proof_is_persisted_unproven_across_restarts() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let day = 24 * 3600;
+    let t0 = unix_now();
+    let cfg = || SessionConfig {
+        wall_clock: d1_clock,
+        ..cfg()
+    };
+    // Saat 30 gün ileri ayarlıyken yazılmış kanıt (A) ve 2 dk ileride (B).
+    let st = store_proven(&[(PUB_A, t0 + 30 * day), (PUB_B, t0 + 120)]);
+    // 1. açılış: saat düzeltildi.
+    D1_CLOCK.store(t0, SeqCst);
+    let mut r = Rig::with_cfg(st.clone(), cfg());
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![(sock(PUB_A), 0), (sock(PUB_B), t0 + 120)],
+        "ilerideki kanıt kayda kanıtsız yazılmalı"
+    );
+    r.standby(true);
+    assert_eq!(r.probes(), vec![vec![sock(PUB_B)]]);
+    drop(r);
+    // 2. açılış: saat 31 gün ilerledi (A'nın eski zamanını geçti) — A yine kanıtsız.
+    D1_CLOCK.store(t0 + 31 * day, SeqCst);
+    let mut r = Rig::with_cfg(st.clone(), cfg());
+    r.standby(true);
+    assert!(
+        r.probes().iter().all(|round| !round.contains(&sock(PUB_A))),
+        "eski ileri tarihli kanıt yeniden başlatmada canlandı"
+    );
+    assert_eq!(stored(st.as_ref())[0], (sock(PUB_A), 0));
+    // 3. açılış: saat geri — kayıt değişmez (tek yazım).
+    D1_CLOCK.store(t0, SeqCst);
+    let before = stored(st.as_ref());
+    let _r = Rig::with_cfg(st.clone(), cfg());
+    assert_eq!(stored(st.as_ref()), before);
+}
+
+// ---------------------------------------------------------------------------
+// T016-C: T016B-D8 ve T016B-D3(b)
+// ---------------------------------------------------------------------------
+
+/// T016B-D8: gelen RING aramasında yalnız yerel `AcceptCall` (eşin `CallAccepted`'ı gelmeden)
+/// `Çalıyor`da kalır, ses yok; eşin kabulüyle bağlanır. (`RingGate.peer: !rings` → `true`
+/// mutantını öldürür.)
+#[test]
+fn local_accept_alone_does_not_connect_incoming_ring_call() {
+    let (mut r, p) = ringing_callee();
+    r.cmd(SessionCommand::AcceptCall);
+    assert_eq!(p.sent_accept(), 1);
+    for _ in 0..50 {
+        r.tick();
+        assert_eq!(r.s.state(), SessionState::Ringing { incoming: true });
+        assert!(!p.media() && !r.s.media_enabled(), "eş kabul etmeden ses");
+    }
+    p.peer_accepts();
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert!(p.media());
+}
+
+fn revokes(r: &Rig) -> usize {
+    r.actions
+        .iter()
+        .filter(|a| matches!(a, NetAction::RevokeInvite))
+        .count()
+}
+
+/// T016B-D3(b): açık odada çalan gelen arama reddedilir / cevapsız kalır / arayan vazgeçer
+/// → `Dinliyor`a dönülür, oda ve davet korunur (`RevokeInvite` yok).
+#[test]
+fn ring_in_open_room_keeps_room_on_reject_timeout_and_missed() {
+    for how in 0..3 {
+        let mut r = Rig::new(standard_store());
+        r.cmd(SessionCommand::CreateRoom);
+        r.actions.clear();
+        let (l, p) = FakeLink::new(key(PEER), false, true, PUB_A);
+        r.incoming(l);
+        assert_eq!(r.s.state(), SessionState::Ringing { incoming: true });
+        match how {
+            0 => r.cmd(SessionCommand::RejectCall),
+            1 => r.advance(RING_TIMEOUT),
+            _ => {
+                p.push(TransportEvent::Control(ControlMessage::Bye {
+                    reason: ByeReason::Hangup,
+                }));
+                r.tick();
+            }
+        }
+        assert_eq!(r.s.state(), SessionState::Listening, "durum {how}");
+        assert_eq!(revokes(&r), 0, "oda kapandı {how}");
+        assert!(!p.media());
+        let ended = match how {
+            0 => p.sent_bye(ByeReason::CallRejected),
+            1 => p.sent_bye(ByeReason::NoAnswer),
+            _ => p.closed().is_some(),
+        };
+        assert!(ended, "çalan bağlantı bitmedi {how}: {:?}", p.closed());
+    }
+}
+
+/// T016B-D3(b): oda süresi çalarken dolduysa ret `Boşta`ya götürür ve oda kapanır.
+#[test]
+fn ring_in_open_room_after_room_expiry_goes_idle() {
+    let mut r = Rig::new(standard_store());
+    r.cmd(SessionCommand::CreateRoom);
+    // Oda 5 dk; 4 dk 30 s sonra çalar; oda çalarken dolar, sonra ret.
+    r.advance(Duration::from_secs(4 * 60 + 30));
+    assert_eq!(r.s.state(), SessionState::Listening);
+    r.actions.clear();
+    let (l, _p) = FakeLink::new(key(PEER), false, true, PUB_A);
+    r.incoming(l);
+    assert_eq!(r.s.state(), SessionState::Ringing { incoming: true });
+    r.advance(Duration::from_secs(40));
+    r.cmd(SessionCommand::RejectCall);
+    assert_eq!(r.s.state(), SessionState::Idle);
+    assert_eq!(revokes(&r), 1);
+}
+
+/// T016B-D3(b): çalarken davetle gelen katılan `Busy` alır; çalan bağlantı etkilenmez. Kabul
+/// edilince oda kapanır.
+#[test]
+fn joiner_while_ringing_gets_busy_and_accept_closes_room() {
+    let mut r = Rig::new(standard_store());
+    r.cmd(SessionCommand::CreateRoom);
+    r.actions.clear();
+    let (l, p) = FakeLink::new(key(PEER), false, true, PUB_A);
+    r.incoming(l);
+    assert_eq!(r.s.state(), SessionState::Ringing { incoming: true });
+    let (mut j, pj) = FakeLink::new(key(0x33), false, false, PUB_B);
+    j.kind = LinkKind::Invited;
+    r.incoming(j);
+    r.tick();
+    assert_eq!(pj.closed(), Some(CloseCode::Busy));
+    assert!(!pj.media());
+    assert_eq!(p.closed(), None);
+    assert_eq!(r.s.state(), SessionState::Ringing { incoming: true });
+    assert_eq!(revokes(&r), 0);
+    r.cmd(SessionCommand::AcceptCall);
+    p.peer_accepts();
+    r.tick();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert_eq!(revokes(&r), 1, "kabulde oda kapanmalı");
+}
+
+/// T016B-D3(b): oda açıkken RING'siz eski eşle (ya da arayan olarak) bugünkü davranış: oda
+/// yalnız gelen çalmada korunur; bizim aramamız (`Çalıyor (giden)`) odayı korumaz.
+#[test]
+fn room_not_kept_for_non_ringing_peer_after_accept() {
+    let mut r = Rig::new(standard_store());
+    r.cmd(SessionCommand::CreateRoom);
+    r.actions.clear();
+    let (l, p) = FakeLink::new(key(PEER), false, false, PUB_A);
+    r.incoming(l);
+    assert_eq!(r.s.state(), SessionState::Ringing { incoming: true });
+    assert_eq!(revokes(&r), 0);
+    r.cmd(SessionCommand::AcceptCall);
+    assert_eq!(r.s.state(), SessionState::Connected);
+    assert!(p.media());
+    assert_eq!(revokes(&r), 1);
 }
 
 static SLEEP_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

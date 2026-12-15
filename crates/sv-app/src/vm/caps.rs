@@ -217,6 +217,14 @@ pub const AUDIO_FAILED_MAC: &str = "Ses aygıtı açılamadı. macOS mikrofon iz
 pub const STORE_FAILED_MAC: &str = "Anahtar Zinciri'ne erişilemedi. macOS izin sorarsa \
 \"Her Zaman İzin Ver\"i seçin ve SefaVoice'u yeniden açın.";
 
+/// macOS (T016-C, T016-D10): [`sv_engine::session::text::PEER_INVITE_LAN_ONLY`] with the
+/// neutral "güvenlik duvarı" instead of "Windows güvenlik duvarı".
+pub const PEER_INVITE_LAN_ONLY_MAC: &str = "Karşı tarafa ulaşılamadı: davet kodunda yalnız ev içi adres var. Aynı evdeyseniz güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz bu kodla bağlanılamaz; karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.";
+
+/// macOS (T016-C, T016-D10): [`sv_engine::session::text::RESPONSE_LAN_ONLY`] with the neutral
+/// "güvenlik duvarı".
+pub const RESPONSE_LAN_ONLY_MAC: &str = "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Oda açık. Aynı evdeyseniz güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.";
+
 /// An engine text as this build shows it: unchanged on Windows; on macOS the texts that name
 /// Windows (or its record file) are replaced by their macOS variant.
 pub fn engine_text(c: Caps, m: &'static str) -> &'static str {
@@ -227,6 +235,10 @@ pub fn engine_text(c: Caps, m: &'static str) -> &'static str {
         AUDIO_FAILED_MAC
     } else if m == text::STORE_FAILED {
         STORE_FAILED_MAC
+    } else if m == text::PEER_INVITE_LAN_ONLY {
+        PEER_INVITE_LAN_ONLY_MAC
+    } else if m == text::RESPONSE_LAN_ONLY {
+        RESPONSE_LAN_ONLY_MAC
     } else {
         m
     }
@@ -361,6 +373,41 @@ mod tests {
         assert!(AUDIO_FAILED_MAC.contains("İzin Ver"));
         assert!(AUDIO_FAILED_MAC.contains("Sistem Ayarları"));
         assert!(AUDIO_FAILED_MAC.contains("yeniden deneyin"));
+    }
+
+    /// T016-C (T016-D10): the firewall hint names Windows only on Windows; on macOS the
+    /// neutral "güvenlik duvarı", otherwise the same text. No engine text shown on macOS
+    /// names Windows.
+    #[test]
+    fn firewall_hints_are_neutral_on_mac() {
+        use sv_engine::session::text;
+        for (w, m) in [
+            (text::PEER_INVITE_LAN_ONLY, PEER_INVITE_LAN_ONLY_MAC),
+            (text::RESPONSE_LAN_ONLY, RESPONSE_LAN_ONLY_MAC),
+        ] {
+            assert!(
+                core::ptr::eq(engine_text(WINDOWS, w), w),
+                "Windows unchanged"
+            );
+            assert_eq!(engine_text(MAC_TRIAL, w), m);
+            assert!(w.contains("Windows güvenlik duvarı"));
+            assert!(!m.contains("Windows"));
+            assert!(m.contains("güvenlik duvarı engelliyor olabilir"));
+            assert_eq!(w.replace("Windows güvenlik duvarı", "güvenlik duvarı"), m);
+        }
+        for t in [
+            text::AUDIO_FAILED,
+            text::STORE_FAILED,
+            text::PEER_INVITE_LAN_ONLY,
+            text::RESPONSE_LAN_ONLY,
+            text::FIREWALL,
+            text::ADDRESS_CODE_INVALID,
+            text::ADDRESS_CODE_ACCEPTED,
+            text::ADDRESS_CODE_LAN_ONLY,
+            text::ADDRESS_CODE_STUN_FAILED,
+        ] {
+            assert!(!engine_text(MAC_TRIAL, t).contains("Windows"), "{t}");
+        }
     }
 
     #[test]

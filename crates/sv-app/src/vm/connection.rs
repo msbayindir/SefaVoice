@@ -67,6 +67,15 @@ pub const NEW_INVITE_GUIDE_UNPAIRED: &str =
 pub const INVITE_HAS_ADDRESS: &str =
     "Davet kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız kardeşinizle paylaşın.";
 
+/// T016-C: explanation under the address-code controls (paired-call section).
+pub const ADDRESS_CODE_HINT: &str = "Eşleştiğiniz kişiye ulaşılamıyorsa (ör. modemin dış \
+adresi değiştiyse) bir taraf adres kodu oluşturup diğerine gönderir. Kod yalnız adres içerir; \
+kimliği yine kayıtlı anahtar doğrular.";
+
+/// T016-C: warning next to this side's address code.
+pub const ADDRESS_CODE_HAS_ADDRESS: &str =
+    "Adres kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız eşleştiğiniz kişiye gönderin.";
+
 /// Which actions the connection screen offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[allow(clippy::struct_excessive_bools)]
@@ -131,13 +140,17 @@ pub fn focus_call_page(prev: SessionState, now: SessionState) -> bool {
 
 /// An invite / response code the engine dropped on a full event queue
 /// (`SessionHandle::take_dropped_code`, T012 MEDIUM-3) becomes the event it came from — but
-/// only while the state still fits (invite: room open; response: connecting). Otherwise it is
+/// only while the state still fits (invite: room open; response: connecting; T016-C address
+/// code: idle, where the paired-call section shows it). Otherwise it is
 /// stale and dropped here (its `SecretString` is zeroized on drop).
 pub fn recovered_code_event(code: DroppedCode, state: SessionState) -> Option<SessionEvent> {
     match (code, state) {
         (DroppedCode::Invite(c), SessionState::Listening) => Some(SessionEvent::InviteReady(c)),
         (DroppedCode::Response(c), SessionState::Connecting) => {
             Some(SessionEvent::ResponseReady(c))
+        }
+        (DroppedCode::Address(c), SessionState::Idle | SessionState::NewInviteRequired) => {
+            Some(SessionEvent::AddressCodeReady(c))
         }
         _ => None,
     }
@@ -247,6 +260,19 @@ mod tests {
                 };
                 assert_eq!(c.expose(), "SVR1x");
             }
+            let addr = DroppedCode::Address(SecretString::new("SVA1x".into()));
+            let e = recovered_code_event(addr, s);
+            assert_eq!(
+                e.is_some(),
+                matches!(s, SessionState::Idle | SessionState::NewInviteRequired),
+                "{s:?}"
+            );
+            if let Some(e) = e {
+                let SessionEvent::AddressCodeReady(c) = e else {
+                    panic!("address code expected");
+                };
+                assert_eq!(c.expose(), "SVA1x");
+            }
         }
     }
 
@@ -271,6 +297,19 @@ mod tests {
     #[test]
     fn invite_warning_mentions_the_ip_address() {
         assert!(INVITE_HAS_ADDRESS.contains("IP"));
+    }
+
+    /// T016-C: the address-code texts say what the code holds and that the key still decides.
+    #[test]
+    fn address_code_texts() {
+        assert_eq!(
+            ADDRESS_CODE_HINT,
+            "Eşleştiğiniz kişiye ulaşılamıyorsa (ör. modemin dış adresi değiştiyse) bir taraf \
+             adres kodu oluşturup diğerine gönderir. Kod yalnız adres içerir; kimliği yine \
+             kayıtlı anahtar doğrular."
+        );
+        assert!(ADDRESS_CODE_HAS_ADDRESS.contains("IP"));
+        assert!(!ADDRESS_CODE_HINT.contains("Windows"));
     }
 
     /// Review L5a/L5c.

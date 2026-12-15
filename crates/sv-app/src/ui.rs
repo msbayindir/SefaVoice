@@ -347,7 +347,12 @@ fn standby_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
     if ui.checkbox(&mut on, vm::settings::STANDBY_LABEL).changed() {
         app.set_standby(on);
     }
-    ui.label(vm::settings::STANDBY_EXPLAIN);
+    // T016-C (T016B-D7): macOS'ta ağ değişimi/uyanma bildirimi yok; o cümle yalnız Windows'ta.
+    ui.label(caps::pick(
+        CURRENT,
+        vm::settings::STANDBY_EXPLAIN,
+        vm::settings::STANDBY_EXPLAIN_MAC,
+    ));
 }
 
 fn create_and_join(app: &mut SefaApp, ui: &mut egui::Ui) {
@@ -403,6 +408,44 @@ fn call_paired(app: &mut SefaApp, ui: &mut egui::Ui) {
     });
     // Kayıtlı adresin kendisi gösterilmez; yalnız varlığı.
     ui.label(stored_address_hint(app.status.has_stored_peer_address));
+    address_code(app, ui);
+}
+
+/// T016-C: adres kodu (eşleşmiş aramanın yedeği). Kendi kodumuzu oluşturup kopyalama ve karşı
+/// tarafın kodunu yapıştırma; kodun kendisi gösterilmez (yalnız kopyalanır).
+fn address_code(app: &mut SefaApp, ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    ui.label(vm::connection::ADDRESS_CODE_HINT);
+    ui.horizontal(|ui| {
+        if ui.button("Adres kodu oluştur").clicked() {
+            app.create_address_code();
+        }
+        if app.address_code.is_some() {
+            if ui.button("Adres kodunu kopyala").clicked() {
+                app.copy_address_code();
+            }
+            if app.address_code_copied {
+                ui.label(caps::pick(CURRENT, caps::COPIED_WINDOWS, caps::COPIED_MAC));
+            }
+        }
+    });
+    if app.address_code.is_some() {
+        ui.colored_label(WARN, vm::connection::ADDRESS_CODE_HAS_ADDRESS);
+    }
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.address_code_input)
+                .password(true)
+                .hint_text("SVA1…")
+                .desired_width(260.0),
+        );
+        if ui.button("Panodan yapıştır").clicked() {
+            app.paste_address_code();
+        }
+        if ui.button("Adres kodunu yapıştır").clicked() {
+            app.use_address_code();
+        }
+    });
 }
 
 fn listening(app: &mut SefaApp, ui: &mut egui::Ui) {

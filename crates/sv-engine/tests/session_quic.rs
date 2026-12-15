@@ -1888,3 +1888,107 @@ fn own_code_warnings_through_real_driver() {
     assert!(silent.seen() >= 1);
     a.shutdown();
 }
+
+fn wait_address_code(h: &SessionHandle) -> SecretString {
+    let mut seen = Vec::new();
+    let SessionEvent::AddressCodeReady(c) = wait_event(h, &mut seen, |e| {
+        matches!(e, SessionEvent::AddressCodeReady(_))
+    }) else {
+        unreachable!()
+    };
+    c
+}
+
+/// T016-C uçtan uca (gerçek sürücü, yalnız geri döngü): onay kapalıyken adres kodu üretmek
+/// **sıfır** STUN sorgusu ve sıfır ham datagram; onay açıkken **tam bir** sorgu ve bulunan dış
+/// adres koda girer. "Modemin dış adresi değişti" benzetimi: A yeni portla yeniden başlar; B'nin
+/// kayıtlı adresi eskimiştir; A'nın adres kodu B'ye yapıştırılınca B'nin sıradaki eşleşmiş
+/// araması A'ya (hazır beklemede) ulaşır, A'da çalar, kabulle bağlanır ve yeni adres B'de
+/// kanıtlı kayda girer. Kod ve adresleri hiçbir log düzeyinde yazılmaz (kanarya).
+#[test]
+fn address_code_reaches_peer_after_port_change_and_counts_stun() {
+    use sv_net::invite::AddressCode;
+    let logs = global_logs();
+    let mapped = loopback(13, 7);
+    let stun = FakeStun::start(13, Some(mapped));
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = start(11, &sa);
+    let b = start(12, &sb);
+    let (_wa, _wb, _) = invite_to_prompts(&a, &b);
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    let old_port = a.status().local_port;
+    a.shutdown();
+
+    // A yeni portla (modem/port değişimi benzetimi). Onay kapalı: STUN yok.
+    let a = start(11, &sa);
+    let new_port = a.status().local_port;
+    assert_ne!(old_port, new_port);
+    let new_addr = loopback(11, new_port);
+    assert!(!stored_addrs(&sb).contains(&new_addr));
+    assert!(a.command(SessionCommand::CreateAddressCode));
+    let code_off = wait_address_code(&a);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        (a.stun_queries(), a.raw_datagrams_sent(), stun.seen()),
+        (0, 0, 0),
+        "onay kapalıyken adres kodu dış istek yaptı"
+    );
+    let decoded: Vec<SocketAddr> = AddressCode::decode(code_off.expose())
+        .unwrap()
+        .candidates()
+        .as_slice()
+        .iter()
+        .map(Candidate::socket_addr)
+        .collect();
+    assert_eq!(decoded, vec![new_addr]);
+
+    // Onay açık: tam bir sorgu; bulunan dış adres koda girer.
+    assert!(a.set_stun(Some(&stun.addr.to_string())).unwrap());
+    assert!(a.command(SessionCommand::CreateAddressCode));
+    let code_on = wait_address_code(&a);
+    assert!(wait_until(T10, || a.stun_queries() == 1));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(a.stun_queries(), 1, "tek STUN sorgusu");
+    assert_eq!(stun.transactions(), 1);
+    let decoded: Vec<SocketAddr> = AddressCode::decode(code_on.expose())
+        .unwrap()
+        .candidates()
+        .as_slice()
+        .iter()
+        .map(Candidate::socket_addr)
+        .collect();
+    assert!(decoded.contains(&mapped) && decoded.contains(&new_addr));
+    assert!(a.set_stun(None).unwrap());
+
+    // A hazır beklemede (gelen aramayı dinler); B kodu yapıştırıp arar.
+    assert!(a.set_standby(true));
+    assert!(b.command(SessionCommand::UseAddressCode(code_off)));
+    assert!(b.command(SessionCommand::CallPairedPeer));
+    wait_state(&a, SessionState::Ringing { incoming: true });
+    assert!(a.command(SessionCommand::AcceptCall));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(
+        wait_until(T10, || stored_addrs(&sb).first() == Some(&new_addr)),
+        "yeni adres kayda girmedi: {:?}",
+        stored_addrs(&sb)
+    );
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&b, SessionState::Idle);
+    a.shutdown();
+    b.shutdown();
+
+    let out = logs.text();
+    assert!(out.contains("log-yakalama-kanaryasi"));
+    for x in [mapped, stun.addr, new_addr] {
+        assert!(!out.contains(&format!(":{}", x.port())), "adres/port logda");
+    }
+    assert!(!out.contains("SVA1"), "adres kodu logda");
+}
