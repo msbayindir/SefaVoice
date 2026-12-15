@@ -730,6 +730,18 @@ Ertelenen DÜŞÜK bulgular (hepsi T016-B'de aynı koda dokunulurken ele alınac
 | T016-D9 | QUIC testi sabit 8 sn bekliyor (yüklü CI'da oynak olabilir), görüşme içi yazmayı artık kanıtlamıyor. | T016-B'de koşul bekleyen biçime çevrilecek. |
 | T016-D10 | "Windows güvenlik duvarı" metni macOS'ta da görünüyor. | T017/T019 metin tablosunda platforma göre. |
 
+## T016-B — Hazır bekleme + çalma (tek tuşla arama) — `main-ns-ui`
+
+Uygulama `a29364e` (birleştirme `b0bd2e9`). Bağımsız inceleme 1 sürüyor; sonuç buraya yazılacak.
+
+Yazarın bildirdiği (Linux, yalnız loopback ve sahte saat): `fmt` 0, `check`, `clippy` 0, `cargo test --workspace --locked` iki kez 967 geçti / 0 kaldı / 9 yok sayıldı, release derleme 0, eşzamanlı arama testi 20/20, fuzz (control_frame, secrets_record) 120'şer sn çökme yok, 13 mutasyon (12 yakalandı, 1 eşdeğer). ÇALIŞTIRILMADI: `cargo deny` advisories, `cargo audit`, Windows/macOS hedefli clippy, `sv-app/app.rs` ve `ui.rs` derlemesi (ilk kez CI'da derlenecek), gerçek cihaz / iki ev.
+
+YAPILMADI (yazar bildirdi): (1) "adres kodu" yedeği — plan var, ayrı iş; (2) sistem bip sesi — `windows` ve `objc2-app-kit` crate'lerinde yeni özellik bayrağı gerekir (entegratör kuyruğu). İkisi **T016-C** olarak ayrıldı; kullanıcı kararı "bildirim bip olsun" T016-C bitene kadar karşılanmış sayılmaz (şimdilik yalnız pencere dikkat isteği var).
+
+Plandan sapmalar (inceleyiciye soruldu): oda açıkken gelen eşleşmiş arama artık otomatik bağlanmıyor, çalıyor; kanıtlı adres öne alındığı için bazı `session_fsm` beklentileri değişti; görüşme/yeniden bağlanma sırasındaki bacak yenilemede çalma kapısı yok; gizli kayıt biçimi v3'e taşınıyor (eski sürüm v3'ü okuyamaz); hazır bekleme açıkken oturum uygulama açılışında başlıyor (güvenlik duvarı notu görülmüşse).
+
+DOĞRULANMADI: gerçek modemlerin UDP zaman aşımı (20 sn yeter mi), port koruması, gerçek NAT'ta eşzamanlı arama; quinn'in 20 baytlık yoklamayı sessizce atması yalnız loopback'te ve quinn 0.11 kaynağı okunarak görüldü.
+
 ## T008-B1 — `Güçlü` gürültü engelleme kipi — `main-ns-ui`
 
 Uygulama `fbf994e` (birleştirme `c48a54c`). Yazarın bildirdiği (Linux, bulut VM, yapay sinyal — gerçek dinleme ÇALIŞTIRILMADI): 912 test geçti; sessiz aralarda tıkırtı Hafif'e göre 25–31 dB düşük, konuşma sırasında 0–3 dB; gecikme üç kipte de 334 örnek.

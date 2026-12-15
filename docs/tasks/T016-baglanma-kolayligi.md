@@ -30,6 +30,12 @@ Bugün eşleşmiş arama iki tarafın da basmasını ister: uygulama boştayken 
 
 **Önceki soru listesi (kayıt için):** (1) hazır bekleme ayrı bir onay mı; (2) uygulama açıkken sürekli dinleme + 20 sn'de bir küçük paket; (3) STUN'un açılışta ve ağ değişiminde de sorulması; (4) çalma bildirimi biçimi; (5) otomatik kabul seçeneği; (6) 14 gün temassız adrese yoklamayı bırakma. **DOĞRULANMADI:** modemlerin UDP zaman aşımları ve port koruması (yalnız iki gerçek ağda görülür); quinn'in 20 baytlık yoklamayı sessizce attığı.
 
+## T016-C — adres kodu + bip sesi (T016-B incelemesinden sonra)
+T016-B'de yapılmayan iki parça: (1) **adres kodu** — eşleşmiş arama hiçbir kayıtlı adrese ulaşamazsa bir taraf yalnız güncel adreslerini içeren kısa bir kod üretir, diğeri yapıştırır; kod kimlik doğrulamaz (kararı sabitlenmiş anahtar verir), en çok 2 ek arama hedefi ekler, el sıkışması kanıtlayana kadar saklanmaz ve yoklanmaz; (2) **gelen aramada sistem bip sesi** (kullanıcı kararı) — Windows `MessageBeep`, macOS `NSBeep`; yalnız mevcut crate'lere özellik bayrağı (entegratör onayı: `windows` → `Win32_System_Diagnostics_Debug`, `objc2-app-kit` → `NSGraphics`), yeni crate yok, ses hattına dokunulmaz.
+
+## Elle test (kullanıcı — T016-GC)
+Hazır bekleme için: ikiniz de "Hazır bekle"yi açın → bir taraf "Ara"ya basınca diğerinde çalıyor mu; "Kabul et"e basmadan ses geliyor mu (gelmemeli); "Reddet" ve "Vazgeç" doğru mesajı gösteriyor mu; 10 dakikadan uzun boşta bekledikten sonra arama yine ulaşıyor mu; hazır bekleme kapalıyken tek taraflı arama bağlanmamalı.
+
 ## Elle test (kullanıcı — T016-GC)
 İki evde: STUN onayı bir kez verilip uygulama kapatılıp açılınca hatırlanıyor mu; STUN kapalıyken uyarılar çıkıyor mu; görüşmeden sonra davetsiz arama (ikiniz de basarak) çalışıyor mu; modem yeniden başlatıldıktan sonra ne oluyor.
 
