@@ -36,8 +36,8 @@ pub const SAVE_FAILED: &str =
 
 /// T016-A: my invite/response code carries only home-network addresses and STUN is off.
 pub const OWN_CODE_LAN_ONLY: &str = "Kodunuzda yalnız ev içi adres var; ayrı evlerdeyseniz \
-bu kodla bağlanılamaz. \"Dış adresimi otomatik bul\"u açıp kodu yeniden oluşturun ya da \
-modeminizin dış IP adresini elle girin.";
+bu kodla büyük olasılıkla bağlanılamaz. En kolay yol: \"Dış adresimi otomatik bul\"u açıp kodu \
+yeniden oluşturun. (İleri düzey: modeminizin dış IP adresini elle de girebilirsiniz.)";
 /// T016-A: STUN is on but the server did not answer (the code has no outside address from it).
 pub const STUN_FAILED: &str = "Dış adres bulunamadı: STUN sunucusu yanıt vermedi. İnternet \
 bağlantınızı ve sunucu adresini kontrol edip kodu yeniden oluşturun; ayrı evlerdeyseniz bu kodla \
@@ -48,7 +48,7 @@ kullanıyor olabilir); bu çalıştırmada rastgele bir port kullanılıyor. Mod
 yönlendirmesi yaptıysanız şimdilik çalışmaz. Uygulamayı kapatıp yeniden açmayı deneyin.";
 /// T016-A, Diagnostics only (not a warning): the port STUN saw differs from the local port.
 pub const DIAG_PORT_MAPPED_DIFFERS: &str = "Modeminiz dış portu değiştiriyor (STUN'un gördüğü \
-port yerel porttan farklı). Bu yalnız bilgi içindir; doğrudan bağlantı çoğu zaman yine kurulur.";
+port yerel porttan farklı). Bu yalnız bilgi içindir; doğrudan bağlantı yine kurulabilir.";
 
 /// Whether the session listens on another port than the one it asked for (T016-A). `wanted`
 /// is the configured port (`0` = any, never a fallback); `local` the port the engine reports
@@ -319,6 +319,15 @@ mod tests {
         }
         assert!(OWN_CODE_LAN_ONLY.contains("Dış adresimi otomatik bul"));
         assert!(STUN_FAILED.starts_with("Dış adres bulunamadı"));
+        // T016-A DÜŞÜK-5: no absolute claim; the option is the easy way and typing the modem's
+        // address by hand comes last, marked as advanced.
+        assert!(OWN_CODE_LAN_ONLY.contains("büyük olasılıkla bağlanılamaz"));
+        let easy = OWN_CODE_LAN_ONLY.find("Dış adresimi otomatik bul").unwrap();
+        let manual = OWN_CODE_LAN_ONLY.find("İleri düzey").unwrap();
+        assert!(easy < manual);
+        assert!(OWN_CODE_LAN_ONLY.ends_with("girebilirsiniz.)"));
+        assert!(DIAG_PORT_MAPPED_DIFFERS.ends_with("yine kurulabilir."));
+        assert!(!DIAG_PORT_MAPPED_DIFFERS.contains("çoğu zaman"));
     }
 
     #[test]

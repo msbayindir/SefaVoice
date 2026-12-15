@@ -266,6 +266,17 @@ fn pinned_in(s: &MemoryStore) -> Option<[u8; 32]> {
 fn cfg() -> SessionConfig {
     SessionConfig {
         dial_grace: Duration::from_secs(3),
+        ..test_ranges()
+    }
+}
+
+/// Bu dosyanın adresleri belgeleme bloklarındandır (198.51.100.0/24, 203.0.113.0/24,
+/// 2001:db8::/32); T016-A DÜŞÜK-3 süzgeci bunları gerçek yapılandırmada atar. Testler
+/// yalnız hata ayıklama derlemesinde etkili olan test anahtarını açar; süzgecin kendisi
+/// `reserved_ranges_are_never_learned_or_stored` ile varsayılan yapılandırmada sınanır.
+fn test_ranges() -> SessionConfig {
+    SessionConfig {
+        allow_reserved_test_addrs: true,
         ..SessionConfig::default()
     }
 }
@@ -1359,7 +1370,7 @@ impl Duo {
             seed,
             store(Some(BIG_PEER)),
             store(Some(SMALL_PEER)),
-            SessionConfig::default(),
+            test_ranges(),
             true,
         )
     }
@@ -2227,7 +2238,7 @@ fn keep_legs_sent(p: &Probe) -> Vec<LegId> {
 }
 
 fn t010_cfg() -> SessionConfig {
-    SessionConfig::default()
+    test_ranges()
 }
 
 #[test]
@@ -3559,6 +3570,288 @@ fn learned_addresses_write_only_on_change() {
         stored(st.as_ref()),
         vec![sock("198.51.100.7:47000"), sock("203.0.113.80:47000")]
     );
+}
+
+/// T016-A ORTA-2: gelen bağlantının adresi (kayıtta ikinci sırada) başa geçer; eşin bildirdiği
+/// 4 dış adres kayıttan en çok 2 yuva alır, önceden kayıtlı (ulaşılmış) adres korunur.
+#[test]
+fn incoming_working_address_survives_peer_announcement() {
+    let st = store_with_addrs(BIG_PEER, &["198.51.100.20:47000", "198.51.100.21:47000"]);
+    let mut r = Rig::with(st.clone(), t010_cfg());
+    r.s.set_local_candidates(vec![sock("192.168.1.5:47000")]);
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (l, p) = FakeLink::pinned(key(BIG_PEER), false);
+    r.incoming(l.at(sock("198.51.100.21:47000")));
+    assert_eq!(r.s.state(), SessionState::Connected);
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&[
+            "203.0.113.30:47000",
+            "203.0.113.31:47000",
+            "203.0.113.32:47000",
+            "203.0.113.33:47000",
+        ]),
+    }));
+    r.tick();
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![
+            sock("198.51.100.21:47000"),
+            sock("203.0.113.30:47000"),
+            sock("203.0.113.31:47000"),
+            sock("198.51.100.20:47000"),
+        ]
+    );
+    // Aynı görüşmede ikinci bir dörtlü bildirim de (60 s sonra yazılır) önceki bildirimi
+    // "kayıtlı" saymaz: ulaşılan eski adres yine kalır.
+    r.advance(Duration::from_secs(10));
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&[
+            "203.0.113.40:47000",
+            "203.0.113.41:47000",
+            "203.0.113.42:47000",
+            "203.0.113.43:47000",
+        ]),
+    }));
+    r.tick();
+    r.advance(Duration::from_secs(61));
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![
+            sock("198.51.100.21:47000"),
+            sock("203.0.113.40:47000"),
+            sock("203.0.113.41:47000"),
+            sock("198.51.100.20:47000"),
+        ]
+    );
+}
+
+/// T016-A ORTA-2: aradığımız adres kayıtta yoksa da başa geçer; kayıt doluyken eşin dört dış
+/// adresi en çok 2 yuva alır ve kayıtlı adreslerden biri kalır. Eşin bildirdiği adreslerden
+/// biri bağlı olunan adresse yinelenmez (yuvası boşa gitmez).
+#[test]
+fn dialed_working_address_first_and_peer_capped() {
+    let full = [
+        "198.51.100.20:47000",
+        "198.51.100.21:47000",
+        "198.51.100.22:47000",
+        "198.51.100.23:47000",
+    ];
+    let st = store_with_addrs(BIG_PEER, &full);
+    let mut r = Rig::with(st.clone(), t010_cfg());
+    r.s.set_local_candidates(vec![sock("192.168.1.5:47000")]);
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = last_pinned_dial(&r).unwrap();
+    let (l, p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.leg(1).at(sock("198.51.100.24:47000"))), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&[
+            "198.51.100.24:47000",
+            "203.0.113.30:47000",
+            "203.0.113.31:47000",
+            "203.0.113.32:47000",
+        ]),
+    }));
+    r.tick();
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![
+            sock("198.51.100.24:47000"),
+            sock("203.0.113.30:47000"),
+            sock("203.0.113.31:47000"),
+            sock("198.51.100.20:47000"),
+        ]
+    );
+}
+
+/// T016-A DÜŞÜK-2: eşin dönüşümlü bildirimleri (her 6 s'de farklı liste) 10 dakikada en çok
+/// 11 kalıcı yazım üretir (ilk hemen, sonra en çok 60 s'de bir); görüşme bitince son liste
+/// bir kez yazılır.
+#[test]
+fn alternating_announcements_are_debounced() {
+    let inner = MemoryStore::new();
+    let mut rec = SecretRecord::new(SecretBytes::new([7u8; 32]));
+    rec.pin_peer(key(BIG_PEER), 1, PinPolicy::OnlyIfEmpty)
+        .unwrap();
+    assert!(
+        rec.set_peer_addrs(&[PeerAddr::new(sock("198.51.100.7:47000"))])
+            .unwrap()
+    );
+    inner.save(&rec).unwrap();
+    let st = Arc::new(CountingStore {
+        inner,
+        ..CountingStore::default()
+    });
+    let mut r = Rig::on(st.clone(), t010_cfg(), LOCAL);
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, _) = last_pinned_dial(&r).unwrap();
+    let (l, p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.leg(1).at(sock("198.51.100.7:47000"))), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    let before = st.counts().1;
+    let lists = [["203.0.113.80:47000"], ["203.0.113.81:47000"]];
+    let start = r.now;
+    let mut i = 0usize;
+    while r.now.duration_since(start) < Duration::from_secs(600) {
+        p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+            candidates: cand_list(&lists[i % 2]),
+        }));
+        r.tick();
+        i += 1;
+        r.advance(Duration::from_secs(6));
+    }
+    assert!(i >= 99, "{i}");
+    let during = st.counts().1 - before;
+    assert!(during <= 11, "10 dakikada {during} yazım");
+    assert!(during >= 2, "hiç/tek yazım: {during}");
+    // Son bildirim (henüz yazılmamış olabilir) görüşme bitince en çok bir kez yazılır.
+    let last = sock(lists[(i - 1) % 2][0]);
+    r.cmd(SessionCommand::HangUp);
+    assert!(st.counts().1 - before <= during + 1, "son yazım birden çok");
+    assert_eq!(stored(st.as_ref())[..2], [sock("198.51.100.7:47000"), last]);
+    // Görüşme bittikten sonra ek yazım yok.
+    let end = st.counts().1;
+    r.advance(Duration::from_secs(120));
+    assert_eq!(st.counts().1, end);
+}
+
+/// T016-A DÜŞÜK-2: süre dolunca bekleyen değişiklik yeni bildirim gelmeden de (`tick`) yazılır;
+/// süre dolmadan görüşme biterse bekleyen değişiklik kapanışta bir kez yazılır.
+#[test]
+fn pending_learned_change_is_written_after_interval() {
+    let st = store_with_addrs(BIG_PEER, &["198.51.100.7:47000"]);
+    let (mut r, p) = {
+        let mut r = Rig::with(st.clone(), t010_cfg());
+        r.cmd(SessionCommand::CallPairedPeer);
+        let (g, _) = last_pinned_dial(&r).unwrap();
+        let (l, p) = FakeLink::pinned(key(BIG_PEER), true);
+        r.s.dial_result(g, Ok(l.leg(1).at(sock("198.51.100.7:47000"))), r.now);
+        r.pump();
+        (r, p)
+    };
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&["203.0.113.80:47000"]),
+    }));
+    r.tick();
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![sock("198.51.100.7:47000"), sock("203.0.113.80:47000")]
+    );
+    r.advance(Duration::from_secs(10));
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&["203.0.113.81:47000"]),
+    }));
+    r.tick();
+    // Hız sınırı: henüz yazılmadı.
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![sock("198.51.100.7:47000"), sock("203.0.113.80:47000")]
+    );
+    for _ in 0..60 {
+        r.advance(Duration::from_secs(1));
+    }
+    // Bu görüşmede eşin önceki bildirimi (.80) "kayıtlı" sayılmaz: yerini yenisi alır.
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![sock("198.51.100.7:47000"), sock("203.0.113.81:47000")]
+    );
+    // Yeni değişiklik, hız sınırı içinde görüşme biter: kapanışta yazılır.
+    r.advance(Duration::from_secs(5));
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&["203.0.113.82:47000"]),
+    }));
+    r.tick();
+    assert!(!stored(st.as_ref()).contains(&sock("203.0.113.82:47000")));
+    r.cmd(SessionCommand::HangUp);
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![sock("198.51.100.7:47000"), sock("203.0.113.82:47000")]
+    );
+}
+
+/// T016-A DÜŞÜK-3: varsayılan (sürüm) yapılandırmada ayrılmış ve belgeleme blokları eşin
+/// bildiriminden öğrenilmez, kayda yazılmaz ve kayıttan aranmaz; gerçek dış adres yazılır.
+#[test]
+fn reserved_ranges_are_never_learned_or_stored() {
+    let real = cfg_default_real();
+    assert!(!real.allow_reserved_test_addrs);
+    // Kayıtta ayrılmış adres + gerçek adres: yüklemede ayrılmış olan atılır.
+    let st = store_with_addrs(BIG_PEER, &["192.0.2.10:47000", "8.8.4.20:47000"]);
+    let mut r = Rig::with(st.clone(), real.clone());
+    r.cmd(SessionCommand::CallPairedPeer);
+    let (g, addrs) = pinned_dial_addrs(&r).unwrap();
+    assert_eq!(addrs, vec![sock("8.8.4.20:47000")]);
+    let (l, p) = FakeLink::pinned(key(BIG_PEER), true);
+    r.s.dial_result(g, Ok(l.leg(1).at(sock("8.8.4.20:47000"))), r.now);
+    r.pump();
+    assert_eq!(r.s.state(), SessionState::Connected);
+    let reserved = [
+        "0.1.2.3:47000",
+        "240.0.0.1:47000",
+        "255.255.255.255:47000",
+        "198.18.0.1:47000",
+        "198.19.255.1:47000",
+        "192.0.2.1:47000",
+        "198.51.100.1:47000",
+        "203.0.113.1:47000",
+        "[2001:db8::1]:47000",
+        "[::ffff:203.0.113.2]:47000",
+    ];
+    for chunk in reserved.chunks(4) {
+        p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+            candidates: cand_list(chunk),
+        }));
+        r.tick();
+        r.advance(Duration::from_secs(61));
+        // Değişiklik yok, yazım yok (kayıttaki eski ayrılmış adres yalnız bellekte atıldı).
+        assert_eq!(
+            stored(st.as_ref()),
+            vec![sock("192.0.2.10:47000"), sock("8.8.4.20:47000")],
+            "{chunk:?}"
+        );
+    }
+    // Komşu (ayrılmamış) bloklar kabul edilir: 198.20 ve 2001:db9; yazımda kayıttaki eski
+    // ayrılmış adres de düşer.
+    p.push(TransportEvent::Control(ControlMessage::CandidateUpdate {
+        candidates: cand_list(&["198.20.0.1:47000", "[2001:db9::1]:47000"]),
+    }));
+    r.tick();
+    assert_eq!(
+        stored(st.as_ref()),
+        vec![
+            sock("8.8.4.20:47000"),
+            sock("198.20.0.1:47000"),
+            sock("[2001:db9::1]:47000"),
+        ]
+    );
+    // Bağlantı koparsa yeniden aramada da ayrılmış adres yok.
+    p.push(TransportEvent::Closed {
+        code: None,
+        by_peer: false,
+    });
+    r.tick();
+    let mut found = None;
+    for _ in 0..200 {
+        found = pinned_dial_addrs(&r);
+        if found.is_some() {
+            break;
+        }
+        r.advance(Duration::from_millis(100));
+    }
+    let (_, ring) = found.expect("yeniden arama yok");
+    for a in &ring {
+        assert!(
+            !reserved.iter().any(|x| sock(x) == *a),
+            "ayrılmış adres arandı: {a}"
+        );
+    }
+}
+
+/// Testlerin belgeleme anahtarı kapalı, uygulamanın kullandığı yapılandırma.
+fn cfg_default_real() -> SessionConfig {
+    SessionConfig::default()
 }
 
 /// Geçici (eşleşmemiş) eşin bildirdiği adresler hiçbir zaman kayda yazılmaz.

@@ -1126,26 +1126,22 @@ impl SefaApp {
 
     /// STUN kutusu (T016-A): seçim ayarlara kaydedilir (onay, verildiği sunucuyla) ve motora
     /// verilir. Kutuyu kaldırmak onayı geri alır, motoru kapatır ve süren sorguyu iptal eder.
-    /// Geçersiz sunucu: kutu kapalı kalır, hiçbir şey kaydedilmez.
+    /// Geçersiz sunucu (M3): kayıtlı onay varsa olduğu gibi kalır (kutu işaretli, kayıtlı sunucu
+    /// alana geri gelir, motor onu kullanır); yoksa kutu kapalı kalır. Hiçbir şey kaydedilmez.
+    /// Karar [`vm::settings::stun_box_change`]'te (birim testli).
     pub fn set_stun_enabled(&mut self, on: bool) {
-        match vm::settings::record_stun_choice(
+        let o = vm::settings::stun_box_change(
             &mut self.settings.settings.network,
             on,
             &self.stun_server,
-        ) {
-            Ok(changed) => {
-                self.stun_enabled = on;
-                if on && let Some(s) = vm::settings::stun_consent(&self.settings.settings.network) {
-                    self.stun_server = s;
-                }
-                if changed {
-                    self.settings_changed();
-                }
-            }
-            Err(msg) => {
-                self.stun_enabled = false;
-                self.message = Some((msg, true));
-            }
+        );
+        self.stun_enabled = o.enabled;
+        self.stun_server = o.server_field;
+        if let Some(msg) = o.error {
+            self.message = Some((msg, true));
+        }
+        if o.save {
+            self.settings_changed();
         }
         self.apply_stun();
     }
@@ -1157,8 +1153,9 @@ impl SefaApp {
         let Some(h) = self.handle.as_ref() else {
             return;
         };
-        let server = self.stun_enabled.then_some(self.stun_server.as_str());
-        match h.set_stun(server) {
+        // L1: motora yalnız kayıtlı (onaylı) sunucu gider; canlı metin alanı asla.
+        let consent = vm::settings::stun_consent(&self.settings.settings.network);
+        match h.set_stun(consent.as_deref()) {
             Ok(true) => {}
             Ok(false) => self.stun_pending = true,
             Err(_) => {
