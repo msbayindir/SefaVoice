@@ -892,3 +892,16 @@ Yöntem notu: mutasyonlar ortak `CARGO_TARGET_DIR` ile koşulursa cargo değişm
 
 Süreç notu: bu işin kapsamı (`sv-platform/src/settings_store.rs`, `call.rs` testleri) görev dosyasının "Yetkili dosyalar" listesinde yoktu; entegratör onayıyla verildi (bu kayıt o onayın yazılı hâlidir).
 
+
+## T016-C — bip sesi + adres kodu + ertelenen düşükler
+
+### Uygulama (2026-12-15) — `e4ee59d` (birleştirme `a260258`) — inceleme bekliyor
+
+Yazarın bildirdiği (yalnız Linux bulut VM; gerçek cihaz değil): `fmt` 0; `check` 0; `clippy -D warnings` 0; testler disk dolduğu için `--workspace` yerine **sandık sandık** koşuldu (sapma): iki kez 1021 geçti / 0 kaldı / 8 yok sayıldı; release derleme 0; `cargo deny --offline check` ve `cargo audit --no-fetch` temiz (önbellekteki veritabanıyla); fuzz `response_code` 66 sn, çökme yok; 13 mutasyondan 12'si yakalandı, 1'i (M1b) yazara göre eşdeğer. `sv-app`'in Windows/macOS derlemesi (`app.rs`, `ui.rs`) ÇALIŞTIRILMADI — yalnız CI derler. Bip sesinin duyulması, simge durumundayken yinelenmesi, iki PC'de adres kodu: ÇALIŞTIRILMADI.
+
+Entegratör notları:
+- Sapma kabul edildi: macOS'ta `NSBeep()` sv-platform yerine sv-app'ten çağrılıyor (sv-platform'a yeni bağımlılık kenarı eklememek için).
+- Cargo: yalnız özellik bayrakları (`Win32_System_Diagnostics_Debug`, `NSGraphics`); `Cargo.lock` değişmedi (`cargo metadata --locked --offline` geçti).
+- sv-core: `Ringing{incoming:true} → Listening` geçişi ve `CreateAddressCode` / `UseAddressCode` komutları (önceden onaylı). Protokol/tel değişikliği yok.
+- Açık: `fuzz/Cargo.lock` bu dalda eski (T015-B macOS paketleri eksik; `--locked` fuzz derlemesi kalıyor) — ayrı entegratör işi. `fuzz/README.md` tablosu adres kodunu anmıyor.
+- Adres kodu kimlik doğrulamasız: sahte kod, kullanıcının başlattığı tek aramada en çok 16 bağlantı denemesi yaptırabilir; kimliği yine sabitlenmiş anahtar belirler. Kod, davetle aynı aday kümesini (elle girilen ek adresler dahil) içerir.
