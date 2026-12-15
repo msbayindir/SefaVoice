@@ -939,7 +939,7 @@ Kritik/yüksek/orta açık bulgu yok. Fark yalnız iddia edilen iki dosya. Bip t
 
 ## T019 — İngilizce arayüz (adım 1: metin tablosu)
 
-### Uygulama (2026-12-15) — `c1ead57` (birleştirme `6107885`) — inceleme bekliyor
+### Uygulama (2026-12-15) — `c1ead57` (birleştirme `6107885`)
 
 Tüm kullanıcı metinleri `sv-app/src/vm/i18n.rs` tablosunda (308 uygulama metni + motorun 55 sabit metni ve 12 ağ hatası metni için İngilizce satır); `UiSettings.language` = `Auto`/`Tr`/`En` (eski dosya ve bilinmeyen değer → `Auto`); Ayarlar → Pencere'de "Dil / Language"; dil değişimi anında geçerli. Görünüm değişmedi (amaç). Yazarın bildirdiği (yalnız Linux bulut VM): `fmt` 0; `check` 0; `clippy -D warnings` 0 (ayrıca Windows hedefi için `sv-app` ve `sv-platform`, macOS hedefi için yalnız `sv-platform`); `cargo test --workspace --locked` 1042 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny --offline check` temiz; 5 elle mutasyon yakalandı; Türkçe metinler betikle karşılaştırıldı (281/281, iki şablonda yalnız yer tutucu adı değişti). ÇALIŞTIRILMADI: macOS `sv-app` derlemesi/`clippy`'si, gerçek Windows/macOS'ta hiçbir şey (arayüz, dil seçimi, işletim sistemi dil sorgusu), `cargo audit`, İngilizce metinlerin ana dili İngilizce olan biri tarafından okunması.
 
@@ -949,3 +949,18 @@ Entegratör kararları:
 - Cargo: yalnız özellik bayrakları (`Win32_Globalization`; `objc2-foundation` `NSArray`, `NSLocale`); `Cargo.lock` değişmedi. `fuzz/Cargo.lock` yenilendi (T015-B'den beri eskiydi).
 - Kabul edilen sapmalar: dil seçici "Pencere" bölümünde; bilinmeyen dil değeri mevcut "düzeltildi" notunu gösterir (metni tam oturmuyor); "Kardeşimi ara" yönlendirme metni T017'ye bırakıldı.
 - T008B-O6/D10/D12/D13 bu turda kapatıldı (yazarın bildirimi; inceleme doğrulayacak); ADR-005 Ek D'deki sayı entegratörce düzeltildi.
+
+### İnceleme 1 (2026-12-15, yazardan ayrı `sv-reviewer`): FIX_REQUIRED
+
+İncelemecinin bildirdiği (Linux bulut VM): `fmt` 0; `check` 0; `clippy -D warnings` 0; `cargo test --workspace --locked` iki kez 1042 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny --offline check` ve `cargo audit --no-fetch` temiz (çevrimdışı). 8 mutasyon: 7 yakalandı, 1 hayatta (D1). Türkçe metinler bağımsız betikle doğrulandı: 281 metnin 279'u bayt bayt aynı, 2'sinde yalnız yer tutucu adı değişti (çıktı aynı); denetimler, sıraları ve etkinlik koşulları değişmedi; "Kabul et" hâlâ yalnız fare tıklaması + 600 ms; ses yoluna dokunulmadı. İngilizce tablonun tamamı okundu: güvenlik anlamı kaybı yok.
+
+**CI 49499148884 (`6107885`): Windows KIRMIZI, macOS yeşil, supply-chain yeşil.** Windows: `fmt`/`check`/`clippy` geçti; testler 1056 geçti / **3 kaldı** / 12 yok sayıldı; çağrı adımları ve paketleme **atlandı** (bu baş için doğrulanmadı). macOS: `clippy` ve release geçti (macOS `sv-app` ilk kez derlendi); 1106 geçti / 0 kaldı / 14 yok sayıldı; çağrı adımları varsayılan 2/3 CLEAN (bir koşu DIRTY, deadline_miss=0), hafif 2/2, güçlü 2/2.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T019-Y1 | YÜKSEK | Kaynak dosyayı okuyan üç test `\n` satır sonu varsayıyor; Windows koşucusu CRLF ile çekiyor → 3 test kalıyor (`i18n` ×2, `text_all_is_complete`). | Düzeltme turu 1 (testlerde satır sonu normalleştirme; `.gitattributes` eklenmeyecek). |
+| T019-O1 | ORTA | İngilizce `README.txt` dosyaları pakete girmiyor ama içlerinde "pakette" yazıyor. | Düzeltme turu 1; `packaging/build-dist.ps1`, `packaging/macos/build-app.sh` ve iki `BENIOKU.txt` yetkilendirildi. |
+| T019-D1 | DÜŞÜK | "Türkçe sabit kalmadı" taraması yalnız Türkçe'ye özgü harfleri yakalıyor ("Kapat" kaçıyor). | Düzeltme turu 1 (izin listeli tarama). |
+| T019-D2 | DÜŞÜK | Ağ hatası metinleri testi türleri elle sayıyor. | Düzeltme turu 1 (tüketici `match`). |
+| T019-D3 | DÜŞÜK | İngilizce ifade düzeltmeleri; ayrıca STUN onay metni (TR+EN) hazır beklemedeki sorguları anmıyor — onay metni olduğundan eksik söylüyor (T016-B'den beri). | Düzeltme turu 1; Türkçe onay metni de düzeltilecek (platforma göre). |
+| T019-D4 | DÜŞÜK | `USE_ADDRESS_CODE` TR "yapıştır" / EN "Use"; "Kardeşimi ara" yönlendirmesi eski. | T017. |
