@@ -15,6 +15,13 @@ use sv_core::pipeline::NsMode;
 use sv_platform::autostart::AutostartState;
 use sv_platform::settings_store::LoadNote;
 
+use super::i18n::{
+    AUTOSTART_CHANGE_FAILED, AUTOSTART_OTHER, AUTOSTART_UNREADABLE, LOAD_INVALID, LOAD_NS_RESET,
+    LOAD_SANITIZED, LOAD_TOO_NEW, LOAD_UNREADABLE, MODE_LIGHT_HINT, MODE_LIGHT_LABEL,
+    MODE_RAW_HINT, MODE_RAW_LABEL, MODE_STRONG_HINT, MODE_STRONG_LABEL, NOT_YET_ECHO, NOT_YET_HIGH,
+    NOT_YET_RX, PORT_INVALID, RESTART_NOTE, SAVE_BLOCKED, STUN_SERVER_INVALID, Text,
+};
+
 /// Fixed UDP port used when the settings do not name one (T006 behaviour).
 pub const DEFAULT_PORT: u16 = 47_820;
 
@@ -31,39 +38,22 @@ pub const fn effective_mode(stored: NsMode) -> NsMode {
 }
 
 /// Mode name.
-pub const fn mode_label(m: NsMode) -> &'static str {
+pub const fn mode_label(m: NsMode) -> Text {
     match effective_mode(m) {
-        NsMode::Raw => "Ham (işlem yok)",
-        NsMode::Strong => "Güçlü (klavye ve fare sesini de kısar)",
-        NsMode::Light | NsMode::High => "Hafif (gürültü azaltma)",
+        NsMode::Raw => MODE_RAW_LABEL,
+        NsMode::Strong => MODE_STRONG_LABEL,
+        NsMode::Light | NsMode::High => MODE_LIGHT_LABEL,
     }
 }
 
 /// Mode explanation (one line under each option).
-pub const fn mode_hint(m: NsMode) -> &'static str {
+pub const fn mode_hint(m: NsMode) -> Text {
     match effective_mode(m) {
-        NsMode::Raw => "Sesiniz hiç işlenmeden gider. Sesiniz tuhaf gelirse bunu deneyin.",
-        NsMode::Strong => {
-            "Konuşmadığınız anlarda klavye, fare ve arka plan seslerini kısar (tamamen yok \
-             etmez). Konuşurken basılan tuşlar yine duyulabilir. 's', 'f', 'p', 't' gibi \
-             seslerle ya da çok alçak sesle başlayan kelimelerin ilk anı kısılabilir; uzun \
-             süren sesler (sürükleme, hışırtı) yalnızca biraz kısılır. Sesiniz karşıya \
-             yaklaşık 10 ms daha geç gider."
-        }
-        NsMode::Light | NsMode::High => "Fan, uğultu ve oda gürültüsünü azaltır (önerilen).",
+        NsMode::Raw => MODE_RAW_HINT,
+        NsMode::Strong => MODE_STRONG_HINT,
+        NsMode::Light | NsMode::High => MODE_LIGHT_HINT,
     }
 }
-
-/// T016-B "Hazır bekle" switch label.
-pub const STANDBY_LABEL: &str = "Hazır bekle";
-
-/// T016-B explanation shown under the switch (user-approved wording, 2026-12-14).
-pub const STANDBY_EXPLAIN: &str = "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken ve ağınız ya da bağlantınız değiştiğinde (ör. uykudan dönüşte) dış adresinizi o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.";
-
-/// T016-C (T016B-D7): macOS variant of [`STANDBY_EXPLAIN`]. The macOS trial gets no network
-/// change or wake notifications (ADR-011), so the sentence about asking again when the network
-/// changes or after sleep is left out; the rest is the same.
-pub const STANDBY_EXPLAIN_MAC: &str = "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken dış adresinizi o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.";
 
 /// T016-B: record the standby choice in the settings (`network.standby`, default off).
 /// `true`: the value changed (the caller saves the file and tells the engine).
@@ -76,57 +66,27 @@ pub const fn record_standby(net: &mut sv_core::settings::NetworkSettings, on: bo
 }
 
 /// Features shown as "not yet available" (disabled), never as working.
-pub const NOT_YET: [&str; 3] = [
-    "Yüksek (yapay zekâ ile gürültü bastırma) — henüz yok",
-    "Yankı giderme (\"hoparlör kullanıyorum\") — henüz yok",
-    "Gelen sesi işleme — henüz yok",
-];
+pub const NOT_YET: [Text; 3] = [NOT_YET_HIGH, NOT_YET_ECHO, NOT_YET_RX];
 
 /// Warning for the way the settings file was loaded (`None`: nothing to say).
-pub const fn load_warning(note: LoadNote) -> Option<&'static str> {
+pub const fn load_warning(note: LoadNote) -> Option<Text> {
     match note {
         LoadNote::Ok | LoadNote::Missing => None,
-        LoadNote::Sanitized => Some(
-            "Ayar dosyasındaki bazı değerler geçersizdi ve düzeltildi (ör. aynı tuş iki işe \
-             atanmıştı). Bas-konuş ve kısayol ayarlarınızı kontrol edin.",
-        ),
-        LoadNote::NsModeReset => Some(
-            "Kayıtlı gürültü azaltma ayarı tanınmadı; Hafif kullanılıyor. Ayarlar'dan yeniden \
-             seçebilirsiniz.",
-        ),
-        LoadNote::TooNew => Some(
-            "Ayar dosyası bu sürümden daha yeni bir SefaVoice ile yazılmış. Varsayılan \
-             ayarlar kullanılıyor: bas-konuş ve kısayollar kapalı, mikrofonunuz sürekli açık. \
-             Dosyaya dokunulmaz; burada yaptığınız değişiklikler kaydedilmez.",
-        ),
-        LoadNote::Invalid | LoadNote::TooLarge => Some(
-            "Ayar dosyası bozuk olduğu için okunamadı. Varsayılan ayarlar kullanılıyor: \
-             bas-konuş ve kısayollar kapalı, mikrofonunuz sürekli açık. Bir ayarı \
-             değiştirdiğinizde eski dosya \"settings.toml.invalid\" adıyla saklanır.",
-        ),
-        LoadNote::Unreadable => Some(
-            "Ayar dosyasına erişilemedi. Varsayılan ayarlar kullanılıyor: bas-konuş ve \
-             kısayollar kapalı, mikrofonunuz sürekli açık. Bu çalıştırmada değişiklikler \
-             kaydedilmez.",
-        ),
+        LoadNote::Sanitized => Some(LOAD_SANITIZED),
+        LoadNote::NsModeReset => Some(LOAD_NS_RESET),
+        LoadNote::TooNew => Some(LOAD_TOO_NEW),
+        LoadNote::Invalid | LoadNote::TooLarge => Some(LOAD_INVALID),
+        LoadNote::Unreadable => Some(LOAD_UNREADABLE),
     }
 }
 
 /// Changes cannot be saved in this run.
-pub const fn save_blocked(read_only: bool) -> Option<&'static str> {
-    if read_only {
-        Some("Bu çalıştırmada ayar değişiklikleri kaydedilmez (yalnız şimdilik geçerli).")
-    } else {
-        None
-    }
+pub const fn save_blocked(read_only: bool) -> Option<Text> {
+    if read_only { Some(SAVE_BLOCKED) } else { None }
 }
 
-/// Listening-port field error.
-pub const PORT_INVALID: &str =
-    "Port 1 ile 65535 arasında bir sayı olmalı. Boş bırakırsanız 47820 kullanılır.";
-
 /// Parses the port field: empty → `None` (default), `1..=65535` → `Some`.
-pub fn parse_port(text: &str) -> Result<Option<u16>, &'static str> {
+pub fn parse_port(text: &str) -> Result<Option<u16>, Text> {
     let t = text.trim();
     if t.is_empty() {
         return Ok(None);
@@ -146,29 +106,13 @@ pub fn effective_port(listen_port: Option<u16>) -> u16 {
 }
 
 /// Note for settings that apply at the next start (port, devices) once the session runs.
-pub const fn restart_note(session_started: bool) -> Option<&'static str> {
+pub const fn restart_note(session_started: bool) -> Option<Text> {
     if session_started {
-        Some("Bu değişiklik uygulama yeniden açılınca geçerli olur.")
+        Some(RESTART_NOTE)
     } else {
         None
     }
 }
-
-/// "Start with Windows" checkbox label (T012-E). Off by default; written only when the user
-/// ticks it (`HKCU\...\Run`, no administrator rights), removed when unticked.
-pub const AUTOSTART_LABEL: &str = "Windows açılınca SefaVoice'u başlat";
-/// Shown when the registry entry starts a SefaVoice in another folder (moved portable copy).
-pub const AUTOSTART_OTHER: &str = "Windows başka bir klasördeki SefaVoice'u başlatıyor. Bu \
-kopyanın başlaması için kutuyu kaldırıp yeniden işaretleyin.";
-/// The registry state could not be read (the checkbox cannot be toggled).
-pub const AUTOSTART_UNREADABLE: &str = "Windows ile başlatma ayarı okunamadı.";
-/// The user's last change could not be written (T012E-D6); the checkbox shows the state read
-/// back afterwards and can be used again.
-pub const AUTOSTART_CHANGE_FAILED: &str = "Windows ile başlatma ayarı değiştirilemedi. Kutu \
-şu anki gerçek durumu gösteriyor; yeniden deneyebilirsiniz.";
-/// Explains what the checkbox does (no system-wide change).
-pub const AUTOSTART_HINT: &str = "Yalnız sizin Windows hesabınız için geçerlidir; yönetici \
-izni gerekmez. Kutuyu kaldırınca kayıt silinir.";
 
 /// "Start with Windows" as the UI holds it: the registry state (the single source, read at
 /// start and **re-read after every change, also a failed one**) and, separately, whether the
@@ -207,9 +151,9 @@ pub struct AutostartView {
     /// The checkbox can be toggled (the state is known).
     pub enabled: bool,
     /// About the state (unreadable / another folder's copy).
-    pub note: Option<&'static str>,
+    pub note: Option<Text>,
     /// The last change failed.
-    pub change_note: Option<&'static str>,
+    pub change_note: Option<Text>,
 }
 
 /// Checkbox view. The registry is the single source: unknown state (could not be read) shows
@@ -233,15 +177,6 @@ pub const fn autostart_view(a: AutostartUi) -> AutostartView {
         },
     }
 }
-
-/// STUN consent text (T016-A: off by default; the choice is saved with the server it was given
-/// for and can be withdrawn at any time by unticking the box).
-pub const STUN_CONSENT: &str = "Açarsanız oda açarken, davete katılırken ya da kardeşinizi \
-ararken bu sunucuya tek bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; \
-ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.";
-
-/// The STUN server text could not be understood (the box stays unticked).
-pub const STUN_SERVER_INVALID: &str = "Sunucu adresi anlaşılamadı. Örnek: stun.cloudflare.com:3478";
 
 /// Persisted STUN consent (T016-A), read at start: `Some(server)` only when the box was ticked
 /// **and** the stored server passes the same validation as the engine (`StunConfig`, length and
@@ -278,7 +213,7 @@ pub fn record_stun_choice(
     net: &mut sv_core::settings::NetworkSettings,
     on: bool,
     server_text: &str,
-) -> Result<bool, &'static str> {
+) -> Result<bool, Text> {
     if !on {
         let changed = net.stun_enabled;
         net.stun_enabled = false;
@@ -305,7 +240,7 @@ pub struct StunBoxOutcome {
     /// The settings changed (save needed).
     pub save: bool,
     /// Error to show, if any.
-    pub error: Option<&'static str>,
+    pub error: Option<Text>,
 }
 
 /// Applies a STUN box change (T016-A M3). Valid choice: recorded as [`record_stun_choice`] does.
@@ -349,6 +284,9 @@ pub fn stun_box_change(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::vm::i18n::{
+        AUTOSTART_HINT, AUTOSTART_LABEL, STANDBY_EXPLAIN, STANDBY_EXPLAIN_MAC, STUN_CONSENT,
+    };
     use sv_platform::settings_store::{SettingsFile, parse, to_text};
 
     /// T008A-F10: the stored mode is the single source; `High` is not offered and runs as
@@ -373,14 +311,23 @@ mod tests {
                 assert_ne!(mode_hint(m), mode_hint(*o));
             }
         }
-        assert!(mode_label(NsMode::Strong).starts_with("Güçlü"));
-        assert!(mode_hint(NsMode::Strong).contains("Konuşurken basılan tuşlar yine duyulabilir"));
+        assert!(mode_label(NsMode::Strong).tr.starts_with("Güçlü"));
+        assert!(
+            mode_hint(NsMode::Strong)
+                .tr
+                .contains("Konuşurken basılan tuşlar yine duyulabilir")
+        );
         // T008-B1 fix 1 (variant G): the extra 480 samples (10 ms; pinned at compile time in
         // `sv-dsp/src/chain.rs`) are stated.
-        assert!(mode_hint(NsMode::Strong).contains("yaklaşık 10 ms daha geç"));
+        assert!(
+            mode_hint(NsMode::Strong)
+                .tr
+                .contains("yaklaşık 10 ms daha geç")
+        );
+        assert!(mode_hint(NsMode::Strong).en.contains("about 10 ms later"));
         // T008-B1 text follow-up (review 3): every measured caveat is stated, and nothing
         // claims the sounds are removed.
-        let h = mode_hint(NsMode::Strong);
+        let h = mode_hint(NsMode::Strong).tr;
         assert!(h.contains("kısar (tamamen yok etmez)"), "{h}");
         assert!(h.contains("'s', 'f', 'p', 't'"), "{h}");
         assert!(
@@ -402,7 +349,8 @@ mod tests {
             mode_label(NsMode::Light)
         );
         for t in NOT_YET {
-            assert!(t.ends_with("henüz yok"), "{t}");
+            assert!(t.tr.ends_with("henüz yok"), "{t:?}");
+            assert!(t.en.ends_with("not available yet"), "{t:?}");
         }
     }
 
@@ -459,7 +407,7 @@ mod tests {
         assert!(load_warning(LoadNote::Sanitized).is_some());
         // T008-B1 text follow-up: the unknown-NS-mode note is its own, neutral text.
         assert_eq!(
-            load_warning(LoadNote::NsModeReset),
+            load_warning(LoadNote::NsModeReset).map(|t| t.tr),
             Some(
                 "Kayıtlı gürültü azaltma ayarı tanınmadı; Hafif kullanılıyor. Ayarlar'dan \
                  yeniden seçebilirsiniz."
@@ -472,6 +420,7 @@ mod tests {
         assert!(
             !load_warning(LoadNote::NsModeReset)
                 .unwrap()
+                .tr
                 .contains("Bas-konuş")
         );
         for n in [
@@ -481,7 +430,8 @@ mod tests {
             LoadNote::Unreadable,
         ] {
             let w = load_warning(n).unwrap();
-            assert!(w.contains("mikrofonunuz sürekli açık"), "{n:?}");
+            assert!(w.tr.contains("mikrofonunuz sürekli açık"), "{n:?}");
+            assert!(w.en.contains("your microphone is always on"), "{n:?}");
         }
         assert!(save_blocked(true).is_some());
         assert!(save_blocked(false).is_none());
@@ -510,9 +460,9 @@ mod tests {
         assert!(!f.settings.ui.start_hidden);
         assert!(f.settings.network.stun_server.is_none());
         assert_eq!(stun_consent(&f.settings.network), None);
-        assert!(STUN_CONSENT.contains("kaydedilir"));
-        assert!(STUN_CONSENT.contains("geri alabilirsiniz"));
-        assert!(!STUN_CONSENT.contains("kaydedilmez"));
+        assert!(STUN_CONSENT.tr.contains("kaydedilir"));
+        assert!(STUN_CONSENT.tr.contains("geri alabilirsiniz"));
+        assert!(!STUN_CONSENT.tr.contains("kaydedilmez"));
     }
 
     /// T016-A: the consent is saved with its server, survives a save/load round trip, and is
@@ -537,9 +487,10 @@ mod tests {
             "Dış adresimi otomatik bul",
             "bağlantınız değiştiğinde",
         ] {
-            assert!(STANDBY_EXPLAIN.contains(needle), "{needle}");
+            assert!(STANDBY_EXPLAIN.tr.contains(needle), "{needle}");
         }
-        assert!(!STANDBY_EXPLAIN.contains("Windows"));
+        assert!(!STANDBY_EXPLAIN.tr.contains("Windows"));
+        assert!(!STANDBY_EXPLAIN.en.contains("Windows"));
     }
 
     /// T016-C (T016B-D7): the macOS text has no network-change/wake sentence (those events do
@@ -555,10 +506,13 @@ mod tests {
             "Dış adresimi otomatik bul",
             "hazır beklemeye başlarken",
         ] {
-            assert!(STANDBY_EXPLAIN_MAC.contains(needle), "{needle}");
+            assert!(STANDBY_EXPLAIN_MAC.tr.contains(needle), "{needle}");
         }
         for gone in ["bağlantınız değiştiğinde", "uykudan", "Windows"] {
-            assert!(!STANDBY_EXPLAIN_MAC.contains(gone), "{gone}");
+            assert!(!STANDBY_EXPLAIN_MAC.tr.contains(gone), "{gone}");
+        }
+        for gone in ["network or connection changes", "sleep", "Windows"] {
+            assert!(!STANDBY_EXPLAIN_MAC.en.contains(gone), "{gone}");
         }
         assert_eq!(
             pick(WINDOWS, STANDBY_EXPLAIN, STANDBY_EXPLAIN_MAC),
@@ -736,8 +690,8 @@ mod tests {
         );
         assert_eq!(v(None), view(false, false, Some(AUTOSTART_UNREADABLE)));
         assert_eq!(AutostartUi::default(), AutostartUi::loaded(None));
-        assert!(AUTOSTART_HINT.contains("yönetici"));
-        assert!(!AUTOSTART_LABEL.contains("henüz yok"));
+        assert!(AUTOSTART_HINT.tr.contains("yönetici"));
+        assert!(!AUTOSTART_LABEL.tr.contains("henüz yok"));
     }
 
     /// T012E-D6: after a failed change the checkbox shows the state read back (the truth),
@@ -787,6 +741,10 @@ mod tests {
         let ok = AutostartUi::after_change(true, Some(AutostartState::On));
         assert!(!ok.change_failed);
         assert_eq!(autostart_view(ok).change_note, None);
-        assert!(AUTOSTART_CHANGE_FAILED.contains("yeniden deneyebilirsiniz"));
+        assert!(
+            AUTOSTART_CHANGE_FAILED
+                .tr
+                .contains("yeniden deneyebilirsiniz")
+        );
     }
 }

@@ -24,7 +24,8 @@
 //!   (within [`Provisional::confirm_ms`] = 50 ms, else it falls back with the normal release).
 //!   The sustain check ([`SustainRule::Anchored`]) is relative to the onset itself, not to
 //!   the absolute noise floor: a sub-block more than 25 dB below the recent (decaying) peak
-//!   can neither start nor continue a check (masking: a click's tail), a failed check may restart **once**, and a restarted check must be steady
+//!   can neither start nor continue a check (masking: a click's tail), a failed check may
+//!   restart **once**, and a restarted check must be steady
 //!   (each sub-block within [`RESTART_STEP_DB`] of the previous); only a rising edge starts a
 //!   check, so a steady noise step triggers at most once. Declared latency =
 //!   [`STRONG_NS_LATENCY`] = 814 samples: **480 samples (10 ms) more than `Hafif`/`Kapalı`**
@@ -60,28 +61,35 @@
 //!   240–320 events per condition), not re-measured by the implementer; the `dsp_eval` /
 //!   `tests/strong.rs` medians (seeds 7/11/13/17, 48 starts per case) agree where both exist.
 //!   - Voiced (vowel, 1/5/20 ms attack, −20/−35/−45 dBFS): median ≈ 0 dB. Tail (R3): a
-//!     20 ms attack at low SNR (−35/−45 dBFS over a −50 dBFS floor) has p90 ≈ 6 dB and
-//!     2–5 % lose > 12 dB — also without the provisional opening, i.e. inherent to the VAD.
+//!     20 ms attack at low SNR (−35/−45 dBFS over a −50 dBFS floor) loses more in some
+//!     starts, also without the provisional opening, i.e. inherent to the VAD (review 3's
+//!     figures for this tail are not recorded elsewhere in the repository; not repeated here).
 //!   - Unvoiced at −20 dBFS: fricatives median 6.0 / max 6.0 dB (the provisional −6 dB until
-//!     the VAD confirms). Plosives median ≈ 6 dB, but > 12 dB (up to 24 dB) in 7 % of starts
-//!     over a −50 dBFS floor and 22–23 % over −60/−70 dBFS floors (R3).
-//!   - Unvoiced at −35 dBFS: ≈ 15–18 dB over a −50 dBFS floor, ≈ 6 dB over −60/−70 dBFS
-//!     floors (R3).
+//!     the VAD confirms). Plosives median ≈ 6 dB, but > 12 dB (up to 24 dB) in 22–23 % of
+//!     starts over −60/−70 dBFS floors (R3, REVIEW.md T008B-O4); review 3's share over a
+//!     −50 dBFS floor is not recorded elsewhere in the repository.
+//!   - Unvoiced at −35 dBFS over a −50 dBFS floor: ≈ 24 dB over the first 10 ms (fully
+//!     gated until the VAD confirms); ≈ 15–18 dB over the 60/28 ms windows. Over −60/−70
+//!     dBFS floors ≈ 6 dB, but plosives have a tail: worst 12.7 / 24 dB (R3, REVIEW.md
+//!     T008B-O6).
 //!   - A breathy "h" ≈ 12 dB over 80 ms. A slow (50 ms) attack at −35/−45 dBFS loses ≈ 24 dB
 //!     over its first 10 ms (≈ 0–2 dB over 30 ms).
 //!   - **A click shortly before a word:** a click 3–100 ms before a **voiced** start costs it
 //!     nothing. An **unvoiced** start within ≈ 10 ms after a click loses > 12 dB in 23–58 %
-//!     of cases, at 15 ms ≈ 0–1 %, at ≥ 20 ms none (R3). Cause not analysed.
+//!     of cases (R3, REVIEW.md T008B-O4); review 3 saw later starts affected less often, but
+//!     its figures for 15/20 ms are not recorded elsewhere in the repository. Cause not
+//!     analysed.
 //!   - **The −6 → 0 dB step on VAD confirmation** is a ≈ 1 ms ramp (the attack slope of
-//!     [`ATTACK_SAMPLES`], from −6 dB to unity ≈ 51 samples); on ≈ 28 % of 50 ms-attack starts it lands inside the vowel (R3).
-//!     Audibility NOT measured.
+//!     [`ATTACK_SAMPLES`], from −6 dB to unity ≈ 51 samples); on ≈ 28 % of 50 ms-attack
+//!     starts it lands inside the vowel (R3). Audibility NOT measured.
 //!
 //!   Real speech: NOT measured.
 //! - **Fluctuating noise repeatedly opens the provisional gate ("noise breathing", R3):** a
-//!   noise floor that swings is taken for onsets. Openings per minute: ±3 dB at 1 Hz none;
-//!   ±6 dB at 0.5 Hz 27; ±10 dB at 2 Hz 137; ±15 dB at 4 Hz 232. The residual in pauses then
-//!   rises to about −58 dBFS where the variant without a provisional opening stays about
-//!   −75 dBFS. Steady noise does not do this (`noise_step_opens_the_gate_at_most_once`).
+//!   noise floor that swings is taken for onsets: ±6…±15 dB swings open it 27–232 times per
+//!   minute, ±3 dB swings not at all (REVIEW.md T008B-O5; the per-swing figures are not
+//!   recorded there). The residual in pauses then rises to about −58 dBFS where the variant
+//!   without a provisional opening stays about −75 dBFS. Steady noise does not do this
+//!   (`noise_step_opens_the_gate_at_most_once`).
 //! - **Switching `Hafif`/`Kapalı` ↔ `Güçlü` during a call** crossfades two paths whose
 //!   delays differ by 480 samples: during the 960-sample fade a comb filter (measured dip
 //!   median ≈ 1 dB, worst ≈ 3.5 dB) and 10 ms of audio repeated or skipped. A one-off

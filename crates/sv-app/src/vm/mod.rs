@@ -10,6 +10,8 @@
 //! - no text built here contains an invite, response code, key, IP address or device id
 //!   (device *names* are shown, never logged).
 //!
+//! Every user-visible text lives in [`i18n`] (Turkish and English, T019).
+//!
 //! Nothing in this module logs.
 
 pub mod beep;
@@ -20,6 +22,7 @@ pub mod devices;
 pub mod diag;
 pub mod format;
 pub mod hotkey;
+pub mod i18n;
 pub mod meter;
 pub mod mic_test;
 pub mod repaint;

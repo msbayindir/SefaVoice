@@ -2,55 +2,20 @@
 //! push-to-talk / global hotkeys (they need the Input Monitoring permission), no tray / hide
 //! to tray, no "start with Windows", no single-instance check and no power/network
 //! notifications. A missing feature is **never faked**: its controls are shown disabled with
-//! [`NOT_IN_MAC_TRIAL`], and texts that only make sense on Windows get a macOS variant.
+//! [`NOT_IN_MAC_TRIAL`], and texts that only make sense on Windows get a macOS variant (the
+//! texts themselves are in [`super::i18n`]).
 //!
 //! Every decision is a pure function of a [`Caps`] value so both variants are unit-tested on
 //! every OS; [`CURRENT`] picks the one for the build target.
 
 use sv_platform::autostart::AutostartState;
 
-use super::settings::{AUTOSTART_HINT, AUTOSTART_LABEL, AutostartUi, AutostartView};
-
-/// Shown next to every control the macOS trial does not offer.
-pub const NOT_IN_MAC_TRIAL: &str = "Mac deneme sürümünde yok";
-
-/// Windows: the hotkey/platform thread did not start in this run.
-pub const HOTKEYS_NOT_STARTED: &str =
-    "Kısayol altyapısı başlatılamadı: kısayollar ve bas-konuş bu çalıştırmada çalışmaz.";
-
-/// macOS: the "start at login" label (disabled; the Windows label names Windows).
-pub const AUTOSTART_LABEL_MAC: &str = "Oturum açılınca SefaVoice'u başlat";
-
-/// macOS: shown before the first network action (the Windows variant is the firewall note in
-/// `ui.rs`). macOS asks for the microphone and — for calls on the same network — the Local
-/// Network permission; neither is granted or changed by SefaVoice itself.
-pub const MAC_FIRST_USE_NOTE: &str = "SefaVoice görüşme için bu bilgisayarda bir UDP portu \
-açar. macOS birazdan izin sorabilir:\n\n\
-• \"SefaVoice mikrofona erişmek istiyor\": görüşme için \"İzin Ver\"e basın.\n\
-• \"SefaVoice yerel ağınızdaki aygıtları bulmak ve onlara bağlanmak istiyor\": aynı evdeki \
-ağda görüşecekseniz \"İzin Ver\"e basın.\n\
-• Güvenlik duvarı açıksa gelen bağlantılar için izin isteyebilir: \"İzin Ver\".\n\n\
-Bu deneme sürümü imzasız olduğu için bu sorular her yeni sürümde yeniden gelebilir. \
-SefaVoice güvenlik duvarı kuralı eklemez, yönetici izni istemez ve modem ayarlarına dokunmaz.";
-
-/// After copying an invite/response code (Windows: the three exclusion formats).
-pub const COPIED_WINDOWS: &str = "Kopyalandı (pano geçmişine ve buluta alınmaz).";
-/// After copying on macOS: marked `org.nspasteboard.ConcealedType`, which clipboard managers
-/// that follow the convention skip; nothing more is promised.
-pub const COPIED_MAC: &str = "Kopyalandı (pano geçmişi uygulamalarına \"gizli\" diye işaretlendi).";
-
-/// macOS help: permissions (System Settings, Privacy & Security).
-pub const HELP_MAC_PERMISSIONS: &str = "Mikrofon ya da aynı ağdaki görüşme çalışmıyorsa: \
-Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon ve Yerel Ağ bölümlerinde SefaVoice'un açık \
-olduğunu kontrol edin. SefaVoice bu ayarları kendisi değiştirmez.";
-/// macOS help: Keychain prompt.
-pub const HELP_MAC_KEYCHAIN: &str = "Kimliğiniz ve eşleşmiş kardeşiniz Anahtar Zinciri'nde \
-saklanır. macOS SefaVoice'un Anahtar Zinciri'ni kullanmasına izin isterse \"Her Zaman İzin \
-Ver\"i seçin; reddederseniz eşleşme hatırlanmaz.";
-/// macOS help: what the trial does not have.
-pub const HELP_MAC_TRIAL: &str = "Mac deneme sürümünde bas-konuş ve kısayol tuşları, menü \
-çubuğu/tepsi simgesi ve oturum açılınca başlatma yoktur. Pencereyi kapatınca uygulama \
-kapanır.";
+use super::i18n::{
+    AUDIO_STREAM_LOST, AUDIO_STREAM_LOST_MAC, AUTOSTART_HINT, AUTOSTART_LABEL, AUTOSTART_LABEL_MAC,
+    HELP_ELEVATED_GAME, HELP_FIREWALL, HELP_MAC_KEYCHAIN, HELP_MAC_PERMISSIONS, HELP_MAC_TRIAL,
+    HELP_SMART_APP_CONTROL, HOTKEYS_NOT_STARTED, NOT_IN_MAC_TRIAL, Text,
+};
+use super::settings::{AutostartUi, AutostartView};
 
 /// Capabilities of a build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +59,7 @@ pub const CURRENT: Caps = if cfg!(target_os = "macos") {
 };
 
 /// Text for this build: the Windows wording or its macOS variant.
-pub const fn pick(c: Caps, windows: &'static str, mac: &'static str) -> &'static str {
+pub const fn pick(c: Caps, windows: Text, mac: Text) -> Text {
     if c.windows_texts { windows } else { mac }
 }
 
@@ -102,7 +67,7 @@ pub const fn pick(c: Caps, windows: &'static str, mac: &'static str) -> &'static
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlsView {
     pub enabled: bool,
-    pub note: Option<&'static str>,
+    pub note: Option<Text>,
 }
 
 /// Push-to-talk checkbox and "assign key" buttons. Windows keeps its behaviour (usable; a
@@ -166,12 +131,12 @@ pub const fn autostart_view(c: Caps, a: AutostartUi) -> AutostartView {
 }
 
 /// Label of the autostart checkbox.
-pub const fn autostart_label(c: Caps) -> &'static str {
+pub const fn autostart_label(c: Caps) -> Text {
     pick(c, AUTOSTART_LABEL, AUTOSTART_LABEL_MAC)
 }
 
 /// Hint under the autostart checkbox (`None` on macOS: nothing to explain).
-pub const fn autostart_hint(c: Caps) -> Option<&'static str> {
+pub const fn autostart_hint(c: Caps) -> Option<Text> {
     if c.autostart {
         Some(AUTOSTART_HINT)
     } else {
@@ -207,52 +172,9 @@ pub fn renderer(c: Caps, env: Option<&std::ffi::OsStr>) -> Renderer {
     }
 }
 
-/// macOS: the session could not open the audio device (engine `text::AUDIO_FAILED` names
-/// Windows). The first microphone open can fail or time out while macOS still shows its
-/// permission prompt, so the text says to allow it and try again.
-pub const AUDIO_FAILED_MAC: &str = "Ses aygıtı açılamadı. macOS mikrofon izni sorduysa \"İzin Ver\"e basın ve yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Mikrofon/hoparlör bağlantısını da kontrol edin.";
-
-/// macOS: the secret store (Keychain) could not be read or written. The engine's
-/// `text::STORE_FAILED` talks about a record file, which is the Windows DPAPI store.
-pub const STORE_FAILED_MAC: &str = "Anahtar Zinciri'ne erişilemedi. macOS izin sorarsa \
-\"Her Zaman İzin Ver\"i seçin ve SefaVoice'u yeniden açın.";
-
-/// macOS (T016-C, T016-D10): [`sv_engine::session::text::PEER_INVITE_LAN_ONLY`] with the
-/// neutral "güvenlik duvarı" instead of "Windows güvenlik duvarı".
-pub const PEER_INVITE_LAN_ONLY_MAC: &str = "Karşı tarafa ulaşılamadı: davet kodunda yalnız ev içi adres var. Aynı evdeyseniz güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz bu kodla bağlanılamaz; karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.";
-
-/// macOS (T016-C, T016-D10): [`sv_engine::session::text::RESPONSE_LAN_ONLY`] with the neutral
-/// "güvenlik duvarı".
-pub const RESPONSE_LAN_ONLY_MAC: &str = "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Oda açık. Aynı evdeyseniz güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.";
-
-/// An engine text as this build shows it: unchanged on Windows; on macOS the texts that name
-/// Windows (or its record file) are replaced by their macOS variant.
-pub fn engine_text(c: Caps, m: &'static str) -> &'static str {
-    use sv_engine::session::text;
-    if c.windows_texts {
-        m
-    } else if m == text::AUDIO_FAILED {
-        AUDIO_FAILED_MAC
-    } else if m == text::STORE_FAILED {
-        STORE_FAILED_MAC
-    } else if m == text::PEER_INVITE_LAN_ONLY {
-        PEER_INVITE_LAN_ONLY_MAC
-    } else if m == text::RESPONSE_LAN_ONLY {
-        RESPONSE_LAN_ONLY_MAC
-    } else {
-        m
-    }
-}
-
-/// macOS (T015 fix 2, L2): an audio stream ended by itself. Unlike the Windows text
-/// (`warnings::AUDIO_STREAM_LOST`) it promises no automatic reopening: on macOS that path is
-/// not verified on a real device yet (ADR-011), so the text says what the user can do.
-pub const AUDIO_STREAM_LOST_MAC: &str = "Ses cihazı kayboldu. Ses geri gelmezse görüşmeyi \
-bitirip yeniden başlatın; mikrofonun ve hoparlörün bağlı olduğunu kontrol edin.";
-
 /// The lost-audio-device warning as this build shows it (Windows text unchanged).
-pub const fn audio_lost_text(c: Caps) -> &'static str {
-    pick(c, super::warnings::AUDIO_STREAM_LOST, AUDIO_STREAM_LOST_MAC)
+pub const fn audio_lost_text(c: Caps) -> Text {
+    pick(c, AUDIO_STREAM_LOST, AUDIO_STREAM_LOST_MAC)
 }
 
 /// macOS (T015 fix 2, L1): whether a "stream ended by itself" bit goes to the session. Only
@@ -269,13 +191,9 @@ pub const fn forward_stream_lost(
 }
 
 /// Fixed help texts of the diagnostics page.
-pub const fn help_texts(c: Caps) -> &'static [&'static str] {
+pub const fn help_texts(c: Caps) -> &'static [Text] {
     if c.windows_texts {
-        &[
-            super::warnings::HELP_FIREWALL,
-            super::warnings::HELP_SMART_APP_CONTROL,
-            super::warnings::HELP_ELEVATED_GAME,
-        ]
+        &[HELP_FIREWALL, HELP_SMART_APP_CONTROL, HELP_ELEVATED_GAME]
     } else {
         &[HELP_MAC_PERMISSIONS, HELP_MAC_KEYCHAIN, HELP_MAC_TRIAL]
     }
@@ -285,13 +203,23 @@ pub const fn help_texts(c: Caps) -> &'static [&'static str] {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::vm::settings::AUTOSTART_UNREADABLE;
+    use crate::vm::i18n::{
+        AUDIO_FAILED_MAC, AUTOSTART_UNREADABLE, COPIED_MAC, Lang, MAC_FIRST_USE_NOTE,
+        PEER_INVITE_LAN_ONLY_MAC, RESPONSE_LAN_ONLY_MAC, STORE_FAILED_MAC, engine_text,
+    };
+
+    /// The engine text as the Turkish UI of a build shows it (T019: `i18n::engine_text`).
+    fn engine_tr(c: Caps, m: &'static str) -> &'static str {
+        engine_text(Lang::Tr, c, m)
+    }
 
     #[test]
     fn current_matches_target() {
         assert_eq!(CURRENT == MAC_TRIAL, cfg!(target_os = "macos"));
-        assert_eq!(pick(WINDOWS, "w", "m"), "w");
-        assert_eq!(pick(MAC_TRIAL, "w", "m"), "m");
+        let w = Text { tr: "w", en: "W" };
+        let m = Text { tr: "m", en: "M" };
+        assert_eq!(pick(WINDOWS, w, m), w);
+        assert_eq!(pick(MAC_TRIAL, w, m), m);
     }
 
     /// Windows: the hotkey controls behave as before (usable; warning only when the platform
@@ -348,7 +276,8 @@ mod tests {
         assert!(!v.checked && !v.enabled);
         assert_eq!(v.note, Some(NOT_IN_MAC_TRIAL));
         assert_eq!(autostart_hint(MAC_TRIAL), None);
-        assert!(!autostart_label(MAC_TRIAL).contains("Windows"));
+        assert!(!autostart_label(MAC_TRIAL).tr.contains("Windows"));
+        assert!(!autostart_label(MAC_TRIAL).en.contains("Windows"));
 
         let a = autostart_initial(WINDOWS, || Some(AutostartState::On));
         assert_eq!(a.state, Some(AutostartState::On));
@@ -365,14 +294,15 @@ mod tests {
     #[test]
     fn engine_text_audio_failed_per_platform() {
         let w = sv_engine::session::text::AUDIO_FAILED;
-        assert_eq!(engine_text(WINDOWS, w), w, "Windows unchanged");
-        assert_eq!(engine_text(MAC_TRIAL, w), AUDIO_FAILED_MAC);
+        assert_eq!(engine_tr(WINDOWS, w), w, "Windows unchanged");
+        assert_eq!(engine_tr(MAC_TRIAL, w), AUDIO_FAILED_MAC.tr);
         let other = sv_engine::session::text::RESPONSE_ACCEPTED;
-        assert_eq!(engine_text(MAC_TRIAL, other), other);
-        assert!(!AUDIO_FAILED_MAC.contains("Windows"));
-        assert!(AUDIO_FAILED_MAC.contains("İzin Ver"));
-        assert!(AUDIO_FAILED_MAC.contains("Sistem Ayarları"));
-        assert!(AUDIO_FAILED_MAC.contains("yeniden deneyin"));
+        assert_eq!(engine_tr(MAC_TRIAL, other), other);
+        assert!(!AUDIO_FAILED_MAC.tr.contains("Windows"));
+        assert!(!AUDIO_FAILED_MAC.en.contains("Windows"));
+        assert!(AUDIO_FAILED_MAC.tr.contains("İzin Ver"));
+        assert!(AUDIO_FAILED_MAC.tr.contains("Sistem Ayarları"));
+        assert!(AUDIO_FAILED_MAC.tr.contains("yeniden deneyin"));
     }
 
     /// T016-C (T016-D10): the firewall hint names Windows only on Windows; on macOS the
@@ -385,15 +315,15 @@ mod tests {
             (text::PEER_INVITE_LAN_ONLY, PEER_INVITE_LAN_ONLY_MAC),
             (text::RESPONSE_LAN_ONLY, RESPONSE_LAN_ONLY_MAC),
         ] {
-            assert!(
-                core::ptr::eq(engine_text(WINDOWS, w), w),
-                "Windows unchanged"
-            );
-            assert_eq!(engine_text(MAC_TRIAL, w), m);
+            assert!(core::ptr::eq(engine_tr(WINDOWS, w), w), "Windows unchanged");
+            assert_eq!(engine_tr(MAC_TRIAL, w), m.tr);
             assert!(w.contains("Windows güvenlik duvarı"));
-            assert!(!m.contains("Windows"));
-            assert!(m.contains("güvenlik duvarı engelliyor olabilir"));
-            assert_eq!(w.replace("Windows güvenlik duvarı", "güvenlik duvarı"), m);
+            assert!(!m.tr.contains("Windows") && !m.en.contains("Windows"));
+            assert!(m.tr.contains("güvenlik duvarı engelliyor olabilir"));
+            assert_eq!(
+                w.replace("Windows güvenlik duvarı", "güvenlik duvarı"),
+                m.tr
+            );
         }
         for t in [
             text::AUDIO_FAILED,
@@ -406,25 +336,31 @@ mod tests {
             text::ADDRESS_CODE_LAN_ONLY,
             text::ADDRESS_CODE_STUN_FAILED,
         ] {
-            assert!(!engine_text(MAC_TRIAL, t).contains("Windows"), "{t}");
+            for lang in [Lang::Tr, Lang::En] {
+                assert!(!engine_text(lang, MAC_TRIAL, t).contains("Windows"), "{t}");
+            }
         }
     }
 
     #[test]
     fn engine_text_store_failed_per_platform() {
         let w = sv_engine::session::text::STORE_FAILED;
-        assert_eq!(engine_text(WINDOWS, w), w, "Windows unchanged");
+        assert_eq!(engine_tr(WINDOWS, w), w, "Windows unchanged");
         assert!(
-            core::ptr::eq(engine_text(WINDOWS, w), w),
+            core::ptr::eq(engine_tr(WINDOWS, w), w),
             "same bytes on Windows"
         );
-        assert_eq!(engine_text(MAC_TRIAL, w), STORE_FAILED_MAC);
+        assert_eq!(engine_tr(MAC_TRIAL, w), STORE_FAILED_MAC.tr);
         assert!(
-            !STORE_FAILED_MAC.contains("dosya"),
+            !STORE_FAILED_MAC.tr.contains("dosya"),
             "no record file on macOS"
         );
-        assert!(STORE_FAILED_MAC.contains("Anahtar Zinciri"));
-        assert!(STORE_FAILED_MAC.contains("Her Zaman İzin Ver"));
+        assert!(
+            !STORE_FAILED_MAC.en.contains("file"),
+            "no record file on macOS"
+        );
+        assert!(STORE_FAILED_MAC.tr.contains("Anahtar Zinciri"));
+        assert!(STORE_FAILED_MAC.tr.contains("Her Zaman İzin Ver"));
     }
 
     #[test]
@@ -479,13 +415,16 @@ mod tests {
             &NOT_IN_MAC_TRIAL,
             &COPIED_MAC,
         ]) {
-            assert!(!t.contains("Windows"), "{t}");
+            assert!(
+                !t.tr.contains("Windows") && !t.en.contains("Windows"),
+                "{t:?}"
+            );
         }
-        assert!(MAC_FIRST_USE_NOTE.contains("mikrofon"));
-        assert!(MAC_FIRST_USE_NOTE.contains("yerel ağ"));
-        assert!(MAC_FIRST_USE_NOTE.contains("kuralı eklemez"));
-        assert!(HELP_MAC_KEYCHAIN.contains("Her Zaman İzin"));
-        assert!(HELP_MAC_TRIAL.contains("bas-konuş"));
+        assert!(MAC_FIRST_USE_NOTE.tr.contains("mikrofon"));
+        assert!(MAC_FIRST_USE_NOTE.tr.contains("yerel ağ"));
+        assert!(MAC_FIRST_USE_NOTE.tr.contains("kuralı eklemez"));
+        assert!(HELP_MAC_KEYCHAIN.tr.contains("Her Zaman İzin"));
+        assert!(HELP_MAC_TRIAL.tr.contains("bas-konuş"));
     }
 
     /// L2: Windows keeps its text byte for byte; macOS gets a text that promises no automatic
@@ -493,11 +432,11 @@ mod tests {
     #[test]
     fn audio_lost_text_per_build() {
         assert_eq!(
-            audio_lost_text(WINDOWS),
+            audio_lost_text(WINDOWS).tr,
             "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağlayın; SefaVoice yeniden açmayı dener."
         );
-        let mac = audio_lost_text(MAC_TRIAL);
-        assert_eq!(mac, AUDIO_STREAM_LOST_MAC);
+        assert_eq!(audio_lost_text(MAC_TRIAL), AUDIO_STREAM_LOST_MAC);
+        let mac = audio_lost_text(MAC_TRIAL).tr;
         assert!(!mac.contains("yeniden açmayı dener"), "{mac}");
         assert!(!mac.contains("Windows"), "{mac}");
         assert!(mac.contains("bitirip yeniden başlatın"), "{mac}");

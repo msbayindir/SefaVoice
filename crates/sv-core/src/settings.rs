@@ -281,6 +281,85 @@ pub struct UiSettings {
     pub start_hidden: bool,
     /// Pencere kapatılınca tray'de çalışmayı sürdür.
     pub close_to_tray: bool,
+    /// Arayüz dili (T019). Bu alanı olmayan eski dosya [`UiLanguage::Auto`] okunur.
+    pub language: UiLanguage,
+}
+
+/// Arayüz dili seçimi (T019). Ayar dosyasında adıyla saklanır (`"Auto"`, `"Tr"`, `"En"`).
+/// Okurken bilinmeyen ya da yanlış türde bir değer hata değil, [`UiLanguage::Auto`]'dur (tek
+/// alan yüzünden tüm dosya geçersiz sayılmasın; [`NsMode`] ile aynı kural). Ayar okuyucusu
+/// bilinmeyen değeri [`UiLanguage::from_known_stored_name`] ile ayrıca fark eder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum UiLanguage {
+    /// İşletim sistemi dili Türkçe ise Türkçe, değilse İngilizce.
+    #[default]
+    Auto,
+    /// Türkçe.
+    Tr,
+    /// İngilizce.
+    En,
+}
+
+impl UiLanguage {
+    /// Saklanan ad → seçim; bilinmeyen ad `None`.
+    pub fn from_known_stored_name(name: &str) -> Option<Self> {
+        match name {
+            "Auto" => Some(Self::Auto),
+            "Tr" => Some(Self::Tr),
+            "En" => Some(Self::En),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for UiLanguage {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = UiLanguage;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a user interface language name")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<UiLanguage, E> {
+                Ok(UiLanguage::from_known_stored_name(v).unwrap_or_default())
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<UiLanguage, E> {
+                Ok(UiLanguage::Auto)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<UiLanguage, E> {
+                Ok(UiLanguage::Auto)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<UiLanguage, E> {
+                Ok(UiLanguage::Auto)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<UiLanguage, E> {
+                Ok(UiLanguage::Auto)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<UiLanguage, E> {
+                Ok(UiLanguage::Auto)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<UiLanguage, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(UiLanguage::Auto)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<UiLanguage, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(UiLanguage::Auto)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 #[cfg(test)]
@@ -300,9 +379,28 @@ mod tests {
             "hazır bekleme varsayılan kapalı (T016-B)"
         );
         assert!(!s.audio.speaker_mode);
+        assert_eq!(
+            s.ui.language,
+            UiLanguage::Auto,
+            "T019: dil varsayılan otomatik"
+        );
         assert_eq!(s.voice.ns_mode, NsMode::Light);
         assert_eq!(s.voice.profile, ProfilePreference::Auto);
         assert!(!s.voice.dtx);
+    }
+
+    #[test]
+    fn ui_language_stored_names() {
+        for (name, l) in [
+            ("Auto", UiLanguage::Auto),
+            ("Tr", UiLanguage::Tr),
+            ("En", UiLanguage::En),
+        ] {
+            assert_eq!(UiLanguage::from_known_stored_name(name), Some(l));
+        }
+        for bad in ["", "tr", "EN", "Turkish", "auto", "De"] {
+            assert_eq!(UiLanguage::from_known_stored_name(bad), None, "{bad}");
+        }
     }
 
     #[test]

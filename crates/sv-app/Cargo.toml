@@ -36,12 +36,16 @@ eframe.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 # Davet/yanıt kodu panosu (NSPasteboard; T015-B). Cargo.lock'ta zaten vardı.
 objc2.workspace = true
-objc2-foundation.workspace = true
+# T019: NSLocale preferredLanguages (interface language "Auto"); bitflags (NSArray) was
+# already in Cargo.lock as a dependency of objc2-foundation.
+objc2-foundation = { workspace = true, features = ["NSArray", "NSLocale"] }
 objc2-app-kit.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    # T019: GetUserDefaultUILanguage (interface language "Auto").
+    "Win32_Globalization",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

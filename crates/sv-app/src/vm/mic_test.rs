@@ -19,19 +19,13 @@ use std::time::{Duration, Instant};
 use sv_core::engine::{SessionCommand, SessionState};
 use sv_engine::mic_test::{MicTestEnd, MicTestPhase};
 
-/// Shown with the test controls.
-pub const PRIVACY_NOTE: &str = "Test yalnız bu bilgisayarda çalışır: ses kaydedilmez, diske \
-yazılmaz ve hiçbir yere gönderilmez. En çok 10 saniye sürer.";
-/// Hear-yourself hint (feedback with speakers).
-pub const LOOPBACK_HINT: &str = "Kendinizi duymak için kulaklık takın. Hoparlörle denerseniz \
-ses mikrofona geri döner ve çınlama yapabilir.";
-/// A/B hint.
-pub const AB_HINT: &str = "Karşılaştırma (yalnız bu test için; ayarınız değişmez):";
-/// The test cannot start because a call is on.
-pub const BLOCKED_IN_CALL: &str = "Görüşme sürerken mikrofon testi yapılamaz.";
+use super::i18n::{
+    BLOCKED_IN_CALL, CAPTURE_FAILED_MAC, CAPTURE_FAILED_WINDOWS, PHASE_FAILED, PHASE_NO_BACKEND,
+    PHASE_RUNNING, PHASE_STARTING, PHASE_STOPPED, PHASE_TIME_UP, Text,
+};
 
 /// May the user start a test now? `Err(text)` says why not.
-pub const fn can_start(state: SessionState, pipeline_running: bool) -> Result<(), &'static str> {
+pub const fn can_start(state: SessionState, pipeline_running: bool) -> Result<(), Text> {
     if pipeline_running {
         return Err(BLOCKED_IN_CALL);
     }
@@ -70,36 +64,21 @@ pub const fn command_starts_call(cmd: &SessionCommand) -> bool {
 }
 
 /// Status line of the test.
-pub const fn phase_text(phase: MicTestPhase) -> &'static str {
+pub const fn phase_text(phase: MicTestPhase) -> Text {
     match phase {
-        MicTestPhase::Starting => "Mikrofon açılıyor…",
-        MicTestPhase::Running => "Test sürüyor. Bir şeyler söyleyin.",
-        MicTestPhase::Finished(MicTestEnd::TimeUp) => "Test bitti (10 saniye doldu).",
-        MicTestPhase::Finished(MicTestEnd::Stopped) => "Test durduruldu.",
-        MicTestPhase::Finished(MicTestEnd::NoBackend) => {
-            "Ses sistemi başlatılamadı. Uygulamayı yeniden açmayı deneyin."
-        }
+        MicTestPhase::Starting => PHASE_STARTING,
+        MicTestPhase::Running => PHASE_RUNNING,
+        MicTestPhase::Finished(MicTestEnd::TimeUp) => PHASE_TIME_UP,
+        MicTestPhase::Finished(MicTestEnd::Stopped) => PHASE_STOPPED,
+        MicTestPhase::Finished(MicTestEnd::NoBackend) => PHASE_NO_BACKEND,
         MicTestPhase::Finished(MicTestEnd::CaptureFailed) => super::caps::pick(
             super::caps::CURRENT,
             CAPTURE_FAILED_WINDOWS,
             CAPTURE_FAILED_MAC,
         ),
-        MicTestPhase::Finished(MicTestEnd::Failed) => "Test sırasında ses cihazı hata verdi.",
+        MicTestPhase::Finished(MicTestEnd::Failed) => PHASE_FAILED,
     }
 }
-
-/// The microphone could not be opened (Windows).
-pub const CAPTURE_FAILED_WINDOWS: &str = "Mikrofon açılamadı. Seçili mikrofonun takılı \
-olduğunu ve Windows gizlilik ayarlarında mikrofon iznini kontrol edin.";
-/// The microphone could not be opened (macOS trial, T015-B).
-/// The first open can fail or time out while the macOS permission prompt is still on screen.
-pub const CAPTURE_FAILED_MAC: &str = "Mikrofon açılamadı. macOS mikrofon izni sorduysa \
-\"İzin Ver\"e basın ve testi yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → \
-Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Seçili \
-mikrofonun takılı olduğunu da kontrol edin.";
-
-/// Shown when the output could not be opened (level only).
-pub const NO_LOOPBACK: &str = "Kulaklık/hoparlör açılamadı; yalnız mikrofon seviyesi gösteriliyor.";
 
 /// Whole seconds left (rounded up), for the countdown.
 pub fn remaining_secs(started: Instant, now: Instant, max: Duration) -> u64 {
@@ -240,10 +219,12 @@ mod tests {
 
     #[test]
     fn texts_are_plain_and_promise_no_recording() {
-        assert!(PRIVACY_NOTE.contains("kaydedilmez"));
-        assert!(PRIVACY_NOTE.contains("diske"));
-        assert!(LOOPBACK_HINT.contains("kulaklık"));
-        assert!(AB_HINT.contains("ayarınız değişmez"));
+        use crate::vm::i18n::{AB_HINT, LOOPBACK_HINT, PRIVACY_NOTE};
+        assert!(PRIVACY_NOTE.tr.contains("kaydedilmez"));
+        assert!(PRIVACY_NOTE.tr.contains("diske"));
+        assert!(PRIVACY_NOTE.en.contains("nothing is recorded"));
+        assert!(LOOPBACK_HINT.tr.contains("kulaklık"));
+        assert!(AB_HINT.tr.contains("ayarınız değişmez"));
         for p in [
             MicTestPhase::Starting,
             MicTestPhase::Running,
@@ -253,7 +234,7 @@ mod tests {
             MicTestPhase::Finished(MicTestEnd::CaptureFailed),
             MicTestPhase::Finished(MicTestEnd::Failed),
         ] {
-            assert!(!phase_text(p).is_empty());
+            assert!(!phase_text(p).tr.is_empty() && !phase_text(p).en.is_empty());
         }
     }
 
@@ -264,10 +245,12 @@ mod tests {
         let mac = cfg!(target_os = "macos");
         assert_eq!(t == CAPTURE_FAILED_MAC, mac);
         assert_eq!(t == CAPTURE_FAILED_WINDOWS, !mac);
-        assert!(!CAPTURE_FAILED_MAC.contains("Windows"));
-        assert!(CAPTURE_FAILED_MAC.contains("Sistem Ayarları"));
-        assert!(CAPTURE_FAILED_MAC.contains("İzin Ver"));
-        assert!(CAPTURE_FAILED_MAC.contains("yeniden deneyin"));
+        assert!(!CAPTURE_FAILED_MAC.tr.contains("Windows"));
+        assert!(!CAPTURE_FAILED_MAC.en.contains("Windows"));
+        assert!(CAPTURE_FAILED_MAC.tr.contains("Sistem Ayarları"));
+        assert!(CAPTURE_FAILED_MAC.tr.contains("İzin Ver"));
+        assert!(CAPTURE_FAILED_MAC.tr.contains("yeniden deneyin"));
+        assert!(CAPTURE_FAILED_MAC.en.contains("System Settings"));
     }
 
     #[test]

@@ -10,6 +10,11 @@
 use sv_core::audio::{DeviceId, DeviceInfo, Direction};
 
 use super::caps::{CURRENT, pick};
+use super::i18n::{
+    DEVICE_IS_DEFAULT, DEVICE_MISSING, DEVICE_SELECTED, DEVICE_UNNAMED, FOLLOW_DEFAULT_MAC,
+    FOLLOW_DEFAULT_WINDOWS, Lang, MISSING_WARNING_MAC, MISSING_WARNING_WINDOWS, NO_MIC_MAC,
+    NO_MIC_WINDOWS, NO_SPEAKER, Text, fill,
+};
 
 /// One entry of the combo box.
 #[derive(Clone, PartialEq, Eq)]
@@ -26,28 +31,10 @@ impl core::fmt::Debug for DeviceChoice {
     }
 }
 
-/// First entry (Windows).
-pub const FOLLOW_DEFAULT_WINDOWS: &str = "Windows varsayılanı (önerilen)";
-/// First entry (macOS trial, T015-B).
-pub const FOLLOW_DEFAULT_MAC: &str = "Sistem varsayılanı (önerilen)";
 /// First entry of this build.
-pub const FOLLOW_DEFAULT: &str = pick(CURRENT, FOLLOW_DEFAULT_WINDOWS, FOLLOW_DEFAULT_MAC);
-/// The stored device is not connected now.
-pub const MISSING: &str = "Seçili cihaz (şu an bağlı değil)";
-/// Warning for a missing stored device (Windows).
-pub const MISSING_WARNING_WINDOWS: &str = "Seçtiğiniz cihaz şu an bağlı değil. Bağlayın ya \
-da \"Windows varsayılanı\"nı seçin; yoksa ses açılamayabilir.";
-/// Warning for a missing stored device (macOS trial).
-pub const MISSING_WARNING_MAC: &str = "Seçtiğiniz cihaz şu an bağlı değil. Bağlayın ya da \
-\"Sistem varsayılanı\"nı seçin; yoksa ses açılamayabilir.";
+pub const FOLLOW_DEFAULT: Text = pick(CURRENT, FOLLOW_DEFAULT_WINDOWS, FOLLOW_DEFAULT_MAC);
 /// Warning for a missing stored device (this build).
-pub const MISSING_WARNING: &str = pick(CURRENT, MISSING_WARNING_WINDOWS, MISSING_WARNING_MAC);
-/// No microphone found (Windows).
-pub const NO_MIC_WINDOWS: &str = "Mikrofon bulunamadı. Bağlı olduğundan ve Windows gizlilik \
-ayarlarında mikrofon izninin açık olduğundan emin olun.";
-/// No microphone found (macOS trial): the permission lives in System Settings.
-pub const NO_MIC_MAC: &str = "Mikrofon bulunamadı. Bağlı olduğundan ve Sistem Ayarları → \
-Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'a izin verildiğinden emin olun.";
+pub const MISSING_WARNING: Text = pick(CURRENT, MISSING_WARNING_WINDOWS, MISSING_WARNING_MAC);
 
 /// Combo box model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,21 +48,27 @@ pub struct DeviceMenu {
 }
 
 /// Builds the menu for one direction from the last enumeration (`None`: not listed yet; the
-/// stored choice is shown without a "missing" claim).
-pub fn menu(list: Option<&[DeviceInfo]>, dir: Direction, stored: Option<&DeviceId>) -> DeviceMenu {
+/// stored choice is shown without a "missing" claim). Labels are in `lang`; device names are
+/// shown as the system gives them.
+pub fn menu(
+    list: Option<&[DeviceInfo]>,
+    dir: Direction,
+    stored: Option<&DeviceId>,
+    lang: Lang,
+) -> DeviceMenu {
     let mut choices = vec![DeviceChoice {
         id: None,
-        label: FOLLOW_DEFAULT.to_owned(),
+        label: FOLLOW_DEFAULT.get(lang).to_owned(),
     }];
     for d in list.unwrap_or(&[]).iter().filter(|d| d.direction == dir) {
         let name = d.name.expose();
         let name = if name.trim().is_empty() {
-            "Adsız cihaz"
+            DEVICE_UNNAMED.get(lang)
         } else {
             name.as_str()
         };
         let label = if d.is_default {
-            format!("{name} (şu an varsayılan)")
+            fill(DEVICE_IS_DEFAULT.get(lang), &[("name", name)])
         } else {
             name.to_owned()
         };
@@ -101,9 +94,9 @@ pub fn menu(list: Option<&[DeviceInfo]>, dir: Direction, stored: Option<&DeviceI
     choices.push(DeviceChoice {
         id: Some(stored.clone()),
         label: if list.is_some() {
-            MISSING.to_owned()
+            DEVICE_MISSING.get(lang).to_owned()
         } else {
-            "Seçili cihaz".to_owned()
+            DEVICE_SELECTED.get(lang).to_owned()
         },
     });
     DeviceMenu {
@@ -114,10 +107,10 @@ pub fn menu(list: Option<&[DeviceInfo]>, dir: Direction, stored: Option<&DeviceI
 }
 
 /// Text when no device of a direction was found.
-pub const fn none_found(dir: Direction) -> &'static str {
+pub const fn none_found(dir: Direction) -> Text {
     match dir {
         Direction::Capture => pick(CURRENT, NO_MIC_WINDOWS, NO_MIC_MAC),
-        _ => "Kulaklık/hoparlör bulunamadı.",
+        _ => NO_SPEAKER,
     }
 }
 
@@ -144,29 +137,29 @@ mod tests {
             dev("m2", "", Direction::Capture, false),
             dev("h1", "Kulaklık", Direction::Render, true),
         ];
-        let m = menu(Some(&list), Direction::Capture, None);
+        let m = menu(Some(&list), Direction::Capture, None, Lang::Tr);
         assert_eq!(m.choices.len(), 3);
-        assert_eq!(m.choices[0].label, FOLLOW_DEFAULT);
+        assert_eq!(m.choices[0].label, FOLLOW_DEFAULT.tr);
         assert_eq!(m.choices[0].id, None);
         assert_eq!(m.choices[1].label, "USB Mikrofon (şu an varsayılan)");
         assert_eq!(m.choices[2].label, "Adsız cihaz");
         assert_eq!(m.selected, 0);
         assert!(!m.missing);
         let id = DeviceId::new("m2".into());
-        let m = menu(Some(&list), Direction::Capture, Some(&id));
+        let m = menu(Some(&list), Direction::Capture, Some(&id), Lang::Tr);
         assert_eq!(m.selected, 2);
-        let r = menu(Some(&list), Direction::Render, None);
+        let r = menu(Some(&list), Direction::Render, None, Lang::Tr);
         assert_eq!(r.choices.len(), 2, "only render devices");
     }
 
     #[test]
     fn stored_device_missing_is_flagged_only_after_listing() {
         let id = DeviceId::new("gone".into());
-        let m = menu(Some(&[]), Direction::Capture, Some(&id));
+        let m = menu(Some(&[]), Direction::Capture, Some(&id), Lang::Tr);
         assert!(m.missing);
-        assert_eq!(m.choices[m.selected].label, MISSING);
+        assert_eq!(m.choices[m.selected].label, DEVICE_MISSING.tr);
         assert_eq!(m.choices[m.selected].id.as_ref(), Some(&id));
-        let m = menu(None, Direction::Capture, Some(&id));
+        let m = menu(None, Direction::Capture, Some(&id), Lang::Tr);
         assert!(!m.missing, "not listed yet: no claim");
         assert_eq!(m.selected, 1);
     }
@@ -175,12 +168,21 @@ mod tests {
     /// and System Settings, never Windows; this build picks by target.
     #[test]
     fn texts_per_platform() {
-        assert_eq!(FOLLOW_DEFAULT_WINDOWS, "Windows varsayılanı (önerilen)");
+        assert_eq!(FOLLOW_DEFAULT_WINDOWS.tr, "Windows varsayılanı (önerilen)");
         for t in [FOLLOW_DEFAULT_MAC, MISSING_WARNING_MAC, NO_MIC_MAC] {
-            assert!(!t.contains("Windows"), "{t}");
+            assert!(
+                !t.tr.contains("Windows") && !t.en.contains("Windows"),
+                "{t:?}"
+            );
         }
-        assert!(MISSING_WARNING_MAC.contains("Sistem varsayılanı"));
-        assert!(NO_MIC_MAC.contains("Sistem Ayarları"));
+        assert!(MISSING_WARNING_MAC.tr.contains("Sistem varsayılanı"));
+        assert!(
+            MISSING_WARNING_MAC
+                .en
+                .contains(FOLLOW_DEFAULT_MAC.en.split(" (").next().unwrap())
+        );
+        assert!(MISSING_WARNING_WINDOWS.en.contains("Windows default"));
+        assert!(NO_MIC_MAC.tr.contains("Sistem Ayarları"));
         let mac = cfg!(target_os = "macos");
         assert_eq!(FOLLOW_DEFAULT == FOLLOW_DEFAULT_MAC, mac);
         assert_eq!(MISSING_WARNING == MISSING_WARNING_MAC, mac);
@@ -191,8 +193,33 @@ mod tests {
     #[test]
     fn debug_hides_names_and_ids() {
         let list = [dev("SECRET-ID", "Gizli Ad", Direction::Capture, false)];
-        let m = menu(Some(&list), Direction::Capture, None);
+        let m = menu(Some(&list), Direction::Capture, None, Lang::Tr);
         let d = format!("{m:?}");
         assert!(!d.contains("SECRET") && !d.contains("Gizli"), "{d}");
+    }
+
+    /// T019: menu labels in English; device names are shown as the system gives them.
+    #[test]
+    fn english_labels() {
+        let list = [
+            dev("m1", "USB Mikrofon", Direction::Capture, true),
+            dev("m2", " ", Direction::Capture, false),
+        ];
+        let m = menu(Some(&list), Direction::Capture, None, Lang::En);
+        assert_eq!(m.choices[0].label, FOLLOW_DEFAULT.en);
+        assert_eq!(m.choices[1].label, "USB Mikrofon (current default)");
+        assert_eq!(m.choices[2].label, "Unnamed device");
+        let id = DeviceId::new("gone".into());
+        let m = menu(Some(&[]), Direction::Capture, Some(&id), Lang::En);
+        assert_eq!(
+            m.choices[m.selected].label,
+            "Selected device (not connected now)"
+        );
+        let m = menu(None, Direction::Capture, Some(&id), Lang::En);
+        assert_eq!(m.choices[m.selected].label, "Selected device");
+        assert_eq!(
+            none_found(Direction::Render).en,
+            "No headphones or speakers found."
+        );
     }
 }

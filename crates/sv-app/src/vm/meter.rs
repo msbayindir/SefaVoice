@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 
 use sv_engine::meter::LevelReading;
 
+use super::i18n::{
+    METER_ME_BLOCKED, METER_ME_MUTED, METER_ME_SILENT, METER_ME_TALKING, METER_PEER_SILENT,
+    METER_PEER_TALKING, METER_TEST_SILENT, METER_TEST_SOUND, Text,
+};
+
 /// A measurement whose counter has not moved for this long is treated as stopped.
 pub const STALE: Duration = Duration::from_millis(300);
 /// Bottom of the bar (dBFS).
@@ -89,8 +94,8 @@ pub enum Who {
 pub struct MeterLine {
     /// Bar to draw (`None`: caption only).
     pub bar: Option<MeterView>,
-    /// Caption.
-    pub text: &'static str,
+    /// Caption (resolved in the UI's language at draw time).
+    pub text: Text,
 }
 
 /// Caption and bar for a meter. `ptt_blocked`: push-to-talk mode and the key is released
@@ -100,19 +105,17 @@ pub fn line(who: Who, view: Option<MeterView>, ptt_blocked: bool) -> Option<Mete
     if who == Who::Me && v.muted {
         return Some(MeterLine {
             bar: None,
-            text: "Sesiniz: mikrofon kapalı, ses gitmiyor",
+            text: METER_ME_MUTED,
         });
     }
     let text = match (who, v.speaking) {
-        (Who::Me, true) if ptt_blocked => {
-            "Sesiniz: ses var ama gitmiyor (bas-konuş tuşu bırakıldı)"
-        }
-        (Who::Me, true) => "Sesiniz: konuşuyorsunuz",
-        (Who::Me, false) => "Sesiniz: sessiz",
-        (Who::Peer, true) => "Kardeşiniz: konuşuyor",
-        (Who::Peer, false) => "Kardeşiniz: sessiz",
-        (Who::Test, true) => "Mikrofon: ses algılanıyor",
-        (Who::Test, false) => "Mikrofon: sessiz (konuşun ya da mikrofonu kontrol edin)",
+        (Who::Me, true) if ptt_blocked => METER_ME_BLOCKED,
+        (Who::Me, true) => METER_ME_TALKING,
+        (Who::Me, false) => METER_ME_SILENT,
+        (Who::Peer, true) => METER_PEER_TALKING,
+        (Who::Peer, false) => METER_PEER_SILENT,
+        (Who::Test, true) => METER_TEST_SOUND,
+        (Who::Test, false) => METER_TEST_SILENT,
     };
     Some(MeterLine { bar: Some(v), text })
 }
@@ -195,29 +198,33 @@ mod tests {
         };
         let me_muted = line(Who::Me, v(false, true), false).unwrap();
         assert!(me_muted.bar.is_none(), "muted: no bar");
-        assert!(me_muted.text.contains("kapalı"));
+        assert!(me_muted.text.tr.contains("kapalı"));
         assert!(
             line(Who::Me, v(true, false), true)
                 .unwrap()
                 .text
+                .tr
                 .contains("gitmiyor")
         );
         assert!(
             line(Who::Me, v(true, false), false)
                 .unwrap()
                 .text
+                .tr
                 .contains("konuşuyorsunuz")
         );
         assert!(
             line(Who::Peer, v(true, false), false)
                 .unwrap()
                 .text
+                .tr
                 .contains("konuşuyor")
         );
         assert!(
             line(Who::Peer, v(false, false), false)
                 .unwrap()
                 .text
+                .tr
                 .contains("sessiz")
         );
         assert!(
@@ -226,5 +233,6 @@ mod tests {
                 .bar
                 .is_some()
         );
+        assert_eq!(me_muted.text.en, "You: microphone off, nothing is sent");
     }
 }

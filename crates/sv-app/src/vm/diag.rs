@@ -7,6 +7,13 @@ use sv_platform::message_window::ReleaseCounts;
 use sv_platform::settings_store::LoadNote;
 
 use super::format::DASH;
+use super::i18n::{
+    DIAG_ELEVATED, DIAG_HOTKEYS, DIAG_LAST_SAVE, DIAG_PTT_MODE, DIAG_PTT_SENDING, DIAG_REL_DESKTOP,
+    DIAG_REL_ELEVATED, DIAG_REL_REBIND, DIAG_REL_REG_FAILED, DIAG_REL_SESSION, DIAG_REL_WATCHDOG,
+    DIAG_SAVE_FAILED, DIAG_SAVE_OK, DIAG_SETTINGS_FILE, DIAG_TRAY, DROPPED_EVENTS, HK_FAILED,
+    HK_NONE, HK_NOT_RUNNING, HK_OK, LN_INVALID, LN_MISSING, LN_NS_RESET, LN_OK, LN_SANITIZED,
+    LN_TOO_LARGE, LN_TOO_NEW, LN_UNREADABLE, Lang, NO, NOT_IN_MAC_TRIAL, Text, YES,
+};
 
 /// Inputs (all real state).
 #[derive(Debug, Clone, Copy)]
@@ -36,84 +43,85 @@ pub struct DiagInput {
 /// One row.
 pub type Row = (&'static str, String);
 
-const fn yes_no(b: bool) -> &'static str {
-    if b { "evet" } else { "hayır" }
+const fn yes_no(b: bool) -> Text {
+    if b { YES } else { NO }
 }
 
 /// Hotkey registration text.
-pub const fn hotkey_text(i: &DiagInput) -> &'static str {
+pub const fn hotkey_text(i: &DiagInput) -> Text {
     if !i.hotkeys_offered {
-        super::caps::NOT_IN_MAC_TRIAL
+        NOT_IN_MAC_TRIAL
     } else if i.releases.is_none() {
-        "kısayol altyapısı çalışmıyor"
+        HK_NOT_RUNNING
     } else if !i.any_hotkey {
-        "atanmış kısayol yok"
+        HK_NONE
     } else if i.hotkey.registration_failed {
-        "KAYIT BAŞARISIZ — kısayollar çalışmıyor"
+        HK_FAILED
     } else {
-        "kayıtlı"
+        HK_OK
     }
 }
 
 /// Settings note text.
-pub const fn load_note_text(n: LoadNote) -> &'static str {
+pub const fn load_note_text(n: LoadNote) -> Text {
     match n {
-        LoadNote::Ok => "okundu",
-        LoadNote::Missing => "yoktu, varsayılanlar yazıldı",
-        LoadNote::Sanitized => "okundu, bazı değerler düzeltildi",
-        LoadNote::NsModeReset => "okundu, gürültü azaltma ayarı tanınmadı (Hafif)",
-        LoadNote::TooNew => "daha yeni sürümün dosyası — varsayılanlar, dosyaya dokunulmadı",
-        LoadNote::Invalid => "bozuk — varsayılanlar kullanılıyor",
-        LoadNote::TooLarge => "çok büyük — varsayılanlar kullanılıyor",
-        LoadNote::Unreadable => "erişilemedi — varsayılanlar kullanılıyor",
+        LoadNote::Ok => LN_OK,
+        LoadNote::Missing => LN_MISSING,
+        LoadNote::Sanitized => LN_SANITIZED,
+        LoadNote::NsModeReset => LN_NS_RESET,
+        LoadNote::TooNew => LN_TOO_NEW,
+        LoadNote::Invalid => LN_INVALID,
+        LoadNote::TooLarge => LN_TOO_LARGE,
+        LoadNote::Unreadable => LN_UNREADABLE,
     }
 }
 
-/// Rows of the diagnostics view.
-pub fn rows(i: &DiagInput) -> Vec<Row> {
+/// Rows of the diagnostics view in `lang`.
+pub fn rows(i: &DiagInput, lang: Lang) -> Vec<Row> {
     let n = |f: fn(&ReleaseCounts) -> u32| {
         i.releases
             .map_or_else(|| DASH.to_owned(), |r| f(&r).to_string())
     };
+    let l = |t: Text| t.get(lang);
     vec![
-        ("Kısayollar", hotkey_text(i).to_owned()),
+        (l(DIAG_HOTKEYS), l(hotkey_text(i)).to_owned()),
         (
-            "Ön plandaki program yönetici olarak çalışıyor",
+            l(DIAG_ELEVATED),
             if i.releases.is_some() {
-                yes_no(i.hotkey.elevated_foreground).to_owned()
+                l(yes_no(i.hotkey.elevated_foreground)).to_owned()
             } else {
                 DASH.to_owned()
             },
         ),
-        ("Bas-konuş kipi", yes_no(i.ptt_mode).to_owned()),
+        (l(DIAG_PTT_MODE), l(yes_no(i.ptt_mode)).to_owned()),
         (
-            "Bas-konuş şu an gönderiyor",
+            l(DIAG_PTT_SENDING),
             i.ptt_applied
                 .filter(|_| i.ptt_mode)
-                .map_or_else(|| DASH.to_owned(), |b| yes_no(b).to_owned()),
+                .map_or_else(|| DASH.to_owned(), |b| l(yes_no(b)).to_owned()),
         ),
-        ("Bas-konuş zorla bırakıldı: tuş bekçisi", n(|r| r.watchdog)),
-        ("… masaüstü değişimi (UAC)", n(|r| r.desktop_switch)),
-        ("… oturum kilidi / kapanış", n(|r| r.session_change)),
+        (l(DIAG_REL_WATCHDOG), n(|r| r.watchdog)),
+        (l(DIAG_REL_DESKTOP), n(|r| r.desktop_switch)),
+        (l(DIAG_REL_SESSION), n(|r| r.session_change)),
+        (l(DIAG_REL_ELEVATED), n(|r| r.elevated_foreground)),
+        (l(DIAG_REL_REG_FAILED), n(|r| r.registration_failed)),
+        (l(DIAG_REL_REBIND), n(|r| r.rebind)),
+        (l(DIAG_TRAY), l(yes_no(i.tray)).to_owned()),
         (
-            "… yönetici olarak çalışan program",
-            n(|r| r.elevated_foreground),
+            l(DIAG_SETTINGS_FILE),
+            l(load_note_text(i.load_note)).to_owned(),
         ),
-        ("… kısayol kaydı başarısız", n(|r| r.registration_failed)),
-        ("… kısayollar yeniden kaydedildi", n(|r| r.rebind)),
-        ("Tepsi simgesi", yes_no(i.tray).to_owned()),
-        ("Ayar dosyası", load_note_text(i.load_note).to_owned()),
         (
-            "Son ayar kaydı",
-            if i.save_failed {
-                "BAŞARISIZ"
+            l(DIAG_LAST_SAVE),
+            l(if i.save_failed {
+                DIAG_SAVE_FAILED
             } else {
-                "sorun yok"
-            }
+                DIAG_SAVE_OK
+            })
             .to_owned(),
         ),
         (
-            "Gösterilemeyen bildirim",
+            l(DROPPED_EVENTS),
             i.dropped_events
                 .map_or_else(|| DASH.to_owned(), |n| n.to_string()),
         ),
@@ -158,7 +166,7 @@ mod tests {
             registration_failed: 2,
             rebind: 5,
         });
-        let r = rows(&i);
+        let r = rows(&i, Lang::Tr);
         assert_eq!(value(&r, "Bas-konuş zorla bırakıldı: tuş bekçisi"), "3");
         assert_eq!(value(&r, "… masaüstü değişimi (UAC)"), "1");
         assert_eq!(value(&r, "… oturum kilidi / kapanış"), "0");
@@ -171,7 +179,7 @@ mod tests {
     fn without_platform_thread_counters_are_dashes() {
         let mut i = base();
         i.releases = None;
-        let r = rows(&i);
+        let r = rows(&i, Lang::Tr);
         assert_eq!(value(&r, "Kısayollar"), "kısayol altyapısı çalışmıyor");
         assert_eq!(value(&r, "Bas-konuş zorla bırakıldı: tuş bekçisi"), DASH);
         assert_eq!(
@@ -187,8 +195,12 @@ mod tests {
         i.releases = None;
         i.hotkeys_offered = false;
         assert_eq!(
-            value(&rows(&i), "Kısayollar"),
-            crate::vm::caps::NOT_IN_MAC_TRIAL
+            value(&rows(&i, Lang::Tr), "Kısayollar"),
+            NOT_IN_MAC_TRIAL.tr
+        );
+        assert_eq!(
+            value(&rows(&i, Lang::En), DIAG_HOTKEYS.en),
+            NOT_IN_MAC_TRIAL.en
         );
     }
 
@@ -197,7 +209,7 @@ mod tests {
         let mut i = base();
         i.hotkey.registration_failed = true;
         i.hotkey.elevated_foreground = true;
-        let r = rows(&i);
+        let r = rows(&i, Lang::Tr);
         assert_eq!(
             value(&r, "Kısayollar"),
             "KAYIT BAŞARISIZ — kısayollar çalışmıyor"
@@ -208,17 +220,38 @@ mod tests {
         );
         assert_eq!(value(&r, "Bas-konuş şu an gönderiyor"), "hayır");
         i.ptt_mode = false;
-        assert_eq!(value(&rows(&i), "Bas-konuş şu an gönderiyor"), DASH);
+        assert_eq!(
+            value(&rows(&i, Lang::Tr), "Bas-konuş şu an gönderiyor"),
+            DASH
+        );
         i.any_hotkey = false;
         i.hotkey.registration_failed = false;
-        assert_eq!(value(&rows(&i), "Kısayollar"), "atanmış kısayol yok");
+        assert_eq!(
+            value(&rows(&i, Lang::Tr), "Kısayollar"),
+            "atanmış kısayol yok"
+        );
         i.load_note = LoadNote::Invalid;
         i.save_failed = true;
-        let r = rows(&i);
+        let r = rows(&i, Lang::Tr);
         assert_eq!(
             value(&r, "Ayar dosyası"),
             "bozuk — varsayılanlar kullanılıyor"
         );
         assert_eq!(value(&r, "Son ayar kaydı"), "BAŞARISIZ");
+    }
+
+    /// T019: the same rows in English (labels and words), numbers unchanged.
+    #[test]
+    fn english_rows() {
+        let mut i = base();
+        i.load_note = LoadNote::TooLarge;
+        let r = rows(&i, Lang::En);
+        assert_eq!(r.len(), rows(&i, Lang::Tr).len());
+        assert_eq!(value(&r, "Shortcuts"), "registered");
+        assert_eq!(value(&r, "Push-to-talk mode"), "yes");
+        assert_eq!(value(&r, "Push-to-talk sending now"), "no");
+        assert_eq!(value(&r, "Settings file"), "too large — defaults in use");
+        assert_eq!(value(&r, "Last settings save"), "no problem");
+        assert_eq!(value(&r, "… desktop switch (UAC)"), "0");
     }
 }

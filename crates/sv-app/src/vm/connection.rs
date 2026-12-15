@@ -3,36 +3,27 @@
 use sv_core::engine::SessionState;
 use sv_engine::session::{DroppedCode, SessionEvent};
 
+use super::i18n::{
+    NEW_INVITE_GUIDE_PAIRED, NEW_INVITE_GUIDE_UNPAIRED, STATE_AUTHENTICATING, STATE_CONNECTED,
+    STATE_CONNECTING, STATE_IDLE, STATE_LISTENING, STATE_NEW_INVITE, STATE_PROVISIONAL,
+    STATE_RECONNECTING, STATE_RINGING_IN, STATE_RINGING_OUT, Text,
+};
+
 /// State line.
-pub const fn state_text(s: SessionState) -> &'static str {
+pub const fn state_text(s: SessionState) -> Text {
     match s {
-        SessionState::Idle => "Boşta",
-        SessionState::Listening => "Oda açık: davet bekleniyor",
-        SessionState::Connecting => "Bağlanıyor…",
-        SessionState::Authenticating => "Doğrulanıyor…",
-        SessionState::ConnectedProvisional => "Bağlandı (eşleşme onayı bekleniyor)",
-        SessionState::Connected => "Görüşmede",
-        SessionState::Reconnecting => "Yeniden bağlanıyor…",
-        SessionState::NewInviteRequired => "Yeni davet gerekli",
-        SessionState::Ringing { incoming: true } => "Gelen arama",
-        SessionState::Ringing { incoming: false } => "Çalıyor…",
+        SessionState::Idle => STATE_IDLE,
+        SessionState::Listening => STATE_LISTENING,
+        SessionState::Connecting => STATE_CONNECTING,
+        SessionState::Authenticating => STATE_AUTHENTICATING,
+        SessionState::ConnectedProvisional => STATE_PROVISIONAL,
+        SessionState::Connected => STATE_CONNECTED,
+        SessionState::Reconnecting => STATE_RECONNECTING,
+        SessionState::NewInviteRequired => STATE_NEW_INVITE,
+        SessionState::Ringing { incoming: true } => STATE_RINGING_IN,
+        SessionState::Ringing { incoming: false } => STATE_RINGING_OUT,
     }
 }
-
-/// T016-B: incoming call view (callee). No audio flows before "Kabul et".
-pub const INCOMING_CALL: &str = "Eşleşmiş kardeşiniz arıyor. Siz kabul etmeden ses başlamaz.";
-/// T016-B: outgoing call view (caller) while the other side rings.
-pub const CALLER_RINGING: &str = "Çalıyor… Karşı tarafın kabul etmesi bekleniyor.";
-/// T016-B: idle line while standby is active (setting on and paired). Review L5c: it only
-/// rings when the other side runs a current version (an older build cannot ring).
-pub const STANDBY_ON: &str = "Hazır bekleniyor: eşleştiğiniz kişi arayınca çalar (onda da \
-güncel sürüm olmalı).";
-/// T016-B button labels.
-pub const ACCEPT_LABEL: &str = "Kabul et";
-/// "Reject" button.
-pub const REJECT_LABEL: &str = "Reddet";
-/// "Give up" button (caller while ringing).
-pub const CANCEL_RING_LABEL: &str = "Vazgeç";
 
 /// T016-B: ask for the user's attention (window to front + attention request) only on
 /// *entry* into an incoming ring (one shot per call).
@@ -51,30 +42,6 @@ pub const ACCEPT_ARM_DELAY: std::time::Duration = std::time::Duration::from_mill
 pub fn accept_armed(shown_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     shown_at.is_some_and(|t| now.saturating_duration_since(t) >= ACCEPT_ARM_DELAY)
 }
-
-/// Reconnect indicator (only while reconnecting).
-pub const RECONNECTING: &str = "Bağlantı koptu; otomatik olarak yeniden bağlanılıyor. \
-Ses birkaç saniye kesilebilir.";
-
-/// Guidance after the reconnect window ran out.
-pub const NEW_INVITE_GUIDE_PAIRED: &str = "Bağlantı yeniden kurulamadı. Önce \"Kardeşimi ara\" \
-ile tekrar deneyin (ikiniz de basın). Olmazsa yeni bir davet oluşturup kardeşinize gönderin.";
-/// Same, without a pairing.
-pub const NEW_INVITE_GUIDE_UNPAIRED: &str =
-    "Bağlantı kurulamadı. Yeni bir davet oluşturup kardeşinize gönderin.";
-
-/// Warning shown next to every invite / response code.
-pub const INVITE_HAS_ADDRESS: &str =
-    "Davet kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız kardeşinizle paylaşın.";
-
-/// T016-C: explanation under the address-code controls (paired-call section).
-pub const ADDRESS_CODE_HINT: &str = "Eşleştiğiniz kişiye ulaşılamıyorsa (ör. modemin dış \
-adresi değiştiyse) bir taraf adres kodu oluşturup diğerine gönderir. Kod yalnız adres içerir; \
-kimliği yine kayıtlı anahtar doğrular.";
-
-/// T016-C: warning next to this side's address code.
-pub const ADDRESS_CODE_HAS_ADDRESS: &str =
-    "Adres kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız eşleştiğiniz kişiye gönderin.";
 
 /// Which actions the connection screen offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,7 +62,7 @@ pub struct ConnActions {
     /// Forget peer / renew identity (destructive; confirmed separately).
     pub trust_changes: bool,
     /// Guidance text (`NewInviteRequired`).
-    pub guide: Option<&'static str>,
+    pub guide: Option<Text>,
 }
 
 /// Actions for a state. `has_session`: the session was started (before the first network
@@ -160,6 +127,10 @@ pub fn recovered_code_event(code: DroppedCode, state: SessionState) -> Option<Se
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::vm::i18n::{
+        ADDRESS_CODE_HAS_ADDRESS, ADDRESS_CODE_HINT, CALLER_RINGING, INCOMING_CALL,
+        INVITE_HAS_ADDRESS, STANDBY_ON,
+    };
     use sv_core::redact::SecretString;
 
     const ALL: [SessionState; 10] = [
@@ -185,7 +156,7 @@ mod tests {
             assert!(!(a.hang_up && a.create_or_join), "{s:?}");
             assert_eq!(a.reconnect_now, s == SessionState::Reconnecting);
             assert_eq!(a.guide.is_some(), s == SessionState::NewInviteRequired);
-            assert!(!state_text(s).is_empty());
+            assert!(!state_text(s).tr.is_empty() && !state_text(s).en.is_empty());
             assert!(!(a.answer && (a.hang_up || a.create_or_join)), "{s:?}");
         }
         // T016-B: the callee answers (accept/reject), the caller can give up; neither can
@@ -289,27 +260,34 @@ mod tests {
                 );
             }
         }
-        assert!(INCOMING_CALL.contains("kabul etmeden ses başlamaz"));
-        assert!(!INCOMING_CALL.contains("Windows"));
-        assert!(!CALLER_RINGING.contains("Windows"));
+        assert!(INCOMING_CALL.tr.contains("kabul etmeden ses başlamaz"));
+        assert!(
+            INCOMING_CALL
+                .en
+                .contains("No audio starts until you accept")
+        );
+        assert!(!INCOMING_CALL.tr.contains("Windows"));
+        assert!(!CALLER_RINGING.tr.contains("Windows"));
     }
 
     #[test]
     fn invite_warning_mentions_the_ip_address() {
-        assert!(INVITE_HAS_ADDRESS.contains("IP"));
+        assert!(INVITE_HAS_ADDRESS.tr.contains("IP"));
+        assert!(INVITE_HAS_ADDRESS.en.contains("IP"));
     }
 
     /// T016-C: the address-code texts say what the code holds and that the key still decides.
     #[test]
     fn address_code_texts() {
         assert_eq!(
-            ADDRESS_CODE_HINT,
+            ADDRESS_CODE_HINT.tr,
             "Eşleştiğiniz kişiye ulaşılamıyorsa (ör. modemin dış adresi değiştiyse) bir taraf \
              adres kodu oluşturup diğerine gönderir. Kod yalnız adres içerir; kimliği yine \
              kayıtlı anahtar doğrular."
         );
-        assert!(ADDRESS_CODE_HAS_ADDRESS.contains("IP"));
-        assert!(!ADDRESS_CODE_HINT.contains("Windows"));
+        assert!(ADDRESS_CODE_HAS_ADDRESS.tr.contains("IP"));
+        assert!(ADDRESS_CODE_HAS_ADDRESS.en.contains("IP"));
+        assert!(!ADDRESS_CODE_HINT.tr.contains("Windows"));
     }
 
     /// Review L5a/L5c.
@@ -324,7 +302,8 @@ mod tests {
         ));
         assert!(accept_armed(Some(t), t + ACCEPT_ARM_DELAY));
         assert!(ACCEPT_ARM_DELAY <= std::time::Duration::from_secs(1));
-        assert!(STANDBY_ON.contains("güncel sürüm"));
-        assert!(!STANDBY_ON.contains("Windows"));
+        assert!(STANDBY_ON.tr.contains("güncel sürüm"));
+        assert!(STANDBY_ON.en.contains("current version"));
+        assert!(!STANDBY_ON.tr.contains("Windows"));
     }
 }

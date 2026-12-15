@@ -186,7 +186,9 @@ mod win {
     use sv_platform::power::PowerEvent;
     use sv_platform::raw_input::{KeyBindings, Slot};
     use sv_platform::settings_store::SettingsFile;
-    use sv_platform::tray::{TrayItem, TrayState};
+    use sv_platform::tray::{TrayItem, TrayLabels, TrayState};
+
+    use crate::vm::i18n as tx;
 
     use super::UiActions;
 
@@ -316,6 +318,15 @@ mod win {
                 out: writer,
                 pending: pending.clone(),
             };
+            // T019: tray menu texts in the language at launch (the menu is not relabelled
+            // when the language is changed later in this run).
+            let lang = tx::resolve(file.settings.ui.language, crate::app::os_lang());
+            let _ = sv_platform::tray::set_labels(TrayLabels {
+                show: lang.t(tx::TRAY_SHOW).to_owned(),
+                mute: lang.t(tx::MUTE).to_owned(),
+                deafen: lang.t(tx::TRAY_DEAFEN).to_owned(),
+                quit: lang.t(tx::TRAY_QUIT).to_owned(),
+            });
             let cfg = PlatformConfig {
                 bindings: KeyBindings::from_settings(voice),
                 ll_hook: file.platform.ll_hook_fallback,

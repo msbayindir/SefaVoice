@@ -19,6 +19,13 @@ use std::time::{Duration, Instant};
 use sv_core::settings::{Hotkey, VoiceSettings};
 use sv_platform::settings_store::hotkey_is_valid;
 
+use super::i18n::{
+    KEY_BACKSPACE, KEY_DOWN, KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_MOUSE_MIDDLE,
+    KEY_MOUSE_N, KEY_MOUSE_SIDE1, KEY_MOUSE_SIDE2, KEY_OTHER, KEY_RALT, KEY_RCTRL, KEY_RIGHT,
+    KEY_RSHIFT, KEY_SPACE, KEY_UP, Lang, MOVED_FROM_OTHER, PTT_NEEDS_KEY, REFUSE_KEY,
+    REFUSE_LEFT_RIGHT, REFUSE_WIN, SLOT_DEAFEN, SLOT_MUTE, SLOT_PTT, Text, fill,
+};
+
 /// Waiting for a key gives up after this long.
 pub const ASSIGN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -35,11 +42,11 @@ pub enum KeySlot {
 
 impl KeySlot {
     /// Slot name in the window.
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self) -> Text {
         match self {
-            Self::Ptt => "Bas-konuş tuşu",
-            Self::Mute => "Mikrofonu kapat/aç kısayolu",
-            Self::Deafen => "Sesi kapat/aç (sağırlaştır) kısayolu",
+            Self::Ptt => SLOT_PTT,
+            Self::Mute => SLOT_MUTE,
+            Self::Deafen => SLOT_DEAFEN,
         }
     }
 
@@ -95,7 +102,7 @@ pub enum AssignOutcome {
     /// Cancelled with Escape.
     Cancelled,
     /// Refused; keep waiting. Text explains why.
-    Refused(&'static str),
+    Refused(Text),
     /// Nothing pressed in time.
     TimedOut,
 }
@@ -114,15 +121,6 @@ impl core::fmt::Debug for AssignOutcome {
         }
     }
 }
-
-/// Refusal texts.
-pub const REFUSE_LEFT_RIGHT: &str =
-    "Sol ve sağ fare tuşu atanamaz. Orta tuş ya da yan tuşlardan birini deneyin.";
-/// Layout-dependent or unknown key.
-pub const REFUSE_KEY: &str =
-    "Bu tuş atanamaz. Bir harf, rakam, F tuşu, Ctrl/Shift/Alt ya da fare yan tuşu deneyin.";
-/// Windows key.
-pub const REFUSE_WIN: &str = "Windows tuşu atanamaz.";
 
 /// Waiting state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -185,12 +183,9 @@ impl KeyAssign {
     }
 }
 
-/// Note shown when the key was taken from another slot.
-pub const MOVED_FROM_OTHER: &str = "Bu tuş başka bir kısayolda kullanılıyordu; oradan kaldırıldı.";
-
 /// Writes an assignment into the settings. A key used by another slot is removed there
 /// (`Some(note)`). Mirrors `settings_store::sanitize_hotkeys` (one key, one slot).
-pub fn apply(v: &mut VoiceSettings, slot: KeySlot, key: Hotkey) -> Option<&'static str> {
+pub fn apply(v: &mut VoiceSettings, slot: KeySlot, key: Hotkey) -> Option<Text> {
     let mut moved = false;
     for other in SLOTS {
         if other != slot && other.get(v) == Some(key) {
@@ -211,11 +206,8 @@ pub fn clear(v: &mut VoiceSettings, slot: KeySlot) {
     }
 }
 
-/// PTT on needs a key first.
-pub const PTT_NEEDS_KEY: &str = "Önce bir bas-konuş tuşu atayın.";
-
 /// PTT on/off switch.
-pub fn set_ptt_enabled(v: &mut VoiceSettings, on: bool) -> Result<(), &'static str> {
+pub fn set_ptt_enabled(v: &mut VoiceSettings, on: bool) -> Result<(), Text> {
     if on && v.ptt_key.is_none() {
         return Err(PTT_NEEDS_KEY);
     }
@@ -274,43 +266,45 @@ pub fn vk_from_key_name(name: &str) -> Option<u16> {
     Some(vk)
 }
 
-/// Display name of a key (window only; never logged).
-pub fn hotkey_label(k: Hotkey) -> String {
+/// Display name of a key in `lang` (window only; never logged). Names that are the same in
+/// both languages (letters, digits, F keys, Tab, Enter, Ctrl …) are written here as they are.
+pub fn hotkey_label(k: Hotkey, lang: Lang) -> String {
+    let l = |t: Text| t.get(lang).to_owned();
     match k {
-        Hotkey::Mouse(3) => "Fare orta tuşu".to_owned(),
-        Hotkey::Mouse(4) => "Fare yan tuşu 1 (geri)".to_owned(),
-        Hotkey::Mouse(5) => "Fare yan tuşu 2 (ileri)".to_owned(),
-        Hotkey::Mouse(n) => format!("Fare tuşu {n}"),
+        Hotkey::Mouse(3) => l(KEY_MOUSE_MIDDLE),
+        Hotkey::Mouse(4) => l(KEY_MOUSE_SIDE1),
+        Hotkey::Mouse(5) => l(KEY_MOUSE_SIDE2),
+        Hotkey::Mouse(n) => fill(KEY_MOUSE_N.get(lang), &[("n", &n.to_string())]),
         Hotkey::Keyboard(vk) => match vk {
             0x30..=0x39 | 0x41..=0x5A => char::from(u8::try_from(vk).unwrap_or(b'?')).to_string(),
             0x70..=0x87 => format!("F{}", vk - 0x6F),
-            0x20 => "Boşluk".to_owned(),
+            0x20 => l(KEY_SPACE),
             0x09 => "Tab".to_owned(),
             0x0D => "Enter".to_owned(),
-            0x08 => "Geri silme".to_owned(),
+            0x08 => l(KEY_BACKSPACE),
             0x2D => "Insert".to_owned(),
             0x2E => "Delete".to_owned(),
             0x24 => "Home".to_owned(),
             0x23 => "End".to_owned(),
             0x21 => "Page Up".to_owned(),
             0x22 => "Page Down".to_owned(),
-            0x25 => "Sol ok".to_owned(),
-            0x26 => "Yukarı ok".to_owned(),
-            0x27 => "Sağ ok".to_owned(),
-            0x28 => "Aşağı ok".to_owned(),
+            0x25 => l(KEY_LEFT),
+            0x26 => l(KEY_UP),
+            0x27 => l(KEY_RIGHT),
+            0x28 => l(KEY_DOWN),
             0x10 => "Shift".to_owned(),
             0x11 => "Ctrl".to_owned(),
             0x12 => "Alt".to_owned(),
-            0xA0 => "Sol Shift".to_owned(),
-            0xA1 => "Sağ Shift".to_owned(),
-            0xA2 => "Sol Ctrl".to_owned(),
-            0xA3 => "Sağ Ctrl".to_owned(),
-            0xA4 => "Sol Alt".to_owned(),
-            0xA5 => "Sağ Alt (AltGr)".to_owned(),
+            0xA0 => l(KEY_LSHIFT),
+            0xA1 => l(KEY_RSHIFT),
+            0xA2 => l(KEY_LCTRL),
+            0xA3 => l(KEY_RCTRL),
+            0xA4 => l(KEY_LALT),
+            0xA5 => l(KEY_RALT),
             0x14 => "Caps Lock".to_owned(),
             0x90 => "Num Lock".to_owned(),
             0x91 => "Scroll Lock".to_owned(),
-            other => format!("Tuş 0x{other:02X}"),
+            other => fill(KEY_OTHER.get(lang), &[("code", &format!("{other:02X}"))]),
         },
     }
 }
@@ -469,13 +463,30 @@ mod tests {
             let vk = vk_from_key_name(n).unwrap();
             assert!(hotkey_is_valid(Hotkey::Keyboard(vk)), "{n}");
             assert!(
-                !hotkey_label(Hotkey::Keyboard(vk)).starts_with("Tuş 0x"),
+                !hotkey_label(Hotkey::Keyboard(vk), Lang::Tr).starts_with("Tuş 0x"),
+                "{n}"
+            );
+            assert!(
+                !hotkey_label(Hotkey::Keyboard(vk), Lang::En).starts_with("Key 0x"),
                 "{n}"
             );
         }
-        assert_eq!(hotkey_label(Hotkey::Keyboard(0x70)), "F1");
-        assert_eq!(hotkey_label(Hotkey::Keyboard(0x41)), "A");
-        assert_eq!(hotkey_label(Hotkey::Mouse(4)), "Fare yan tuşu 1 (geri)");
+        assert_eq!(hotkey_label(Hotkey::Keyboard(0x70), Lang::Tr), "F1");
+        assert_eq!(hotkey_label(Hotkey::Keyboard(0x41), Lang::Tr), "A");
+        assert_eq!(
+            hotkey_label(Hotkey::Mouse(4), Lang::Tr),
+            "Fare yan tuşu 1 (geri)"
+        );
+        // T019: English names; formatted names keep their number.
+        assert_eq!(
+            hotkey_label(Hotkey::Mouse(4), Lang::En),
+            "Mouse side button 1 (back)"
+        );
+        assert_eq!(hotkey_label(Hotkey::Mouse(7), Lang::Tr), "Fare tuşu 7");
+        assert_eq!(hotkey_label(Hotkey::Mouse(7), Lang::En), "Mouse button 7");
+        assert_eq!(hotkey_label(Hotkey::Keyboard(0x07), Lang::Tr), "Tuş 0x07");
+        assert_eq!(hotkey_label(Hotkey::Keyboard(0xFE), Lang::En), "Key 0xFE");
+        assert_eq!(hotkey_label(Hotkey::Keyboard(0x20), Lang::En), "Space");
     }
 
     #[test]

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sv_core::pipeline::NsMode;
-use sv_core::settings::{Hotkey, SETTINGS_VERSION, Settings};
+use sv_core::settings::{Hotkey, SETTINGS_VERSION, Settings, UiLanguage};
 
 /// Settings file name.
 pub const FILE_NAME: &str = "settings.toml";
@@ -264,6 +264,17 @@ pub fn parse(text: &str) -> Loaded {
                 .and_then(NsMode::from_known_stored_name)
                 .is_none()
         });
+    // T019: an unknown interface language (hand edit, newer build, wrong type) loads as
+    // `Auto` without invalidating the file; it is reported with the existing "values were
+    // corrected" note. A file without the field (older than T019) is simply `Auto`.
+    let language_unknown = table
+        .get("ui")
+        .and_then(|v| v.get("language"))
+        .is_some_and(|l| {
+            l.as_str()
+                .and_then(UiLanguage::from_known_stored_name)
+                .is_none()
+        });
     let Ok(mut file) = table.try_into::<SettingsFile>() else {
         return defaults(LoadNote::Invalid, false);
     };
@@ -272,6 +283,9 @@ pub fn parse(text: &str) -> Loaded {
     } else {
         LoadNote::Ok
     };
+    if language_unknown {
+        note = LoadNote::Sanitized;
+    }
     if file.settings.validate().is_err() {
         file.settings = file.settings.sanitized();
         note = LoadNote::Sanitized;
@@ -699,6 +713,68 @@ mod tests {
         assert_eq!(both.note, LoadNote::Sanitized);
         assert_eq!(both.file.settings.voice.ns_mode, NsMode::Light);
         assert_eq!(both.file.settings.voice.ptt_key, None);
+    }
+
+    /// T019: the interface language round-trips; a file without it (older than T019) reads as
+    /// `Auto` with no note; an unknown or wrongly typed value reads as `Auto` with the existing
+    /// "values corrected" note and the rest of the file is kept; an older build (no `language`
+    /// field) still reads a new file.
+    #[test]
+    fn ui_language_round_trip_old_file_and_unknown_value() {
+        for l in [UiLanguage::Auto, UiLanguage::Tr, UiLanguage::En] {
+            let mut f = SettingsFile::default();
+            f.settings.ui.language = l;
+            f.settings.ui.close_to_tray = true;
+            let text = to_text(&f).unwrap();
+            let back = parse(&text);
+            assert_eq!(back.note, LoadNote::Ok, "{l:?}");
+            assert_eq!(back.file, f, "{l:?}");
+        }
+        let old = parse("version = 1\n[ui]\nclose_to_tray = true\n");
+        assert_eq!(old.note, LoadNote::Ok);
+        assert_eq!(old.file.settings.ui.language, UiLanguage::Auto);
+        assert!(old.file.settings.ui.close_to_tray);
+        let empty = parse("");
+        assert_eq!(empty.note, LoadNote::Ok);
+        assert_eq!(empty.file.settings.ui.language, UiLanguage::Auto);
+        for bad in [
+            "\"De\"",
+            "\"en\"",
+            "\"\"",
+            "\"Turkish\"",
+            "1",
+            "true",
+            "[\"En\"]",
+            "{ a = 1 }",
+        ] {
+            let l = parse(&format!(
+                "version = 1\n[voice]\ndtx = true\n[ui]\nlanguage = {bad}\nclose_to_tray = true\n"
+            ));
+            assert_eq!(l.note, LoadNote::Sanitized, "{bad}");
+            assert_eq!(l.file.settings.ui.language, UiLanguage::Auto, "{bad}");
+            assert!(l.file.settings.ui.close_to_tray, "{bad}: rest of file kept");
+            assert!(l.file.settings.voice.dtx, "{bad}: rest of file kept");
+            assert!(!l.read_only, "{bad}");
+        }
+        // An older build (UI settings without `language`) ignores the new field.
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct OldUi {
+            start_hidden: bool,
+            close_to_tray: bool,
+        }
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct OldFile {
+            ui: OldUi,
+        }
+        let mut f = SettingsFile::default();
+        f.settings.ui.language = UiLanguage::En;
+        f.settings.ui.start_hidden = true;
+        let text = to_text(&f).unwrap();
+        assert!(text.contains("language = \"En\""), "{text}");
+        let old: OldFile = toml::from_str(&text).unwrap();
+        assert!(old.ui.start_hidden && !old.ui.close_to_tray);
     }
 
     #[test]
