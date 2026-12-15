@@ -61,6 +61,7 @@ pub const fn load_note_text(n: LoadNote) -> &'static str {
         LoadNote::Ok => "okundu",
         LoadNote::Missing => "yoktu, varsayılanlar yazıldı",
         LoadNote::Sanitized => "okundu, bazı değerler düzeltildi",
+        LoadNote::NsModeReset => "okundu, gürültü azaltma ayarı tanınmadı (Hafif)",
         LoadNote::TooNew => "daha yeni sürümün dosyası — varsayılanlar, dosyaya dokunulmadı",
         LoadNote::Invalid => "bozuk — varsayılanlar kullanılıyor",
         LoadNote::TooLarge => "çok büyük — varsayılanlar kullanılıyor",

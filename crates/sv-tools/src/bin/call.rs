@@ -83,7 +83,9 @@ KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
                              algilayici gudumlu kapi)+AGC2+limiter; strong gonderen yola
                              ~10 ms ek gecikme ekler (480 ornek ileri bakis).
                              Ozet satirlari: max_at_frame/max_at_ms = en uzun karenin
-                             goruldugu ~100 ms'lik yoklama araligi; slow_ge_4096us /
+                             goruldugu yoklama araligi (normalde ~100 ms; en uzun kare
+                             1 s'lik isinmadaysa aralik isinmanin tamamidir, ornegin
+                             0..50 / 0..1001); slow_ge_4096us /
                              slow_ge_8192us = o sureyi asan kare sayisi (5 ms ustu ikisinin
                              arasindadir; histogram kovalari 2'nin kuvvetidir).
                              Esanlamlilar: ham = raw, hafif = light, guclu = strong
@@ -282,6 +284,16 @@ fn ns_label(ns: Option<NsMode>) -> &'static str {
         Some(NsMode::Raw) => "raw (zincir Ham kipte: motorlar calisir, cikis gecikmeli ham ses)",
         Some(NsMode::Light | NsMode::High) => "light (sonora HPF+NS+AGC2+limiter)",
         Some(NsMode::Strong) => "strong (Guclu: sonora NS VeryHigh + VAD kapisi, AGC2, limiter)",
+    }
+}
+
+/// `--ns` kipinin kısa adı (`summary.a.ns mode=`).
+const fn ns_short(ns: Option<NsMode>) -> &'static str {
+    match ns {
+        None => "none",
+        Some(NsMode::Raw) => "raw",
+        Some(NsMode::Light | NsMode::High) => "light",
+        Some(NsMode::Strong) => "strong",
     }
 }
 
@@ -520,7 +532,9 @@ fn frames_at_least(h: &sv_core::metrics::HistogramSnapshot, lower_us: u32) -> u6
 /// En uzun kare süresinin (histogram `max_us`) hangi aralıkta görüldüğü: araç, görüşme döngüsünde
 /// ~100 ms'de bir anlık görüntü alır; `max_us` arttığında o aralığın kare sayısı ve geçen süresi
 /// kaydedilir. Sıcak yolda hiçbir şey değişmez (yalnız mevcut atomik sayaçlar okunur); çözünürlük
-/// bir yoklama aralığıdır (~100 ms ≈ 5 kare).
+/// bir yoklama aralığıdır (~100 ms ≈ 5 kare). İstisna: ilk aralık 1 s'lik ısınmanın tamamıdır
+/// (ilk gözlem ısınma bitince yapılır); en uzun kare ısınmadaysa aralık `0..~50` kare /
+/// `0..~1000` ms çıkar, yani o durumda konum yalnız "ısınma sırasında" diye bilinir.
 #[derive(Debug, Clone, Copy, Default)]
 struct PeakWindow {
     max_us: u64,
@@ -766,6 +780,9 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
             .map_err(|e| format!("B pipeline: {e}"))?;
 
     let log = Arc::new(LatencyLog::new());
+    // A'nın gönderen zincirinde gürültü azaltma aşaması kuruldu ve zincir pipeline'a gönderildi
+    // mi (araç tarafı bilgi; `summary.a.ns` satırı ve testler için).
+    let mut ns_attached = false;
     if a.latency || a.ns.is_some() {
         let mut chain = TxChain::new();
         if a.latency {
@@ -786,12 +803,14 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
             populate_tx_chain(&mut chain, &DspConfig::default(), &DspControl::new(mode))
                 .map_err(|e| format!("dsp zinciri: {e}"))?;
         }
+        let has_ns = chain.noise_suppressor.is_some();
         if pa
             .send(PipelineCommand::ReplaceTxChain(Box::new(chain)))
             .is_err()
         {
             return Err("gonderen zinciri kurulamadi".into());
         }
+        ns_attached = has_ns;
     }
     eprintln!("call: gurultu azaltma (A gonderen): {}", ns_label(a.ns));
 
@@ -887,6 +906,10 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
     let secs = t0.elapsed().as_secs_f64();
     let p1 = ta.path_stats();
     let mut totals = Totals::new();
+    totals.lines.push(format!(
+        "summary.a.ns mode={} noise_suppressor_attached={ns_attached}",
+        ns_short(a.ns)
+    ));
     {
         let pa = ctl_a.pipeline().ok_or("A pipeline yok")?;
         let s1 = pa.snapshot();
@@ -1498,6 +1521,13 @@ mod tests {
 
     /// `--ns raw|light` (T008): DSP zinciri bağlıyken tam yol yapısal olarak sağlam (yeniden
     /// başlatma yok, B çalıyor). CLEAN release'de `--expect-clean` ile denetlenir.
+    ///
+    /// CPU yüküne dayanıklı (T008-B1 metin): debug derlemede `Hafif` ve `Güçlü` motorları her
+    /// blokta birlikte çalışır; paralel test yükünde A'nın gönderen iş parçacığı süre aşınca
+    /// daha az kare gönderir. B'nin çaldığı kare sayısı bu yüzden mutlak bir sayıyla değil,
+    /// A'nın gerçekten gönderdiğiyle karşılaştırılır (≥ %80: yolda kayıp yok, gelen ses
+    /// çalınıyor). Alt sınır: A en az 50 kare (1 s ses; 3 s'lik çağrının üçte biri) göndermiş
+    /// olmalı — neredeyse hiç göndermeyen bir çağrı oranla geçemez.
     #[test]
     fn local_fake_call_with_ns_chain_reaches_b() {
         for mode in ["light", "raw"] {
@@ -1505,23 +1535,37 @@ mod tests {
         }
     }
 
+    fn field(text: &str, line: &str, key: &str) -> u64 {
+        text.split(line)
+            .nth(1)
+            .and_then(|r| r.split(&format!(" {key}=")).nth(1))
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{line} {key}: {text}"))
+    }
+
     fn local_fake_call_with_ns(mode: &str) {
         let t = run_local_blocking(&fake_args(&["--secs", "3", "--ns", mode]));
         let text = t.lines.join("\n");
+        assert!(
+            text.contains(&format!(
+                "summary.a.ns mode={mode} noise_suppressor_attached=true"
+            )),
+            "chain not attached: {text}"
+        );
         assert!(
             text.split("restarts=")
                 .skip(1)
                 .all(|r| r.split_whitespace().next() == Some("0")),
             "{text}"
         );
-        let played: u64 = text
-            .split("summary.b.rx frames=")
-            .nth(1)
-            .and_then(|r| r.split(" played=").nth(1))
-            .and_then(|r| r.split_whitespace().next())
-            .and_then(|n| n.parse().ok())
-            .unwrap();
-        assert!(played > 80, "{text}");
+        let sent = field(&text, "summary.a.tx", "frames");
+        let played = field(&text, "summary.b.rx", "played");
+        assert!(sent >= 50, "A sent almost nothing ({sent}): {text}");
+        assert!(
+            played * 10 >= sent * 8,
+            "B played {played} of {sent} sent: {text}"
+        );
     }
 
     /// Sahte 30 ms kabloyla ağızdan-kulağa ölçümü: sonuç kablo + pipeline gecikmesi

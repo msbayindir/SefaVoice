@@ -32,8 +32,8 @@ use sv_dsp::chain::{
 };
 use sv_dsp::sonora_stage::{SONORA_NS_LATENCY, SonoraHpf, SonoraNs, SonoraNsLevel};
 use sv_dsp::strong::{
-    EXPANDER_FLOOR_DB, EXPANDER_FLOOR_GAIN, HOLD_SAMPLES, RELEASE_SAMPLES, STRONG_NS_LATENCY,
-    StrongNs, StrongParams, VAD_INPUT_SCALE, VAD_OPEN_PROBABILITY,
+    EXPANDER_FLOOR_DB, EXPANDER_FLOOR_GAIN, Expander, HOLD_SAMPLES, RELEASE_SAMPLES,
+    STRONG_NS_LATENCY, StrongNs, StrongParams, VAD_INPUT_SCALE, VAD_OPEN_PROBABILITY,
 };
 
 const WARM: usize = 2 * 48_000;
@@ -1000,7 +1000,7 @@ fn event_attenuation(x: &[f32], ev: &[(usize, usize)], h: &[f32], p: StrongParam
 /// the block and sub-block; click/ring peaks −34…−10 dBFS, burst RMS −40…−20 dBFS.
 ///
 /// Thresholds (shipped):
-/// - single click, double click (15 and 60 ms apart), ringing clicks (τ = 3 and 5 ms): the
+/// - single click, double click (15, 30 and 60 ms apart), ringing clicks (τ = 3 and 5 ms): the
 ///   integrator's selection rule (≥ 95 % of the events ≥ 12 dB quieter than `Hafif`, none
 ///   < 8 dB) **and**, as measured on seeds 7/11/13 (minimum 24.0 dB at every floor), every
 ///   event ≥ 20 dB quieter;
@@ -1016,7 +1016,9 @@ fn quiet_room_events(fi: usize) -> Vec<String> {
         let checked = matches!(
             kind,
             Event::Click
-                | Event::DoubleClick { gap_ms: 15 | 60 }
+                | Event::DoubleClick {
+                    gap_ms: 15 | 30 | 60
+                }
                 | Event::Ring { .. }
                 | Event::Burst { ms: 20 | 50 }
         );
@@ -1357,4 +1359,48 @@ fn mode_switch_between_unequal_delays_is_bounded() {
         "switch click: step ratio {worst_ratio:.2}"
     );
     assert!(worst_dip <= 6.0, "switch dip {worst_dip:.1} dB");
+}
+
+/// (T008-B1 text follow-up, review 3 surviving mutant) A confirmed onset during an
+/// **active** provisional opening restarts its confirm window (intended: a word that starts
+/// with two unvoiced sounds, e.g. "st", or a consonant cluster the VAD takes longer than
+/// 50 ms to recognise must not fall back to the floor between them). Without the second
+/// onset the window expires and the gate releases; with it the gate stays at the
+/// provisional −6 dB and never goes above it (no VAD).
+#[test]
+fn onset_extends_an_active_provisional_opening() {
+    let mid = 10f32.powf(-6.0 / 20.0);
+    // Blocks: onset at 0, second onset at block 4 (40 ms, window still active), then none.
+    let run = |second: bool| {
+        let mut e = Expander::with_params(&StrongParams::SHIPPED);
+        let mut trace = Vec::new();
+        for b in 0..7 {
+            e.update_with_onset(0.0, b == 0 || (second && b == 4));
+            let mut x = [1.0f32; BLOCK_10MS];
+            e.apply(&mut x);
+            assert!(
+                x.iter().all(|v| *v <= mid + 1e-6),
+                "above −6 dB without VAD"
+            );
+            trace.push((e.provisional_left(), e.gain()));
+        }
+        trace
+    };
+    let without = run(false);
+    let with = run(true);
+    // Without: the 50 ms window ends with block 4 and the gate is releasing in block 6.
+    assert_eq!(without[4].0, 0);
+    assert!(
+        without[6].1 < mid - 1e-3,
+        "control: no release ({})",
+        without[6].1
+    );
+    // With: the window restarted at block 4 (50 ms = 5 blocks), still open in block 6.
+    assert_eq!(with[3].0, 50 * 48 - 4 * BLOCK_10MS as u32);
+    assert_eq!(with[6].0, 50 * 48 - 3 * BLOCK_10MS as u32);
+    assert!(
+        (with[6].1 - mid).abs() < 1e-6,
+        "gate left −6 dB: {}",
+        with[6].1
+    );
 }

@@ -183,6 +183,10 @@ pub enum LoadNote {
     Missing,
     /// Out-of-range values were clamped / bad hotkeys dropped.
     Sanitized,
+    /// Only the stored noise suppression mode was unknown (newer build, hand edit, wrong
+    /// type): it runs as `Light`, the rest of the file is used as is. If other values were
+    /// corrected too, the note is [`LoadNote::Sanitized`] instead (T008-B1 text follow-up).
+    NsModeReset,
     /// Written by a newer version: defaults, file left untouched (read only).
     TooNew,
     /// Not valid TOML / wrong types: defaults; the file is moved aside on the next save.
@@ -264,7 +268,7 @@ pub fn parse(text: &str) -> Loaded {
         return defaults(LoadNote::Invalid, false);
     };
     let mut note = if ns_mode_unknown {
-        LoadNote::Sanitized
+        LoadNote::NsModeReset
     } else {
         LoadNote::Ok
     };
@@ -674,14 +678,16 @@ mod tests {
         }
     }
 
-    /// LOW-1: an unknown stored mode loads as `Light` and is reported as sanitised; the rest
-    /// of the file is kept.
+    /// LOW-1, T008-B1 text follow-up: an unknown stored mode loads as `Light` and is reported
+    /// with its own note (`NsModeReset`, not the PTT/hotkey "values corrected" note); the rest
+    /// of the file is kept. If other values were corrected too, `Sanitized` wins (accepted
+    /// limit: only that text is shown).
     #[test]
-    fn unknown_ns_mode_is_reported_as_sanitized() {
+    fn unknown_ns_mode_is_reported_with_its_own_note() {
         for bad in ["\"Ultra\"", "\"strong\"", "3", "true", "{ a = 1 }"] {
             let text = format!("[voice]\nns_mode = {bad}\ndtx = true\n");
             let l = parse(&text);
-            assert_eq!(l.note, LoadNote::Sanitized, "{bad}");
+            assert_eq!(l.note, LoadNote::NsModeReset, "{bad}");
             assert_eq!(l.file.settings.voice.ns_mode, NsMode::Light, "{bad}");
             assert!(l.file.settings.voice.dtx, "{bad}");
         }
@@ -689,6 +695,10 @@ mod tests {
             let l = parse(&format!("[voice]\nns_mode = \"{good}\"\n"));
             assert_eq!(l.note, LoadNote::Ok, "{good}");
         }
+        let both = parse("[voice]\nns_mode = \"Ultra\"\nptt_key = { Mouse = 9 }\n");
+        assert_eq!(both.note, LoadNote::Sanitized);
+        assert_eq!(both.file.settings.voice.ns_mode, NsMode::Light);
+        assert_eq!(both.file.settings.voice.ptt_key, None);
     }
 
     #[test]
