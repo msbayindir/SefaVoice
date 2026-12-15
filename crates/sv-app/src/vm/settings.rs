@@ -55,7 +55,7 @@ pub const fn mode_hint(m: NsMode) -> &'static str {
 pub const STANDBY_LABEL: &str = "Hazır bekle";
 
 /// T016-B explanation shown under the switch (user-approved wording, 2026-12-14).
-pub const STANDBY_EXPLAIN: &str = "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. Kapalıyken ikinizin de 'Ara'ya basması gerekir.";
+pub const STANDBY_EXPLAIN: &str = "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken ve ağınız ya da bağlantınız değiştiğinde (ör. uykudan dönüşte) dış adresinizi o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.";
 
 /// T016-B: record the standby choice in the settings (`network.standby`, default off).
 /// `true`: the value changed (the caller saves the file and tells the engine).
@@ -493,6 +493,8 @@ mod tests {
             "çalar",
             "kabul etmeden ses başlamaz",
             "ikinizin de",
+            "Dış adresimi otomatik bul",
+            "bağlantınız değiştiğinde",
         ] {
             assert!(STANDBY_EXPLAIN.contains(needle), "{needle}");
         }

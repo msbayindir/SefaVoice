@@ -78,7 +78,7 @@ jobs:
 
       - name: cargo test --workspace --locked (--offline)
         if: success() || failure()
-        run: cargo test --workspace --locked --offline
+        run: cargo test --workspace --locked --offline --no-fail-fast
 
       - name: cargo build --release --locked (--offline)
         id: release

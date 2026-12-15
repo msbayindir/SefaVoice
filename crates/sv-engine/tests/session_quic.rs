@@ -1583,16 +1583,24 @@ fn two_way_invite_end_to_end_when_host_unreachable() {
 // ---------------------------------------------------------------------------
 
 /// Yerel sahte STUN sunucusu (yalnız geri döngü): her isteğe `mapped` ile yanıt verir;
-/// gelen istekleri sayar. Düşünce durur.
+/// gelen istekleri ve **ayrı işlem kimliklerini** sayar (aynı sorgunun yeniden gönderimi
+/// ayrı sorgu sayılmaz). Düşünce durur.
 struct FakeStun {
     addr: SocketAddr,
     seen: Arc<std::sync::atomic::AtomicU64>,
+    txids: Arc<std::sync::Mutex<Vec<[u8; 12]>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FakeStun {
     fn start(last: u8, mapped: Option<SocketAddr>) -> Self {
+        Self::start_with_delay(last, mapped, Duration::ZERO)
+    }
+
+    /// `first_delay`: **ilk** isteğe yanıt bu kadar gecikir (geç yanıt/yük benzetimi; T016-B
+    /// H1). Sonraki istekler hemen yanıtlanır.
+    fn start_with_delay(last: u8, mapped: Option<SocketAddr>, first_delay: Duration) -> Self {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         use sv_net::discovery::stun::{
             MAX_STUN_MESSAGE_LEN, encode_binding_success, looks_like_stun, transaction_id,
@@ -1602,8 +1610,9 @@ impl FakeStun {
             .unwrap();
         let addr = sock.local_addr().unwrap();
         let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let txids = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (seen_t, stop_t) = (seen.clone(), stop.clone());
+        let (seen_t, txids_t, stop_t) = (seen.clone(), txids.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
             let mut buf = [0u8; 1500];
             while !stop_t.load(Acquire) {
@@ -1614,9 +1623,19 @@ impl FakeStun {
                 if !looks_like_stun(req) {
                     continue;
                 }
-                seen_t.fetch_add(1, AcqRel);
+                let first = seen_t.fetch_add(1, AcqRel) == 0;
+                let txid = transaction_id(req);
+                if let Some(t) = txid {
+                    let mut g = txids_t.lock().unwrap();
+                    if !g.contains(&t) {
+                        g.push(t);
+                    }
+                }
+                if first && !first_delay.is_zero() {
+                    std::thread::sleep(first_delay);
+                }
                 // `None`: yanıtsız sunucu.
-                if let (Some(m), Some(txid)) = (mapped, transaction_id(req)) {
+                if let (Some(m), Some(txid)) = (mapped, txid) {
                     let mut out = [0u8; MAX_STUN_MESSAGE_LEN];
                     let len = encode_binding_success(&txid, m, &[], &mut out).unwrap();
                     let _ = sock.send_to(&out[..len], from);
@@ -1626,6 +1645,7 @@ impl FakeStun {
         Self {
             addr,
             seen,
+            txids,
             stop,
             thread: Some(thread),
         }
@@ -1633,6 +1653,11 @@ impl FakeStun {
 
     fn seen(&self) -> u64 {
         self.seen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sunucunun gördüğü ayrı işlem kimliği sayısı (= ayrı STUN sorgusu).
+    fn transactions(&self) -> usize {
+        self.txids.lock().unwrap().len()
     }
 }
 
@@ -1702,10 +1727,23 @@ fn consent_off_sends_nothing_outside_quic_across_host_join_and_paired_call() {
 /// hiçbir log düzeyinde yazılmaz (kanarya).
 #[test]
 fn paired_call_with_consent_queries_stun_once_and_peer_stores_found_address() {
+    paired_call_stun_once(Duration::ZERO);
+}
+
+/// T016-B H1 (Windows CI): sunucunun yanıtı ilk yeniden gönderim süresinden
+/// ([`sv_net::transport::STUN_FIRST_RTO`], 500 ms) geç gelirse **aynı** sorgu aynı işlem
+/// kimliğiyle yeniden gönderilir (tasarım gereği). Bu ikinci sorgu değildir: sorgu sayacı 1,
+/// sunucunun gördüğü ayrı işlem kimliği 1; ham datagramların hepsi bu sorgunundur.
+#[test]
+fn late_stun_reply_retransmits_the_same_query_and_still_counts_one() {
+    paired_call_stun_once(Duration::from_millis(800));
+}
+
+fn paired_call_stun_once(first_delay: Duration) {
     let logs = global_logs();
     // Sahte "dış" adres: geri döngüde dinlenmeyen bir port (aranırsa bile makineden çıkmaz).
     let mapped = loopback(13, 9);
-    let stun = FakeStun::start(13, Some(mapped));
+    let stun = FakeStun::start_with_delay(13, Some(mapped), first_delay);
     let sa = Arc::new(MemoryStore::new());
     let sb = Arc::new(MemoryStore::new());
     let a = start(11, &sa);
@@ -1741,10 +1779,10 @@ fn paired_call_with_consent_queries_stun_once_and_peer_stores_found_address() {
     wait_state(&a, SessionState::Connected);
     wait_state(&b, SessionState::Connected);
     assert!(
-        wait_until(T10, || a.stun_queries() == 1 && stun.seen() == 1),
+        wait_until(T10, || a.stun_queries() == 1 && stun.transactions() == 1),
         "eşleşmiş aramada STUN sorulmadı: {} {}",
         a.stun_queries(),
-        stun.seen()
+        stun.transactions()
     );
     assert!(wait_until(T10, || a.status().stun_port_changed));
     // Bulunan adres aday güncellemesiyle (gönderim hız sınırı 5 s) karşıya gider ve karşı
@@ -1768,7 +1806,27 @@ fn paired_call_with_consent_queries_stun_once_and_peer_stores_found_address() {
     assert!(stored_addrs(&sb).contains(&mapped));
     // Bağlı olunan adres başta kalır.
     assert_eq!(stored_addrs(&sb).first().copied(), Some(a_addr));
-    assert_eq!(a.raw_datagrams_sent(), 1, "tek STUN isteği");
+    // T016-B H1: kural "oda/katılma/eşleşmiş arama başına **tek sorgu**"dur. Ham datagram
+    // sayısı, aynı sorgunun (aynı işlem kimliği) geç yanıtta yeniden gönderimlerini içerebilir
+    // (en çok `STUN_ATTEMPTS`); ikinci sorgu ise ayrı işlem kimliği olurdu. Uçtan çıkan her ham
+    // datagram STUN sunucusuna gitmiştir (başka yere yoklama/istek yok).
+    assert_eq!(a.stun_queries(), 1, "tek STUN sorgusu");
+    assert_eq!(stun.transactions(), 1, "tek işlem kimliği");
+    assert!(
+        wait_until(T10, || a.raw_datagrams_sent() == stun.seen()),
+        "ham datagram yalnız bu sorgunun: {} {}",
+        a.raw_datagrams_sent(),
+        stun.seen()
+    );
+    let raw = a.raw_datagrams_sent();
+    assert!(
+        (1..=u64::from(sv_net::transport::STUN_ATTEMPTS)).contains(&raw),
+        "yeniden gönderim sınırı: {raw}"
+    );
+    if !first_delay.is_zero() {
+        // Geç yanıt gerçekten yeniden gönderime yol açtı (durum kapsandı).
+        assert!(raw >= 2, "geç yanıtta yeniden gönderim yok: {raw}");
+    }
     assert_eq!((b.stun_queries(), b.raw_datagrams_sent()), (0, 0));
 
     // Onay geri alınır: bulunan adres unutulur, yeni aramada sorgu yok.
@@ -1779,8 +1837,12 @@ fn paired_call_with_consent_queries_stun_once_and_peer_stores_found_address() {
     wait_state(&a, SessionState::Connected);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
-        (a.stun_queries(), stun.seen()),
-        (1, 1),
+        (
+            a.stun_queries(),
+            stun.transactions(),
+            a.raw_datagrams_sent()
+        ),
+        (1, 1, raw),
         "onay kapalıyken sorgu"
     );
     a.shutdown();

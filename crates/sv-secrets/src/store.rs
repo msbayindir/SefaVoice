@@ -14,9 +14,9 @@
 //!
 //! ## v2 (sabit 171 B) — yalnız okunur
 //! v2 blobu kanıt alanı olmadan okunur; adresleri **eski (kanıtsız)** işaretlenir
-//! ([`SecretRecord::addrs_from_legacy`]). Oturum katmanı yüklerken bunları bir kez "şimdi
-//! kanıtlandı" sayıp v3 olarak yazar ([`SecretRecord::migrate_legacy_proofs`]); veri kaybı
-//! yoktur. Yerleşim:
+//! ([`SecretRecord::addrs_from_legacy`]). Oturum katmanı yüklerken bunları **kanıtsız**
+//! (`0`) olarak v3 biçiminde yazar ([`SecretRecord::migrate_legacy_proofs`]); adres kaybı
+//! yoktur, ama hiçbiri gerçek bir el sıkışması kanıtlayana dek yoklanmaz. Yerleşim:
 //!
 //! | Ofset | Uzunluk | Alan |
 //! |---|---|---|
@@ -272,21 +272,18 @@ impl SecretRecord {
         self.legacy_addrs
     }
 
-    /// T016-B geçişi: v2'den okunan adreslerin hepsi bir kez `now_unix` anında kanıtlanmış
-    /// sayılır (eski sürüm yalnız bağlanılan ya da eşleşmede doğrulanan adresleri yazıyordu;
-    /// veri kaybı olmasın). Eski adres yoksa etkisiz; `true`: kayıt değişti (çağıran yazar).
-    pub fn migrate_legacy_proofs(&mut self, now_unix: u64) -> bool {
+    /// T016-B geçişi (inceleme ORTA-2): v2'den okunan adresler **korunur** ama hepsi
+    /// **kanıtsız** (`0`) kalır. v2 kaydı eşin yalnız duyurduğu ya da davetteki (hiç el
+    /// sıkışmayla doğrulanmamış) adresleri de tutabiliyordu; bunlar yoklanmamalıdır. Bir adres
+    /// ancak sabitlenmiş anahtarla gerçek bir el sıkışmasında kanıtlanır (sonuç: güncellemeden
+    /// sonra hazır bekleme ilk normal aramadan sonra çalışmaya başlar). Eski adres yoksa
+    /// etkisiz; `true`: kayıt değişti (çağıran v3 olarak yazar).
+    pub fn migrate_legacy_proofs(&mut self) -> bool {
         if !self.legacy_addrs {
             return false;
         }
         self.legacy_addrs = false;
-        for t in self
-            .addr_proven
-            .iter_mut()
-            .take(usize::from(self.addr_count))
-        {
-            *t = now_unix;
-        }
+        self.addr_proven.fill(0);
         true
     }
 
@@ -792,7 +789,7 @@ mod tests {
     }
 
     /// T016-B geçişi: v2 kayıt adresleri kaybetmeden okunur, adresler "eski" işaretlidir ve
-    /// bir kez `now` anında kanıtlanmış sayılır; ilk yazım v3'tür ve geri okunur.
+    /// geçişte **kanıtsız** (`0`) kalır (ORTA-2); ilk yazım v3'tür ve geri okunur.
     #[test]
     fn v2_record_migrates_without_losing_addresses() {
         let mut rec = paired();
@@ -807,16 +804,20 @@ mod tests {
             list.iter().map(PeerAddr::expose).collect::<Vec<_>>()
         );
         assert!(back.peer_addrs_proven().all(|(_, t)| t == 0));
-        assert!(back.migrate_legacy_proofs(1_800_000_000));
+        assert!(back.migrate_legacy_proofs());
         assert!(!back.addrs_from_legacy());
-        assert!(!back.migrate_legacy_proofs(1_900_000_000), "yalnız bir kez");
-        assert!(back.peer_addrs_proven().all(|(_, t)| t == 1_800_000_000));
+        assert!(!back.migrate_legacy_proofs(), "yalnız bir kez");
+        assert!(
+            back.peer_addrs_proven().all(|(_, t)| t == 0),
+            "geçiş kanıt uydurmaz"
+        );
+        assert_eq!(back.peer_addrs_proven().count(), list.len());
         let v3 = back.encode();
         assert_eq!(v3[4], RECORD_VERSION);
         let again = SecretRecord::decode(&v3[..]).unwrap();
         assert!(!again.addrs_from_legacy());
         assert_eq!(addrs(&again), addrs(&back));
-        assert!(again.peer_addrs_proven().all(|(_, t)| t == 1_800_000_000));
+        assert!(again.peer_addrs_proven().all(|(_, t)| t == 0));
         // Adressiz v2 eski sayılmaz (geçiş yazımı gerekmez).
         let empty = SecretRecord::decode(&v2_blob_of(&paired())).unwrap();
         assert!(!empty.addrs_from_legacy());

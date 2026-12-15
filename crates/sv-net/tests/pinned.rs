@@ -570,3 +570,84 @@ async fn extra_streams_are_flow_blocked_and_bad_datagrams_dropped() {
     assert!(conn.close_reason().is_none());
     let _ = transport::PUMP_POLL;
 }
+
+/// T016-B (inceleme DÜŞÜK-4): `CallAccepted` yalnız iki uç da RING bildiren sabitlenmiş
+/// bağlantıda okunur. RING bildirmeyen (eski) eşten gelirse tel ihlalidir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn call_accepted_from_peer_without_ring_is_a_violation() {
+    // Ham istemcinin `Hello`'su yalnız RECEIVER_REPORT bildirir (RING yok).
+    assert!(!matches!(
+        hello(),
+        ControlMessage::Hello { capabilities, .. } if capabilities.contains(Capabilities::RING)
+    ));
+    violation_case(
+        frame(&ControlMessage::CallAccepted),
+        CloseCode::ProtocolViolation,
+    )
+    .await;
+}
+
+/// İki uç da RING bildirince `CallAccepted` iletilir (tekrarı da); gönderim yolu açıktır.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn call_accepted_flows_on_ringing_link_and_repeats_are_harmless() {
+    let mut p = pinned_pair().await;
+    assert!(p.ta.rings() && p.tb.rings());
+    for _ in 0..2 {
+        p.ta.send_control(&ControlMessage::CallAccepted).unwrap();
+        match next_event(&mut p.tb, T5).await {
+            Some(TransportEvent::Control(ControlMessage::CallAccepted)) => {}
+            other => panic!("beklenmeyen olay: {other:?}"),
+        }
+    }
+    // Bağlantı açık kalır.
+    p.ta.send_control(&ControlMessage::MediaState {
+        muted: true,
+        deafened: false,
+    })
+    .unwrap();
+    match next_event(&mut p.tb, T5).await {
+        Some(TransportEvent::Control(ControlMessage::MediaState { muted: true, .. })) => {}
+        other => panic!("beklenmeyen olay: {other:?}"),
+    }
+}
+
+/// Gönderim koruması: RING'siz bağlantıda `CallAccepted` gönderilmez (eski eş bağlantıyı tel
+/// ihlaliyle kapatırdı); bağlantı açık kalır, eşe hiçbir şey gitmez.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn call_accepted_is_never_sent_to_a_peer_without_ring() {
+    let old = transport::EndpointOptions {
+        capabilities: Capabilities::RECEIVER_REPORT.union(Capabilities::KEEP_LEG),
+        ..transport::EndpointOptions::default()
+    };
+    let a = transport::SvEndpoint::bind(lo(), ident(), old).unwrap();
+    let b = endpoint(ident());
+    a.set_pinned_peer(Some(b.public_key()));
+    b.set_pinned_peer(Some(a.public_key()));
+    b.set_listening(true);
+    let addr = b.local_addr().unwrap();
+    let (ta, acc) = tokio::join!(a.dial_pinned(addr, b.public_key()), async {
+        tokio::time::timeout(T5, b.accept()).await
+    });
+    let mut ta = ta.unwrap();
+    let mut tb = acc.unwrap().unwrap().transport;
+    assert!(!ta.rings() && !tb.rings(), "biri RING bildirmedi");
+    for t in [&mut ta, &mut tb] {
+        assert!(matches!(
+            t.send_control(&ControlMessage::CallAccepted),
+            Err(sv_core::error::TransportError::Wire(
+                sv_core::error::WireError::UnknownKind(0x0B)
+            ))
+        ));
+    }
+    // Bağlantı sağlam: sonraki ileti gider, iki taraf da açık.
+    ta.send_control(&ControlMessage::MediaState {
+        muted: false,
+        deafened: false,
+    })
+    .unwrap();
+    match next_event(&mut tb, T5).await {
+        Some(TransportEvent::Control(ControlMessage::MediaState { .. })) => {}
+        other => panic!("beklenmeyen olay: {other:?}"),
+    }
+    assert!(ta.poll_event().is_none());
+}
