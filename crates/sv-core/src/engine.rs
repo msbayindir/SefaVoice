@@ -84,6 +84,9 @@ impl SessionState {
             (S::Idle | S::Listening | S::NewInviteRequired, S::Ringing { incoming: true })
             | (S::Authenticating, S::Ringing { .. })
             | (S::Ringing { .. }, S::Connected) => true,
+            // T016-C (T016B-D3b): açık odada çalan gelen arama reddedilir/cevapsız kalırsa oda
+            // ve davet korunur, `Dinliyor`a dönülür.
+            (S::Ringing { incoming: true }, S::Listening) => true,
             _ => false,
         }
     }
@@ -269,6 +272,14 @@ pub enum SessionCommand {
     /// T016-B: çalan gelen aramayı reddet: bağlantı `Bye { CallRejected }` ile kapanır,
     /// hiçbir ses akmamıştır. Başka durumda etkisizdir (görüşmeyi kapatmak `HangUp`).
     RejectCall,
+    /// T016-C: "Adres kodu oluştur": yalnız bu tarafın güncel adres adaylarını taşıyan kısa
+    /// kod üret (anahtar/sır yok; kimliği yine sabitlenmiş anahtar doğrular). STUN onayı
+    /// açıksa tek sorgu yapılabilir. Yalnız eşleşmiş kişi varken.
+    CreateAddressCode,
+    /// T016-C: karşı tarafın adres kodunu yapıştır (kullanıcının metni; boyut/aralık denetimi
+    /// `sv-net`'te). Koddaki adresler yalnız **sonraki** eşleşmiş aramada ek hedeftir;
+    /// kaydedilmez, yoklanmaz. `Debug` içeriği basmaz.
+    UseAddressCode(SecretString),
     /// Gürültü bastırma kipi (ADR-005). Motor yeni TX zincirini RT dışında kurar, pipeline'a
     /// verir ve eşe `NsState` bildirir.
     SetNsMode(NsMode),
@@ -319,6 +330,7 @@ mod tests {
             (S::Ringing { incoming: false }, S::Connected),
             (S::Ringing { incoming: true }, S::Idle),
             (S::Ringing { incoming: false }, S::Idle),
+            (S::Ringing { incoming: true }, S::Listening),
         ];
         for (from, to) in edges {
             assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
@@ -347,6 +359,9 @@ mod tests {
             ),
             (S::Connected, S::Ringing { incoming: true }),
             (S::Reconnecting, S::Ringing { incoming: false }),
+            // T016-C: yalnız gelen (aranan) çalma odaya döner; arayan taraf dönemez.
+            (S::Ringing { incoming: false }, S::Listening),
+            (S::Connected, S::Listening),
         ];
         for (from, to) in forbidden {
             assert!(!from.can_transition_to(to), "{from:?} -> {to:?}");
@@ -408,5 +423,16 @@ mod tests {
         let out = format!("{cmd:?}");
         assert!(!out.contains("CANARY"), "{out}");
         assert!(!out.contains("AAAA"), "{out}");
+    }
+
+    #[test]
+    fn address_code_text_not_in_debug() {
+        let cmd = SessionCommand::UseAddressCode(SecretString::new(
+            "SVA1-ADDR-CANARY-203.0.113.7".to_owned(),
+        ));
+        let out = format!("{cmd:?} {:?}", SessionCommand::CreateAddressCode);
+        assert!(!out.contains("CANARY"), "{out}");
+        assert!(!out.contains("203.0.113"), "{out}");
+        assert!(out.contains("CreateAddressCode"), "{out}");
     }
 }

@@ -178,6 +178,13 @@ pub struct SefaApp {
     pub response_copied: bool,
     /// Host: yapıştırılan yanıt kodu.
     pub response_input: String,
+    /// T016-C: bu tarafın adres kodu (bellekte; yalnız adres içerir, loglanmaz).
+    pub address_code: Option<SecretString>,
+    pub address_code_copied: bool,
+    /// T016-C: karşı tarafın yapıştırılan adres kodu.
+    pub address_code_input: String,
+    /// T016-C: gelen arama uyarı sesi zamanlayıcısı.
+    pub beep: vm::beep::BeepTimer,
     /// "Dış adresimi otomatik bul" (STUN). T016-A: onay `settings.network`'te saklanır ve
     /// açılışta oradan okunur (varsayılan kapalı; açılışta sorgu yapılmaz). Değiştirmek için
     /// [`Self::set_stun_enabled`].
@@ -306,6 +313,10 @@ impl SefaApp {
             response: None,
             response_copied: false,
             response_input: String::new(),
+            address_code: None,
+            address_code_copied: false,
+            address_code_input: String::new(),
+            beep: vm::beep::BeepTimer::new(),
             stun_enabled: stun_consent.is_some(),
             stun_server: stun_consent
                 .unwrap_or_else(|| vm::settings::stun_server_text(&settings.settings.network)),
@@ -1076,9 +1087,19 @@ impl SefaApp {
                 {
                     t.stop();
                 }
-                if !matches!(s, SessionState::Listening) {
+                // T016-C (T016B-D3b): açık odada gelen arama çalarken oda ve davet korunur
+                // (ret/cevapsız kalırsa `Dinliyor`a dönülür).
+                if !matches!(
+                    s,
+                    SessionState::Listening | SessionState::Ringing { incoming: true }
+                ) {
                     self.drop_invite();
                     self.response_input.clear();
+                }
+                // Adres kodu yalnız boşta gösterilir (görüşme başlayınca ya da oda açılınca
+                // düşer; gerekirse yeniden oluşturulur).
+                if !matches!(s, SessionState::Idle | SessionState::NewInviteRequired) {
+                    self.drop_address_code();
                 }
                 if !matches!(s, SessionState::Connecting) {
                     self.response = None;
@@ -1092,6 +1113,10 @@ impl SefaApp {
             SessionEvent::ResponseReady(code) => {
                 self.response = Some(code);
                 self.response_copied = false;
+            }
+            SessionEvent::AddressCodeReady(code) => {
+                self.address_code = Some(code);
+                self.address_code_copied = false;
             }
             // T012 (T006-D3): kelimeler ve onaylar `SessionHandle::sas_view()`'dan okunur
             // (bağlantıya bağlı, kuyruk dolsa da kaybolmaz); olaylar yalnız uyandırır.
@@ -1133,6 +1158,63 @@ impl SefaApp {
     fn drop_invite(&mut self) {
         self.invite = None;
         self.invite_copied = false;
+    }
+
+    fn drop_address_code(&mut self) {
+        self.address_code = None;
+        self.address_code_copied = false;
+    }
+
+    /// T016-C "Adres kodu oluştur" (oturum yoksa güvenlik duvarı ön açıklamasından sonra).
+    pub fn create_address_code(&mut self) {
+        self.message = None;
+        self.drop_address_code();
+        self.network_command(SessionCommand::CreateAddressCode);
+    }
+
+    pub fn copy_address_code(&mut self) {
+        let Some(code) = self.address_code.as_ref() else {
+            return;
+        };
+        match Clipboard::copy_secret(code.expose()) {
+            Ok(()) => self.address_code_copied = true,
+            Err(_) => {
+                self.message = Some(("Pano kullanılamadı; kodu elle seçip kopyalayın.", true));
+            }
+        }
+    }
+
+    pub fn paste_address_code(&mut self) {
+        match Clipboard::paste_text() {
+            Ok(t) => self.address_code_input = t.trim().to_owned(),
+            Err(_) => self.message = Some(("Panoda metin bulunamadı.", true)),
+        }
+    }
+
+    /// T016-C: karşı tarafın adres kodu motora verilir (adresler yalnız sonraki eşleşmiş
+    /// aramada denenir). Alan temizlenir.
+    pub fn use_address_code(&mut self) {
+        let text = std::mem::take(&mut self.address_code_input);
+        if text.trim().is_empty() {
+            return;
+        }
+        self.message = None;
+        self.network_command(SessionCommand::UseAddressCode(SecretString::new(text)));
+    }
+
+    /// T016-C: gelen arama çalarken işletim sisteminin standart uyarı sesi (hemen, sonra 3 sn'de
+    /// bir; çalma bitince hemen durur). UI thread'inde; ses hattına ve aygıtlarına dokunmaz.
+    fn incoming_call_beep(&mut self, ctx: &egui::Context) {
+        let step = self.beep.update(self.status.state, Instant::now());
+        if step.beep {
+            #[cfg(target_os = "macos")]
+            objc2_app_kit::NSBeep();
+            #[cfg(not(target_os = "macos"))]
+            sv_platform::alert::incoming_call_beep();
+        }
+        if let Some(d) = step.wake_after {
+            ctx.request_repaint_after(d);
+        }
     }
 
     pub fn copy_invite(&mut self) {
@@ -1230,8 +1312,8 @@ impl SefaApp {
     /// T016-B: gelen arama çalmaya başladı: işletim sisteminden dikkat istenir (Windows: görev
     /// çubuğu düğmesi yanıp söner; macOS: Dock simgesi zıplar). Odak **çalınmaz** (oyun açıkken
     /// tam ekran bozulmasın); pencere tepsiye gizliyse görev çubuğunda simge durumunda görünür
-    /// hale gelir. Ses yoluna dokunulmaz. Sistem bip sesi bu turda yok (bağımlılıkta yeni
-    /// özellik gerekir; entegratöre bildirildi).
+    /// hale gelir. Ses yoluna dokunulmaz. T016-C: ayrıca sistem uyarı sesi
+    /// ([`Self::incoming_call_beep`]).
     fn incoming_call_attention(&mut self, ctx: &egui::Context) {
         self.page = Page::Call;
         self.confirm.cancel();
@@ -1417,6 +1499,7 @@ impl eframe::App for SefaApp {
         if self.status.state != (SessionState::Ringing { incoming: true }) {
             self.ring_shown_at = None;
         }
+        self.incoming_call_beep(ctx);
         // T012-E: NS düşüş uyarısı bu görüşmeye aittir; yeni görüşmede ölçer izleri sıfırlanır.
         let in_call = matches!(
             self.status.state,
@@ -1478,6 +1561,7 @@ impl eframe::App for SefaApp {
         // Mikrofon testi kapanır (işçi beklenir; en çok bir bekleme turu + akış kapatma).
         self.mic.test = None;
         self.drop_invite();
+        self.drop_address_code();
         if let Some(h) = self.handle.take() {
             h.shutdown();
         }

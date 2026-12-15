@@ -350,7 +350,8 @@ fn old_peer_call_into_open_room_rings_and_no_audio_before_accept() {
         |e| matches!(e, SessionEvent::Ended(m) if *m == text::PEER_HUNG_UP),
     );
     wait_state(&a, SessionState::Idle);
-    wait_state(&b, SessionState::Idle);
+    // T016-C (T016B-D3b): ret açık odayı kapatmaz; B `Dinliyor`a döner.
+    wait_state(&b, SessionState::Listening);
     assert!(!b.status().media_on);
     a.shutdown();
     b.shutdown();

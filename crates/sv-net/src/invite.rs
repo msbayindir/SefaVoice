@@ -546,6 +546,204 @@ impl ResponseCode {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Adres kodu (T016-C)
+// ---------------------------------------------------------------------------------------
+
+/// Adres kodu biçimi sürümü.
+pub const ADDRESS_VERSION: u8 = 1;
+/// Adres kodu metni öneki. Davet (`SV1`) ve yanıt (`SVR1`) önekleriyle karışmaz: davet ve
+/// yanıt çözücüleri `SVA1…` metnini, adres kodu çözücüsü onların metnini reddeder (yanlış
+/// kutuya yapıştırmada açık hata: [`AddressCodeError`]).
+pub const ADDRESS_TEXT_PREFIX: &str = "SVA1";
+/// Kabul edilen en uzun adres kodu metni (karakter, ayırıcılar dahil).
+pub const MAX_ADDRESS_TEXT_LEN: usize = 512;
+const ADDR_FIXED_LEN: usize = 1 + 1;
+/// İkili adres kodunun azami uzunluğu (B).
+pub const MAX_ADDRESS_BIN_LEN: usize =
+    ADDR_FIXED_LEN + MAX_CANDIDATES * MAX_CANDIDATE_LEN + CHECKSUM_LEN;
+const MAX_ADDR_B32_LEN: usize = (MAX_ADDRESS_BIN_LEN * 8).div_ceil(5);
+
+/// Yapıştırılan bir kodun türü (öneke göre; içerik çözülmeden).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeKind {
+    /// Davet kodu (`SV1…`).
+    Invite,
+    /// Yanıt kodu (`SVR1…`).
+    Response,
+    /// Adres kodu (`SVA1…`).
+    Address,
+}
+
+/// Metnin hangi kod türüne benzediği (davet çözücüsüyle aynı tolerans: baştaki boşluk/`-`
+/// atlanır, büyük/küçük harf duyarsız). Yalnız ilk birkaç anlamlı karaktere bakar; uzunluk
+/// sınırını aşan metin `None`. Kodun geçerli olduğunu **söylemez**.
+pub fn code_kind(text: &str) -> Option<CodeKind> {
+    if text.len() > MAX_ADDRESS_TEXT_LEN.max(MAX_INVITE_TEXT_LEN) {
+        return None;
+    }
+    let mut head = [0u8; 4];
+    let mut n = 0usize;
+    for b in text.bytes() {
+        if b.is_ascii_whitespace() || b == b'-' {
+            continue;
+        }
+        let Some(slot) = head.get_mut(n) else {
+            break;
+        };
+        *slot = b.to_ascii_uppercase();
+        n = n.saturating_add(1);
+    }
+    let head = head.get(..n).unwrap_or(&[]);
+    if head.starts_with(ADDRESS_TEXT_PREFIX.as_bytes()) {
+        Some(CodeKind::Address)
+    } else if head.starts_with(RESPONSE_TEXT_PREFIX.as_bytes()) {
+        Some(CodeKind::Response)
+    } else if head.starts_with(INVITE_TEXT_PREFIX.as_bytes()) {
+        Some(CodeKind::Invite)
+    } else {
+        None
+    }
+}
+
+/// Adres kodu çözme hatası (adres içermez; hangi denetimin kaldığı ayırt edilmez).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressCodeError {
+    /// Biçim, uzunluk, sürüm, sağlama ya da aday kuralı uymuyor.
+    Invalid,
+    /// Metin bir davet kodu (yanlış kutu).
+    IsInvite,
+    /// Metin bir yanıt kodu (yanlış kutu).
+    IsResponse,
+}
+
+/// T016-C **adres kodu**: eşleşmiş arama hiçbir kayıtlı adrese ulaşamazsa (ör. modemin dış
+/// adresi değişti ve karşı NAT kısıtlı) bir tarafın ürettiği, **yalnız o tarafın güncel
+/// adres adaylarını** taşıyan kısa kod.
+///
+/// ## İkili biçim v1
+/// | Ofset | Uzunluk | Alan |
+/// |---|---|---|
+/// | 0 | 1 | sürüm = `1` |
+/// | 1 | 1 | aday sayısı `n`, `1..=8` |
+/// | 2 | … | her aday: aile (`4`/`6`), adres (4/16 B), port (2 B BE); davetle aynı kurallar |
+/// | son 4 | 4 | sağlama: SHA-256(önceki tüm baytlar) ilk 4 baytı (davetle aynı) |
+///
+/// Metin: `"SVA1"` + büyük harf base32 (dolgusuz). Çözücü davetle aynı toleransları gösterir;
+/// uzunluk her şeyden önce denetlenir, sabit tamponla çalışır, panik yolu yoktur (fuzz hedefi
+/// `response_code` bu çözücüyü de sınar).
+///
+/// **Güvenlik:** kod **bilerek kimliksizdir** (anahtar, sır, MAC yok; yeni kriptografi yok).
+/// Sağlama yalnız kopyalama hatasını yakalar. Kodu kim üretmiş olursa olsun bağlantı ancak
+/// sabitlenmiş anahtarla TLS el sıkışması tamamlanırsa kurulur; sahte kod en çok kullanıcının
+/// başlattığı tek aramada birkaç adrese QUIC Initial gönderdirebilir (sınırlar oturum
+/// katmanında). Metin sır değildir ama IP içerir: loglanmaz (`Debug` yalnız aday sayısı).
+pub struct AddressCode {
+    candidates: CandidateList,
+}
+
+impl core::fmt::Debug for AddressCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AddressCode")
+            .field("candidates", &self.candidates.len())
+            .finish()
+    }
+}
+
+impl AddressCode {
+    /// Adres adayları (güvenilmeyen; oturum katmanı süzer).
+    pub fn candidates(&self) -> &CandidateList {
+        &self.candidates
+    }
+
+    fn encode_binary(candidates: &CandidateList, out: &mut [u8; MAX_ADDRESS_BIN_LEN]) -> usize {
+        let mut pos = 0usize;
+        let mut put = |bytes: &[u8]| {
+            if let Some(dst) = out.get_mut(pos..pos.saturating_add(bytes.len())) {
+                dst.copy_from_slice(bytes);
+            }
+            pos = pos.saturating_add(bytes.len());
+        };
+        put(&[ADDRESS_VERSION]);
+        put(&[u8::try_from(candidates.len()).unwrap_or(0)]);
+        put_candidates(&mut put, candidates);
+        let body_len = pos;
+        let digest =
+            ring::digest::digest(&ring::digest::SHA256, out.get(..body_len).unwrap_or(&[]));
+        let sum = digest
+            .as_ref()
+            .get(..CHECKSUM_LEN)
+            .unwrap_or(&[0; CHECKSUM_LEN]);
+        if let Some(dst) = out.get_mut(body_len..body_len.saturating_add(CHECKSUM_LEN)) {
+            dst.copy_from_slice(sum);
+        }
+        body_len.saturating_add(CHECKSUM_LEN)
+    }
+
+    /// Adaylardan paylaşılabilir metin üretir. `candidates` 1..=8 aday olmalı (boşsa
+    /// [`AddressCodeError::Invalid`]). Dönen metin sır değildir ama IP içerir: loglanmaz.
+    pub fn create(candidates: &CandidateList) -> Result<SecretString, AddressCodeError> {
+        if candidates.is_empty() {
+            return Err(AddressCodeError::Invalid);
+        }
+        let mut bin = [0u8; MAX_ADDRESS_BIN_LEN];
+        let n = Self::encode_binary(candidates, &mut bin);
+        let enc = data_encoding::BASE32_NOPAD;
+        let src = bin.get(..n).ok_or(AddressCodeError::Invalid)?;
+        let mut text = String::with_capacity(ADDRESS_TEXT_PREFIX.len() + enc.encode_len(n));
+        text.push_str(ADDRESS_TEXT_PREFIX);
+        enc.encode_append(src, &mut text);
+        Ok(SecretString::new(text))
+    }
+
+    /// Metni çözer. Davet ya da yanıt kodu yapıştırıldıysa ayrı hata (yanlış kutu).
+    pub fn decode(text: &str) -> Result<Self, AddressCodeError> {
+        if text.len() > MAX_ADDRESS_TEXT_LEN {
+            return Err(AddressCodeError::Invalid);
+        }
+        match code_kind(text) {
+            Some(CodeKind::Address) => {}
+            Some(CodeKind::Invite) => return Err(AddressCodeError::IsInvite),
+            Some(CodeKind::Response) => return Err(AddressCodeError::IsResponse),
+            None => return Err(AddressCodeError::Invalid),
+        }
+        let mut bin = [0u8; MAX_ADDRESS_BIN_LEN];
+        let n = decode_text_b32::<MAX_ADDRESS_TEXT_LEN, MAX_ADDRESS_BIN_LEN>(
+            text,
+            ADDRESS_TEXT_PREFIX,
+            MAX_ADDR_B32_LEN,
+            &mut bin,
+            NetError::InvalidInvite,
+        )
+        .map_err(|_| AddressCodeError::Invalid)?;
+        Self::decode_binary(bin.get(..n).ok_or(AddressCodeError::Invalid)?)
+    }
+
+    /// İkili adres kodu çözücüsü (fuzz hedefi): uzunluk, sağlama, sürüm, aday sayısı
+    /// (`1..=8`), aile, port ≠ 0 ve `Candidate` kuralları; artık bayt kabul edilmez.
+    pub fn decode_binary(bin: &[u8]) -> Result<Self, AddressCodeError> {
+        let err = AddressCodeError::Invalid;
+        if bin.len() > MAX_ADDRESS_BIN_LEN || bin.len() < ADDR_FIXED_LEN + CHECKSUM_LEN {
+            return Err(err);
+        }
+        let body_len = bin.len().saturating_sub(CHECKSUM_LEN);
+        let (body, sum) = bin.split_at(body_len);
+        let digest = ring::digest::digest(&ring::digest::SHA256, body);
+        if digest.as_ref().get(..CHECKSUM_LEN) != Some(sum) {
+            return Err(err);
+        }
+        let mut r = Reader(body);
+        if r.u8().map_err(|_| err)? != ADDRESS_VERSION {
+            return Err(err);
+        }
+        let candidates = read_candidates(&mut r, NetError::InvalidInvite).map_err(|_| err)?;
+        if !r.0.is_empty() {
+            return Err(err);
+        }
+        Ok(Self { candidates })
+    }
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
@@ -1314,5 +1512,197 @@ mod tests {
         let r = response(&code);
         let s = format!("{r:?}");
         assert!(!s.contains("203.0") && !s.contains("192.168"), "{s}");
+    }
+
+    // --- T016-C adres kodu -------------------------------------------------------------
+
+    fn addr_cands(n: usize) -> CandidateList {
+        let mut l = CandidateList::new();
+        for i in 0..n {
+            let a = if i % 2 == 0 {
+                format!("203.0.113.{}:{}", i + 1, 47820 + i)
+            } else {
+                format!("[2001:db8::{}]:{}", i + 1, 47820 + i)
+            };
+            l.push(Candidate::new(a.parse().unwrap()).unwrap()).unwrap();
+        }
+        l
+    }
+
+    fn addr_list(c: &AddressCode) -> Vec<std::net::SocketAddr> {
+        c.candidates()
+            .as_slice()
+            .iter()
+            .map(Candidate::socket_addr)
+            .collect()
+    }
+
+    #[test]
+    fn address_code_round_trip_all_sizes() {
+        for n in 1..=MAX_CANDIDATES {
+            let list = addr_cands(n);
+            let text = AddressCode::create(&list).unwrap();
+            assert!(text.expose().starts_with(ADDRESS_TEXT_PREFIX));
+            assert!(text.expose().len() <= MAX_ADDRESS_TEXT_LEN);
+            assert_eq!(code_kind(text.expose()), Some(CodeKind::Address));
+            let back = AddressCode::decode(text.expose()).unwrap();
+            let want: Vec<_> = list.as_slice().iter().map(Candidate::socket_addr).collect();
+            assert_eq!(addr_list(&back), want, "n={n}");
+            // Davet çözücüsüyle aynı toleranslar: küçük harf, boşluk, tire.
+            let messy: String = text
+                .expose()
+                .to_ascii_lowercase()
+                .chars()
+                .enumerate()
+                .flat_map(|(i, c)| {
+                    if i % 5 == 4 {
+                        vec![c, '-', ' ']
+                    } else {
+                        vec![c]
+                    }
+                })
+                .collect();
+            assert_eq!(
+                addr_list(&AddressCode::decode(&format!("  {messy}\n")).unwrap()),
+                want
+            );
+        }
+        assert_eq!(
+            AddressCode::create(&CandidateList::new()).err(),
+            Some(AddressCodeError::Invalid)
+        );
+    }
+
+    /// Yanlış kutuya yapıştırma: üç kod türü birbirini açık hatayla reddeder.
+    #[test]
+    fn address_code_wrong_kind_is_a_distinct_error_both_ways() {
+        let (_h, invite, _) = make(300);
+        let inv_text = invite.encode();
+        let resp_text =
+            ResponseCode::create(&invite, PublicKey::from_bytes(JOINER), &joiner_cands()).unwrap();
+        let addr_text = AddressCode::create(&addr_cands(2)).unwrap();
+        assert_eq!(code_kind(inv_text.expose()), Some(CodeKind::Invite));
+        assert_eq!(code_kind(resp_text.expose()), Some(CodeKind::Response));
+        assert_eq!(code_kind(&format!(" sva1{}", "a")), Some(CodeKind::Address));
+        assert_eq!(code_kind("hello"), None);
+        assert_eq!(code_kind(""), None);
+        assert_eq!(
+            AddressCode::decode(inv_text.expose()).err(),
+            Some(AddressCodeError::IsInvite)
+        );
+        assert_eq!(
+            AddressCode::decode(resp_text.expose()).err(),
+            Some(AddressCodeError::IsResponse)
+        );
+        assert_eq!(
+            InviteCode::decode(addr_text.expose()).err(),
+            Some(NetError::InvalidInvite)
+        );
+        assert_eq!(
+            ResponseCode::decode(addr_text.expose()).err(),
+            Some(NetError::InvalidResponse)
+        );
+    }
+
+    /// Bozuk/aşırı büyük kod: uzunluk her şeyden önce; tek bit değişimi sağlamada kalır;
+    /// sıfır/fazla aday, bilinmeyen aile, port 0, sürüm, artık bayt, her kısa önek reddedilir.
+    #[test]
+    fn address_code_rejects_corrupted_and_oversized() {
+        let text = AddressCode::create(&addr_cands(3)).unwrap();
+        for bad in [
+            String::new(),
+            "SVA1".to_owned(),
+            "SVA1!!!!".to_owned(),
+            format!("SVA1{}", "A".repeat(MAX_ADDRESS_TEXT_LEN)),
+            format!("{} ", text.expose()).repeat(3),
+            "x".repeat(10_000),
+        ] {
+            assert_eq!(
+                AddressCode::decode(&bad).err(),
+                Some(AddressCodeError::Invalid),
+                "{bad:.24}"
+            );
+        }
+        // Metinde tek karakter değişimi: sağlama ya da base32 yakalar.
+        let t = text.expose();
+        for i in ADDRESS_TEXT_PREFIX.len()..t.len() {
+            let mut b = t.as_bytes().to_vec();
+            b[i] = if b[i] == b'A' { b'B' } else { b'A' };
+            let s = String::from_utf8(b).unwrap();
+            assert!(AddressCode::decode(&s).is_err(), "pos {i}");
+        }
+        let b32 = t.strip_prefix(ADDRESS_TEXT_PREFIX).unwrap();
+        let bin = data_encoding::BASE32_NOPAD.decode(b32.as_bytes()).unwrap();
+        assert!(AddressCode::decode_binary(&bin).is_ok());
+        // Gövde alanlarını değiştirip sağlamayı yeniden hesapla: yapı denetimleri.
+        let resum = |mut body: Vec<u8>| {
+            let d = ring::digest::digest(&ring::digest::SHA256, &body);
+            body.extend_from_slice(&d.as_ref()[..CHECKSUM_LEN]);
+            body
+        };
+        let body = bin[..bin.len() - CHECKSUM_LEN].to_vec();
+        assert!(AddressCode::decode_binary(&resum(body.clone())).is_ok());
+        // 1+1+(1+4+2)=9: ilk aday IPv4, portu bayt 7..9.
+        for (idx, val) in [(0usize, 2u8), (1, 0), (1, 9), (1, 4), (2, 5), (7, 0)] {
+            let mut b = body.clone();
+            b[idx] = val;
+            if idx == 7 {
+                b[8] = 0;
+            }
+            assert!(
+                AddressCode::decode_binary(&resum(b)).is_err(),
+                "idx {idx} val {val}"
+            );
+        }
+        let mut longer = body.clone();
+        longer.push(0);
+        assert!(AddressCode::decode_binary(&resum(longer)).is_err());
+        for n in 0..bin.len() {
+            assert!(AddressCode::decode_binary(&bin[..n]).is_err(), "prefix {n}");
+        }
+        assert!(AddressCode::decode_binary(&[0u8; MAX_ADDRESS_BIN_LEN + 1]).is_err());
+        // En büyük geçerli kod sınırın içinde.
+        let max = AddressCode::create(&addr_cands(MAX_CANDIDATES)).unwrap();
+        assert!(max.expose().len() <= MAX_ADDRESS_TEXT_LEN);
+        let b = data_encoding::BASE32_NOPAD
+            .decode(&max.expose().as_bytes()[ADDRESS_TEXT_PREFIX.len()..])
+            .unwrap();
+        assert!(b.len() <= MAX_ADDRESS_BIN_LEN);
+    }
+
+    /// T016-C: sabit vektör (fuzz tohumu `fuzz/seeds/response_code/address` ile aynı metin;
+    /// biçim değişirse tohum da yenilenmeli).
+    #[test]
+    fn address_code_fixed_vector() {
+        let text = "SVA1AEBQJSYAOEZLW7YEYCUACTN3P4DCAAINXAAAAAAAAAAAAAAAAAAADO37JOYA53I";
+        let c = AddressCode::decode(text).unwrap();
+        let got: Vec<std::net::SocketAddr> = c
+            .candidates()
+            .as_slice()
+            .iter()
+            .map(Candidate::socket_addr)
+            .collect();
+        let want: Vec<std::net::SocketAddr> = [
+            "203.0.113.50:47999",
+            "192.168.1.77:47999",
+            "[2001:db8::1]:47999",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        assert_eq!(got, want);
+        assert_eq!(AddressCode::create(c.candidates()).unwrap().expose(), text);
+        // Küçük harf ve ayraçlarla yapıştırılsa da (davetle aynı tolerans).
+        let lower = text.to_ascii_lowercase();
+        assert!(AddressCode::decode(&lower).is_ok());
+    }
+
+    #[test]
+    fn address_code_debug_is_redacted() {
+        let text = AddressCode::create(&addr_cands(2)).unwrap();
+        let c = AddressCode::decode(text.expose()).unwrap();
+        let s = format!("{c:?} {:?} {text:?}", AddressCodeError::Invalid);
+        assert!(!s.contains("203.0") && !s.contains("2001:db8"), "{s}");
+        assert!(!s.contains(ADDRESS_TEXT_PREFIX), "{s}");
     }
 }

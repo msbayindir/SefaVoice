@@ -3,6 +3,7 @@
 //! T001 iskeleti: modüller boştur; içerik sahip görevlerde yazılır. Modül listesi
 //! ve bu dosya entegratör sırasıyla değişir (ARCHITECTURE §1).
 
+pub mod alert;
 pub mod autostart;
 pub mod ll_hook;
 pub mod message_window;

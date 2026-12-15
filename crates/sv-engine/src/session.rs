@@ -51,7 +51,9 @@ use sv_core::signal::WakeSignal;
 use sv_net::discovery::stun::StunConfig;
 use sv_net::error::NetError;
 use sv_net::identity::Identity;
-use sv_net::invite::{InviteCode, ResponseCode};
+use sv_net::invite::{
+    AddressCode, AddressCodeError, CodeKind, InviteCode, ResponseCode, code_kind,
+};
 use sv_net::punch::{LegInfo, select_leg, select_leg_invite};
 use sv_net::transport::{ConnMode, EndpointOptions, QuicTransport, SvEndpoint, unix_now};
 use sv_net::verifier::keys_equal;
@@ -296,6 +298,10 @@ pub enum NetAction {
         /// Delme penceresi.
         window: Duration,
     },
+    /// T016-C: adres kodu üret. Adaylar davet/yanıt koduyla aynı kaynaktan (elle girilenler,
+    /// onay açıksa **tek** STUN sorgusu, yerel arayüzler); onay kapalıyken hiçbir dış istek
+    /// yok. Sonuç [`Session::address_code_created`] ile gelir.
+    AddressCode,
 }
 
 impl core::fmt::Debug for NetAction {
@@ -333,6 +339,7 @@ impl core::fmt::Debug for NetAction {
                 .field("generation", generation)
                 .field("addrs", &addrs.len())
                 .finish_non_exhaustive(),
+            Self::AddressCode => f.write_str("AddressCode"),
         }
     }
 }
@@ -346,6 +353,9 @@ pub enum SessionEvent {
     /// İki yönlü davet, katılımcı: host'a geri gönderilecek yanıt kodu (kopyala düğmesi;
     /// IP içerir, loglanmaz).
     ResponseReady(SecretString),
+    /// T016-C: eşleşilmiş kişiye gönderilecek adres kodu (kopyala düğmesi; IP içerir,
+    /// loglanmaz).
+    AddressCodeReady(SecretString),
     /// SAS kelimelerini karşılaştır ve onayla.
     SasPrompt {
         /// Kelimeler.
@@ -373,6 +383,7 @@ impl core::fmt::Debug for SessionEvent {
             Self::State(s) => f.debug_tuple("State").field(s).finish(),
             Self::InviteReady(_) => f.write_str("InviteReady([REDACTED])"),
             Self::ResponseReady(_) => f.write_str("ResponseReady([REDACTED])"),
+            Self::AddressCodeReady(_) => f.write_str("AddressCodeReady([REDACTED])"),
             Self::SasPrompt {
                 replaces_pinned, ..
             } => f
@@ -494,6 +505,29 @@ pub mod text {
     pub const YOU_REJECTED: &str = "Aramayı reddettiniz.";
     /// T016-B: arayan taraf "Vazgeç"e bastı.
     pub const CALL_CANCELLED: &str = "Arama iptal edildi.";
+    /// T016-C: adres kodu çözülemedi (biçim/sağlama/uzunluk).
+    pub const ADDRESS_CODE_INVALID: &str = "Adres kodu anlaşılamadı ya da hatalı kopyalanmış. Karşı taraftan yeni bir adres kodu isteyin.";
+    /// T016-C: adres kodu alanına davet kodu yapıştırıldı.
+    pub const ADDRESS_CODE_IS_INVITE: &str = "Bu bir davet kodu, adres kodu değil. Davet kodunu \"Davet koduyla katıl\" alanına yapıştırın.";
+    /// T016-C: adres kodu alanına yanıt kodu yapıştırıldı.
+    pub const ADDRESS_CODE_IS_RESPONSE: &str = "Bu bir yanıt kodu, adres kodu değil. Yanıt kodu, oda açıkken \"Yanıt kodunu gir\" alanına yapıştırılır.";
+    /// T016-C: davet ya da yanıt kodu alanına adres kodu yapıştırıldı.
+    pub const ADDRESS_CODE_WRONG_FIELD: &str = "Bu bir adres kodu, davet ya da yanıt kodu değil. Adres kodunu \"Eşleşmiş kardeşini davetsiz ara\" bölümündeki adres kodu alanına yapıştırın.";
+    /// T016-C: kullanıcı kendi adres kodunu yapıştırdı.
+    pub const ADDRESS_CODE_OWN: &str =
+        "Bu sizin kendi adres kodunuz. Kodu eşleştiğiniz kişiye gönderin.";
+    /// T016-C: koddaki adreslerin hiçbiri kullanılamaz (süzgeçten geçen yok).
+    pub const ADDRESS_CODE_NO_USABLE: &str =
+        "Adres kodunda kullanılabilir adres yok. Karşı taraftan yeni bir adres kodu isteyin.";
+    /// T016-C: adres kodu kabul edildi (sonraki aramada denenecek).
+    pub const ADDRESS_CODE_ACCEPTED: &str = "Adres kodu alındı. Şimdi \"Ara\"ya basın: koddaki adresler yalnız bu aramada (10 dakika içinde) denenir.";
+    /// T016-C: kendi adres kodumuzda yalnız ev içi adres var ve STUN kullanılmadı.
+    pub const ADDRESS_CODE_LAN_ONLY: &str = "Adres kodunuzda yalnız ev içi adres var; ayrı evlerdeyseniz işe yaramaz. \"Dış adresimi otomatik bul\"u açıp kodu yeniden oluşturun.";
+    /// T016-C: STUN açık ama dış adres bulunamadı.
+    pub const ADDRESS_CODE_STUN_FAILED: &str = "Dış adresiniz bulunamadı; adres kodunda yalnız bu bilgisayarın yerel adresleri var. Biraz sonra kodu yeniden oluşturmayı deneyin.";
+    /// T016-C: adres kodu üretilemedi.
+    pub const ADDRESS_CODE_FAILED: &str =
+        "Adres kodu oluşturulamadı: bu bilgisayarın ağ adresi bulunamadı.";
     /// T016-A, host: yanıt kodunda yalnız ev içi adres var ve ulaşılamadı
     /// ([`RESPONSE_UNREACHABLE`] yerine; oda açık kalır).
     pub const RESPONSE_LAN_ONLY: &str = "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Oda açık. Aynı evdeyseniz Windows güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.";
@@ -902,6 +936,20 @@ pub const RERING_BLOCK: Duration = Duration::from_secs(5);
 /// yazımı olmasın; zaman kabadır).
 pub const PROOF_REFRESH: Duration = Duration::from_secs(3600);
 
+/// T016-C: yapıştırılan adres kodunun adresleri en çok bu süre (ya da sonraki eşleşmiş arama
+/// bitene kadar; hangisi önce dolarsa) tutulur.
+pub const ADDRESS_CODE_TTL: Duration = Duration::from_secs(10 * 60);
+/// T016-C: adres kodundan alınan en çok dış (genel IPv4/IPv6, paylaşılan/overlay) adres.
+pub const MAX_CODE_PUBLIC: usize = 2;
+/// T016-C: adres kodundan alınan en çok ev içi (özel/bağlantı-yerel) adres (aynı ev ağı).
+pub const MAX_CODE_PRIVATE: usize = 2;
+/// T016-C: koddaki adresler bir arama girişiminde en çok bu kadar arama turuna eklenir
+/// (sahte kodun gönderdirebileceği QUIC Initial sayısı sınırlı).
+pub const CODE_DIAL_ROUNDS: u32 = 4;
+/// T016C (T016B-D1): kayıttaki kanıt zamanı "şimdi"den bu kadar ileri ise kanıtsız sayılır ve
+/// kayıtta bir kez düzeltilir (saat sapması payı).
+pub const PROOF_FUTURE_SKEW_SECS: u64 = 300;
+
 /// Dönüşte kullanılan yerel/sabit bilgiler.
 struct LocalInfo {
     local: PublicKey,
@@ -1024,6 +1072,19 @@ pub struct Session<L: PeerLink> {
     wall_base: (Instant, u64),
     /// T016-B: reddedilen/yanıtsız aramadan sonra bu ana kadar yeni çalma yok.
     ring_block_until: Option<Instant>,
+    /// T016-C: yapıştırılan adres kodunun süzülmüş adresleri (yalnız bellekte; en çok
+    /// [`MAX_CODE_PUBLIC`] + [`MAX_CODE_PRIVATE`]). Kaydedilmez, yoklanmaz.
+    code_addrs: Vec<PeerAddr>,
+    /// T016-C: kod adreslerinin son geçerlilik anı ([`ADDRESS_CODE_TTL`]).
+    code_expires: Option<Instant>,
+    /// T016-C: kod adresleri süren eşleşmiş arama girişimine bağlandı (girişim bitince düşer).
+    code_armed: bool,
+    /// T016-C: bu girişimde kod adreslerinin eklenebileceği kalan arama turu.
+    code_rounds: u32,
+    /// T016-C: koddan aranan adres sayısı (tanılama/test; adres içermez).
+    code_dials: u64,
+    /// T016-C: adres kodu üretimi sürüyor (yinelenen tıklama yeni STUN sorgusu açmaz).
+    code_pending: bool,
     actions: VecDeque<NetAction>,
     events: VecDeque<SessionEvent>,
 }
@@ -1064,18 +1125,30 @@ impl<L: PeerLink> Session<L> {
         // T016-B: adres kanıt zamanları. v2 kayıttan gelen adresler korunur ama **kanıtsız**
         // v3 olarak yazılır (ORTA-2: yalnız gerçek el sıkışması kanıtlar; güncellemeden sonra
         // hazır bekleme ilk normal aramadan sonra çalışır — SECURITY §5 sürüm geri dönüşü
-        // notu). Gelecekteki kanıt zamanı (saat ileri ayarlanmıştı) "şimdi"ye kırpılır (DÜŞÜK-1).
+        // notu). Gelecekteki kanıt zamanı (saat ileri ayarlanmıştı): küçük sapma payı
+        // ([`PROOF_FUTURE_SKEW_SECS`]) içindeyse "şimdi"ye kırpılır (DÜŞÜK-1); daha ilerideyse
+        // **kanıtsız** sayılır ve kayıtta bir kez düzeltilir (T016B-D1: aksi halde her yeniden
+        // başlatma 14 günlük yoklamayı yeniden kuruyordu).
         let now_unix = wall_clock(&cfg);
         let mut proven: Vec<(PeerAddr, u64)> = Vec::new();
         if let (Some(mut r), Some(_)) = (rec, pinned) {
-            if r.migrate_legacy_proofs()
-                && let Err(e) = store.save(&r)
-            {
-                tracing::warn!(error = %e, "session: address proof migration not stored");
+            let mut dirty = r.migrate_legacy_proofs();
+            let limit = now_unix.saturating_add(PROOF_FUTURE_SKEW_SECS);
+            let all: Vec<(PeerAddr, u64)> = r.peer_addrs_proven().collect();
+            if all.iter().any(|(_, t)| *t > limit) {
+                let fixed: Vec<(PeerAddr, u64)> = all
+                    .iter()
+                    .map(|(a, t)| (*a, if *t > limit { 0 } else { *t }))
+                    .collect();
+                // Eş varken yazım hatası olmaz; olursa bellekteki düzeltme yine geçerlidir.
+                dirty |= r.set_peer_addrs_proven(&fixed).unwrap_or(false);
+            }
+            if dirty && let Err(e) = store.save(&r) {
+                tracing::warn!(error = %e, "session: address proof correction not stored");
             }
             proven = r
                 .peer_addrs_proven()
-                .map(|(a, t)| (normalized(&a), t.min(now_unix)))
+                .map(|(a, t)| (normalized(&a), if t > limit { 0 } else { t.min(now_unix) }))
                 .filter(|(a, t)| *t > 0 && stored_addrs.contains(a))
                 .collect();
         }
@@ -1143,6 +1216,12 @@ impl<L: PeerLink> Session<L> {
             proven,
             wall_base: (Instant::now(), now_unix),
             ring_block_until: None,
+            code_addrs: Vec::new(),
+            code_expires: None,
+            code_armed: false,
+            code_rounds: 0,
+            code_dials: 0,
+            code_pending: false,
             actions: VecDeque::new(),
             events: VecDeque::new(),
         })
@@ -1479,6 +1558,8 @@ impl<L: PeerLink> Session<L> {
             SessionCommand::ForgetPeer => self.forget_peer(now),
             SessionCommand::RenewIdentity => self.renew_identity(now),
             SessionCommand::AcceptInviteResponse(text_in) => self.accept_response(&text_in),
+            SessionCommand::CreateAddressCode => self.create_address_code(),
+            SessionCommand::UseAddressCode(text_in) => self.use_address_code(&text_in, now),
             media @ (SessionCommand::SetMuted(_)
             | SessionCommand::SetDeafened(_)
             | SessionCommand::SetNsMode(_)) => {
@@ -1605,6 +1686,10 @@ impl<L: PeerLink> Session<L> {
             self.emit(SessionEvent::Error(text::BUSY_LOCAL));
             return;
         }
+        if code_kind(text_in.expose()) == Some(CodeKind::Address) {
+            self.emit(SessionEvent::Error(text::ADDRESS_CODE_WRONG_FIELD));
+            return;
+        }
         let invite = match InviteCode::decode(text_in.expose()) {
             Ok(i) => i,
             Err(e) => {
@@ -1727,6 +1812,10 @@ impl<L: PeerLink> Session<L> {
             self.emit(SessionEvent::Error(text::RESPONSE_NO_ROOM));
             return;
         }
+        if code_kind(text_in.expose()) == Some(CodeKind::Address) {
+            self.emit(SessionEvent::Error(text::ADDRESS_CODE_WRONG_FIELD));
+            return;
+        }
         let Ok(response) = ResponseCode::decode(text_in.expose()) else {
             self.emit(SessionEvent::Error(text::RESPONSE_INVALID));
             return;
@@ -1773,6 +1862,173 @@ impl<L: PeerLink> Session<L> {
         out
     }
 
+    // --- T016-C adres kodu ----------------------------------------------------
+
+    /// "Adres kodu oluştur": sürücü adayları toplar (onay açıksa tek STUN sorgusu) ve kodu
+    /// üretir. Yalnız eşleşmiş kişi varken; süren üretim varken yinelenen istek yok sayılır.
+    fn create_address_code(&mut self) {
+        if self.identity_stale {
+            self.emit(SessionEvent::Error(text::RESTART_REQUIRED));
+            return;
+        }
+        if self.pinned.is_none() {
+            self.emit(SessionEvent::Error(text::NOT_PAIRED));
+            return;
+        }
+        if self.code_pending {
+            return;
+        }
+        self.code_pending = true;
+        self.actions.push_back(NetAction::AddressCode);
+    }
+
+    /// Sürücü (T016-C): adres kodu üretimi sonucu (`None`: aday bulunamadı) ve adres notu
+    /// (adres taşımaz). Kod yalnız hâlâ eşleşmiş kişi varken gösterilir.
+    pub fn address_code_created(&mut self, code: Option<SecretString>, note: CodeNote) {
+        self.code_pending = false;
+        if self.pinned.is_none() || self.identity_stale {
+            return;
+        }
+        let Some(code) = code else {
+            self.emit(SessionEvent::Error(text::ADDRESS_CODE_FAILED));
+            return;
+        };
+        self.emit(SessionEvent::AddressCodeReady(code));
+        match note.warning() {
+            Some(OwnCodeWarning::LanOnlyStunOff) => {
+                self.emit(SessionEvent::Notice(text::ADDRESS_CODE_LAN_ONLY));
+            }
+            Some(OwnCodeWarning::StunFailed) => {
+                self.emit(SessionEvent::Notice(text::ADDRESS_CODE_STUN_FAILED));
+            }
+            None => {}
+        }
+    }
+
+    /// Karşı tarafın adres kodu: çözülür (yanlış tür açık hata), adresler davet/aday
+    /// güncellemesiyle aynı süzgeçten geçer (kanonik biçim, sınıf, kendi adreslerimiz,
+    /// [`storable_addr`] — ayrılmış/belgeleme blokları ret) ve en çok [`MAX_CODE_PUBLIC`] dış +
+    /// [`MAX_CODE_PRIVATE`] ev içi adres **yalnız bellekte** tutulur. Sonraki eşleşmiş arama
+    /// girişiminde ek hedeftir; girişim bitince ya da [`ADDRESS_CODE_TTL`] dolunca düşer.
+    /// Kaydedilmez, yoklanmaz; bir adres ancak sabitlenmiş anahtarla el sıkışması o adreste
+    /// tamamlanınca (olağan kanıt kuralıyla) kayda girer. Yeni kod öncekinin yerini alır.
+    fn use_address_code(&mut self, text_in: &SecretString, now: Instant) {
+        if self.identity_stale {
+            self.emit(SessionEvent::Error(text::RESTART_REQUIRED));
+            return;
+        }
+        if self.pinned.is_none() {
+            self.emit(SessionEvent::Error(text::NOT_PAIRED));
+            return;
+        }
+        if !self.idle_like() {
+            self.emit(SessionEvent::Error(text::BUSY_LOCAL));
+            return;
+        }
+        let code = match AddressCode::decode(text_in.expose()) {
+            Ok(c) => c,
+            Err(e) => {
+                self.emit(SessionEvent::Error(match e {
+                    AddressCodeError::IsInvite => text::ADDRESS_CODE_IS_INVITE,
+                    AddressCodeError::IsResponse => text::ADDRESS_CODE_IS_RESPONSE,
+                    AddressCodeError::Invalid => text::ADDRESS_CODE_INVALID,
+                }));
+                return;
+            }
+        };
+        let raw: Vec<SocketAddr> = code
+            .candidates()
+            .as_slice()
+            .iter()
+            .map(Candidate::socket_addr)
+            .collect();
+        let own = |a: &SocketAddr| {
+            sv_net::discovery::candidates::canonical(*a)
+                .is_some_and(|c| self.local_cands.contains(&c))
+        };
+        if !raw.is_empty() && raw.iter().all(own) {
+            self.emit(SessionEvent::Error(text::ADDRESS_CODE_OWN));
+            return;
+        }
+        let ok = sv_net::discovery::candidates::filter_remote(
+            &raw,
+            &self.local_cands,
+            self.cfg.allow_loopback_candidates,
+        );
+        let (mut public, mut private) = (0usize, 0usize);
+        let mut out: Vec<PeerAddr> = Vec::with_capacity(MAX_CODE_PUBLIC + MAX_CODE_PRIVATE);
+        for a in ok {
+            let a = normalized(&PeerAddr::new(a));
+            if !storable_addr(&self.cfg, &a) || out.contains(&a) {
+                continue;
+            }
+            let slot = if is_external(&a) {
+                &mut public
+            } else {
+                &mut private
+            };
+            let cap = if is_external(&a) {
+                MAX_CODE_PUBLIC
+            } else {
+                MAX_CODE_PRIVATE
+            };
+            if *slot >= cap {
+                continue;
+            }
+            *slot += 1;
+            out.push(a);
+        }
+        if out.is_empty() {
+            self.emit(SessionEvent::Error(text::ADDRESS_CODE_NO_USABLE));
+            return;
+        }
+        self.code_addrs = out;
+        self.code_expires = Some(now + ADDRESS_CODE_TTL);
+        self.code_armed = false;
+        self.code_rounds = 0;
+        self.emit(SessionEvent::Notice(text::ADDRESS_CODE_ACCEPTED));
+    }
+
+    /// Süren girişimde aranacak kod adresleri (bağlı değilse, girişim yoksa ya da turlar
+    /// bittiyse boş). Bu süreçte başka anahtarla yanıt veren adres atlanır.
+    fn code_dial_targets(&self) -> Vec<PeerAddr> {
+        if !self.code_armed || self.call.is_none() || self.code_rounds == 0 {
+            return Vec::new();
+        }
+        self.code_addrs
+            .iter()
+            .filter(|a| !self.bad_addrs.contains(a))
+            .copied()
+            .collect()
+    }
+
+    /// Kod adresleri: [`ADDRESS_CODE_TTL`] dolduysa ya da bağlandıkları girişim bittiyse düşer.
+    fn expire_code(&mut self, now: Instant) {
+        let expired = self.code_expires.is_some_and(|t| now >= t);
+        let attempt_over = self.code_armed && self.call.is_none();
+        if expired || attempt_over {
+            self.clear_code();
+        }
+    }
+
+    fn clear_code(&mut self) {
+        self.code_addrs.clear();
+        self.code_expires = None;
+        self.code_armed = false;
+        self.code_rounds = 0;
+    }
+
+    /// T016-C tanılama: bekleyen (yapıştırılmış, henüz düşmemiş) kod adresi sayısı. Adres
+    /// dışarı verilmez.
+    pub fn address_code_pending(&self) -> usize {
+        self.code_addrs.len()
+    }
+
+    /// T016-C tanılama: koddan aranan adres sayısı (tüm girişimler; adres içermez).
+    pub const fn address_code_dials(&self) -> u64 {
+        self.code_dials
+    }
+
     fn call_paired(&mut self, now: Instant) {
         if self.identity_stale {
             self.emit(SessionEvent::Error(text::RESTART_REQUIRED));
@@ -1798,7 +2054,13 @@ impl<L: PeerLink> Session<L> {
             // Asılı arama yeni aramayı bekletmez (T006-D1); iptal `Busy` ile kapanır.
             self.cancel_dials();
         }
-        let dial_at = self.peer_addr.map(|_| {
+        // T016-C: yapıştırılmış (süresi dolmamış) adres kodu **bu** girişime bağlanır; girişim
+        // bitince düşer.
+        self.expire_code(now);
+        self.code_armed = !self.code_addrs.is_empty();
+        self.code_rounds = if self.code_armed { CODE_DIAL_ROUNDS } else { 0 };
+        let has_target = self.peer_addr.is_some() || self.code_armed;
+        let dial_at = has_target.then(|| {
             if self.local_is_smaller(&peer) {
                 now
             } else {
@@ -1849,16 +2111,39 @@ impl<L: PeerLink> Session<L> {
     }
 
     fn dial_pinned_now(&mut self) {
-        let (Some(addr), Some(key)) = (self.peer_addr, self.pinned) else {
+        let Some(key) = self.pinned else {
             return;
         };
         if self.dial_pending.is_some() {
             // Önceki arama sürüyor; sonucu gelince gerekirse yinelenir.
             return;
         }
+        // T016-C: adres kodunun adresleri yalnız süren eşleşmiş arama girişiminde ve en çok
+        // [`CODE_DIAL_ROUNDS`] turda, birincil hedeften hemen sonra denenir.
+        let code = self.code_dial_targets();
+        let base = self
+            .peer_addr
+            .map(|a| self.pinned_dial_addrs(a))
+            .unwrap_or_default();
+        let mut addrs: Vec<PeerAddr> = Vec::with_capacity(MAX_CANDIDATES);
+        addrs.extend(base.first().copied());
+        for a in code.iter().chain(base.iter().skip(1)) {
+            if addrs.len() < MAX_CANDIDATES && !addrs.contains(a) {
+                addrs.push(*a);
+            }
+        }
+        if addrs.is_empty() {
+            return;
+        }
+        let from_code = addrs.iter().filter(|a| code.contains(a)).count();
+        if from_code > 0 {
+            self.code_rounds = self.code_rounds.saturating_sub(1);
+            self.code_dials = self
+                .code_dials
+                .saturating_add(u64::try_from(from_code).unwrap_or(u64::MAX));
+        }
         let generation = self.next_generation();
         self.dial_pending = Some(generation);
-        let addrs = self.pinned_dial_addrs(addr);
         self.dialing.clone_from(&addrs);
         self.pinned_dial_gen = Some(generation);
         self.actions.push_back(NetAction::DialPinned {
@@ -2036,6 +2321,16 @@ impl<L: PeerLink> Session<L> {
         } else {
             self.drop_active(CloseCode::Normal);
         }
+        // T016-C (T016B-D3b): çalma açık odadan geldiyse ve oda süresi dolmadıysa oda ve davet
+        // korunur, `Dinliyor`a dönülür.
+        let room = self.room_expires.filter(|t| now < *t);
+        if room.is_some() && self.state == (SessionState::Ringing { incoming: true }) {
+            self.room_expires = None;
+            self.cancel_all();
+            self.room_expires = room;
+            self.go(SessionState::Listening);
+            return;
+        }
         self.cancel_all();
         self.go(SessionState::Idle);
     }
@@ -2052,6 +2347,10 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         active.ring = None;
+        // T016-C: açık odada çalan arama kabul edildi: oda (davet) artık kapanır.
+        if self.room_expires.is_some() {
+            self.close_room();
+        }
         self.go(SessionState::Connected);
         self.start_media();
         let _ = now;
@@ -2746,7 +3045,11 @@ impl<L: PeerLink> Session<L> {
             link.close(CloseCode::Normal);
             return;
         }
-        if self.room_expires.is_some() {
+        // T016-C (T016B-D3b): açık odada çalan gelen arama odayı ve daveti **korur** (ret ya
+        // da cevapsız kalırsa `Dinliyor`a dönülür; çalarken davetle gelen `Busy` alır). Oda
+        // yalnız arama kabul edilince kapanır (`maybe_ring_complete`).
+        let keep_room = gate && !consent && prev == SessionState::Listening;
+        if self.room_expires.is_some() && !keep_room {
             self.close_room();
         }
         self.call = None;
@@ -3023,6 +3326,7 @@ impl<L: PeerLink> Session<L> {
         self.bad_addrs.clear();
         self.proven.clear();
         self.proven_dirty = false;
+        self.clear_code();
     }
 
     fn is_preferred_leg(&self, link: &L, peer: &PublicKey) -> bool {
@@ -3338,6 +3642,7 @@ impl<L: PeerLink> Session<L> {
     /// Periyodik bakım (kontrol thread'i, ~20–100 ms): bağlantı olayları, denetleyici,
     /// alıcı raporu, zamanlayıcılar.
     pub fn tick(&mut self, now: Instant) {
+        self.expire_code(now);
         self.drain_legs(now);
         self.try_decide(now);
         self.drain_link(now);
@@ -4441,6 +4746,8 @@ enum Ctl {
 enum Net {
     Invite(Result<SecretString, NetError>, CodeNote, Option<StunHit>),
     Response(Result<SecretString, NetError>, CodeNote, Option<StunHit>),
+    /// T016-C: adres kodu (`None`: aday yok).
+    AddressCode(Option<SecretString>, CodeNote, Option<StunHit>),
     /// `RefreshExternal` sonucu (yalnız bulunduysa).
     Stun(StunHit),
     Accepted(QuicTransport),
@@ -4490,6 +4797,8 @@ pub enum DroppedCode {
     Invite(SecretString),
     /// `SessionEvent::ResponseReady`'nin kodu.
     Response(SecretString),
+    /// T016-C: `SessionEvent::AddressCodeReady`'nin kodu.
+    Address(SecretString),
 }
 
 impl core::fmt::Debug for DroppedCode {
@@ -4497,6 +4806,7 @@ impl core::fmt::Debug for DroppedCode {
         f.write_str(match self {
             Self::Invite(_) => "DroppedCode::Invite([REDACTED])",
             Self::Response(_) => "DroppedCode::Response([REDACTED])",
+            Self::Address(_) => "DroppedCode::Address([REDACTED])",
         })
     }
 }
@@ -5030,6 +5340,35 @@ impl Driver {
                     send_net(&tx, &wake, Net::Response(r, note, hit)).await;
                 }));
             }
+            NetAction::AddressCode => {
+                // T016-C: davetle aynı aday kümesi; onay açıksa tek STUN sorgusu (sayılır),
+                // kapalıysa hiçbir DNS/ağ isteği yok.
+                let finish = |c: Result<CandidateList, NetError>| {
+                    c.ok().and_then(|c| AddressCode::create(&c).ok())
+                };
+                if self.stun.is_enabled() {
+                    self.count_stun_query();
+                    let ep = self.ep.clone();
+                    let (src, extra, stun) = (
+                        self.candidates.clone(),
+                        self.extra.clone(),
+                        self.stun.clone(),
+                    );
+                    let epoch = self.stun_epoch_at_spawn();
+                    let (tx, wake) = (self.tx.clone(), self.wake.clone());
+                    self.aux.push(self.rt.spawn(async move {
+                        let (c, note, hit) =
+                            gather_candidates(&ep, &src, &extra, &stun, epoch).await;
+                        send_net(&tx, &wake, Net::AddressCode(finish(c), note, hit)).await;
+                    }));
+                } else {
+                    let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
+                    let c = invite_candidates(&self.candidates, &self.extra, port);
+                    let note = code_note(&c, StunOutcome::Off);
+                    self.local
+                        .push_back(Net::AddressCode(finish(c), note, None));
+                }
+            }
             NetAction::RefreshExternal => {
                 // Onay kapalıyken hiçbir şey (DNS/paket yok).
                 if self.stun.is_enabled() {
@@ -5540,6 +5879,10 @@ fn apply_net(session: &mut Session<QuicTransport>, driver: &mut Driver, n: Net, 
             apply_stun_hit(session, driver, hit);
             session.response_created_noted(r, note);
         }
+        Net::AddressCode(code, note, hit) => {
+            apply_stun_hit(session, driver, hit);
+            session.address_code_created(code, note);
+        }
         Net::Stun(hit) => apply_stun_hit(session, driver, Some(hit)),
         Net::Accepted(t) => session.incoming(t, now),
         Net::Dialed(g, r) => session.dial_result(g, r, now),
@@ -5631,6 +5974,7 @@ fn run_loop(
                 SessionEvent::State(_)
                     | SessionEvent::InviteReady(_)
                     | SessionEvent::ResponseReady(_)
+                    | SessionEvent::AddressCodeReady(_)
             ) && let Ok(mut slot) = io.dropped_code.try_lock()
             {
                 *slot = None;
@@ -5667,6 +6011,7 @@ fn run_loop(
                     let code = match e {
                         SessionEvent::InviteReady(c) => Some(DroppedCode::Invite(c)),
                         SessionEvent::ResponseReady(c) => Some(DroppedCode::Response(c)),
+                        SessionEvent::AddressCodeReady(c) => Some(DroppedCode::Address(c)),
                         _ => None,
                     };
                     if let Some(c) = code

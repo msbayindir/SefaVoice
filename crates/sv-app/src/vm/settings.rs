@@ -60,6 +60,11 @@ pub const STANDBY_LABEL: &str = "Hazır bekle";
 /// T016-B explanation shown under the switch (user-approved wording, 2026-12-14).
 pub const STANDBY_EXPLAIN: &str = "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken ve ağınız ya da bağlantınız değiştiğinde (ör. uykudan dönüşte) dış adresinizi o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.";
 
+/// T016-C (T016B-D7): macOS variant of [`STANDBY_EXPLAIN`]. The macOS trial gets no network
+/// change or wake notifications (ADR-011), so the sentence about asking again when the network
+/// changes or after sleep is left out; the rest is the same.
+pub const STANDBY_EXPLAIN_MAC: &str = "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken dış adresinizi o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.";
+
 /// T016-B: record the standby choice in the settings (`network.standby`, default off).
 /// `true`: the value changed (the caller saves the file and tells the engine).
 pub const fn record_standby(net: &mut sv_core::settings::NetworkSettings, on: bool) -> bool {
@@ -535,6 +540,34 @@ mod tests {
             assert!(STANDBY_EXPLAIN.contains(needle), "{needle}");
         }
         assert!(!STANDBY_EXPLAIN.contains("Windows"));
+    }
+
+    /// T016-C (T016B-D7): the macOS text has no network-change/wake sentence (those events do
+    /// not exist there); otherwise it is the same explanation.
+    #[test]
+    fn standby_explain_mac_has_no_network_change_sentence() {
+        use super::super::caps::{MAC_TRIAL, WINDOWS, pick};
+        for needle in [
+            "20 saniyede",
+            "çalar",
+            "kabul etmeden ses başlamaz",
+            "ikinizin de",
+            "Dış adresimi otomatik bul",
+            "hazır beklemeye başlarken",
+        ] {
+            assert!(STANDBY_EXPLAIN_MAC.contains(needle), "{needle}");
+        }
+        for gone in ["bağlantınız değiştiğinde", "uykudan", "Windows"] {
+            assert!(!STANDBY_EXPLAIN_MAC.contains(gone), "{gone}");
+        }
+        assert_eq!(
+            pick(WINDOWS, STANDBY_EXPLAIN, STANDBY_EXPLAIN_MAC),
+            STANDBY_EXPLAIN
+        );
+        assert_eq!(
+            pick(MAC_TRIAL, STANDBY_EXPLAIN, STANDBY_EXPLAIN_MAC),
+            STANDBY_EXPLAIN_MAC
+        );
     }
 
     #[test]

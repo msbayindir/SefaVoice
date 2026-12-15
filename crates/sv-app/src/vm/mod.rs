@@ -12,6 +12,7 @@
 //!
 //! Nothing in this module logs.
 
+pub mod beep;
 pub mod caps;
 pub mod confirm;
 pub mod connection;
