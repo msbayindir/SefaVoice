@@ -92,3 +92,5 @@ Sıfır gecikmeli seçeneklerin hepsi kelime başını tıkırtı bastırmayla b
 
 **Sonuçlar:** `Hafif`↔`Güçlü` geçişinde (kullanıcının elle yaptığı değişiklik) 20 ms'lik geçiş sırasında tek seferlik hafif tarak etkisi ve 10 ms atlama/tekrar kabul edildi; zaman hizalama düzeneği kurulmayacak. Zincirin bildirdiği gecikme kipe göre doğru olmalı (334 / 814). Bilinen sınır: sürekli yüksek gürültüde (pembe −35/−40 dBFS) konuşma algılayıcı "konuşma" durumunda kilitlenebiliyor; kapı açık kalır (ses kesilmez, tıkırtı bastırılmaz). Tüm değerler gerçek dinlemeyle (T008-GC) doğrulanana kadar DOĞRULANMADI.
 
+**Düzeltme notu (2026-12-15):** yukarıdaki tablodaki G satırı ("sızan yok") yalnız −50 dBFS gürültü tabanında geçerlidir. Bağımsız inceleme (REVIEW T008B-Y3) −60/−70 dBFS tabanda tıkırtıların geçici açmadan sızdığını ölçtü. +480 örnek ileri bakış kararı duruyor; geçici açma, tabandan bağımsız süreklilik denetimi ve ara kazançla yeniden ölçülüyor (düzeltme turu 2). Sonuç buraya yazılacak.
+

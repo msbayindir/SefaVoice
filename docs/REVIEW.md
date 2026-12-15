@@ -754,11 +754,28 @@ Gerçek zaman kuralları, sıfır ek gecikme, bit-birebir uç noktalar, tıkırt
 
 İşlemci yükü kararı (entegratör, inceleyici görüşüyle): iki motor sıcak tutulacak — yalnız seçilince kurmak, geçişten sonraki ilk kelimeleri keser ve mikrofon testindeki karşılaştırmayı haksız kılar (doğal ses 1. öncelik). Maliyet ≈ bir çekirdeğin %0,5'i; oyun FPS'ine etkisi ÖLÇÜLMEDİ. Koşul: T008-GC'de gerçek Windows PC'de oyun açıkken p99/en çok kaydedilecek; maliyet görülürse yeniden değerlendirilecek.
 
-### Düzeltme turu 1 (2026-12-15) — `f3e83b4` (birleştirme `22153a5`) — inceleme 2 sürüyor
+### Düzeltme turu 1 (2026-12-15) — `f3e83b4` (birleştirme `22153a5`)
 
 Yazarın bildirdiği (Linux, bulut VM, yapay sinyal): `fmt` 0, `clippy` 0, `cargo test --workspace --locked` iki kez 934 geçti / 0 kaldı, release derleme 0, `call --ns strong|light|raw --expect-clean` CLEAN, 13 mutasyon yakalandı; `deny`/`audit` ÇALIŞTIRILMADI (Cargo değişmedi). Y1: +480 örnek ileri bakış + süreklilik denetimli geçici açma (ADR-005 Ek D düzeltme); ölçülen kelime başı kaybı ≈ 0 dB (−35 dBFS'te en kötü 9.8 dB), tıkırtı ≈ 25 dB, sızan 0/21. O1: Güçlü `ns_mode = "Light"` + `ns_strong = true` olarak saklanıyor. D1: bilinmeyen kip → `Sanitized`. D2: testler eklendi. Gecikme kipe göre bildiriliyor (334/334/814); sessizden çıkış beklemesi buna uyuyor.
 
 | No | Önem | Bulgu | Karar |
 |---|---|---|---|
-| T008B-O2 | ORTA (ön değerlendirme) | CI 49425315692'de (eski Güçlü motoru, `b64e295`) macOS arm64 `call --ns strong --expect-clean` 3 denemede 1 CLEAN (deadline_miss 1–2); bir önceki koşu (`c48a54c`, aynı motor) yeşildi, Windows 2/2 CLEAN. Koşucu zamanlaması mı, Güçlü yolunun macOS'taki gerçek maliyeti mi — DOĞRULANMADI. | İnceleme 2'den kanıta dayalı görüş istendi; `22153a5` CI sonucu beklenecek. |
+| T008B-CI | ORTA (ön değerlendirme; inceleme 2'de T008B-O3 olarak değerlendirildi) | CI 49425315692'de (eski Güçlü motoru, `b64e295`) macOS arm64 `call --ns strong --expect-clean` 3 denemede 1 CLEAN (deadline_miss 1–2); bir önceki koşu (`c48a54c`, aynı motor) yeşildi, Windows 2/2 CLEAN. Koşucu zamanlaması mı, Güçlü yolunun macOS'taki gerçek maliyeti mi — DOĞRULANMADI. | İnceleme 2'den kanıta dayalı görüş istendi; `22153a5` CI sonucu beklenecek. |
+
+### İnceleme 2 (2026-12-15) — `60eddcd..f3e83b4` — FIX_REQUIRED (1 yeni YÜKSEK) — bu görevde 2. başarısız inceleme
+
+Bağımsız inceleyici (yazardan ve ilk inceleyiciden ayrı ajan). Linux (bulut VM, 4 vCPU): `fmt`/`check`/`clippy` 0; `cargo test --workspace --locked` iki kez 934 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `call --ns strong --expect-clean` 2/2 CLEAN; 18 mutasyon (15 yakalandı, 3 kaldı). `deny`/`audit` yerelde ÇALIŞTIRILMADI (bağımlılık değişmedi; CI supply-chain başarılı). CI 49432734102 (`22153a5`): **Windows başarılı** — 953 geçti / 0 kaldı, çağrı adımları (varsayılan, light, strong, adapt) 2/2 CLEAN; **macOS arm64 başarılı** — 999 geçti / 0 kaldı, varsayılan çağrı 2/2 CLEAN, strong 2/2 CLEAN (a.tx en çok 6014 / 1888 µs). Gerçek konuşma, gerçek klavye/fare, dinleme, eski ikilinin yeni dosyayı okuması: ÇALIŞTIRILMADI.
+
+Kapananlar: T008B-Y1 (kapsamı içinde: ünlü başlangıçları her hizalamada, −20 dBFS ötümsüz/patlamalı), T008B-O1 (eski sürüm dosyayı Hafif olarak okur), T008B-D1, T008B-D2 (büyük ölçüde). Gerçek zaman kuralları ve sessize alma güvencesi (324 durumluk kip-değiştirme taraması) karşılandı; kip geçişi adım oranı en çok 1.09, seviye çukuru en çok 2.8 dB.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T008B-Y3 | YÜKSEK | Sessiz odada tıkırtılar yeni "geçici açma"dan sızıyor: −70 dBFS gürültü tabanında tek tık 19/73, çift tık 31/73 (taban −60: 2/73 ve 6/73; −50: 0). 10 ms'den uzun süren her konuşma-dışı ses (30 ms çınlayan tık, 20–50 ms gürültü patlaması) ~50 ms boyunca neredeyse tam seviyede geçiyor. ADR tablosundaki "sızan yok" yalnız −50 dBFS tabanda doğru. | Düzeltme turu 2: süreklilik denetimi tabandan bağımsız olacak; geçici açma yalnız ara kazanca kadar, tam açma yalnız konuşma algılayıcı onayıyla; seçim kuralı sayıyla verildi (tüm tabanlarda tek/çift tık olayların ≥ %95'inde Hafif'ten ≥ 12 dB kısık, hiçbir zaman < 8 dB; bunu sağlayanlar içinde ötümsüz başlangıç kaybı en az olan; hiçbiri sağlamazsa geçici açma tamamen kaldırılır). |
+| T008B-O2 | ORTA | Zayıf/yavaş kelime başları hâlâ kısılıyor (50 ms'de yükselen −35/−45 dBFS başlangıcın ilk 5–10 ms'si 24 dB; 30 ms penceresinde 0.1–0.5 dB; gürültüye yakın seviyedeki ötümsüz/patlamalı başlangıç ve soluklu "h" kayboluyor). | Sınır olarak kabul; koşullarıyla ADR/modül belgesi ve arayüz metnine yazılacak (tur 2 ölçümleriyle). |
+| T008B-O3 | ORTA | macOS CI'daki Güçlü çağrı kalması: kanıt, iş parçacıklarının aynı anda takıldığını (koşucu zamanlaması) ve Güçlü kodu hiç çalıştırmayan iş parçacıklarının da kaçırdığını gösteriyor; Güçlü'ye özgü takılma kanıtı yok. Ama macOS'ta `--ns light` adımı olmadığı için DSP zincirinin maliyeti kipten ayrılamıyor (macOS a.tx p50 ≤ 1024 µs; zincirsiz ≤ 256 µs) — bu maliyet varsayılan Hafif için de geçerli. İlk kullanım/ısınma etkisi DOĞRULANMADI. | Tur 2: macOS'a `--ns light` adımı; `call` özeti en uzun çerçevenin sırasını yazacak. Gerçek M1'de ölçüm: T008-GC. |
+| T008B-D4 | DÜŞÜK | Bilinmeyen kip için gösterilen uyarı bas-konuş/kısayoldan söz ediyor. | T016-B birleşince küçük metin düzeltmesi (sv-app şu an başka yazarda). |
+| T008B-D5 | DÜŞÜK | Üç mutasyon yakalanmıyor (sürekli tetik, sıfırlamada gecikme hattı, giriş kırpma). | Tur 2 |
+| T008B-D6 | DÜŞÜK | Arayüz ipucu Y3/O2 ışığında eksik. | Tur 2 sayılarıyla, T016-B birleşince. |
+
+**Not (süreç):** bu, T008-B1'in ikinci başarısız incelemesi. Üçüncüsü olursa kör döngü yerine engel + çözüm planı yazılacak (olası plan: geçici açmayı kaldırıp salt ileri bakışlı kipi "deneysel" etiketiyle kullanıcının gerçek dinlemesine sunmak).
 
