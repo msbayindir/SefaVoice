@@ -44,8 +44,11 @@ pub const fn mode_hint(m: NsMode) -> &'static str {
     match effective_mode(m) {
         NsMode::Raw => "Sesiniz hiç işlenmeden gider. Sesiniz tuhaf gelirse bunu deneyin.",
         NsMode::Strong => {
-            "Konuşmadığınız anlarda klavye, fare ve arka plan seslerini kısar. Konuşurken \
-             basılan tuşlar yine duyulabilir. Sesiniz karşıya yaklaşık 10 ms daha geç gider."
+            "Konuşmadığınız anlarda klavye, fare ve arka plan seslerini kısar (tamamen yok \
+             etmez). Konuşurken basılan tuşlar yine duyulabilir. 's', 'f', 'p', 't' gibi \
+             seslerle ya da çok alçak sesle başlayan kelimelerin ilk anı kısılabilir; uzun \
+             süren sesler (sürükleme, hışırtı) yalnızca biraz kısılır. Sesiniz karşıya \
+             yaklaşık 10 ms daha geç gider."
         }
         NsMode::Light | NsMode::High => "Fan, uğultu ve oda gürültüsünü azaltır (önerilen).",
     }
@@ -81,6 +84,10 @@ pub const fn load_warning(note: LoadNote) -> Option<&'static str> {
         LoadNote::Sanitized => Some(
             "Ayar dosyasındaki bazı değerler geçersizdi ve düzeltildi (ör. aynı tuş iki işe \
              atanmıştı). Bas-konuş ve kısayol ayarlarınızı kontrol edin.",
+        ),
+        LoadNote::NsModeReset => Some(
+            "Kayıtlı gürültü azaltma ayarı tanınmadı; Hafif kullanılıyor. Ayarlar'dan yeniden \
+             seçebilirsiniz.",
         ),
         LoadNote::TooNew => Some(
             "Ayar dosyası bu sürümden daha yeni bir SefaVoice ile yazılmış. Varsayılan \
@@ -366,6 +373,17 @@ mod tests {
         // T008-B1 fix 1 (variant G): the extra 480 samples (10 ms; pinned at compile time in
         // `sv-dsp/src/chain.rs`) are stated.
         assert!(mode_hint(NsMode::Strong).contains("yaklaşık 10 ms daha geç"));
+        // T008-B1 text follow-up (review 3): every measured caveat is stated, and nothing
+        // claims the sounds are removed.
+        let h = mode_hint(NsMode::Strong);
+        assert!(h.contains("kısar (tamamen yok etmez)"), "{h}");
+        assert!(h.contains("'s', 'f', 'p', 't'"), "{h}");
+        assert!(
+            h.contains("çok alçak sesle başlayan kelimelerin ilk anı"),
+            "{h}"
+        );
+        assert!(h.contains("uzun süren sesler"), "{h}");
+        assert!(!h.contains("yok eder") && !h.contains("siler"), "{h}");
         let mut f = SettingsFile::default();
         assert_eq!(f.settings.voice.ns_mode, NsMode::Light, "default");
         for m in [NsMode::Raw, NsMode::Strong, NsMode::Light] {
@@ -386,8 +404,9 @@ mod tests {
     /// T008-B1: files written before `Güçlü` existed still load; a stored `High` (never
     /// offered) and an unknown or damaged mode value run as `Hafif` **without** discarding the
     /// rest of the file (PTT and hotkeys stay as the user set them, no "defaults in use" note).
-    /// T008-B1 fix 1 (LOW-1): an unknown value is reported as "some values were corrected"
-    /// (`Sanitized`), not silently `Ok`.
+    /// T008-B1 fix 1 (LOW-1) and text follow-up: an unknown value is reported with its own
+    /// neutral note (`NsModeReset`), not silently `Ok` and not as the PTT/hotkey "values
+    /// corrected" warning.
     #[test]
     fn stored_mode_values_old_unknown_and_strong() {
         let file = |mode: &str| {
@@ -410,7 +429,7 @@ mod tests {
             let note = if known {
                 LoadNote::Ok
             } else {
-                LoadNote::Sanitized
+                LoadNote::NsModeReset
             };
             assert_eq!(back.note, note, "{text}");
             assert_eq!(back.file.settings.voice.ns_mode, want, "{text}");
@@ -433,6 +452,23 @@ mod tests {
         assert_eq!(load_warning(LoadNote::Ok), None);
         assert_eq!(load_warning(LoadNote::Missing), None);
         assert!(load_warning(LoadNote::Sanitized).is_some());
+        // T008-B1 text follow-up: the unknown-NS-mode note is its own, neutral text.
+        assert_eq!(
+            load_warning(LoadNote::NsModeReset),
+            Some(
+                "Kayıtlı gürültü azaltma ayarı tanınmadı; Hafif kullanılıyor. Ayarlar'dan \
+                 yeniden seçebilirsiniz."
+            )
+        );
+        assert_ne!(
+            load_warning(LoadNote::NsModeReset),
+            load_warning(LoadNote::Sanitized)
+        );
+        assert!(
+            !load_warning(LoadNote::NsModeReset)
+                .unwrap()
+                .contains("Bas-konuş")
+        );
         for n in [
             LoadNote::TooNew,
             LoadNote::Invalid,

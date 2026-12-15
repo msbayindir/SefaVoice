@@ -47,19 +47,41 @@
 //!   itself took one double click at −70 dBFS for speech (2.3 dB). The no-look-ahead (A,
 //!   3.3 dB) and no-provisional (D, 2.3 dB) variants leak the same event; the selection
 //!   rule is therefore applied with VAD-caused events excluded (they are reported apart).
-//! - **Typing bursts** (5 clicks): median ≥ 24.7 dB, but 1 of 64 at −70 dBFS only 11.9 dB
-//!   (seed 7) / 13.9 dB (seed 17): the provisional opening, A/D keep ≥ 24 dB there.
+//! - **Typing bursts** (5 clicks): median ≥ 24.7 dB, but at −70 dBFS the tail is the
+//!   provisional opening (A/D keep ≥ 24 dB there): worst seen 11.9 dB (seed 7) / 13.9 dB
+//!   (seed 17) in `dsp_eval`, 11.2 dB in review 3.
 //! - **Sustained non-speech sounds pass the sustain check like a consonant** and are only
 //!   reduced to the provisional −6 dB: 20/50 ms noise bursts and 30 ms rings median
 //!   6.1–7.2 dB, 100 ms bursts median 8.0–8.6 dB. A 50/100 ms burst can also make the VAD
 //!   fire and open the gate fully (worst 0.6 dB; A and D show the same VAD openings).
 //!   Real keyboards/mice: NOT measured (T008-GC).
-//! - **Word starts (gate-only loss over the first 10 ms unless noted):** voiced starts
-//!   (vowel, 1/5/20 ms attack, −20/−35/−45 dBFS) ≈ 0 dB. Unvoiced starts at −20 dBFS
-//!   (fricative/plosive) 5.1–5.9 dB (the provisional −6 dB until the VAD confirms); at
-//!   −35 dBFS ≈ 15–18 dB; a breathy "h" ≈ 12 dB over 80 ms. A slow (50 ms) attack at
-//!   −35/−45 dBFS loses ≈ 24 dB over its first 10 ms (≈ 0–2 dB over 30 ms). A click
-//!   3–100 ms before a word does not cost the word its start. Real speech: NOT measured.
+//! - **Word starts** (gate-only loss over the first 10 ms unless noted; median plus tail,
+//!   noise floor named). Numbers marked R3 are review 3's (its own generators, 7 seeds,
+//!   240–320 events per condition), not re-measured by the implementer; the `dsp_eval` /
+//!   `tests/strong.rs` medians (seeds 7/11/13/17, 48 starts per case) agree where both exist.
+//!   - Voiced (vowel, 1/5/20 ms attack, −20/−35/−45 dBFS): median ≈ 0 dB. Tail (R3): a
+//!     20 ms attack at low SNR (−35/−45 dBFS over a −50 dBFS floor) has p90 ≈ 6 dB and
+//!     2–5 % lose > 12 dB — also without the provisional opening, i.e. inherent to the VAD.
+//!   - Unvoiced at −20 dBFS: fricatives median 6.0 / max 6.0 dB (the provisional −6 dB until
+//!     the VAD confirms). Plosives median ≈ 6 dB, but > 12 dB (up to 24 dB) in 7 % of starts
+//!     over a −50 dBFS floor and 22–23 % over −60/−70 dBFS floors (R3).
+//!   - Unvoiced at −35 dBFS: ≈ 15–18 dB over a −50 dBFS floor, ≈ 6 dB over −60/−70 dBFS
+//!     floors (R3).
+//!   - A breathy "h" ≈ 12 dB over 80 ms. A slow (50 ms) attack at −35/−45 dBFS loses ≈ 24 dB
+//!     over its first 10 ms (≈ 0–2 dB over 30 ms).
+//!   - **A click shortly before a word:** a click 3–100 ms before a **voiced** start costs it
+//!     nothing. An **unvoiced** start within ≈ 10 ms after a click loses > 12 dB in 23–58 %
+//!     of cases, at 15 ms ≈ 0–1 %, at ≥ 20 ms none (R3). Cause not analysed.
+//!   - **The −6 → 0 dB step on VAD confirmation** is a ≈ 1 ms ramp (the attack slope of
+//!     [`ATTACK_SAMPLES`], from −6 dB to unity ≈ 51 samples); on ≈ 28 % of 50 ms-attack starts it lands inside the vowel (R3).
+//!     Audibility NOT measured.
+//!
+//!   Real speech: NOT measured.
+//! - **Fluctuating noise repeatedly opens the provisional gate ("noise breathing", R3):** a
+//!   noise floor that swings is taken for onsets. Openings per minute: ±3 dB at 1 Hz none;
+//!   ±6 dB at 0.5 Hz 27; ±10 dB at 2 Hz 137; ±15 dB at 4 Hz 232. The residual in pauses then
+//!   rises to about −58 dBFS where the variant without a provisional opening stays about
+//!   −75 dBFS. Steady noise does not do this (`noise_step_opens_the_gate_at_most_once`).
 //! - **Switching `Hafif`/`Kapalı` ↔ `Güçlü` during a call** crossfades two paths whose
 //!   delays differ by 480 samples: during the 960-sample fade a comb filter (measured dip
 //!   median ≈ 1 dB, worst ≈ 3.5 dB) and 10 ms of audio repeated or skipped. A one-off
