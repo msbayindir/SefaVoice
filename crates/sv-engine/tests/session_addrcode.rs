@@ -698,3 +698,31 @@ fn create_address_code_flow_and_notes() {
     assert!(!dbg.contains("192.168"), "olay Debug'ında adres");
     assert!(dbg.contains("AddressCodeReady([REDACTED])"));
 }
+
+/// İnceleme LOW-1: karışık kodda (kendi adresimiz + yabancı adres) kendi adresimiz süzülür —
+/// hiçbir turda aranmaz, bekleyen sayıya girmez; yabancı adres aranır.
+#[test]
+fn own_address_in_mixed_code_is_never_dialed() {
+    let mut r = Rig::new(paired_no_addrs());
+    r.s.set_local_candidates(vec![sock(NEW_A), sock(NEW_PRIV)]);
+    r.cmd(SessionCommand::UseAddressCode(code(&[
+        NEW_A, PUB_B, NEW_PRIV,
+    ])));
+    assert!(errors(&r).is_empty(), "{:?}", errors(&r));
+    assert!(r.texts().contains(&text::ADDRESS_CODE_ACCEPTED));
+    assert_eq!(r.s.address_code_pending(), 1);
+    r.cmd(SessionCommand::CallPairedPeer);
+    let mut done = None;
+    for _ in 0..30 {
+        if r.s.state() != SessionState::Connecting {
+            break;
+        }
+        fail_new_dial(&mut r, &mut done);
+        r.advance(Duration::from_secs(1));
+    }
+    let d = dials(&r);
+    assert!(!d.is_empty());
+    for round in &d {
+        assert_eq!(round, &vec![sock(PUB_B)], "kendi adresimiz arandı: {d:?}");
+    }
+}

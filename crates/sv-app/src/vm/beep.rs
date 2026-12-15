@@ -36,11 +36,6 @@ impl BeepTimer {
         Self { next: None }
     }
 
-    /// `true` while an incoming call rings (a cadence is running).
-    pub const fn ringing(&self) -> bool {
-        self.next.is_some()
-    }
-
     /// One UI frame. `state`: the session state the UI shows now.
     pub fn update(&mut self, state: SessionState, now: Instant) -> BeepStep {
         if state != (SessionState::Ringing { incoming: true }) {
@@ -97,7 +92,6 @@ mod tests {
         assert_eq!(t.update(RING, t0).wake_after, Some(BEEP_INTERVAL));
         let s = t.update(RING, t0 + Duration::from_millis(1000));
         assert_eq!(s.wake_after, Some(Duration::from_millis(2000)));
-        assert!(t.ringing());
     }
 
     #[test]
@@ -136,7 +130,7 @@ mod tests {
                 },
                 "{s:?}"
             );
-            assert!(!t.ringing(), "{s:?}");
+            assert_eq!(t, BeepTimer::new(), "cadence not reset: {s:?}");
             // Still silent at the moment the next beep would have sounded.
             assert!(!t.update(s, t0 + BEEP_INTERVAL).beep, "{s:?}");
         }
