@@ -468,6 +468,31 @@ jobs:
           echo "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
           exit 1
 
+      # T008-B1 (O3): ayni adim, Hafif kip (uygulama varsayilani; HPF+NS+AGC2+limiter).
+      - name: call --local --backend fake --ns light --expect-clean (3 denemede en az 2 CLEAN)
+        if: (success() || failure()) && steps.release.outcome == 'success'
+        run: |
+          clean=0
+          for i in 1 2 3; do
+            echo "=== deneme $i/3"
+            set +e
+            out="$(cargo run --release --locked --offline -p sv-tools --bin call -- --local --backend fake --secs 10 --ns light --expect-clean 2>&1)"
+            rc=$?
+            set -e
+            printf '%s\n' "$out" | grep '^summary\.' || true
+            echo "cikis kodu: $rc"
+            if [ "$rc" -eq 0 ]; then
+              clean=$((clean + 1))
+              echo "CLEAN (deneme $i/3)"
+            else
+              echo "::warning title=call --ns light DIRTY (macos)::deneme $i/3 CLEAN degil (cikis kodu $rc); summary.* satirlari yukarida"
+            fi
+            if [ "$clean" -ge 2 ]; then echo "GECTI: $clean CLEAN / $i deneme"; exit 0; fi
+            if [ $((clean + 3 - i)) -lt 2 ]; then break; fi
+          done
+          echo "HATA: 3 denemede en az 2 CLEAN gerekir; CLEAN sayisi $clean"
+          exit 1
+
       # T008-B1: ayni adim, Guclu kip (sonora NS VeryHigh + VAD gudumlu kapi, AGC2, limiter).
       - name: call --local --backend fake --ns strong --expect-clean (3 denemede en az 2 CLEAN)
         if: (success() || failure()) && steps.release.outcome == 'success'

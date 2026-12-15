@@ -370,6 +370,12 @@ pub enum WordStart {
     /// Plosive-like: 3 ms broadband burst (τ = 1 ms, peak ≈ vowel RMS × 4), 25 ms
     /// aspiration (high-passed noise 15 dB below the vowel), then the vowel (5 ms attack).
     Plosive,
+    /// Breathy "h": 80 ms of high-passed noise 25 dB below the vowel, then the vowel (5 ms
+    /// attack).
+    Breathy,
+    /// A click ([`add_click`], peak = vowel RMS × 4) `gap` samples before a vowel (5 ms
+    /// attack). The word start is the vowel; the click is the event before it.
+    ClickBefore { gap: usize },
 }
 
 impl WordStart {
@@ -379,6 +385,8 @@ impl WordStart {
             Self::Vowel { .. } => 0,
             Self::Fricative => 2_880,
             Self::Plosive => 144 + 1_200,
+            Self::Breathy => 3_840,
+            Self::ClickBefore { gap } => gap,
         }
     }
 }
@@ -419,6 +427,14 @@ pub fn word_starts(
                     x[at + i] += 4.0 * amp * rng.bipolar() * (-(i as f32) / 48.0).exp();
                 }
                 add_hp_noise(&mut x, at + 144, 1_200, amp * 0.178, &mut rng);
+                add_vowel(&mut x, v_at, vowel_len, 240, amp, &mut rng);
+            }
+            WordStart::Breathy => {
+                add_hp_noise(&mut x, at, 3_840, amp * 0.056, &mut rng);
+                add_vowel(&mut x, v_at, vowel_len, 240, amp, &mut rng);
+            }
+            WordStart::ClickBefore { .. } => {
+                add_click(&mut x, at, (amp * 4.0).min(0.5), 900 + k as u64);
                 add_vowel(&mut x, v_at, vowel_len, 240, amp, &mut rng);
             }
         }
@@ -508,4 +524,179 @@ pub fn add_click(x: &mut [f32], at: usize, amp: f32, seed: u64) {
         };
         x[at + i] += amp * r.bipolar() * (t1 + t2);
     }
+}
+
+/// `count` block offsets (0..480) drawn at random (seeded): word starts or events land at
+/// arbitrary positions inside the 10 ms block and inside the 2.5 ms sub-block.
+pub fn random_offsets(count: usize, seed: u64) -> Vec<usize> {
+    let mut r = Rng::new(seed);
+    (0..count)
+        .map(|_| ((r.next_f32() * 480.0) as usize).min(479))
+        .collect()
+}
+
+// --- Non-speech events (T008-B1 fix round 2) ---------------------------------------------
+//
+// Synthetic keyboard/mouse-like events for the `Güçlü` gate's provisional opening. NOT
+// recordings of real devices: shapes chosen to cover the reviewer's cases (single and double
+// clicks, ringing clicks, short noise bursts, typing).
+
+/// A non-speech event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Event {
+    /// One [`add_click`] (8 ms: press + release 4 ms later, τ = 1 ms each).
+    Click,
+    /// Two clicks `gap_ms` apart (second one 0.8 × the first).
+    DoubleClick {
+        /// Distance between the click starts (ms).
+        gap_ms: u32,
+    },
+    /// Broadband impulse ringing out exponentially with τ = `tau_ms`, 6 τ long.
+    Ring {
+        /// Decay time constant (ms).
+        tau_ms: u32,
+    },
+    /// A 30 ms resonant ring (damped 1.1 kHz + 2.9 kHz partials and noise, τ = 10 ms,
+    /// cut at 30 ms with a 2 ms fade).
+    Ring30,
+    /// White-noise burst of `ms` with 1 ms raised-cosine fades.
+    Burst {
+        /// Length (ms).
+        ms: u32,
+    },
+    /// Typing: 5 clicks 70–180 ms apart (random).
+    Typing,
+}
+
+impl Event {
+    /// Length (samples) of the event, for the measurement window.
+    pub fn len(self) -> usize {
+        match self {
+            Self::Click => CLICK_LEN,
+            Self::DoubleClick { gap_ms } => gap_ms as usize * 48 + CLICK_LEN,
+            Self::Ring { tau_ms } => 6 * 48 * tau_ms as usize,
+            Self::Ring30 => 1_440,
+            Self::Burst { ms } => 48 * ms as usize,
+            Self::Typing => 4 * 180 * 48 + CLICK_LEN,
+        }
+    }
+
+    /// Short name for tables.
+    pub fn name(self) -> String {
+        match self {
+            Self::Click => "tek tik".into(),
+            Self::DoubleClick { gap_ms } => format!("cift tik {gap_ms} ms"),
+            Self::Ring { tau_ms } => format!("cinlayan tik tau {tau_ms} ms"),
+            Self::Ring30 => "cinlama 30 ms".into(),
+            Self::Burst { ms } => format!("gurultu patlamasi {ms} ms"),
+            Self::Typing => "yazma (5 tik)".into(),
+        }
+    }
+
+    /// The events the gate is measured on, in table order.
+    pub fn all() -> [Self; 11] {
+        [
+            Self::Click,
+            Self::DoubleClick { gap_ms: 15 },
+            Self::DoubleClick { gap_ms: 30 },
+            Self::DoubleClick { gap_ms: 60 },
+            Self::Ring { tau_ms: 3 },
+            Self::Ring { tau_ms: 5 },
+            Self::Ring30,
+            Self::Burst { ms: 20 },
+            Self::Burst { ms: 50 },
+            Self::Burst { ms: 100 },
+            Self::Typing,
+        ]
+    }
+
+    /// Single or double click (the selection rule's events).
+    pub fn is_click(self) -> bool {
+        matches!(self, Self::Click | Self::DoubleClick { .. })
+    }
+}
+
+/// Adds one `kind` event at `at` with peak (clicks/rings) or RMS (bursts) `amp`. Returns the
+/// sample just after its end.
+pub fn add_event(x: &mut [f32], at: usize, kind: Event, amp: f32, rng: &mut Rng) -> usize {
+    let seed = 1 + (rng.next_f32() * 1.0e6) as u64;
+    match kind {
+        Event::Click => add_click(x, at, amp, seed),
+        Event::DoubleClick { gap_ms } => {
+            add_click(x, at, amp, seed);
+            add_click(x, at + gap_ms as usize * 48, amp * 0.8, seed + 1);
+        }
+        Event::Ring { tau_ms } => {
+            let tau = 48.0 * tau_ms as f32;
+            for i in 0..kind.len() {
+                x[at + i] += amp * rng.bipolar() * (-(i as f32) / tau).exp();
+            }
+        }
+        Event::Ring30 => {
+            let len = kind.len();
+            for i in 0..len {
+                let t = i as f32 / SR;
+                let env = (-(i as f32) / 480.0).exp() * ((len - i) as f32 / 96.0).min(1.0);
+                let tone = 0.6 * (2.0 * core::f32::consts::PI * 1_100.0 * t).sin()
+                    + 0.3 * (2.0 * core::f32::consts::PI * 2_900.0 * t).sin()
+                    + 0.3 * rng.bipolar();
+                x[at + i] += amp * env * tone;
+            }
+        }
+        Event::Burst { .. } => {
+            let len = kind.len();
+            let g = amp * 3f32.sqrt();
+            for i in 0..len {
+                let env = if i < 48 {
+                    0.5 - 0.5 * (core::f32::consts::PI * i as f32 / 48.0).cos()
+                } else if i >= len - 48 {
+                    0.5 - 0.5 * (core::f32::consts::PI * (len - i) as f32 / 48.0).cos()
+                } else {
+                    1.0
+                };
+                x[at + i] += g * env * rng.bipolar();
+            }
+        }
+        Event::Typing => {
+            let mut t = at;
+            for k in 0..5 {
+                let a = amp * (0.6 + 0.4 * rng.next_f32());
+                add_click(x, t, a, seed + k);
+                t += (70.0 + 110.0 * rng.next_f32()) as usize * 48;
+            }
+            return t - (70 * 48) + CLICK_LEN;
+        }
+    }
+    at + kind.len()
+}
+
+/// `count` events of `kind` in pink noise at `floor_dbfs` (RMS), nothing else. First event
+/// after 2 s (warm-up); each event in its own slot of event length + 500 ms (the gate is back
+/// at its floor between them: provisional 50 ms + release 150 ms), at a random offset inside the block (and sub-block) and a
+/// random 0–100 ms jitter. Peak (clicks, rings) log-uniform −34…−10 dBFS; burst RMS
+/// log-uniform −40…−20 dBFS. Returns the signal, and per event its start and end.
+pub fn event_scene(
+    count: usize,
+    seed: u64,
+    floor_dbfs: f32,
+    kind: Event,
+) -> (Vec<f32>, Vec<(usize, usize)>) {
+    let slot = kind.len() + 24_000;
+    let n = 96_000 + count * slot + 48_000;
+    let mut x = pink(n, seed, floor_dbfs);
+    let mut rng = Rng::new(seed ^ 0x005E_ED0E_7EA7);
+    let mut ev = Vec::with_capacity(count);
+    for k in 0..count {
+        let base = 96_000 + k * slot;
+        let at = base / 480 * 480
+            + ((rng.next_f32() * 480.0) as usize).min(479)
+            + 480 * ((rng.next_f32() * 10.0) as usize);
+        let db = match kind {
+            Event::Burst { .. } => -40.0 + 20.0 * rng.next_f32(),
+            _ => -34.0 + 24.0 * rng.next_f32(),
+        };
+        let end = add_event(&mut x, at, kind, 10f32.powf(db / 20.0), &mut rng);
+        ev.push((at, end));
+    }
+    (x, ev)
 }

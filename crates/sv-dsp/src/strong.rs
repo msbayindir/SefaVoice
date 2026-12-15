@@ -14,30 +14,52 @@
 //!   NS output to [`EXPANDER_FLOOR_DB`] when nobody is talking. This is what removes
 //!   keyboard/mouse clicks **between words** (a stationary-noise suppressor lets them
 //!   through: their energy is far above the noise estimate).
-//! - **Look-ahead (T008-B1 fix round 1, variant G):** the VAD and the onset detector look
-//!   at the NS *input* of the current block; the gain is applied to the NS *output* delayed
-//!   by a further [`StrongParams::SHIPPED`]`.extra_delay` = 480 samples, i.e. to audio
-//!   334 + 480 = 814 samples (≈ 17 ms) "in the past". A level rise that is sustained for
-//!   10 ms (4 × 2.5 ms sub-blocks, [`Provisional::sustain`]) opens the gate fully before the
-//!   VAD has recognised the word; the VAD then confirms within 50 ms (hold) or the gate
-//!   falls back with the normal release. A click (two decaying transients) fails the 10 ms
-//!   sustain check and stays at the floor. Declared latency = [`STRONG_NS_LATENCY`] =
-//!   814 samples: **480 samples (10 ms) more than `Hafif`/`Kapalı`**. The price was accepted
-//!   by the chief architect (natural sound ranks above latency; `Güçlü` is opt-in).
-//!   Without the extra delay (variant A, [`StrongParams::MERGED`], the engine as first
-//!   merged) word starts in the second half of a 10 ms block lost up to 24 dB over their
-//!   first 5–10 ms (HIGH-1); every zero-latency remedy measured traded click removal for
-//!   onset loss (`dsp_eval --strong-only`).
+//! - **Look-ahead and provisional opening (T008-B1 fix round 2):** the VAD and the onset
+//!   detector look at the NS *input* of the current block; the gain is applied to the NS
+//!   *output* delayed by a further [`StrongParams::SHIPPED`]`.extra_delay` = 480 samples, i.e.
+//!   to audio 334 + 480 = 814 samples (≈ 17 ms) "in the past". An onset (a 2.5 ms sub-block
+//!   12 dB above the tracked noise floor) that stays within 10 dB of its running peak for
+//!   10 ms (4 sub-blocks) opens the gate **provisionally to −6 dB only**
+//!   ([`Provisional::gain_db`]); the gate goes to unity only when the RNN VAD confirms speech
+//!   (within [`Provisional::confirm_ms`] = 50 ms, else it falls back with the normal release).
+//!   The sustain check ([`SustainRule::Anchored`]) is relative to the onset itself, not to
+//!   the absolute noise floor: a sub-block more than 25 dB below the recent (decaying) peak
+//!   can neither start nor continue a check (masking: a click's tail), a failed check may restart **once**, and a restarted check must be steady
+//!   (each sub-block within [`RESTART_STEP_DB`] of the previous); only a rising edge starts a
+//!   check, so a steady noise step triggers at most once. Declared latency =
+//!   [`STRONG_NS_LATENCY`] = 814 samples: **480 samples (10 ms) more than `Hafif`/`Kapalı`**
+//!   (accepted by the chief architect; `Güçlü` is opt-in).
+//! - **Why this variant (selection rule of fix round 2, `dsp_eval --strong-only`):** among
+//!   candidates whose single and double clicks (15/30/60 ms apart) in pauses are, at noise
+//!   floors −50/−60/−70 dBFS, ≥ 12 dB quieter than `Hafif` in ≥ 95 % of events and never
+//!   less than 8 dB, the one with the smallest loss on unvoiced (fricative/plosive) word
+//!   starts at −20 dBFS wins. Round 1 (full provisional opening, unlimited restarts) failed
+//!   it at −70 dBFS (≈ 9 % of clicks leaked at 0 dB); a −12 dB provisional gain passes but
+//!   loses ≈ 11 dB on unvoiced starts; no provisional opening (variant D) loses ≈ 17 dB.
 //!
-//! ## What it does NOT do (honest limits; measured numbers in `tests/strong.rs`)
+//! ## What it does NOT do (honest limits; synthetic signals, 64 events per kind at random
+//! block offsets, seeds 7/11/13/17, numbers are attenuation vs `Hafif` unless noted; tests in
+//! `tests/strong.rs`, tables in `dsp_eval --strong-only`)
 //! - Clicks **during** speech (and in the hold/release tail after it) pass like in `Hafif`:
 //!   the gate is open there by design.
-//! - **Word starts:** kept on synthetic vowels at any block offset, fricative and plosive
-//!   starts (`word_starts_at_any_block_offset`). A start whose level rises slower than
-//!   12 dB above the noise floor within one 2.5 ms sub-block, or does not stay up for 10 ms,
-//!   still waits for the VAD and can lose its first milliseconds. Real speech: NOT measured.
-//! - **A click that rings longer than ≈10 ms** passes the sustain check like a consonant
-//!   and opens the gate for up to 50 ms. Real keyboards/mice: NOT measured (T008-GC).
+//! - **Clicks in pauses** (single; double 15/30/60 ms apart; ringing τ 3/5 ms): ≥ 24.0 dB in
+//!   every measured event at −50/−60/−70 dBFS, with one exception: on seed 17 the RNN VAD
+//!   itself took one double click at −70 dBFS for speech (2.3 dB). The no-look-ahead (A,
+//!   3.3 dB) and no-provisional (D, 2.3 dB) variants leak the same event; the selection
+//!   rule is therefore applied with VAD-caused events excluded (they are reported apart).
+//! - **Typing bursts** (5 clicks): median ≥ 24.7 dB, but 1 of 64 at −70 dBFS only 11.9 dB
+//!   (seed 7) / 13.9 dB (seed 17): the provisional opening, A/D keep ≥ 24 dB there.
+//! - **Sustained non-speech sounds pass the sustain check like a consonant** and are only
+//!   reduced to the provisional −6 dB: 20/50 ms noise bursts and 30 ms rings median
+//!   6.1–7.2 dB, 100 ms bursts median 8.0–8.6 dB. A 50/100 ms burst can also make the VAD
+//!   fire and open the gate fully (worst 0.6 dB; A and D show the same VAD openings).
+//!   Real keyboards/mice: NOT measured (T008-GC).
+//! - **Word starts (gate-only loss over the first 10 ms unless noted):** voiced starts
+//!   (vowel, 1/5/20 ms attack, −20/−35/−45 dBFS) ≈ 0 dB. Unvoiced starts at −20 dBFS
+//!   (fricative/plosive) 5.1–5.9 dB (the provisional −6 dB until the VAD confirms); at
+//!   −35 dBFS ≈ 15–18 dB; a breathy "h" ≈ 12 dB over 80 ms. A slow (50 ms) attack at
+//!   −35/−45 dBFS loses ≈ 24 dB over its first 10 ms (≈ 0–2 dB over 30 ms). A click
+//!   3–100 ms before a word does not cost the word its start. Real speech: NOT measured.
 //! - **Switching `Hafif`/`Kapalı` ↔ `Güçlü` during a call** crossfades two paths whose
 //!   delays differ by 480 samples: during the 960-sample fade a comb filter (measured dip
 //!   median ≈ 1 dB, worst ≈ 3.5 dB) and 10 ms of audio repeated or skipped. A one-off
@@ -158,6 +180,12 @@ const _: () = {
     assert!(VAD_CLOSE_PROBABILITY < VAD_OPEN_PROBABILITY);
     // Much longer than the WebRTC default (1500 ms).
     assert!(VAD_RESET_PERIOD_MS >= 10 * 1_500);
+    // Fix round 2, integrator decision (b): the provisional opening of the shipped engine
+    // goes only to an intermediate gain (strictly between the floor and 0 dB); only the VAD
+    // opens the gate fully.
+    if let Some(p) = StrongParams::SHIPPED.provisional {
+        assert!(p.gain_db < 0.0 && p.gain_db > EXPANDER_FLOOR_DB);
+    }
 };
 
 /// Internal tuning of the strong engine (T008-B1 fix round 1). **Not user-visible**: the
@@ -176,25 +204,72 @@ pub struct StrongParams {
 }
 
 /// Provisional opening on a fast level rise (variant C): when the VAD-path level jumps
-/// [`Provisional::rise_db`] above the tracked noise floor, the gate goes to
-/// [`Provisional::gain_db`] at once; the VAD then has [`Provisional::confirm_ms`] to report
-/// speech (full opening + hold) before the gate falls back with the normal release.
+/// [`Provisional::rise_db`] above the tracked noise floor (and passes the sustain check), the
+/// gate goes to [`Provisional::gain_db`] at once; the VAD then has [`Provisional::confirm_ms`]
+/// to report speech (full opening + hold) before the gate falls back with the normal release.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Provisional {
-    /// Provisional gain (dB, between the floor and 0).
+    /// Provisional gain (dB, between the floor and 0). Only a VAD confirmation opens the
+    /// gate further (to 0 dB).
     pub gain_db: f32,
     /// How long the provisional opening waits for VAD confirmation (ms).
     pub confirm_ms: u32,
     /// Level rise above the tracked noise floor that triggers it (dB).
     pub rise_db: f32,
     /// Sustain check (2.5 ms sub-blocks; 0 = none): the rise only counts if the level stays
-    /// above the trigger threshold and within [`SUSTAIN_DROP_DB`] of its peak for this many
-    /// further sub-blocks. Clamped to [`max_sustain`] so the verdict still arrives before
-    /// the onset reaches the output (2 without extra delay). Measured: 2 sub-blocks (5 ms)
-    /// do **not** separate an 8 ms two-transient click from a consonant (the release
-    /// transient looks like a sustained sound); longer checks need extra delay.
+    /// up for this many further sub-blocks ([`Provisional::rule`]). Clamped to
+    /// [`max_sustain`] so the verdict still arrives before the onset reaches the output (2
+    /// without extra delay). Measured: 2 sub-blocks (5 ms) do **not** separate an 8 ms
+    /// two-transient click from a consonant; longer checks need extra delay.
     pub sustain: u32,
+    /// How the sustain check judges the sub-blocks after the trigger.
+    pub rule: SustainRule,
 }
+
+/// Sustain-check rule of the onset detector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SustainRule {
+    /// Fix round 1 (`f3e83b4`): every sub-block must stay above the trigger and within
+    /// [`SUSTAIN_DROP_DB`] of the running peak; a larger drop that still stays above the
+    /// trigger **restarts** the check from that sub-block. Review 2 (T008B-Y3): the restart
+    /// makes the verdict depend on the absolute noise floor — in a quiet room a click's tail
+    /// stays above the trigger long enough to restart and pass (measured leaks in
+    /// `dsp_eval --strong-only`). Kept for measurement only.
+    PeakRestart,
+    /// Fix round 2 (shipped): every sub-block of the check must stay above the trigger, be
+    /// unmasked (`mask_db`) and stay within `drop_db` of the running peak since the
+    /// (re)start. A larger drop may restart the check from the failing sub-block at most
+    /// `restarts` times per trigger (a plosive's burst, then its steady aspiration); a
+    /// restarted check must also be steady ([`RESTART_STEP_DB`] between consecutive
+    /// sub-blocks: a decaying tail or a second click inside it is not a sustained sound). After
+    /// that the candidate is dropped, and only a new edge (the level falling under the
+    /// trigger and rising again) starts another one; a sustained level never re-triggers.
+    /// Every comparison except the trigger itself is relative to the event, so the verdict
+    /// no longer depends on how quiet the room is (the round 1 leak needed an unlimited
+    /// number of restarts on a tail flattening out just above a very low trigger).
+    Anchored {
+        /// Allowed drop below the running peak (dB).
+        drop_db: f32,
+        /// Restarts allowed per trigger. A restarted check that fails is never restarted
+        /// again, so with the current rule any value ≥ 1 behaves like 1 (the `dsp_eval`
+        /// rows for 1 and 2 restarts are identical); 0 disables restarts.
+        restarts: u32,
+        /// Masking (dB, 0 = off): a sub-block only counts (for a trigger, a restart or the
+        /// check) if it is within this much of the recent peak level, which decays by
+        /// [`ONSET_MASK_DECAY_DB`] per sub-block. A click's residual tail (in a quiet room
+        /// it hovers just above the trigger for several ms; the VAD-path high-pass filter
+        /// rings after a transient) is then ignored; a word start is a rise, not a remnant.
+        mask_db: f32,
+    },
+}
+
+/// How fast the masking level of [`SustainRule::Anchored`] decays (dB per 2.5 ms sub-block).
+pub const ONSET_MASK_DECAY_DB: f32 = 1.5;
+
+/// Largest change (dB, either way) between consecutive sub-blocks of a **restarted**
+/// [`SustainRule::Anchored`] check: a steady sound after a burst (a plosive's aspiration)
+/// passes; a click's decaying tail (≈ 10–22 dB per sub-block) or a second click does not.
+pub const RESTART_STEP_DB: f32 = 8.0;
 
 /// Largest [`Provisional::sustain`] that still decides before the onset reaches the output:
 /// without extra delay an onset in the last sub-block of a block is judged in the next
@@ -204,7 +279,8 @@ pub const fn max_sustain(extra_delay: u32) -> u32 {
     2 + extra_delay / ONSET_SUBBLOCK as u32
 }
 
-/// Sustain check: allowed level drop from the peak since the onset (dB).
+/// Sustain check of [`SustainRule::PeakRestart`]: allowed level drop from the peak since the
+/// onset (dB).
 pub const SUSTAIN_DROP_DB: f32 = 10.0;
 
 /// Largest [`StrongParams::extra_delay`] (two blocks).
@@ -218,19 +294,40 @@ impl StrongParams {
         extra_delay: 0,
     };
 
-    /// What the product builds ([`StrongNs::new`]): [`Self::LOOKAHEAD_480`] (variant G,
-    /// decision of the chief architect after fix round 1). The extra delay is pinned at
-    /// compile time in `chain.rs`, because the mode switch and the declared per-mode latency
-    /// depend on it.
-    pub const SHIPPED: Self = Self::LOOKAHEAD_480;
+    /// What the product builds ([`StrongNs::new`]): [`Self::LOOKAHEAD_480_ANCHORED`]
+    /// (fix round 2, chosen by the integrator's selection rule in `dsp_eval --strong-only`).
+    /// The extra delay is pinned at compile time in `chain.rs`, because the mode switch and
+    /// the declared per-mode latency depend on it.
+    pub const SHIPPED: Self = Self::LOOKAHEAD_480_ANCHORED;
 
-    /// Variant G of fix round 1: the strong path's audio is delayed by 480 more samples
-    /// (10 ms) and a sustain-checked provisional opening to full gain (4 sub-blocks = 10 ms
-    /// of sustained level rise, ≥ 12 dB above the tracked noise floor) opens the gate before
-    /// the VAD has recognised the word; the VAD has 50 ms to confirm. Measured on synthetic
-    /// signals: word starts (vowels at any block offset, fricative, plosive) ≈0 dB median
-    /// loss, clicks in pauses still ≈25 dB below `Hafif` (`dsp_eval --strong-only`). The
-    /// zero-latency alternative ([`Self::MERGED`], "A") loses up to 24 dB of word starts.
+    /// Fix round 2 (shipped): +480 samples (10 ms) of look-ahead, and a provisional opening
+    /// that goes only to **−6 dB** (full opening only when the VAD confirms speech), behind
+    /// the floor-independent sustain check [`SustainRule::Anchored`] (10 dB drop, one
+    /// bounded restart, 25 dB masking). Selection rule and every measured candidate:
+    /// module docs and `dsp_eval --strong-only`.
+    pub const LOOKAHEAD_480_ANCHORED: Self = Self {
+        floor_db: -24.0,
+        provisional: Some(Provisional {
+            gain_db: -6.0,
+            confirm_ms: 50,
+            rise_db: 12.0,
+            sustain: 4,
+            rule: SustainRule::Anchored {
+                drop_db: 10.0,
+                restarts: 1,
+                mask_db: 25.0,
+            },
+        }),
+        extra_delay: 480,
+    };
+
+    /// Variant G of fix round 1 (`f3e83b4`), **measurement only**: +480 samples of
+    /// look-ahead and a provisional opening to **full** gain behind the round 1 sustain
+    /// check ([`SustainRule::PeakRestart`]). Review 2 (T008B-Y3) measured clicks leaking
+    /// through it in quiet rooms (pink −60/−70 dBFS) and every sound sustained ≥ 10 ms
+    /// passing at ≈ 0 dB for 50 ms; kept so `dsp_eval` and the tests can show the
+    /// difference. The zero-latency engine ([`Self::MERGED`], "A") loses up to 24 dB of
+    /// word starts.
     pub const LOOKAHEAD_480: Self = Self {
         floor_db: -24.0,
         provisional: Some(Provisional {
@@ -238,6 +335,7 @@ impl StrongParams {
             confirm_ms: 50,
             rise_db: 12.0,
             sustain: 4,
+            rule: SustainRule::PeakRestart,
         }),
         extra_delay: 480,
     };
@@ -256,6 +354,22 @@ pub struct OnsetDetector {
     up_mul: f32,
     sustain: u32,
     drop: f32,
+    /// `None` = [`SustainRule::PeakRestart`]; `Some(restarts)` = [`SustainRule::Anchored`].
+    anchored: Option<u32>,
+    /// Anchored: restarts left for the current trigger.
+    restarts_left: u32,
+    /// Anchored: masking level (decaying recent peak) and its per-sub-block factors.
+    mask_level: f32,
+    mask_decay: f32,
+    mask: f32,
+    /// [`RESTART_STEP_DB`] as an energy ratio.
+    step: f32,
+    /// Anchored: whether the current check was restarted, and the previous sub-block's
+    /// energy. A restarted check must be **steady**: every sub-block within
+    /// [`RESTART_STEP_DB`] of the one before (an aspiration passes; a decaying tail or a
+    /// second click inside it does not).
+    restarted: bool,
+    prev_e: f32,
     /// Pending candidate: (peak energy, sub-blocks still to check); 0 = none.
     cand_peak: f32,
     cand_left: u32,
@@ -271,9 +385,21 @@ pub const ONSET_ABS_MIN: f32 = 1.0e-7;
 
 impl OnsetDetector {
     /// `rise_db`: trigger threshold above the noise floor; `sustain`: sub-blocks of
-    /// sustain check (callers clamp it with [`max_sustain`]).
-    pub fn new(rise_db: f32, sustain: u32) -> Self {
+    /// sustain check (callers clamp it with [`max_sustain`]); `rule`: how they are judged.
+    pub fn new(rise_db: f32, sustain: u32, rule: SustainRule) -> Self {
         let per_sub = ONSET_SUBBLOCK as f32 / SAMPLE_RATE_HZ as f32;
+        let (drop_db, anchored, mask_db) = match rule {
+            SustainRule::PeakRestart => (SUSTAIN_DROP_DB, None, 0.0),
+            SustainRule::Anchored {
+                drop_db,
+                restarts,
+                mask_db,
+            } => (
+                drop_db.clamp(0.0, 60.0),
+                Some(restarts),
+                mask_db.clamp(0.0, 120.0),
+            ),
+        };
         Self {
             // Starts high so the first sub-blocks pull it down instead of triggering.
             noise: 1.0,
@@ -281,7 +407,20 @@ impl OnsetDetector {
             rise: 10f32.powf(rise_db / 10.0),
             up_mul: 10f32.powf(ONSET_FLOOR_RISE_DB_PER_S * per_sub / 10.0),
             sustain,
-            drop: 10f32.powf(-SUSTAIN_DROP_DB / 10.0),
+            drop: 10f32.powf(-drop_db / 10.0),
+            anchored,
+            restarts_left: 0,
+            mask_level: 0.0,
+            mask_decay: 10f32.powf(-ONSET_MASK_DECAY_DB / 10.0),
+            step: 10f32.powf(RESTART_STEP_DB / 10.0),
+            // 0 dB = off (every level is within "infinitely many" dB of the peak).
+            mask: if mask_db > 0.0 {
+                10f32.powf(-mask_db / 10.0)
+            } else {
+                0.0
+            },
+            restarted: false,
+            prev_e: 0.0,
             cand_peak: 0.0,
             cand_left: 0,
         }
@@ -295,27 +434,9 @@ impl OnsetDetector {
         for sb in x.chunks(ONSET_SUBBLOCK) {
             let e = sb.iter().map(|v| v * v).sum::<f32>() / sb.len().max(1) as f32;
             let now = e > self.noise * self.rise && e > ONSET_ABS_MIN;
-            if self.cand_left > 0 {
-                if now && e >= self.cand_peak * self.drop {
-                    self.cand_peak = self.cand_peak.max(e);
-                    self.cand_left -= 1;
-                    onset |= self.cand_left == 0;
-                } else if now {
-                    // Fell more than the allowed drop but still above the trigger: start
-                    // over from here (a vowel's level swings within a pitch period; a
-                    // click's tail keeps falling and fails again).
-                    self.cand_peak = e;
-                    self.cand_left = self.sustain;
-                } else {
-                    self.cand_left = 0;
-                }
-            } else if now && !self.above {
-                if self.sustain == 0 {
-                    onset = true;
-                } else {
-                    self.cand_peak = e;
-                    self.cand_left = self.sustain;
-                }
+            match self.anchored {
+                None => onset |= self.step_peak_restart(e, now),
+                Some(restarts) => onset |= self.step_anchored(e, now, restarts),
             }
             self.above = now;
             self.noise = if e < self.noise {
@@ -325,6 +446,79 @@ impl OnsetDetector {
             };
         }
         onset
+    }
+
+    /// Starts a candidate on sub-block energy `e`; `true` if it is an onset at once
+    /// (no sustain check).
+    #[inline]
+    fn start(&mut self, e: f32) -> bool {
+        if self.sustain == 0 {
+            true
+        } else {
+            self.cand_peak = e;
+            self.cand_left = self.sustain;
+            false
+        }
+    }
+
+    /// [`SustainRule::PeakRestart`] (fix round 1, measurement only).
+    #[inline]
+    fn step_peak_restart(&mut self, e: f32, now: bool) -> bool {
+        if self.cand_left > 0 {
+            if now && e >= self.cand_peak * self.drop {
+                self.cand_peak = self.cand_peak.max(e);
+                self.cand_left -= 1;
+                return self.cand_left == 0;
+            } else if now {
+                // Fell more than the allowed drop but still above the trigger: start over.
+                self.cand_peak = e;
+                self.cand_left = self.sustain;
+            } else {
+                self.cand_left = 0;
+            }
+            false
+        } else if now && !self.above {
+            self.start(e)
+        } else {
+            false
+        }
+    }
+
+    /// [`SustainRule::Anchored`] (fix round 2).
+    #[inline]
+    fn step_anchored(&mut self, e: f32, now: bool, restarts: u32) -> bool {
+        // Masking: compare with the recent peak *before* this sub-block raises it.
+        let counts = now && e >= self.mask_level * self.mask;
+        self.mask_level = (self.mask_level * self.mask_decay).max(e);
+        let prev = self.prev_e;
+        self.prev_e = e;
+        if self.cand_left > 0 {
+            let steady = !self.restarted || (e <= prev * self.step && e * self.step >= prev);
+            if counts && steady && e >= self.cand_peak * self.drop {
+                self.cand_peak = self.cand_peak.max(e);
+                self.cand_left -= 1;
+                return self.cand_left == 0;
+            }
+            if counts && !self.restarted && self.restarts_left > 0 {
+                // Bounded restart from the failing sub-block; from here on it must be steady.
+                self.restarts_left -= 1;
+                self.restarted = true;
+                self.cand_peak = e;
+                self.cand_left = self.sustain;
+                return false;
+            }
+            // Failed for good: no further restart for this trigger.
+            self.cand_left = 0;
+            return false;
+        }
+        // Only an edge triggers: a sustained level (a step in the noise) must not keep
+        // re-opening the gate.
+        if counts && !self.above {
+            self.restarts_left = restarts;
+            self.restarted = false;
+            return self.start(e);
+        }
+        false
     }
 
     /// Tracked noise floor (mean square).
@@ -569,9 +763,9 @@ impl StrongNs {
             ns_in: Box::new([0.0; BLOCK_10MS]),
             vad_in: Box::new([0.0; BLOCK_10MS]),
             expander: Expander::with_params(&p),
-            onset: p
-                .provisional
-                .map(|v| OnsetDetector::new(v.rise_db, v.sustain.min(max_sustain(extra_delay)))),
+            onset: p.provisional.map(|v| {
+                OnsetDetector::new(v.rise_db, v.sustain.min(max_sustain(extra_delay)), v.rule)
+            }),
             delay: (extra_delay > 0).then(|| DelayLine::new(extra_delay as usize)),
             extra_delay,
             last_probability: 0.0,
@@ -784,9 +978,10 @@ mod tests {
         assert_eq!(e.hold_left(), 0);
     }
 
-    /// Fix round 1 (shipped G): a provisional opening goes to full gain at once, lasts
-    /// `confirm_ms` (50 ms) without VAD confirmation and then falls back to the floor with the
-    /// normal release; a VAD confirmation inside the window hands over to speech + hold.
+    /// Fix round 2 (shipped): a provisional opening goes only to the intermediate gain
+    /// (−6 dB), lasts `confirm_ms` (50 ms) without VAD confirmation and then falls back to the
+    /// floor with the normal release; only a VAD confirmation opens the gate fully (speech +
+    /// hold).
     #[test]
     fn provisional_opening_expires_without_vad_and_hands_over_with_it() {
         let p = StrongParams::SHIPPED;
@@ -795,7 +990,16 @@ mod tests {
         e.update_with_onset(0.0, true);
         assert_eq!(e.provisional_left(), confirm);
         let g = gains(&mut e, BLOCK_10MS);
-        assert_eq!(*g.last().unwrap(), 1.0, "provisional gain is full (0 dB)");
+        let mid = 10f32.powf(-6.0 / 20.0);
+        assert!(
+            (*g.last().unwrap() - mid).abs() < 1e-6,
+            "provisional gain is −6 dB, not full: {}",
+            g.last().unwrap()
+        );
+        assert!(
+            g.iter().all(|v| *v <= mid + 1e-6),
+            "never above −6 dB without VAD"
+        );
         assert!(!e.speech());
         let mut n = BLOCK_10MS;
         while n < confirm as usize {
@@ -809,7 +1013,7 @@ mod tests {
         let g = gains(&mut e, RELEASE_SAMPLES as usize + BLOCK_10MS);
         assert!(g[0] < 1.0, "release starts right after the window");
         assert_eq!(*g.last().unwrap(), EXPANDER_FLOOR_GAIN);
-        // With VAD confirmation the gate stays open (speech, hold), provisional cleared.
+        // With VAD confirmation the gate opens fully (speech, hold), provisional cleared.
         let mut e = Expander::with_params(&p);
         e.update_with_onset(0.0, true);
         let _ = gains(&mut e, BLOCK_10MS);
@@ -817,6 +1021,11 @@ mod tests {
         assert!(e.speech());
         assert_eq!(e.provisional_left(), 0);
         assert_eq!(e.hold_left(), HOLD_SAMPLES);
+        assert_eq!(
+            *gains(&mut e, BLOCK_10MS).last().unwrap(),
+            1.0,
+            "VAD opens fully"
+        );
         // Without a provisional setting an onset does nothing.
         let mut e = Expander::with_params(&StrongParams::MERGED);
         e.update_with_onset(0.0, true);
@@ -843,25 +1052,127 @@ mod tests {
             }
         };
         // Sustained: peak, then −6 dB for four sub-blocks → onset in the second block.
-        let mut d = OnsetDetector::new(12.0, 4);
+        let mut d = OnsetDetector::new(12.0, 4, SustainRule::PeakRestart);
         warm(&mut d);
         assert!(!d.feed(&block([1.0, 0.5, 0.5, 0.5])));
         assert!(d.feed(&block([0.5, 0.0, 0.0, 0.0])));
         // Decaying: peak, then −26 dB (still far above the trigger) for four sub-blocks,
         // then silence → no onset.
-        let mut d = OnsetDetector::new(12.0, 4);
+        let mut d = OnsetDetector::new(12.0, 4, SustainRule::PeakRestart);
         warm(&mut d);
         assert!(!d.feed(&block([1.0, 0.05, 0.05, 0.05])));
         assert!(!d.feed(&block([0.05, 0.0, 0.0, 0.0])));
         // Falls under the trigger before the check ends → no onset.
-        let mut d = OnsetDetector::new(12.0, 4);
+        let mut d = OnsetDetector::new(12.0, 4, SustainRule::PeakRestart);
         warm(&mut d);
         assert!(!d.feed(&block([1.0, 1.0, 1e-3, 1e-3])));
         assert!(!d.feed(&block([1e-3; 4])));
         // Sustain 0: the edge itself is the onset.
-        let mut d = OnsetDetector::new(12.0, 0);
+        let mut d = OnsetDetector::new(12.0, 0, SustainRule::PeakRestart);
         warm(&mut d);
         assert!(d.feed(&block([1.0, 1e-3, 1e-3, 1e-3])));
+    }
+
+    /// Sub-block-energy-driven helpers for the detector tests: one block of four sub-blocks
+    /// with the given mean-square levels (dB), alternating ±amplitude (exact energy).
+    fn levels(db: [f32; 4]) -> Vec<f32> {
+        db.iter()
+            .flat_map(|d| {
+                let a = 10f32.powf(d / 20.0);
+                (0..ONSET_SUBBLOCK).map(move |i| if i % 2 == 0 { a } else { -a })
+            })
+            .collect()
+    }
+
+    fn shipped_rule() -> SustainRule {
+        match StrongParams::SHIPPED.provisional {
+            Some(p) => p.rule,
+            None => panic!("shipped engine has a provisional opening"),
+        }
+    }
+
+    /// Feeds `blocks` (dB per sub-block) after a 200 ms warm-up at `floor_db`; returns the
+    /// index of the block an onset was confirmed in, if any.
+    fn first_onset(rule: SustainRule, floor_db: f32, blocks: &[[f32; 4]]) -> Option<usize> {
+        let mut d = OnsetDetector::new(12.0, 4, rule);
+        for _ in 0..20 {
+            assert!(!d.feed(&levels([floor_db; 4])));
+        }
+        blocks.iter().position(|b| d.feed(&levels(*b)))
+    }
+
+    /// Fix round 2 (T008B-Y3): the shipped sustain check does not depend on how quiet the
+    /// room is. The two click sequences are the VAD-path sub-block levels of two clicks that
+    /// leaked in the quiet-room measurement (pink −70 dBFS, `dsp_eval --strong-only`,
+    /// printed while diagnosing): a click whose tail flattens out just above the trigger, and
+    /// a double click 15 ms apart whose second click lands inside a restarted check. The
+    /// round 1 rule passes both; the shipped rule rejects both. A burst followed by a steady
+    /// aspiration (one restart) and a steady rise are accepted at a quiet and a loud floor.
+    #[test]
+    fn anchored_sustain_check_is_independent_of_the_noise_floor() {
+        let rule = shipped_rule();
+        let quiet = -75.0;
+        let click_tail = [[-24.8, -30.1, -33.2, -55.4], [-59.8, -61.3, -61.8, -62.6]];
+        let double = [[-36.0, -37.6, -37.0, -46.5], [-56.2, -54.6, -37.5, -39.0]];
+        for (name, seq) in [("tail", &click_tail), ("double click", &double)] {
+            assert!(
+                first_onset(SustainRule::PeakRestart, quiet, seq).is_some(),
+                "round 1 rule passes the {name} (teeth)"
+            );
+            assert_eq!(first_onset(rule, quiet, seq), None, "shipped: {name}");
+        }
+        // Plosive-like: burst, steady aspiration 20 dB down → one restart → onset; at a
+        // quiet and a −50 dBFS floor alike.
+        let plosive = [[-10.0, -30.0, -30.5, -29.5], [-30.0, -30.2, -29.8, -30.0]];
+        for floor in [quiet, -50.0] {
+            assert!(
+                first_onset(rule, floor, &plosive).is_some(),
+                "plosive at {floor}"
+            );
+        }
+        // Steady rise (vowel attack): onset without any restart.
+        let rise = [[-40.0, -34.0, -30.0, -28.0], [-27.0, -27.0, -27.0, -27.0]];
+        for floor in [quiet, -50.0] {
+            assert!(first_onset(rule, floor, &rise).is_some(), "rise at {floor}");
+        }
+        // Without restarts the plosive is rejected (the restart is what keeps it).
+        let no_restart = SustainRule::Anchored {
+            drop_db: 10.0,
+            restarts: 0,
+            mask_db: 25.0,
+        };
+        assert_eq!(first_onset(no_restart, quiet, &plosive), None);
+    }
+
+    /// Fix round 2 (review 2 D5, mutant R3): a sustained level — a step in the noise —
+    /// triggers at most once (on its edge) and never keeps re-triggering while it lasts.
+    #[test]
+    fn onset_detector_steady_step_triggers_at_most_once() {
+        let mut d = OnsetDetector::new(12.0, 4, shipped_rule());
+        for _ in 0..20 {
+            assert!(!d.feed(&levels([-65.0; 4])));
+        }
+        let onsets = (0..300).filter(|_| d.feed(&levels([-40.0; 4]))).count();
+        assert_eq!(onsets, 1, "a +25 dB step held for 3 s");
+    }
+
+    /// Fix round 2 (review 2 D5, mutant R11): the NS input buffer is clamped to
+    /// ±[`crate::chain::INPUT_CLAMP`] on huge finite input. sonora 0.3.0 itself clamps its
+    /// float input to ±1.0 (`float_to_float_s16`), so the engine's *output* cannot tell the
+    /// clamp apart (measured: the same 0.47 peak with and without it in
+    /// `tests/strong.rs::bare_engine_clamps_huge_finite_input`); this test pins the clamp
+    /// itself (defence in depth if the NS dependency changes).
+    #[test]
+    fn ns_input_is_clamped_on_huge_finite_input() {
+        let mut s = StrongNs::new();
+        let x: [f32; BLOCK_10MS] =
+            core::array::from_fn(|i| if i % 2 == 0 { 1.0e3 } else { -1.0e3 });
+        let mut y = [0.0f32; BLOCK_10MS];
+        assert!(s.process(&x, &mut y));
+        let lim = crate::chain::INPUT_CLAMP;
+        assert!(s.ns_in.iter().all(|v| v.abs() <= lim));
+        assert!(s.ns_in.iter().any(|v| v.abs() == lim));
+        assert!(y.iter().all(|v| v.is_finite()));
     }
 
     #[test]

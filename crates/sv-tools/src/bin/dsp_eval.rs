@@ -343,6 +343,7 @@ fn main() -> ExitCode {
         }
     };
     if a.strong_only {
+        strong_round2::report(a.seed);
         strong_variants::report(a.secs, a.seed);
         return ExitCode::SUCCESS;
     }
@@ -541,6 +542,7 @@ fn main() -> ExitCode {
             over
         );
     }
+    strong_round2::report(a.seed);
     strong_variants::report(a.secs, a.seed);
     ExitCode::SUCCESS
 }
@@ -560,7 +562,7 @@ mod strong_variants {
     use sv_core::audio::BLOCK_10MS;
     use sv_dsp::chain::BlockProcessor;
     use sv_dsp::sonora_stage::{SONORA_NS_LATENCY, SonoraNs, SonoraNsLevel};
-    use sv_dsp::strong::{Provisional, StrongNs, StrongParams};
+    use sv_dsp::strong::{StrongNs, StrongParams};
 
     use super::synth::{
         CLICK_LEN, WordStart, add, add_click, gaps, percentile, pink, speech_like, white, win_db,
@@ -573,88 +575,31 @@ mod strong_variants {
     /// Blok içi sözcük başı konumları (örnek).
     pub const OFFSETS: [usize; 4] = [0, 120, 240, 360];
 
-    /// Değerlendirilen değişkenler.
+    /// Değerlendirilen değişkenler. Tur 1'in B/C/E/F değişkenleri tur 1 raporundadır
+    /// (gecikmesiz çareler tık ile sözcük başı arasında takas yaptı); burada yalnız
+    /// karşılaştırma için A, D, tur 1 G ve ürün.
     pub fn variants() -> Vec<(&'static str, StrongParams)> {
-        let p = |floor_db: f32, prov: Option<(f32, u32)>, extra_delay: u32| StrongParams {
-            floor_db,
-            provisional: prov.map(|(gain_db, confirm_ms)| Provisional {
-                gain_db,
-                confirm_ms,
-                rise_db: 12.0,
-                sustain: 0,
-            }),
-            extra_delay,
-        };
-        // G: ek gecikme + daha uzun süreklilik denetimi.
-        let g = |extra_delay: u32, sustain: u32| StrongParams {
-            floor_db: -24.0,
-            provisional: Some(Provisional {
-                gain_db: 0.0,
-                confirm_ms: 50,
-                rise_db: 12.0,
-                sustain,
-            }),
-            extra_delay,
-        };
-        // F: geçici açılış yalnız süren yükselişte (tık süzgeci, `sustain` alt blok).
-        let f = |floor_db: f32, gain_db: f32, sustain: u32, rise_db: f32| StrongParams {
-            floor_db,
-            provisional: Some(Provisional {
-                gain_db,
-                confirm_ms: 50,
-                rise_db,
-                sustain,
-            }),
-            extra_delay: 0,
-        };
-        vec![
+        let mut v = vec![
             (
                 "A taban -24 (birlesen fbf994e, gecikmesiz)",
                 StrongParams::MERGED,
             ),
-            ("B taban -15", p(-15.0, None, 0)),
-            ("B taban -12", p(-12.0, None, 0)),
-            ("C -24, gecici -6/30ms", p(-24.0, Some((-6.0, 30)), 0)),
-            ("C -24, gecici -6/50ms", p(-24.0, Some((-6.0, 50)), 0)),
-            ("C -24, gecici -10/30ms", p(-24.0, Some((-10.0, 30)), 0)),
-            ("C -24, gecici -10/50ms", p(-24.0, Some((-10.0, 50)), 0)),
-            ("D -24, +240 ornek", p(-24.0, None, 240)),
-            ("D -24, +480 ornek", p(-24.0, None, 480)),
-            ("E -15 + gecici -6/50ms", p(-15.0, Some((-6.0, 50)), 0)),
-            ("E -12 + gecici -6/50ms", p(-12.0, Some((-6.0, 50)), 0)),
-            ("E -15 + gecici -3/50ms", p(-15.0, Some((-3.0, 50)), 0)),
             (
-                "E -24 + gecici -6/50ms + 240",
-                p(-24.0, Some((-6.0, 50)), 240),
-            ),
-            ("E -15 + 480", p(-15.0, None, 480)),
-            (
-                "F -24, surenli gecici 0 dB, 2 alt blok",
-                f(-24.0, 0.0, 2, 12.0),
+                "D -24, +480 ornek",
+                StrongParams {
+                    provisional: None,
+                    ..StrongParams::LOOKAHEAD_480
+                },
             ),
             (
-                "F -24, surenli gecici -3 dB, 2 alt blok",
-                f(-24.0, -3.0, 2, 12.0),
+                "G tur 1: +480, gecici 0 dB, 4 alt blok, yeniden baslatan",
+                StrongParams::LOOKAHEAD_480,
             ),
-            (
-                "F -24, surenli gecici 0 dB, 1 alt blok",
-                f(-24.0, 0.0, 1, 12.0),
-            ),
-            (
-                "F -24, surenli gecici 0 dB, 2 alt blok, esik 9 dB",
-                f(-24.0, 0.0, 2, 9.0),
-            ),
-            (
-                "F -15, surenli gecici 0 dB, 2 alt blok",
-                f(-15.0, 0.0, 2, 12.0),
-            ),
-            ("G -24, +240, surenli gecici 0 dB, 4 alt blok", g(240, 4)),
-            (
-                "G -24, +480, surenli gecici 0 dB, 4 alt blok (URUN)",
-                StrongParams::SHIPPED,
-            ),
-            ("G -24, +480, surenli gecici 0 dB, 6 alt blok", g(480, 6)),
-        ]
+        ];
+        if StrongParams::SHIPPED != StrongParams::LOOKAHEAD_480 {
+            v.push(("URUN (tur 2)", StrongParams::SHIPPED));
+        }
+        v
     }
 
     /// Çıplak motoru blok blok çalıştırır; çıkış ve blok süreleri (µs).
@@ -884,7 +829,7 @@ mod strong_variants {
                 let wins: &[usize] = match c.kind {
                     WordStart::Fricative => &[2_880, 480],
                     WordStart::Plosive => &[144, 1_344],
-                    WordStart::Vowel { .. } => continue,
+                    _ => continue,
                 };
                 for w in wins {
                     line.push_str(&format!(
@@ -1100,5 +1045,499 @@ mod strong_variants {
                 cells.join(" | ")
             );
         }
+    }
+}
+
+/// `Güçlü` geçici açma adayları (T008-B1 düzeltme turu 2, inceleme 2 T008B-Y3/O2): sessiz
+/// odada (pembe gürültü −50/−60/−70 dBFS) konuşma dışı olaylar ve sözcük başları, aday başına;
+/// seçim kuralı tablosu ve kazanan.
+///
+/// Ölçülen: çıplak motorlar (`BlockProcessor`), sentetik sinyal (konuşma ve gerçek klavye
+/// DEĞİL). Olay azalması = `Hafif` (sonora NS Moderate) penceresi − aday penceresi (dB;
+/// pozitif = aday daha sessiz), pencere = olayın başından sonuna + 5 ms, her çıkış kendi
+/// gecikmesiyle hizalı. Sözcük başı kaybı = kapısız NS VeryHigh − aday ("yalnız kapı").
+mod strong_round2 {
+    use sv_core::audio::BLOCK_10MS;
+    use sv_dsp::chain::BlockProcessor;
+    use sv_dsp::sonora_stage::{SONORA_NS_LATENCY, SonoraNs, SonoraNsLevel};
+    use sv_dsp::strong::{Provisional, StrongNs, StrongParams, SustainRule};
+
+    use super::synth::{
+        Event, WordStart, add, event_scene, pink, random_offsets, win_db, word_starts,
+    };
+
+    const D: usize = SONORA_NS_LATENCY as usize;
+    /// Olay sayısı (her tür, her taban).
+    pub const EVENTS: usize = 64;
+    /// Gürültü tabanları (pembe, dBFS RMS).
+    pub const FLOORS: [f32; 3] = [-50.0, -60.0, -70.0];
+
+    /// +480 örnek ileri bakış + 4 alt bloklu geçici açma, verilen kural ve ara kazançla.
+    pub fn lookahead(gain_db: f32, rule: SustainRule) -> StrongParams {
+        StrongParams {
+            floor_db: -24.0,
+            provisional: Some(Provisional {
+                gain_db,
+                confirm_ms: 50,
+                rise_db: 12.0,
+                sustain: 4,
+                rule,
+            }),
+            extra_delay: 480,
+        }
+    }
+
+    /// Adaylar (ad, ayar). İlk üçü karşılaştırma: A (gecikmesiz), D (salt ileri bakış), tur 1.
+    pub fn candidates() -> Vec<(String, StrongParams)> {
+        let anch = |drop_db, restarts, mask_db| SustainRule::Anchored {
+            drop_db,
+            restarts,
+            mask_db,
+        };
+        let mut v = vec![
+            ("A gecikmesiz (birlesen)".to_string(), StrongParams::MERGED),
+            (
+                "D +480, gecici yok".to_string(),
+                StrongParams {
+                    provisional: None,
+                    ..StrongParams::LOOKAHEAD_480
+                },
+            ),
+            (
+                "G1 tur 1 (sinirsiz yeniden baslatma, 0 dB)".to_string(),
+                StrongParams::LOOKAHEAD_480,
+            ),
+        ];
+        for g in [-6.0f32, -10.0, -12.0] {
+            v.push((
+                format!("G1 kurali, ara {g} dB"),
+                lookahead(g, SustainRule::PeakRestart),
+            ));
+        }
+        for (restarts, mask, gains) in [
+            (0u32, 0.0f32, &[0.0f32, -6.0, -10.0, -12.0][..]),
+            (1, 0.0, &[-6.0, -10.0, -12.0][..]),
+            (1, 25.0, &[0.0, -6.0, -10.0, -12.0][..]),
+            (1, 20.0, &[-6.0][..]),
+            (1, 30.0, &[-6.0][..]),
+            (2, 25.0, &[-6.0][..]),
+        ] {
+            for g in gains {
+                let p = lookahead(*g, anch(10.0, restarts, mask));
+                v.push((
+                    format!(
+                        "N dusus 10, {restarts} yeniden baslatma, maske {mask}, ara {g} dB{}",
+                        if p == StrongParams::SHIPPED {
+                            " (URUN)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    p,
+                ));
+            }
+        }
+        if !v.iter().any(|(_, p)| *p == StrongParams::SHIPPED) {
+            v.push(("URUN (SHIPPED)".to_string(), StrongParams::SHIPPED));
+        }
+        v
+    }
+
+    fn run(p: &mut dyn BlockProcessor, x: &[f32]) -> Vec<f32> {
+        let mut y = vec![0.0f32; x.len()];
+        for (i, o) in x.chunks(BLOCK_10MS).zip(y.chunks_mut(BLOCK_10MS)) {
+            if i.len() == BLOCK_10MS {
+                let _ = p.process(i, o);
+            }
+        }
+        y
+    }
+
+    fn strong(p: StrongParams, x: &[f32]) -> (Vec<f32>, usize) {
+        let mut s = StrongNs::with_params(p);
+        let l = s.latency_samples() as usize;
+        (run(&mut s, x), l)
+    }
+
+    fn sorted(v: &[f32]) -> Vec<f32> {
+        let mut s = v.to_vec();
+        s.sort_by(f32::total_cmp);
+        s
+    }
+
+    fn med(v: &[f32]) -> f32 {
+        sorted(v).get(v.len() / 2).copied().unwrap_or(f32::NAN)
+    }
+
+    /// Olay sahnesi: girdi, olaylar, Hafif çıkışı.
+    struct Scene {
+        floor: f32,
+        x: Vec<f32>,
+        ev: Vec<(usize, usize)>,
+        hafif: Vec<f32>,
+    }
+
+    /// Olay başına azalma (dB).
+    fn attenuation(sc: &Scene, y: &[f32], yl: usize) -> Vec<f32> {
+        sc.ev
+            .iter()
+            .map(|(a, e)| {
+                let len = e - a + 240;
+                win_db(&sc.hafif, a + D, len) - win_db(y, a + yl, len)
+            })
+            .collect()
+    }
+
+    /// Bir sözcük başı durumu.
+    struct Case {
+        name: String,
+        floor: f32,
+        kind: WordStart,
+        db: f32,
+        x: Vec<f32>,
+        starts: Vec<usize>,
+        vh: Vec<f32>,
+        hafif: Vec<f32>,
+    }
+
+    fn cases(seed: u64) -> Vec<Case> {
+        let n = 40 * 48_000;
+        let offs = random_offsets(48, seed + 77);
+        let mut specs: Vec<(String, WordStart, f32, f32)> = Vec::new();
+        for db in [-20.0f32, -35.0, -45.0] {
+            for (a, an) in [(48usize, 1), (240, 5), (960, 20), (2_400, 50)] {
+                specs.push((
+                    format!("unlu {db} atak {an} ms"),
+                    WordStart::Vowel { attack: a },
+                    db,
+                    -50.0,
+                ));
+            }
+        }
+        for floor in [-50.0f32, -60.0, -70.0] {
+            for db in [-20.0f32, -35.0] {
+                specs.push((format!("surtunmeli {db}"), WordStart::Fricative, db, floor));
+                specs.push((format!("patlamali {db}"), WordStart::Plosive, db, floor));
+            }
+        }
+        specs.push(("soluklu h -20".into(), WordStart::Breathy, -20.0, -50.0));
+        for g in [3usize, 30, 100] {
+            specs.push((
+                format!("sozcukten {g} ms once tik, unlu -20"),
+                WordStart::ClickBefore { gap: g * 48 },
+                -20.0,
+                -50.0,
+            ));
+        }
+        specs
+            .into_iter()
+            .enumerate()
+            .map(|(k, (name, kind, db, floor))| {
+                let (s, starts) = word_starts(n, seed + 100 + k as u64, db, kind, &offs);
+                let x = add(&s, &pink(n, seed + 200 + k as u64, floor));
+                let vh = run(&mut SonoraNs::new(SonoraNsLevel::VeryHigh), &x);
+                let hafif = run(&mut SonoraNs::new(SonoraNsLevel::Moderate), &x);
+                Case {
+                    name,
+                    floor,
+                    kind,
+                    db,
+                    x,
+                    starts,
+                    vh,
+                    hafif,
+                }
+            })
+            .collect()
+    }
+
+    /// Ölçüm pencereleri (atla, uzunluk, ad) bir sözcük başı türü için.
+    fn windows(kind: WordStart) -> Vec<(usize, usize, &'static str)> {
+        match kind {
+            WordStart::Vowel { .. } => vec![(0, 240, "5"), (0, 480, "10"), (0, 1_440, "30")],
+            WordStart::Fricative => vec![(0, 480, "ilk 10"), (0, 2_880, "60")],
+            WordStart::Plosive => vec![(0, 144, "patlama 3"), (0, 1_344, "28")],
+            WordStart::Breathy => vec![
+                (0, 480, "ilk 10"),
+                (0, 3_840, "h 80"),
+                (3_840, 480, "unlu 10"),
+            ],
+            WordStart::ClickBefore { gap } => vec![(gap, 480, "unlu 10"), (gap, 1_440, "unlu 30")],
+        }
+    }
+
+    fn loss(c: &Case, r: &[f32], y: &[f32], yl: usize, skip: usize, w: usize) -> Vec<f32> {
+        c.starts
+            .iter()
+            .map(|s| win_db(r, s + D + skip, w) - win_db(y, s + yl + skip, w))
+            .collect()
+    }
+
+    /// Aday başına sonuçlar.
+    struct Res {
+        /// [taban][olay] azalmalar.
+        att: Vec<Vec<Vec<f32>>>,
+        /// [durum][pencere] (yalnız kapı, Hafif'e göre) kayıpları.
+        loss: Vec<Vec<(Vec<f32>, Vec<f32>)>>,
+    }
+
+    fn evaluate(p: StrongParams, scenes: &[Scene], cs: &[Case]) -> Res {
+        let mut att = vec![Vec::new(); FLOORS.len()];
+        for sc in scenes {
+            let (y, l) = strong(p, &sc.x);
+            let fi = FLOORS.iter().position(|f| *f == sc.floor).unwrap_or(0);
+            att[fi].push(attenuation(sc, &y, l));
+        }
+        let loss = cs
+            .iter()
+            .map(|c| {
+                let (y, l) = strong(p, &c.x);
+                windows(c.kind)
+                    .into_iter()
+                    .map(|(skip, w, _)| {
+                        (
+                            loss(c, &c.vh, &y, l, skip, w),
+                            loss(c, &c.hafif, &y, l, skip, w),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        Res { att, loss }
+    }
+
+    /// Seçim kuralının tık ölçütü bir tabanda: (≥ 12 dB oranı %, en az dB).
+    fn click_rule(r: &Res, fi: usize, keep: &dyn Fn(usize, usize) -> bool) -> (f32, f32) {
+        let all: Vec<f32> = Event::all()
+            .iter()
+            .enumerate()
+            .zip(&r.att[fi])
+            .filter(|((_, e), _)| e.is_click())
+            .flat_map(|((ei, _), v)| {
+                v.iter()
+                    .enumerate()
+                    .filter(move |(k, _)| keep(ei, *k))
+                    .map(|(_, a)| *a)
+            })
+            .collect();
+        let ok = all.iter().filter(|a| **a >= 12.0).count();
+        (
+            100.0 * ok as f32 / all.len().max(1) as f32,
+            sorted(&all).first().copied().unwrap_or(f32::NAN),
+        )
+    }
+
+    /// Ötümsüz başlangıç kaybı (seçim ölçütü): −20 dBFS sürtünmeli (60 ms) ve patlamalı
+    /// (28 ms), taban −50, yalnız kapı, ortancaların ortalaması; ve iki ortanca ayrı.
+    fn unvoiced(r: &Res, cs: &[Case], floor: f32, db: f32) -> (f32, f32, f32) {
+        let pick = |k: WordStart| {
+            cs.iter()
+                .position(|c| c.kind == k && c.db == db && c.floor == floor)
+                .and_then(|i| r.loss[i].get(1))
+                .map_or(f32::NAN, |(g, _)| med(g))
+        };
+        let f = pick(WordStart::Fricative);
+        let p = pick(WordStart::Plosive);
+        (0.5 * (f + p), f, p)
+    }
+
+    /// Raporu basar.
+    pub fn report(seed: u64) {
+        println!("\n## Guclu gecici acma adaylari (T008-B1 duzeltme 2)\n");
+        println!(
+            "Ciplak motorlar, SENTETIK sinyal (konusma ve gercek klavye DEGIL), tohum {seed}. \
+             Olaylar: tur basina {EVENTS} olay, pembe gurultu tabaninda, blok ve alt blok icinde \
+             rastgele konumda; tik/cinlama tepe -34..-10 dBFS, patlama RMS -40..-20 dBFS \
+             (rastgele). Azalma = Hafif - aday (dB, olay penceresi). Sozcuk baslari: 40 s, \
+             blok icinde rastgele konum; kayip = kapisiz NS VeryHigh - aday (yalniz kapi).\n"
+        );
+        let mut scenes = Vec::new();
+        for (fi, floor) in FLOORS.iter().enumerate() {
+            for (ei, kind) in Event::all().into_iter().enumerate() {
+                let (x, ev) =
+                    event_scene(EVENTS, seed + 1_000 + (fi * 100 + ei) as u64, *floor, kind);
+                let hafif = run(&mut SonoraNs::new(SonoraNsLevel::Moderate), &x);
+                scenes.push(Scene {
+                    floor: *floor,
+                    x,
+                    ev,
+                    hafif,
+                });
+            }
+        }
+        let cs = cases(seed);
+        let cands = candidates();
+        let res: Vec<Res> = std::thread::scope(|sc| {
+            let hs: Vec<_> = cands
+                .iter()
+                .map(|(_, p)| {
+                    let (scenes, cs) = (&scenes, &cs);
+                    sc.spawn(move || evaluate(*p, scenes, cs))
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| std::process::exit(3)))
+                .collect()
+        });
+
+        // Seçim tablosu.
+        println!("### Secim kurali\n");
+        println!(
+            "Tik olcutu: her tabanda tek + cift tiklarin (15/30/60 ms) >= %95'i Hafif'ten >= 12 dB \
+             kisik ve hicbiri < 8 dB. Gecenler icinde otumsuz baslangic kaybi (-20 dBFS \
+             surtunmeli 60 ms + patlamali 28 ms, taban -50, yalniz kapi, ortancalarin \
+             ortalamasi, 0.1 dB'e yuvarli) en az olan kazanir; esitlikte tikta en az azalmasi \
+             buyuk olan. Tik olcutu secimde VAD olaylari haric uygulanir (asagida); hicbiri gecmezse D. Secime yalniz +480 ve ARA kazancli (< 0 dB) \
+             adaylar girer (karar b); A, D ve 0 dB adaylar karsilastirma icindir.\n"
+        );
+        // Konuşma algılayıcının (VAD) kendisinin konuşma sandığı tıklar: geçici açmasız D'de
+        // de < 12 dB. Bunlar geçici açmadan bağımsızdır (A'da da görülür); kural iki biçimde
+        // uygulanır: tüm olaylar, ve bu olaylar hariç (geçici açmanın kendi etkisi).
+        let di = cands
+            .iter()
+            .position(|(_, p)| p.provisional.is_none() && p.extra_delay == 480)
+            .unwrap_or(0);
+        let vad_hit = |fi: usize, ei: usize, k: usize| {
+            res[di].att[fi]
+                .get(ei)
+                .and_then(|v| v.get(k))
+                .is_some_and(|a| *a < 12.0)
+        };
+        let vad_counts: Vec<usize> = (0..FLOORS.len())
+            .map(|fi| {
+                Event::all()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.is_click())
+                    .map(|(ei, _)| (0..EVENTS).filter(|k| vad_hit(fi, ei, *k)).count())
+                    .sum()
+            })
+            .collect();
+        println!(
+            "VAD'in kendisinin konusma sandigi tik olaylari (D'de de < 12 dB), taban -50/-60/-70: \
+             {:?} / {} tik olayi her tabanda.\n",
+            vad_counts,
+            4 * EVENTS
+        );
+        println!(
+            "| aday | -50: >=12 dB % / en az | -60 | -70 | VAD olaylari haric -50 | -60 | -70 | tik olcutu (tum / VAD haric) | otumsuz kayip (sur./pat.) -50 | -60 | -70 |"
+        );
+        println!("|---|---|---|---|---|---|---|---|---|---|---|");
+        // (aday, ötümsüz kayıp 0.1 dB'e yuvarlı, en az tık azalması): eşitlikte tıkta daha
+        // sağlam olan (en az azalması büyük) kazanır.
+        let mut winner: Option<(usize, f32, f32)> = None;
+        for (ci, ((name, _), r)) in cands.iter().zip(&res).enumerate() {
+            let rules: Vec<(f32, f32)> = (0..FLOORS.len())
+                .map(|fi| click_rule(r, fi, &|_, _| true))
+                .collect();
+            let own: Vec<(f32, f32)> = (0..FLOORS.len())
+                .map(|fi| click_rule(r, fi, &|ei, k| !vad_hit(fi, ei, k)))
+                .collect();
+            let ok = |v: &[(f32, f32)]| v.iter().all(|(pct, mn)| *pct >= 95.0 && *mn >= 8.0);
+            let pass_all = ok(&rules);
+            // Seçimde geçici açmanın kendi etkisi sayılır (VAD olayları hariç); "tum" sütunu
+            // da gösterilir.
+            let pass = ok(&own);
+            let uv: Vec<(f32, f32, f32)> =
+                FLOORS.iter().map(|f| unvoiced(r, &cs, *f, -20.0)).collect();
+            let p = cands[ci].1;
+            // Seçime giren: +480 ileri bakış + ARA kazançlı geçici açma (karar b); A, D ve
+            // 0 dB adaylar yalnız karşılaştırma.
+            let eligible = p.extra_delay == 480 && p.provisional.is_some_and(|v| v.gain_db < 0.0);
+            let uvr = (uv[0].0 * 10.0).round() / 10.0;
+            let worst = own.iter().map(|r| r.1).fold(f32::INFINITY, f32::min);
+            if pass && eligible && winner.is_none_or(|(_, b, w)| uvr < b || (uvr == b && worst > w))
+            {
+                winner = Some((ci, uvr, worst));
+            }
+            let cells: Vec<String> = rules
+                .iter()
+                .chain(&own)
+                .map(|(p, m)| format!("{p:.0} / {m:.1}"))
+                .collect();
+            let uvc: Vec<String> = uv
+                .iter()
+                .map(|(m, f, p)| format!("{m:.1} ({f:.1}/{p:.1})"))
+                .collect();
+            println!(
+                "| {name} | {} | {} / {}{} | {} |",
+                cells.join(" | "),
+                if pass_all { "gecer" } else { "kalir" },
+                if pass { "GECER" } else { "KALIR" },
+                if eligible { "" } else { " (secime girmez)" },
+                uvc.join(" | ")
+            );
+        }
+        match winner {
+            Some((ci, _, _)) => println!("\nKazanan (kurala gore): **{}**\n", cands[ci].0),
+            None => println!("\nKazanan: hicbiri tik olcutunu gecmedi -> D (gecici acma yok)\n"),
+        }
+
+        // Olay tabloları, taban başına.
+        for (fi, floor) in FLOORS.iter().enumerate() {
+            println!(
+                "### Olaylar, pembe {floor} dBFS: Hafif'e gore azalma ortanca / en az dB ; < 12 dB sayisi ; < 20 dB sayisi (/{EVENTS})\n"
+            );
+            let mut hdr = String::from("| aday |");
+            let mut sep = String::from("|---|");
+            for e in Event::all() {
+                hdr.push_str(&format!(" {} |", e.name()));
+                sep.push_str("---|");
+            }
+            println!("{hdr}\n{sep}");
+            for ((name, _), r) in cands.iter().zip(&res) {
+                let mut line = format!("| {name} |");
+                for v in &r.att[fi] {
+                    let s = sorted(v);
+                    line.push_str(&format!(
+                        " {:.1} / {:.1} ; {} ; {} |",
+                        med(v),
+                        s.first().copied().unwrap_or(f32::NAN),
+                        v.iter().filter(|a| **a < 12.0).count(),
+                        v.iter().filter(|a| **a < 20.0).count()
+                    ));
+                }
+                println!("{line}");
+            }
+            println!();
+        }
+
+        // Sözcük başları.
+        println!("### Sozcuk baslari: yalniz kapi kaybi ortanca / en kotu dB (taban sutunda)\n");
+        let mut hdr = String::from("| aday |");
+        let mut sep = String::from("|---|");
+        for c in &cs {
+            for (_, _, wn) in windows(c.kind) {
+                hdr.push_str(&format!(" {} [{}] {wn} ms |", c.name, c.floor));
+                sep.push_str("---|");
+            }
+        }
+        println!("{hdr}\n{sep}");
+        for ((name, _), r) in cands.iter().zip(&res) {
+            let mut line = format!("| {name} |");
+            for per in &r.loss {
+                for (g, _) in per {
+                    let s = sorted(g);
+                    line.push_str(&format!(
+                        " {:.1} / {:.1} |",
+                        med(g),
+                        s.last().copied().unwrap_or(f32::NAN)
+                    ));
+                }
+            }
+            println!("{line}");
+        }
+        println!("\n### Sozcuk baslari: Hafif'e gore kayip ortanca dB\n");
+        println!("{hdr}\n{sep}");
+        for ((name, _), r) in cands.iter().zip(&res) {
+            let mut line = format!("| {name} |");
+            for per in &r.loss {
+                for (_, h) in per {
+                    line.push_str(&format!(" {:.1} |", med(h)));
+                }
+            }
+            println!("{line}");
+        }
+        println!();
     }
 }

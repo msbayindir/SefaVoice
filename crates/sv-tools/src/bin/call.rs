@@ -80,7 +80,12 @@ KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
                              yok, T005 davranisi; raw = zincir Ham kipte (motorlar calisir,
                              cikis gecikmeli ham ses); light = HPF+NS(sonora)+AGC2+limiter
                              (uygulama varsayilani); strong = Guclu kip (NS VeryHigh + konusma
-                             algilayici gudumlu kapi)+AGC2+limiter.
+                             algilayici gudumlu kapi)+AGC2+limiter; strong gonderen yola
+                             ~10 ms ek gecikme ekler (480 ornek ileri bakis).
+                             Ozet satirlari: max_at_frame/max_at_ms = en uzun karenin
+                             goruldugu ~100 ms'lik yoklama araligi; slow_ge_4096us /
+                             slow_ge_8192us = o sureyi asan kare sayisi (5 ms ustu ikisinin
+                             arasindadir; histogram kovalari 2'nin kuvvetidir).
                              Esanlamlilar: ham = raw, hafif = light, guclu = strong
   --adapt                    uyarlama acik (T009): uyarlamali jitter + bitrate/FEC
                              uyarlayicisi (uygulama varsayilani). Yoksa kapali: sabit
@@ -501,11 +506,82 @@ impl Totals {
     }
 }
 
+/// Histogramdan, süresi en az `lower_us` olan kare sayısı. Kova `i` (0 < i < 15)
+/// `[64·2^(i-1), 64·2^i)` µs olduğundan yalnız kova alt sınırları (…4096, 8192…) kesin sayılır;
+/// "5 ms üstü" sayısı `slow_ge_8192us` ile `slow_ge_4096us` arasındadır.
+fn frames_at_least(h: &sv_core::metrics::HistogramSnapshot, lower_us: u32) -> u64 {
+    (1..sv_core::metrics::HISTOGRAM_BUCKETS)
+        .filter(|&i| {
+            sv_core::metrics::bucket_upper_bound_us(i - 1).is_some_and(|lo| lo >= lower_us)
+        })
+        .fold(0u64, |a, i| a.saturating_add(h.buckets[i]))
+}
+
+/// En uzun kare süresinin (histogram `max_us`) hangi aralıkta görüldüğü: araç, görüşme döngüsünde
+/// ~100 ms'de bir anlık görüntü alır; `max_us` arttığında o aralığın kare sayısı ve geçen süresi
+/// kaydedilir. Sıcak yolda hiçbir şey değişmez (yalnız mevcut atomik sayaçlar okunur); çözünürlük
+/// bir yoklama aralığıdır (~100 ms ≈ 5 kare).
+#[derive(Debug, Clone, Copy, Default)]
+struct PeakWindow {
+    max_us: u64,
+    from_frame: u64,
+    to_frame: u64,
+    from_ms: u64,
+    to_ms: u64,
+    last_frame: u64,
+    last_ms: u64,
+}
+
+impl PeakWindow {
+    fn observe(&mut self, max_us: u64, frames: u64, elapsed_ms: u64) {
+        if max_us > self.max_us {
+            self.max_us = max_us;
+            self.from_frame = self.last_frame;
+            self.to_frame = frames;
+            self.from_ms = self.last_ms;
+            self.to_ms = elapsed_ms;
+        }
+        self.last_frame = frames;
+        self.last_ms = elapsed_ms;
+    }
+
+    fn field(w: Option<&Self>) -> String {
+        w.map_or_else(
+            || " max_at_frame=- max_at_ms=-".to_string(),
+            |w| {
+                format!(
+                    " max_at_frame={}..{} max_at_ms={}..{}",
+                    w.from_frame, w.to_frame, w.from_ms, w.to_ms
+                )
+            },
+        )
+    }
+}
+
+/// Bir uç için tx/rx tepe aralıkları.
+#[derive(Debug, Clone, Copy, Default)]
+struct PeakTracker {
+    tx: PeakWindow,
+    rx: PeakWindow,
+}
+
+impl PeakTracker {
+    fn observe(&mut self, s: &PipelineSnapshot, elapsed_ms: u64) {
+        self.tx.observe(s.tx_hist.max_us, s.tx_frames, elapsed_ms);
+        self.rx.observe(s.rx_hist.max_us, s.rx_frames, elapsed_ms);
+    }
+}
+
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 fn summarize(
     tag: &str,
     s: &PipelineSnapshot,
     cap: Option<AudioStreamCounters>,
     ren: Option<AudioStreamCounters>,
+    peaks: Option<&PeakTracker>,
     out: &mut Totals,
 ) {
     let cap = cap.unwrap_or_default();
@@ -514,9 +590,16 @@ fn summarize(
         h.percentile_upper_bound_us(q)
             .map_or_else(|| "-".to_string(), |v| v.to_string())
     };
+    let slow = |h: &sv_core::metrics::HistogramSnapshot| {
+        format!(
+            " slow_ge_4096us={} slow_ge_8192us={}",
+            frames_at_least(h, 4_096),
+            frames_at_least(h, 8_192)
+        )
+    };
     out.lines.push(format!(
         "summary.{tag}.tx frames={} silence={} queue_full={} stale_samples={} skipped={} \
-         deadline_miss={} p50_us<={} p99_us<={} max_us={} restarts={}",
+         deadline_miss={} p50_us<={} p99_us<={} max_us={} restarts={}{}{}",
         s.tx_frames,
         s.tx_silence_packets,
         s.tx_dropped_queue_full,
@@ -526,12 +609,14 @@ fn summarize(
         p(&s.tx_hist, 500),
         p(&s.tx_hist, 990),
         s.tx_hist.max_us,
-        s.tx_restarts
+        s.tx_restarts,
+        PeakWindow::field(peaks.map(|t| &t.tx)),
+        slow(&s.tx_hist)
     ));
     out.lines.push(format!(
         "summary.{tag}.rx frames={} played={} concealed={} fec={} late={} overflow={} \
          rebuffers={} jitter_target_ms={} depth_ms={} drift_ppm={:.0} deadline_miss={} \
-         p50_us<={} p99_us<={} max_us={} restarts={} render_wakes={} liveness_timeouts={}",
+         p50_us<={} p99_us<={} max_us={} restarts={} render_wakes={} liveness_timeouts={}{}{}",
         s.rx_frames,
         s.rx_played,
         s.rx_concealed,
@@ -548,7 +633,9 @@ fn summarize(
         s.rx_hist.max_us,
         s.rx_restarts,
         s.rx_wakeups,
-        s.rx_timeouts
+        s.rx_timeouts,
+        PeakWindow::field(peaks.map(|t| &t.rx)),
+        slow(&s.rx_hist)
     ));
     out.lines.push(format!(
         "summary.{tag}.devices capture_callbacks={} capture_overrun_samples={} \
@@ -745,14 +832,25 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
         a.secs
     );
     let warm = Duration::from_millis(1_000);
+    // Tepe kare aralıkları: görüşme başlangıcından (ısınma dahil) ölçülür; yoklama araç
+    // döngüsündedir, sıcak yolda değil.
+    let call_start = Instant::now();
+    let mut peaks_a = PeakTracker::default();
+    let mut peaks_b = PeakTracker::default();
     tokio::time::sleep(warm).await;
     let s0 = ctl_a.pipeline().map(Pipeline::snapshot).unwrap_or_default();
+    peaks_a.observe(&s0, elapsed_ms(call_start));
+    peaks_b.observe(&pb.snapshot(), elapsed_ms(call_start));
     let p0 = ta.path_stats();
     let t0 = Instant::now();
     let end = t0 + Duration::from_secs(a.secs).saturating_sub(warm);
     let mut next_status = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(p) = ctl_a.pipeline() {
+            peaks_a.observe(&p.snapshot(), elapsed_ms(call_start));
+        }
+        peaks_b.observe(&pb.snapshot(), elapsed_ms(call_start));
         ctl_a.poll();
         if let Some((seq, r)) = ctl_a.receiver_report(Instant::now()) {
             let _ = ta.send_receiver_report(seq, &r);
@@ -792,21 +890,25 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
     {
         let pa = ctl_a.pipeline().ok_or("A pipeline yok")?;
         let s1 = pa.snapshot();
+        peaks_a.observe(&s1, elapsed_ms(call_start));
         totals.lines.push(wire_line("a", &p0, &p1, &s0, &s1, secs));
         summarize(
             "a",
             &s1,
             pa.stream_counters(Direction::Capture),
             pa.stream_counters(Direction::Render),
+            Some(&peaks_a),
             &mut totals,
         );
     }
     let sb = pb.snapshot();
+    peaks_b.observe(&sb, elapsed_ms(call_start));
     summarize(
         "b",
         &sb,
         pb.stream_counters(Direction::Capture),
         pb.stream_counters(Direction::Render),
+        Some(&peaks_b),
         &mut totals,
     );
     if a.loss == 0.0 && a.jitter_ms == 0 && sb.rx_concealed > 0 {
@@ -970,6 +1072,7 @@ async fn run_remote(a: &Args) -> Result<Totals, String> {
         &s1,
         p.stream_counters(Direction::Capture),
         p.stream_counters(Direction::Render),
+        None,
         &mut totals,
     );
     if let Some(ad) = adapter.as_ref() {
@@ -1213,6 +1316,28 @@ mod tests {
             assert_eq!(args(&["--ns", v]).unwrap().unwrap().ns, Some(m), "{v}");
         }
         assert!(args(&["--ns", "yuksek"]).is_err());
+        // O3: yavaş kare sayımı yalnız kova alt sınırlarıyla yapılır; tepe aralığı yoklamalar
+        // arasındaki pencereyi verir.
+        let h = sv_core::metrics::DurationHistogram::new(20_000);
+        for us in [100u32, 4_095, 4_096, 5_000, 8_191, 8_192, 30_000] {
+            h.record(us);
+        }
+        let hs = h.snapshot();
+        assert_eq!(frames_at_least(&hs, 4_096), 5);
+        assert_eq!(frames_at_least(&hs, 8_192), 2);
+        let mut w = PeakWindow::default();
+        w.observe(300, 50, 1_000);
+        w.observe(300, 55, 1_100);
+        w.observe(900, 60, 1_200);
+        w.observe(900, 65, 1_300);
+        assert_eq!(
+            (w.max_us, w.from_frame, w.to_frame, w.from_ms, w.to_ms),
+            (900, 55, 60, 1_100, 1_200)
+        );
+        assert_eq!(
+            PeakWindow::field(Some(&w)),
+            " max_at_frame=55..60 max_at_ms=1100..1200"
+        );
         assert!(args(&["--ns", "high"]).is_err());
         assert!(args(&["--ns"]).is_err());
         assert!(args(&["--threshold", "0"]).is_err());
