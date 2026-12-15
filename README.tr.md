@@ -48,7 +48,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 | Eşleşme | Tek kullanımlık davet kodu, iki tarafta dört kelimeyle doğrulama, şifreli yerel anahtar deposu (DPAPI) |
 | Yeniden arama | Eşleşmiş kişiyi yeni kod olmadan arama; son bilinen adresler şifreli saklanır |
 | NAT'tan geçme | İki yönlü davet/yanıt kodu ve eşzamanlı arama (UDP delik açma); 60 saniyeye kadar kendiliğinden yeniden bağlanma |
-| Dış adres bulma | İsteğe bağlı tek STUN sorgusu (varsayılan kapalı, her açılışta onay gerekir; varsayılan sunucu `stun.cloudflare.com:3478`, değiştirilebilir) |
+| Dış adres bulma | İsteğe bağlı tek STUN sorgusu (varsayılan kapalı; bir kez onay verince kutuyu kaldırana kadar hatırlanır; varsayılan sunucu `stun.cloudflare.com:3478`, değiştirilebilir) |
 | Gürültü azaltma | Klasik DSP zinciri (yüksek geçiren filtre → gürültü bastırma → kazanç denetimi → sınırlayıcı), varsayılan açık, görüşme sırasında değiştirilebilir; şimdilik yalnız yapay sinyallerle ölçüldü |
 | Denetimler | Sustur ve sesi kapat; susturulmuşken yakalanan hiçbir ses gönderilmez |
 | Kötü ağlar | Uyarlamalı jitter buffer, bit hızı basamakları (64 → 24 kbit/s) ve Opus FEC; yalnız benzetimde ayarlandı, ayar dosyasından kapatılabilir |

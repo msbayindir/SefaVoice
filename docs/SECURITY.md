@@ -84,3 +84,6 @@ Tam liste ve geçme kuralları: [TEST_PLAN §Güvenlik](TEST_PLAN.md). Fuzz hede
 - Davet kanalı ele geçirilmişse ve kullanıcılar SAS'ı karşılaştırmazsa koruma yok.
 - İmzasız EXE: SmartScreen uyarısı ve Smart App Control engeli olabilir; kullanıcı ikiliyi SHA-256 ile ikinci kanaldan doğrulamalıdır.
 - Hacimsel DoS'a karşı ev bağlantısı korunamaz.
+
+**T016-A notları (2026-12-15):** STUN onayı artık `settings.toml` içinde saklanır (`network.stun_enabled`, sunucu adı redakte tipte; log'a yazılmaz) ve kullanıcı kutuyu kaldırana kadar geçerlidir; onay yokken dış istek sayısı 0'dır (test edilir), onay geri alınınca bekleyen sorgu iptal edilir. Onay varken sorgu yalnız oda açarken, davete katılırken ve eşleşmiş aramada yapılır. Eşten öğrenilen adresler artık gizli depoda **kalıcıdır** (en çok 4 yuva; eşin duyurdukları en çok 2 yuva; o an çalışan adres başta; ayrılmış/belge aralıkları reddedilir; 60 sn'de en çok bir yazma) — T010 notundaki "yalnız bellekte, 60 sn" sınırı bunlar için artık geçerli değildir. Kalan risk: eşleşmiş (kimliği doğrulanmış) eş, bize en çok 2 keyfi genel adres kaydettirip sonraki aramalarda o adreslere QUIC Initial göndertebilir; arama penceresi ve geri çekilme ile sınırlıdır. T016-B'de yalnız el sıkışması tamamlanmış adresler saklanacak/yoklanacak.
+

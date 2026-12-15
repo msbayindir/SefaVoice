@@ -48,7 +48,7 @@ Each item below is implemented, independently reviewed, and green on Windows CI.
 | Pairing | One-time invite code, four-word verification on both sides, encrypted local key store (DPAPI) |
 | Calling again | Call your paired peer without a new code; last known addresses are stored encrypted |
 | Getting through NAT | Two-way invite/response codes with simultaneous dialing (UDP hole punching); automatic reconnect for up to 60 s |
-| External address lookup | Optional single STUN query (off by default, opt-in each launch; default server `stun.cloudflare.com:3478`, editable) |
+| External address lookup | Optional single STUN query (off by default; once you opt in the choice is remembered until you untick it; default server `stun.cloudflare.com:3478`, editable) |
 | Noise reduction | Classical DSP chain (high-pass → noise suppression → gain control → limiter), on by default, switchable during a call; measured on synthetic signals only so far |
 | Controls | Mute and deafen, with the rule that nothing captured while muted is ever sent |
 | Bad networks | Adaptive jitter buffer, bitrate steps (64 → 24 kbit/s) and Opus FEC; tuned in simulation only, can be switched off in the settings file |
