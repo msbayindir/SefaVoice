@@ -5,6 +5,11 @@
 use sv_core::engine::SessionCommand;
 use sv_engine::session::text;
 
+use super::i18n::{
+    FORGET_BODY, FORGET_CONFIRM, FORGET_TITLE, Lang, RENEW_BODY, RENEW_CONFIRM, RENEW_TITLE,
+    RENEWED_FINGERPRINT, RENEWED_NOTE, Text,
+};
+
 /// A destructive action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Destructive {
@@ -16,34 +21,26 @@ pub enum Destructive {
 
 impl Destructive {
     /// Question title.
-    pub const fn title(self) -> &'static str {
+    pub const fn title(self) -> Text {
         match self {
-            Self::ForgetPeer => "Eşleşme silinsin mi?",
-            Self::RenewIdentity => "Kimliğiniz yenilensin mi?",
+            Self::ForgetPeer => FORGET_TITLE,
+            Self::RenewIdentity => RENEW_TITLE,
         }
     }
 
-    /// Explanation (plain Turkish).
-    pub const fn body(self) -> &'static str {
+    /// Explanation (plain words).
+    pub const fn body(self) -> Text {
         match self {
-            Self::ForgetPeer => {
-                "Kayıtlı kardeşiniz ve bilinen adresi bu bilgisayardan silinir. Yeniden \
-                 konuşmak için yeni bir davetle eşleşmeniz ve güvenlik kelimelerini yeniden \
-                 karşılaştırmanız gerekir. Bu işlem geri alınamaz."
-            }
-            Self::RenewIdentity => {
-                "Bu bilgisayarın SefaVoice kimliği yeniden oluşturulur ve eşleşme silinir. \
-                 Kardeşiniz sizi yeniden eşleşene kadar arayamaz. Uygulamayı yeniden \
-                 başlatmanız gerekir. Bu işlem geri alınamaz."
-            }
+            Self::ForgetPeer => FORGET_BODY,
+            Self::RenewIdentity => RENEW_BODY,
         }
     }
 
     /// Label of the confirming button (says what happens).
-    pub const fn confirm_label(self) -> &'static str {
+    pub const fn confirm_label(self) -> Text {
         match self {
-            Self::ForgetPeer => "Evet, eşleşmeyi sil",
-            Self::RenewIdentity => "Evet, kimliğimi yenile",
+            Self::ForgetPeer => FORGET_CONFIRM,
+            Self::RenewIdentity => RENEW_CONFIRM,
         }
     }
 
@@ -90,13 +87,6 @@ impl ConfirmFlow {
     }
 }
 
-/// "Bu bilgisayar" after a confirmed identity renewal: the running session still uses the old
-/// key until restart, so the old fingerprint is not shown as current (T012 LOW-2).
-pub const RENEWED_FINGERPRINT: &str = "— (yeniden başlatın)";
-/// Note on the trust page after a renewal.
-pub const RENEWED_NOTE: &str = "Kimliğiniz yenilendi. Yeni parmak izi ve güven işlemleri \
-uygulamayı yeniden başlattıktan sonra kullanılabilir.";
-
 /// The engine reported that the identity was renewed in this run (its notice, or the error it
 /// gives for any network action afterwards). Compared with the engine's own constants.
 pub fn renews_identity(engine_text: &str) -> bool {
@@ -111,16 +101,17 @@ pub struct TrustView {
     /// "Eşi unut" / "Kimliğimi yenile" may be clicked.
     pub actions_enabled: bool,
     /// Extra note (after a renewal).
-    pub note: Option<&'static str>,
+    pub note: Option<Text>,
 }
 
 /// Trust page decisions. `mine`: the running session's own fingerprint (`None`: no session
 /// yet); `renewed`: [`renews_identity`] was seen in this run; `trust_changes`: the connection
-/// state allows destructive trust changes.
-pub fn trust_view(mine: Option<&str>, renewed: bool, trust_changes: bool) -> TrustView {
+/// state allows destructive trust changes. After a renewal (T012 LOW-2) the running session
+/// still uses the old key until restart, so the old fingerprint is not shown as current.
+pub fn trust_view(mine: Option<&str>, renewed: bool, trust_changes: bool, lang: Lang) -> TrustView {
     if renewed {
         return TrustView {
-            mine: RENEWED_FINGERPRINT.to_owned(),
+            mine: RENEWED_FINGERPRINT.get(lang).to_owned(),
             actions_enabled: false,
             note: Some(RENEWED_NOTE),
         };
@@ -141,14 +132,21 @@ mod tests {
     /// trust actions stay off until restart.
     #[test]
     fn renewed_identity_hides_old_fingerprint_until_restart() {
-        let v = trust_view(Some("AB12 CD34"), false, true);
+        let v = trust_view(Some("AB12 CD34"), false, true, Lang::Tr);
         assert_eq!(v.mine, "AB12 CD34");
         assert!(v.actions_enabled);
         assert_eq!(v.note, None);
-        assert!(!trust_view(Some("AB12 CD34"), false, false).actions_enabled);
-        assert_eq!(trust_view(None, false, true).mine, crate::vm::format::DASH);
-        let v = trust_view(Some("AB12 CD34"), true, true);
-        assert_eq!(v.mine, RENEWED_FINGERPRINT);
+        assert!(!trust_view(Some("AB12 CD34"), false, false, Lang::Tr).actions_enabled);
+        assert_eq!(
+            trust_view(None, false, true, Lang::Tr).mine,
+            crate::vm::format::DASH
+        );
+        let v = trust_view(Some("AB12 CD34"), true, true, Lang::Tr);
+        assert_eq!(v.mine, RENEWED_FINGERPRINT.tr);
+        assert_eq!(
+            trust_view(Some("AB12 CD34"), true, true, Lang::En).mine,
+            RENEWED_FINGERPRINT.en
+        );
         assert!(!v.mine.contains("AB12"));
         assert!(!v.actions_enabled, "trust actions off until restart");
         assert_eq!(v.note, Some(RENEWED_NOTE));
@@ -190,8 +188,10 @@ mod tests {
     #[test]
     fn texts_say_it_cannot_be_undone() {
         for a in [Destructive::ForgetPeer, Destructive::RenewIdentity] {
-            assert!(a.body().contains("geri alınamaz"));
-            assert!(a.confirm_label().starts_with("Evet"));
+            assert!(a.body().tr.contains("geri alınamaz"));
+            assert!(a.confirm_label().tr.starts_with("Evet"));
+            assert!(a.body().en.contains("cannot be undone"));
+            assert!(a.confirm_label().en.starts_with("Yes"));
         }
     }
 }

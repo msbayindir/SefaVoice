@@ -4,26 +4,38 @@
 //! `AdaptView`, `StatusView::mode`, `SessionHandle::dropped_events`). Anything missing is
 //! [`DASH`]; nothing here invents or fixes a number. RTT is the QUIC network round trip and is
 //! labelled as such (never "delay" or "mouth-to-ear").
+//!
+//! T019: numbers follow the language — Turkish "12,3 ms" and "%1,2", English "12.3 ms" and
+//! "1.2%".
 
 use sv_core::engine::ConnectionMode;
 use sv_engine::session::{AdaptView, CallStatsView};
 
-/// Shown for every value that is not measured (or not available right now).
+use super::i18n::{
+    ADAPT_ON, DROPPED_EVENTS, Lang, MODE_DIRECT_V4, MODE_IPV6, MODE_LAN, MODE_OVERLAY,
+    MODE_PUNCHED, OFF, ON, RTT_LABEL, STAT_ADAPT, STAT_BITRATE, STAT_JITTER, STAT_JITTER_BUFFER,
+    STAT_LATE, STAT_MODE, STAT_PLC, STAT_RESTARTS, STAT_RX_LOSS, STAT_RX_MISS, STAT_TX_DROPPED,
+    STAT_TX_LOSS, STAT_TX_MISS, STAT_WIRE_RX, STAT_WIRE_TX, fill,
+};
+
+/// Shown for every value that is not measured (or not available right now). The same in both
+/// languages.
 pub const DASH: &str = "—";
 
-/// RTT row label. Deliberately says what it is (and what it is not).
-pub const RTT_LABEL: &str = "Ağ gidiş-dönüş süresi (RTT; konuşma gecikmesi değildir)";
-
-/// Turkish decimal: one digit after the comma.
-fn one_decimal(tenths: u64) -> String {
-    format!("{},{}", tenths / 10, tenths % 10)
+/// One digit after the decimal separator (Turkish comma, English point).
+fn one_decimal(lang: Lang, tenths: u64) -> String {
+    let sep = match lang {
+        Lang::Tr => ',',
+        Lang::En => '.',
+    };
+    format!("{}{sep}{}", tenths / 10, tenths % 10)
 }
 
-/// Microseconds → "12,3 ms" (one decimal); `None` → [`DASH`].
-pub fn ms_from_us(us: Option<u32>) -> String {
+/// Microseconds → "12,3 ms" / "12.3 ms" (one decimal); `None` → [`DASH`].
+pub fn ms_from_us(lang: Lang, us: Option<u32>) -> String {
     us.map_or_else(
         || DASH.to_owned(),
-        |v| format!("{} ms", one_decimal((u64::from(v) + 50) / 100)),
+        |v| format!("{} ms", one_decimal(lang, (u64::from(v) + 50) / 100)),
     )
 }
 
@@ -32,31 +44,33 @@ pub fn ms(v: Option<u32>) -> String {
     v.map_or_else(|| DASH.to_owned(), |v| format!("{v} ms"))
 }
 
-/// Bits per second → "62,6 kbit/s"; `None` → [`DASH`].
-pub fn kbps(bps: Option<u32>) -> String {
+/// Bits per second → "62,6 kbit/s" / "62.6 kbit/s"; `None` → [`DASH`].
+pub fn kbps(lang: Lang, bps: Option<u32>) -> String {
     bps.map_or_else(
         || DASH.to_owned(),
-        |v| format!("{} kbit/s", one_decimal((u64::from(v) + 50) / 100)),
+        |v| format!("{} kbit/s", one_decimal(lang, (u64::from(v) + 50) / 100)),
     )
 }
 
-/// `num / den` as a Turkish percentage ("%1,2"); a zero denominator (nothing measured yet) is
-/// [`DASH`], not "%0".
-pub fn percent(num: u64, den: u64) -> String {
+/// `num / den` as a percentage (Turkish "%1,2", English "1.2%"); a zero denominator (nothing
+/// measured yet) is [`DASH`], not "%0".
+pub fn percent(lang: Lang, num: u64, den: u64) -> String {
     if den == 0 {
         return DASH.to_owned();
     }
     let tenths = (u128::from(num) * 1000 + u128::from(den) / 2) / u128::from(den);
-    format!(
-        "%{}",
-        one_decimal(u64::try_from(tenths).unwrap_or(u64::MAX))
-    )
+    let v = one_decimal(lang, u64::try_from(tenths).unwrap_or(u64::MAX));
+    match lang {
+        Lang::Tr => format!("%{v}"),
+        Lang::En => format!("{v}%"),
+    }
 }
 
 /// Outgoing loss from the peer's last receiver report `(expected, received)`.
-pub fn peer_loss(report: Option<(u16, u16)>) -> String {
+pub fn peer_loss(lang: Lang, report: Option<(u16, u16)>) -> String {
     match report {
         Some((expected, received)) if expected > 0 => percent(
+            lang,
             u64::from(expected.saturating_sub(received)),
             u64::from(expected),
         ),
@@ -65,13 +79,13 @@ pub fn peer_loss(report: Option<(u16, u16)>) -> String {
 }
 
 /// Connection type in plain words (no address). `Unknown`/outside a call → [`DASH`].
-pub fn mode_text(mode: ConnectionMode) -> &'static str {
+pub fn mode_text(lang: Lang, mode: ConnectionMode) -> &'static str {
     match mode {
-        ConnectionMode::Lan => "yerel ağ",
-        ConnectionMode::DirectV4 => "doğrudan (IPv4)",
-        ConnectionMode::Ipv6 => "doğrudan (IPv6)",
-        ConnectionMode::Punched => "doğrudan (NAT delindi)",
-        ConnectionMode::Overlay => "sanal ağ (ör. Tailscale)",
+        ConnectionMode::Lan => MODE_LAN.get(lang),
+        ConnectionMode::DirectV4 => MODE_DIRECT_V4.get(lang),
+        ConnectionMode::Ipv6 => MODE_IPV6.get(lang),
+        ConnectionMode::Punched => MODE_PUNCHED.get(lang),
+        ConnectionMode::Overlay => MODE_OVERLAY.get(lang),
         _ => DASH,
     }
 }
@@ -94,91 +108,94 @@ pub struct StatsInput {
 /// One row.
 pub type Row = (&'static str, String);
 
-fn adapt_text(i: &StatsInput) -> String {
+fn adapt_text(lang: Lang, i: &StatsInput) -> String {
     if !i.in_call || i.stats.is_none() {
         return DASH.to_owned();
     }
     let a = i.adapt;
     if !a.enabled {
-        return "kapalı".to_owned();
+        return OFF.get(lang).to_owned();
     }
     let rate = if a.bitrate_bps > 0 {
-        kbps(Some(a.bitrate_bps))
+        kbps(lang, Some(a.bitrate_bps))
     } else {
         DASH.to_owned()
     };
-    let fec = if a.fec { "açık" } else { "kapalı" };
-    format!(
-        "açık — hedef {rate}, kayıp koruması (FEC) {fec}, {} değişiklik",
-        a.changes
+    let fec = if a.fec { ON } else { OFF };
+    fill(
+        ADAPT_ON.get(lang),
+        &[
+            ("rate", &rate),
+            ("fec", fec.get(lang)),
+            ("changes", &a.changes.to_string()),
+        ],
     )
 }
 
-/// Builds the statistics rows.
+/// Builds the statistics rows in `lang`.
 ///
 /// Network-path values (RTT, UDP rates) come from the QUIC connection and are shown whenever a
 /// link is up. Everything sourced from the audio pipeline is shown only when the engine says
 /// the pipeline was actually measured (`CallStatsView::pipeline_measured`); otherwise its
 /// zero counters are not measurements and every such row is [`DASH`] (T012 MEDIUM-1).
-pub fn stats_rows(i: &StatsInput) -> Vec<Row> {
+pub fn stats_rows(i: &StatsInput, lang: Lang) -> Vec<Row> {
     let s = if i.in_call { i.stats } else { None };
     // Pipeline-sourced rows read only from this.
     let p = s.filter(|v| v.pipeline_measured);
     let count =
         |f: fn(&CallStatsView) -> u64| p.map_or_else(|| DASH.to_owned(), |v| f(&v).to_string());
-    let mode = if i.in_call { mode_text(i.mode) } else { DASH };
+    let mode = if i.in_call {
+        mode_text(lang, i.mode)
+    } else {
+        DASH
+    };
+    let l = |t: super::i18n::Text| t.get(lang);
     vec![
-        ("Bağlantı türü", mode.to_owned()),
-        (RTT_LABEL, ms_from_us(s.and_then(|v| v.rtt_us))),
+        (l(STAT_MODE), mode.to_owned()),
+        (l(RTT_LABEL), ms_from_us(lang, s.and_then(|v| v.rtt_us))),
         (
-            "Gelen ses titreşimi (jitter)",
-            ms_from_us(p.and_then(|v| v.jitter_us)),
+            l(STAT_JITTER),
+            ms_from_us(lang, p.and_then(|v| v.jitter_us)),
         ),
         (
-            "Gelen kayıp (bu görüşme)",
-            p.map_or_else(|| DASH.to_owned(), |v| percent(v.rx_lost, v.rx_frames)),
+            l(STAT_RX_LOSS),
+            p.map_or_else(
+                || DASH.to_owned(),
+                |v| percent(lang, v.rx_lost, v.rx_frames),
+            ),
         ),
         (
-            "Giden kayıp (karşı tarafın son raporu)",
-            peer_loss(p.and_then(|v| v.peer_report)),
+            l(STAT_TX_LOSS),
+            peer_loss(lang, p.and_then(|v| v.peer_report)),
         ),
-        ("Ağa giden (UDP)", kbps(s.and_then(|v| v.wire_tx_bps))),
-        ("Ağdan gelen (UDP)", kbps(s.and_then(|v| v.wire_rx_bps))),
+        (l(STAT_WIRE_TX), kbps(lang, s.and_then(|v| v.wire_tx_bps))),
+        (l(STAT_WIRE_RX), kbps(lang, s.and_then(|v| v.wire_rx_bps))),
         (
-            "Ses kodlayıcı bit hızı",
-            kbps(p.and_then(|v| v.encoder_bitrate_bps)),
+            l(STAT_BITRATE),
+            kbps(lang, p.and_then(|v| v.encoder_bitrate_bps)),
         ),
         (
-            "Jitter tamponu (derinlik / hedef)",
+            l(STAT_JITTER_BUFFER),
             match p {
                 Some(v) => format!("{} / {}", ms(v.jitter_depth_ms), ms(v.jitter_target_ms)),
                 None => DASH.to_owned(),
             },
         ),
         (
-            "Gizlenen ses (PLC) oranı",
-            p.map_or_else(|| DASH.to_owned(), |v| percent(v.rx_concealed, v.rx_frames)),
+            l(STAT_PLC),
+            p.map_or_else(
+                || DASH.to_owned(),
+                |v| percent(lang, v.rx_concealed, v.rx_frames),
+            ),
         ),
-        ("Geç gelen paket", count(|v| v.rx_late)),
+        (l(STAT_LATE), count(|v| v.rx_late)),
+        (l(STAT_TX_MISS), count(|v| v.tx_deadline_misses)),
+        (l(STAT_RX_MISS), count(|v| v.rx_deadline_misses)),
+        (l(STAT_TX_DROPPED), count(|v| v.tx_dropped_queue_full)),
+        (l(STAT_RESTARTS), count(|v| u64::from(v.pipeline_restarts))),
+        (l(STAT_ADAPT), adapt_text(lang, i)),
         (
-            "Zamanında işlenemeyen ses dilimi (gönderme)",
-            count(|v| v.tx_deadline_misses),
-        ),
-        (
-            "Zamanında işlenemeyen ses dilimi (alma)",
-            count(|v| v.rx_deadline_misses),
-        ),
-        (
-            "Gönderim kuyruğunda atılan paket",
-            count(|v| v.tx_dropped_queue_full),
-        ),
-        (
-            "Ses motoru yeniden başlatma",
-            count(|v| u64::from(v.pipeline_restarts)),
-        ),
-        ("Ağa uyarlama", adapt_text(i)),
-        (
-            "Gösterilemeyen bildirim",
+            l(DROPPED_EVENTS),
             i.dropped_events
                 .map_or_else(|| DASH.to_owned(), |n| n.to_string()),
         ),
@@ -189,6 +206,12 @@ pub fn stats_rows(i: &StatsInput) -> Vec<Row> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::vm::i18n::Text;
+
+    /// Rows in Turkish (the labels the existing tests name).
+    fn rows_tr(i: &StatsInput) -> Vec<Row> {
+        stats_rows(i, Lang::Tr)
+    }
 
     fn value<'a>(rows: &'a [Row], label: &str) -> &'a str {
         rows.iter()
@@ -225,7 +248,7 @@ mod tests {
                 ..StatsInput::default()
             },
         ] {
-            let rows = stats_rows(&i);
+            let rows = rows_tr(&i);
             assert_eq!(rows.len(), 17);
             for (label, v) in &rows {
                 if *label == "Bağlantı türü" && i.in_call {
@@ -258,7 +281,7 @@ mod tests {
             tx_dropped_queue_full: 0,
             pipeline_measured: true,
         };
-        let rows = stats_rows(&StatsInput {
+        let rows = rows_tr(&StatsInput {
             in_call: true,
             mode: ConnectionMode::Punched,
             stats: Some(stats),
@@ -272,7 +295,7 @@ mod tests {
             dropped_events: Some(0),
         });
         assert_eq!(value(&rows, "Bağlantı türü"), "doğrudan (NAT delindi)");
-        assert_eq!(value(&rows, RTT_LABEL), "23,5 ms");
+        assert_eq!(value(&rows, RTT_LABEL.tr), "23,5 ms");
         assert_eq!(value(&rows, "Gelen ses titreşimi (jitter)"), DASH);
         assert_eq!(value(&rows, "Gelen kayıp (bu görüşme)"), "%1,2");
         assert_eq!(
@@ -308,14 +331,14 @@ mod tests {
             pipeline_measured: false,
             ..CallStatsView::default()
         };
-        let rows = stats_rows(&StatsInput {
+        let rows = rows_tr(&StatsInput {
             in_call: true,
             mode: ConnectionMode::Lan,
             stats: Some(stats),
             adapt: AdaptView::default(),
             dropped_events: Some(0),
         });
-        assert_eq!(value(&rows, RTT_LABEL), "12,0 ms", "RTT still shown");
+        assert_eq!(value(&rows, RTT_LABEL.tr), "12,0 ms", "RTT still shown");
         assert_eq!(value(&rows, "Ağa giden (UDP)"), "40,0 kbit/s");
         for label in [
             "Gelen ses titreşimi (jitter)",
@@ -333,7 +356,7 @@ mod tests {
             assert_eq!(value(&rows, label), DASH, "{label}");
         }
         // The same zeros, once the engine says the pipeline was measured, are real zeros.
-        let rows = stats_rows(&StatsInput {
+        let rows = rows_tr(&StatsInput {
             in_call: true,
             stats: Some(CallStatsView {
                 pipeline_measured: true,
@@ -347,11 +370,13 @@ mod tests {
 
     #[test]
     fn rtt_is_never_called_delay_or_mouth_to_ear() {
-        let l = RTT_LABEL.to_lowercase();
+        let l = RTT_LABEL.tr.to_lowercase();
         assert!(l.contains("gidiş-dönüş"));
         assert!(l.contains("değildir"));
         assert!(!l.contains("ağızdan"));
-        for (label, _) in stats_rows(&StatsInput::default()) {
+        let en = RTT_LABEL.en.to_lowercase();
+        assert!(en.contains("round-trip") && en.contains("not the speech delay"));
+        for (label, _) in rows_tr(&StatsInput::default()) {
             let l = label.to_lowercase();
             assert!(!l.contains("ağızdan") && !l.contains("kulağa"), "{label}");
         }
@@ -359,27 +384,83 @@ mod tests {
 
     #[test]
     fn formatting_edges() {
-        assert_eq!(percent(0, 0), DASH);
-        assert_eq!(percent(0, 10), "%0,0");
-        assert_eq!(percent(10, 10), "%100,0");
-        assert_eq!(peer_loss(Some((0, 0))), DASH);
-        assert_eq!(peer_loss(None), DASH);
+        let tr = Lang::Tr;
+        assert_eq!(percent(tr, 0, 0), DASH);
+        assert_eq!(percent(tr, 0, 10), "%0,0");
+        assert_eq!(percent(tr, 10, 10), "%100,0");
+        assert_eq!(peer_loss(tr, Some((0, 0))), DASH);
+        assert_eq!(peer_loss(tr, None), DASH);
         assert_eq!(
-            peer_loss(Some((10, 12))),
+            peer_loss(tr, Some((10, 12))),
             "%0,0",
             "received > expected saturates"
         );
-        assert_eq!(ms_from_us(Some(0)), "0,0 ms");
-        assert_eq!(ms_from_us(None), DASH);
-        assert_eq!(kbps(None), DASH);
-        assert_eq!(mode_text(ConnectionMode::Unknown), DASH);
+        assert_eq!(ms_from_us(tr, Some(0)), "0,0 ms");
+        assert_eq!(ms_from_us(tr, None), DASH);
+        assert_eq!(kbps(tr, None), DASH);
+        assert_eq!(mode_text(tr, ConnectionMode::Unknown), DASH);
+        assert_eq!(mode_text(Lang::En, ConnectionMode::Unknown), DASH);
         // Adaptation off is a real state, not a missing value.
-        let rows = stats_rows(&StatsInput {
+        let rows = rows_tr(&StatsInput {
             in_call: true,
             stats: Some(CallStatsView::default()),
             ..StatsInput::default()
         });
         assert_eq!(value(&rows, "Ağa uyarlama"), "kapalı");
         assert_eq!(value(&rows, "Gelen kayıp (bu görüşme)"), DASH, "0 frames");
+    }
+
+    /// T019: English numbers use a decimal point and a trailing percent sign; labels and
+    /// words are English; dashes stay dashes.
+    #[test]
+    fn english_rows_and_numbers() {
+        let en = Lang::En;
+        assert_eq!(percent(en, 12, 1000), "1.2%");
+        assert_eq!(percent(en, 0, 0), DASH);
+        assert_eq!(ms_from_us(en, Some(23_456)), "23.5 ms");
+        assert_eq!(kbps(en, Some(62_640)), "62.6 kbit/s");
+        let rows = stats_rows(
+            &StatsInput {
+                in_call: true,
+                mode: ConnectionMode::Lan,
+                stats: Some(CallStatsView {
+                    rtt_us: Some(12_000),
+                    rx_frames: 1000,
+                    rx_lost: 12,
+                    pipeline_measured: true,
+                    ..CallStatsView::default()
+                }),
+                adapt: AdaptView {
+                    enabled: true,
+                    bitrate_bps: 24_000,
+                    fec: false,
+                    changes: 2,
+                    encoder_bitrate_bps: 24_000,
+                },
+                dropped_events: None,
+            },
+            en,
+        );
+        let v = |label: Text| {
+            rows.iter()
+                .find(|(l, _)| *l == label.en)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert_eq!(v(STAT_MODE), "local network");
+        assert_eq!(v(RTT_LABEL), "12.0 ms");
+        assert_eq!(v(STAT_RX_LOSS), "1.2%");
+        assert_eq!(
+            v(STAT_ADAPT),
+            "on — target 24.0 kbit/s, loss protection (FEC) off, 2 changes"
+        );
+        assert_eq!(v(DROPPED_EVENTS), DASH);
+        // The same rows in both languages, in the same order.
+        let tr = stats_rows(&StatsInput::default(), Lang::Tr);
+        let en_rows = stats_rows(&StatsInput::default(), en);
+        assert_eq!(tr.len(), en_rows.len());
+        for ((a, _), (b, _)) in tr.iter().zip(&en_rows) {
+            assert_ne!(a, b);
+        }
     }
 }

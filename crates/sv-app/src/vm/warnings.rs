@@ -1,54 +1,13 @@
-//! Warnings shown at the top of the window (from real state only) and the fixed help texts.
+//! Warnings shown at the top of the window (from real state only). The texts, and the fixed
+//! help texts of the diagnostics page, are in [`super::i18n`].
 
 use sv_engine::events::HotkeyStatus;
 use sv_engine::session::OwnCodeWarning;
 
-/// Bluetooth hands-free.
-pub const BLUETOOTH: &str = "Bluetooth mikrofon algılandı. Bluetooth kulaklıklar mikrofon \
-açıkken \"eller serbest\" kipine geçer ve ses kalitesi belirgin düşer. Mümkünse kablolu \
-mikrofon kullanın.";
-/// Hotkey registration failed.
-pub const HOTKEYS_FAILED: &str =
-    "Kısayol tuşları Windows'a kaydedilemedi; bas-konuş ve kısayollar şu an çalışmıyor.";
-/// PTT is on in the settings but the hotkey thread did not start: the controller runs in
-/// open-mic mode, so the microphone is always open (T012 LOW-6).
-pub const PTT_UNAVAILABLE: &str = "Bas-konuş çalışmıyor; mikrofonunuz sürekli açık. \
-Uygulamayı yeniden başlatmayı deneyin; olmazsa \"Sustur\" düğmesini kullanın.";
-/// macOS trial (T015-B): the loaded settings ask for push-to-talk, which the trial does not
-/// offer; the microphone is open (never silently closed or opened by a missing key).
-pub const PTT_NOT_IN_MAC_TRIAL: &str = "Bas-konuş Mac deneme sürümünde yok; mikrofonunuz \
-sürekli açık. Konuşmadığınızda \"Sustur\" düğmesini kullanın.";
-/// PTT with an elevated foreground program.
-pub const ELEVATED_PTT: &str = "Öndeki program yönetici olarak çalışıyor: bas-konuş tuşunuz \
-SefaVoice'a ulaşmayabilir. SefaVoice'u yönetici olarak çalıştırmayın; oyunu yönetici \
-olmadan açmayı deneyin.";
-/// The audio device could not be opened (from `SessionEvent::Error(text::AUDIO_FAILED)`).
-pub const AUDIO_STREAM_LOST: &str =
-    "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağlayın; SefaVoice yeniden açmayı dener.";
-/// Noise reduction fell back to a lighter mode because the computer could not keep up
-/// (`NoiseSuppressor` deadline guard, T012-E).
-pub const NS_FALLBACK: &str = "Gürültü azaltma, bilgisayar zamanında yetişemediği için daha \
-hafif kipe geçti. Sesiniz gitmeye devam ediyor; oyun ya da başka programlar işlemciyi \
-yoruyor olabilir.";
-/// Settings could not be saved.
-pub const SAVE_FAILED: &str =
-    "Ayarlar kaydedilemedi. Değişiklikler yalnız bu çalıştırmada geçerli.";
-
-/// T016-A: my invite/response code carries only home-network addresses and STUN is off.
-pub const OWN_CODE_LAN_ONLY: &str = "Kodunuzda yalnız ev içi adres var; ayrı evlerdeyseniz \
-bu kodla büyük olasılıkla bağlanılamaz. En kolay yol: \"Dış adresimi otomatik bul\"u açıp kodu \
-yeniden oluşturun. (İleri düzey: modeminizin dış IP adresini elle de girebilirsiniz.)";
-/// T016-A: STUN is on but the server did not answer (the code has no outside address from it).
-pub const STUN_FAILED: &str = "Dış adres bulunamadı: STUN sunucusu yanıt vermedi. İnternet \
-bağlantınızı ve sunucu adresini kontrol edip kodu yeniden oluşturun; ayrı evlerdeyseniz bu kodla \
-bağlanılamayabilir.";
-/// T016-A: the fixed port could not be used; this run listens on a random port.
-pub const PORT_FALLBACK: &str = "Ayarlardaki sabit port kullanılamadı (başka bir program \
-kullanıyor olabilir); bu çalıştırmada rastgele bir port kullanılıyor. Modeminizde port \
-yönlendirmesi yaptıysanız şimdilik çalışmaz. Uygulamayı kapatıp yeniden açmayı deneyin.";
-/// T016-A, Diagnostics only (not a warning): the port STUN saw differs from the local port.
-pub const DIAG_PORT_MAPPED_DIFFERS: &str = "Modeminiz dış portu değiştiriyor (STUN'un gördüğü \
-port yerel porttan farklı). Bu yalnız bilgi içindir; doğrudan bağlantı yine kurulabilir.";
+use super::i18n::{
+    BLUETOOTH, ELEVATED_PTT, HOTKEYS_FAILED, NS_FALLBACK, OWN_CODE_LAN_ONLY, PORT_FALLBACK,
+    PTT_NOT_IN_MAC_TRIAL, PTT_UNAVAILABLE, SAVE_FAILED, STUN_FAILED, Text,
+};
 
 /// Whether the session listens on another port than the one it asked for (T016-A). `wanted`
 /// is the configured port (`0` = any, never a fallback); `local` the port the engine reports
@@ -58,26 +17,12 @@ pub const fn port_fell_back(wanted: u16, local: u16) -> bool {
 }
 
 /// Text for the engine's own-code warning.
-pub const fn own_code_text(w: OwnCodeWarning) -> &'static str {
+pub const fn own_code_text(w: OwnCodeWarning) -> Text {
     match w {
         OwnCodeWarning::LanOnlyStunOff => OWN_CODE_LAN_ONLY,
         OwnCodeWarning::StunFailed => STUN_FAILED,
     }
 }
-
-/// Help: firewall (fixed text; the app never changes firewall rules).
-pub const HELP_FIREWALL: &str = "Windows Güvenlik Duvarı ilk görüşmede SefaVoice için izin \
-isteyebilir. Ev ağındaysanız \"Özel ağlar\" işaretliyken izin verin. SefaVoice güvenlik \
-duvarı kuralı eklemez ve modem ayarlarına dokunmaz.";
-/// Help: Smart App Control (text only).
-pub const HELP_SMART_APP_CONTROL: &str = "Windows 11'de \"Akıllı Uygulama Denetimi\" açıksa \
-imzasız programları engelleyebilir. SefaVoice açılmıyorsa Windows Güvenliği → Uygulama ve \
-tarayıcı denetimi bölümüne bakın. Bu ayarı kapatmak sizin kararınızdır; SefaVoice bu ayarı \
-değiştirmez.";
-/// Help: PTT in elevated games.
-pub const HELP_ELEVATED_GAME: &str = "Bazı oyunlar yönetici olarak çalışır. O oyun öndeyken \
-Windows, tuş basışlarını yönetici olmayan programlara iletmeyebilir; bas-konuş çalışmazsa \
-açık mikrofon kipine dönün. SefaVoice güvenlik için hiçbir zaman yönetici olarak çalışmaz.";
 
 /// Inputs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -110,7 +55,7 @@ pub struct WarnInput {
 }
 
 /// Active warnings, most important first.
-pub fn active(i: &WarnInput) -> Vec<&'static str> {
+pub fn active(i: &WarnInput) -> Vec<Text> {
     let mut out = Vec::new();
     if i.audio_lost {
         // Windows text unchanged; the macOS trial promises no automatic reopening (`vm::caps`).
@@ -181,9 +126,12 @@ impl NsFallbackTracker {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::vm::i18n::{
+        DIAG_PORT_MAPPED_DIFFERS, HELP_ELEVATED_GAME, HELP_FIREWALL, HELP_SMART_APP_CONTROL,
+    };
 
     /// The lost-device text this build shows (Windows text on Windows/Linux, `vm::caps`).
-    const LOST: &str = super::super::caps::audio_lost_text(super::super::caps::CURRENT);
+    const LOST: Text = super::super::caps::audio_lost_text(super::super::caps::CURRENT);
 
     #[test]
     fn warnings_follow_state_only() {
@@ -232,7 +180,8 @@ mod tests {
             ..WarnInput::default()
         };
         assert_eq!(active(&i), [LOST, PTT_UNAVAILABLE, BLUETOOTH]);
-        assert!(PTT_UNAVAILABLE.contains("sürekli açık"));
+        assert!(PTT_UNAVAILABLE.tr.contains("sürekli açık"));
+        assert!(PTT_UNAVAILABLE.en.contains("always on"));
     }
 
     /// T015-B: on the macOS trial a settings file asking for push-to-talk shows the "open
@@ -246,8 +195,9 @@ mod tests {
             ..WarnInput::default()
         };
         assert_eq!(active(&i), [PTT_NOT_IN_MAC_TRIAL]);
-        assert!(PTT_NOT_IN_MAC_TRIAL.contains("sürekli açık"));
-        assert!(!PTT_NOT_IN_MAC_TRIAL.contains("Windows"));
+        assert!(PTT_NOT_IN_MAC_TRIAL.tr.contains("sürekli açık"));
+        assert!(PTT_NOT_IN_MAC_TRIAL.en.contains("always on"));
+        assert!(!PTT_NOT_IN_MAC_TRIAL.tr.contains("Windows"));
         // Open-mic mode chosen: nothing to say.
         i.ptt_configured = false;
         assert!(active(&i).is_empty());
@@ -268,7 +218,7 @@ mod tests {
         i.bluetooth_capture = true;
         i.audio_lost = true;
         assert_eq!(active(&i), [LOST, NS_FALLBACK, BLUETOOTH]);
-        assert!(NS_FALLBACK.contains("devam ediyor"));
+        assert!(NS_FALLBACK.tr.contains("devam ediyor"));
     }
 
     /// The app decides `ns_fallback` per call from the engine's counter.
@@ -315,19 +265,35 @@ mod tests {
             PORT_FALLBACK,
             DIAG_PORT_MAPPED_DIFFERS,
         ] {
-            assert!(!t.bytes().any(|b| b.is_ascii_digit()), "{t}");
+            for s in [t.tr, t.en] {
+                assert!(!s.bytes().any(|b| b.is_ascii_digit()), "{s}");
+            }
         }
-        assert!(OWN_CODE_LAN_ONLY.contains("Dış adresimi otomatik bul"));
-        assert!(STUN_FAILED.starts_with("Dış adres bulunamadı"));
+        assert!(OWN_CODE_LAN_ONLY.tr.contains("Dış adresimi otomatik bul"));
+        assert!(STUN_FAILED.tr.starts_with("Dış adres bulunamadı"));
         // T016-A DÜŞÜK-5: no absolute claim; the option is the easy way and typing the modem's
         // address by hand comes last, marked as advanced.
-        assert!(OWN_CODE_LAN_ONLY.contains("büyük olasılıkla bağlanılamaz"));
-        let easy = OWN_CODE_LAN_ONLY.find("Dış adresimi otomatik bul").unwrap();
-        let manual = OWN_CODE_LAN_ONLY.find("İleri düzey").unwrap();
+        assert!(
+            OWN_CODE_LAN_ONLY
+                .tr
+                .contains("büyük olasılıkla bağlanılamaz")
+        );
+        let easy = OWN_CODE_LAN_ONLY
+            .tr
+            .find("Dış adresimi otomatik bul")
+            .unwrap();
+        let manual = OWN_CODE_LAN_ONLY.tr.find("İleri düzey").unwrap();
         assert!(easy < manual);
-        assert!(OWN_CODE_LAN_ONLY.ends_with("girebilirsiniz.)"));
-        assert!(DIAG_PORT_MAPPED_DIFFERS.ends_with("yine kurulabilir."));
-        assert!(!DIAG_PORT_MAPPED_DIFFERS.contains("çoğu zaman"));
+        let easy = OWN_CODE_LAN_ONLY
+            .en
+            .find("Find my outside address")
+            .unwrap();
+        let manual = OWN_CODE_LAN_ONLY.en.find("Advanced").unwrap();
+        assert!(easy < manual);
+        assert!(OWN_CODE_LAN_ONLY.en.contains("most likely"));
+        assert!(OWN_CODE_LAN_ONLY.tr.ends_with("girebilirsiniz.)"));
+        assert!(DIAG_PORT_MAPPED_DIFFERS.tr.ends_with("yine kurulabilir."));
+        assert!(!DIAG_PORT_MAPPED_DIFFERS.tr.contains("çoğu zaman"));
     }
 
     #[test]
@@ -340,8 +306,15 @@ mod tests {
 
     #[test]
     fn help_texts_promise_no_system_change() {
-        assert!(HELP_FIREWALL.contains("kuralı eklemez"));
-        assert!(HELP_SMART_APP_CONTROL.contains("değiştirmez"));
-        assert!(HELP_ELEVATED_GAME.contains("yönetici olarak çalışmaz"));
+        assert!(HELP_FIREWALL.tr.contains("kuralı eklemez"));
+        assert!(HELP_FIREWALL.en.contains("adds no firewall rule"));
+        assert!(HELP_SMART_APP_CONTROL.tr.contains("değiştirmez"));
+        assert!(HELP_SMART_APP_CONTROL.en.contains("does not change it"));
+        assert!(HELP_ELEVATED_GAME.tr.contains("yönetici olarak çalışmaz"));
+        assert!(
+            HELP_ELEVATED_GAME
+                .en
+                .contains("never runs as administrator")
+        );
     }
 }

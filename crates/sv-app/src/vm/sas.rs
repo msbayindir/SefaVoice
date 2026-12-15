@@ -22,17 +22,10 @@ use std::time::{Duration, Instant};
 use sv_core::engine::SessionState;
 use sv_engine::session::SasView;
 
+use super::i18n::{SAS_CHANGED, SAS_READ_FIRST, SAS_SENT, Text};
+
 /// The same generation must be visible this long before it can be confirmed.
 pub const SAS_MIN_VIEW: Duration = Duration::from_millis(1_500);
-
-/// Status line under the words.
-pub const TEXT_READ_FIRST: &str =
-    "Kelimeleri kardeşinizle sesli karşılaştırın; düğmeler birazdan açılır.";
-/// Local confirmation sent.
-pub const TEXT_SENT: &str = "Onayınız gönderildi; karşı tarafın onayı bekleniyor.";
-/// The words changed between drawing and clicking.
-pub const TEXT_CHANGED: &str =
-    "Kelimeler değişti (yeni bağlantı). Lütfen yeni kelimeleri yeniden karşılaştırın.";
 
 /// What the SAS screen shows.
 #[derive(Clone, PartialEq, Eq)]
@@ -48,7 +41,7 @@ pub struct SasScreen {
     /// "Same words" / "Different words" buttons are enabled.
     pub can_decide: bool,
     /// Status line (`None`: buttons are the only content).
-    pub status: Option<&'static str>,
+    pub status: Option<Text>,
 }
 
 impl core::fmt::Debug for SasScreen {
@@ -94,11 +87,11 @@ impl SasGate {
         let sent = self.sent == Some(v.epoch) || v.local == Some(true);
         let can_decide = settled && !sent && v.local.is_none();
         let status = if sent {
-            Some(TEXT_SENT)
+            Some(SAS_SENT)
         } else if self.changed {
-            Some(TEXT_CHANGED)
+            Some(SAS_CHANGED)
         } else if !settled {
-            Some(TEXT_READ_FIRST)
+            Some(SAS_READ_FIRST)
         } else {
             None
         };
@@ -169,7 +162,7 @@ mod tests {
         let mut g = SasGate::default();
         let s = g.screen(P, &view(true, 7, None), t0).unwrap();
         assert!(!s.can_decide);
-        assert_eq!(s.status, Some(TEXT_READ_FIRST));
+        assert_eq!(s.status, Some(SAS_READ_FIRST));
         assert!(g.settling(t0));
         assert!(!g.decide(7, P, &view(true, 7, None), t0), "too early");
         let t1 = t0 + SAS_MIN_VIEW;
@@ -194,7 +187,7 @@ mod tests {
         let s = g.screen(P, &view(true, 2, None), t1).unwrap();
         assert_eq!(s.epoch, 2);
         assert!(!s.can_decide);
-        assert_eq!(s.status, Some(TEXT_CHANGED));
+        assert_eq!(s.status, Some(SAS_CHANGED));
         // Even after the delay, a click carrying the old generation is refused.
         let t2 = t1 + SAS_MIN_VIEW;
         assert!(g.screen(P, &view(true, 2, None), t2).unwrap().can_decide);
@@ -225,7 +218,7 @@ mod tests {
         g.sent(3);
         let s = g.screen(P, &view(true, 3, None), t1).unwrap();
         assert!(!s.can_decide);
-        assert_eq!(s.status, Some(TEXT_SENT));
+        assert_eq!(s.status, Some(SAS_SENT));
         assert!(!g.decide(3, P, &view(true, 3, None), t1));
         // The engine's own record of the local decision also closes the buttons (restart of
         // the UI state, e.g. after the window was hidden).
@@ -233,7 +226,7 @@ mod tests {
         fresh.screen(P, &view(true, 3, Some(true)), t0);
         let s = fresh.screen(P, &view(true, 3, Some(true)), t1).unwrap();
         assert!(!s.can_decide);
-        assert_eq!(s.status, Some(TEXT_SENT));
+        assert_eq!(s.status, Some(SAS_SENT));
     }
 
     #[test]
@@ -249,7 +242,7 @@ mod tests {
         // Same generation number again (15-bit wrap): starts from scratch.
         let s = g.screen(P, &view(true, 4, None), t0).unwrap();
         assert!(!s.can_decide);
-        assert_eq!(s.status, Some(TEXT_READ_FIRST));
+        assert_eq!(s.status, Some(SAS_READ_FIRST));
     }
 
     #[test]

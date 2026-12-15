@@ -50,12 +50,17 @@ use crate::ui;
 use crate::vm;
 use crate::vm::confirm::{ConfirmFlow, Destructive};
 use crate::vm::hotkey::{AssignInput, AssignOutcome, KeyAssign, KeySlot};
+use crate::vm::i18n::{self as tx, Lang, Message, Text};
 use crate::vm::meter::{MeterLine, MeterWatch, Who};
 use crate::vm::sas::SasGate;
 use crate::vm::warnings::NsFallbackTracker;
 
 /// Komut kuyruğu doluyken gösterilir.
-const BUSY_TEXT: &str = "Uygulama şu an meşgul; işlem alınamadı. Lütfen tekrar deneyin.";
+const BUSY_TEXT: Message = Message::App(tx::BUSY);
+/// "The clipboard is not available" (copying a code failed).
+const CLIPBOARD_UNAVAILABLE: Message = Message::App(tx::CLIPBOARD_UNAVAILABLE);
+/// "No text on the clipboard" (pasting failed).
+const CLIPBOARD_EMPTY: Message = Message::App(tx::CLIPBOARD_EMPTY);
 
 /// Uygulamanın başlangıç girdileri.
 pub struct Startup {
@@ -144,6 +149,27 @@ fn chain_maker(
     })
 }
 
+/// T019: the operating system's interface language for `UiLanguage::Auto`: the Windows
+/// display language (`GetUserDefaultUILanguage`, not the regional format). Read at start
+/// (UI/main thread, never on the audio path); not logged.
+#[cfg(windows)]
+pub(crate) fn os_lang() -> Lang {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    // SAFETY: takes no arguments and only returns the calling user's display-language id;
+    // no pointer is passed or kept.
+    let id = unsafe { GetUserDefaultUILanguage() };
+    tx::lang_from_langid(id)
+}
+
+/// T019: the operating system's interface language for `UiLanguage::Auto`: the first of the
+/// user's preferred languages (`tr-TR`, `en-US` …; empty list = English). Read at start;
+/// not logged.
+#[cfg(target_os = "macos")]
+pub(crate) fn os_lang() -> Lang {
+    let langs = objc2_foundation::NSLocale::preferredLanguages();
+    tx::lang_from_locale(langs.firstObject().map(|s| s.to_string()).as_deref())
+}
+
 /// Sayfalar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -166,7 +192,7 @@ type DeviceList = Result<Vec<DeviceInfo>, ()>;
 pub struct SefaApp {
     pub startup: Option<Startup>,
     pub handle: Option<SessionHandle>,
-    pub start_error: Option<&'static str>,
+    pub start_error: Option<Message>,
     pub show_firewall_note: bool,
     /// Ön açıklamadan sonra yapılacak ilk ağ işlemi.
     pub pending: Option<SessionCommand>,
@@ -207,7 +233,7 @@ pub struct SefaApp {
     pub internet_addr_input: String,
     /// Ayrıştırılmış elle adaylar (oturum başlayınca motora verilir).
     pub invite_extra: Vec<InternetAddress>,
-    pub message: Option<(&'static str, bool)>,
+    pub message: Option<(Message, bool)>,
     pub watch: MediaConfirmWatch,
     pub status: StatusView,
     /// Birincil LAN adresi (önbellek; her karede soket açılmaz). Loglanmaz.
@@ -246,7 +272,7 @@ pub struct SefaApp {
     pub sas_gate: SasGate,
     pub confirm: ConfirmFlow,
     pub key_assign: KeyAssign,
-    pub key_note: Option<&'static str>,
+    pub key_note: Option<Text>,
     /// Son okunan istatistik ve sabitlenmiş anahtar (kilit meşgulse eski değer kalır).
     pub stats: Option<CallStatsView>,
     pub pinned_key: Option<PublicKey>,
@@ -256,7 +282,7 @@ pub struct SefaApp {
     pub device_rx: Option<Receiver<DeviceList>>,
     pub device_error: bool,
     pub port_input: String,
-    pub port_error: Option<&'static str>,
+    pub port_error: Option<Text>,
     /// Bu çalıştırmada Bluetooth mikrofon bildirildi.
     pub bluetooth_capture: bool,
     /// Bir ses akışı kayboldu ve henüz "çalışıyor" bildirilmedi.
@@ -275,6 +301,10 @@ pub struct SefaApp {
     pub mic: MicTestUi,
     /// "Windows ile başlat" durumu (kayıt defteri; `None`: okunamadı).
     pub autostart: vm::settings::AutostartUi,
+    /// T019: interface language in use (from `settings.ui.language` and [`Self::os_lang`]).
+    pub lang: Lang,
+    /// Operating system's language, read once at start (for `UiLanguage::Auto`).
+    pub os_lang: Lang,
 }
 
 impl SefaApp {
@@ -302,7 +332,12 @@ impl SefaApp {
         let mode = vm::settings::effective_mode(settings.settings.voice.ns_mode);
         // T016-A: kalıcı STUN onayı (geçersiz sunucu = onay yok).
         let stun_consent = vm::settings::stun_consent(&settings.settings.network);
+        // T019: the OS language is read once (a few calls, UI thread, not on the audio path).
+        let os_lang = os_lang();
+        let lang = tx::resolve(settings.settings.ui.language, os_lang);
         let mut app = Self {
+            lang,
+            os_lang,
             show_firewall_note: false,
             handle: None,
             start_error: None,
@@ -662,12 +697,13 @@ impl SefaApp {
                 tracing::error!(error = %e, "app: session start failed");
                 self.pending = None;
                 self.start_error = Some(match e {
-                    SessionError::Store(_) => vm::caps::engine_text(
-                        vm::caps::CURRENT,
-                        sv_engine::session::text::STORE_FAILED,
-                    ),
-                    SessionError::Net(ref n) => sv_engine::session::net_error_text(n),
-                    _ => "Uygulama başlatılamadı. Yeniden başlatmayı deneyin.",
+                    SessionError::Store(_) => {
+                        Message::Engine(sv_engine::session::text::STORE_FAILED)
+                    }
+                    SessionError::Net(ref n) => {
+                        Message::Engine(sv_engine::session::net_error_text(n))
+                    }
+                    _ => Message::App(tx::START_FAILED),
                 });
             }
         }
@@ -861,6 +897,14 @@ impl SefaApp {
         self.settings_changed();
     }
 
+    /// T019: interface language. Applies at once (texts are looked up when drawn, also during
+    /// a call) and is saved like the other settings.
+    pub fn set_language(&mut self, choice: sv_core::settings::UiLanguage) {
+        self.settings.settings.ui.language = choice;
+        self.lang = tx::resolve(choice, self.os_lang);
+        self.settings_changed();
+    }
+
     /// Port alanı (boş = 47820). Sonraki açılışta geçerli.
     pub fn apply_port_input(&mut self) {
         match vm::settings::parse_port(&self.port_input) {
@@ -992,10 +1036,7 @@ impl SefaApp {
             .as_mut()
             .is_some_and(|p| p.set_bindings(voice));
         if !bound {
-            self.message = Some((
-                "Kısayollar uygulanamadı; uygulamayı yeniden başlatın.",
-                true,
-            ));
+            self.message = Some((Message::App(tx::HOTKEYS_NOT_APPLIED), true));
         }
         if !enabling {
             self.apply_ptt_config(true);
@@ -1037,7 +1078,7 @@ impl SefaApp {
         let extra = match parse_internet_address(&self.internet_addr_input) {
             Ok(a) => a.into_iter().collect::<Vec<_>>(),
             Err(e) => {
-                self.message = Some((address_input_error_text(e), true));
+                self.message = Some((Message::Engine(address_input_error_text(e)), true));
                 return;
             }
         };
@@ -1066,7 +1107,7 @@ impl SefaApp {
                 _ => true,
             },
             Err(_) => {
-                self.message = Some(("Adres biçimi: 192.168.1.20:47820", true));
+                self.message = Some((Message::App(tx::ADDRESS_FORMAT), true));
                 false
             }
         }
@@ -1122,7 +1163,7 @@ impl SefaApp {
             // (bağlantıya bağlı, kuyruk dolsa da kaybolmaz); olaylar yalnız uyandırır.
             SessionEvent::SasPrompt { .. } | SessionEvent::PeerConfirmedSas => {}
             SessionEvent::Paired => {
-                self.message = Some(("Eşleşme tamamlandı. Artık davetsiz arayabilirsiniz.", false));
+                self.message = Some((Message::App(tx::PAIRED_DONE), false));
             }
             SessionEvent::Ended(m) | SessionEvent::Notice(m) => self.show_engine_text(m, false),
             SessionEvent::Error(m) => self.show_engine_text(m, true),
@@ -1143,12 +1184,12 @@ impl SefaApp {
 
     /// Motorun sabit iletisi (olaydan ya da dolu kuyrukta atılan ileti yuvasından).
     fn show_engine_text(&mut self, m: &'static str, is_error: bool) {
-        // T015-B: motorun Windows'a özgü metinleri macOS'ta karşılığıyla gösterilir.
-        let m = vm::caps::engine_text(vm::caps::CURRENT, m);
+        // Compared with the engine's own key; the text of the language and build (T015-B:
+        // macOS replaces the texts that name Windows) is chosen when drawn (T019).
         if vm::confirm::renews_identity(m) {
             self.identity_renewed = true;
         }
-        self.message = Some((m, is_error));
+        self.message = Some((Message::Engine(m), is_error));
     }
 
     fn refresh_lan_ip(&mut self) {
@@ -1179,7 +1220,7 @@ impl SefaApp {
         match Clipboard::copy_secret(code.expose()) {
             Ok(()) => self.address_code_copied = true,
             Err(_) => {
-                self.message = Some(("Pano kullanılamadı; kodu elle seçip kopyalayın.", true));
+                self.message = Some((CLIPBOARD_UNAVAILABLE, true));
             }
         }
     }
@@ -1187,7 +1228,7 @@ impl SefaApp {
     pub fn paste_address_code(&mut self) {
         match Clipboard::paste_text() {
             Ok(t) => self.address_code_input = t.trim().to_owned(),
-            Err(_) => self.message = Some(("Panoda metin bulunamadı.", true)),
+            Err(_) => self.message = Some((CLIPBOARD_EMPTY, true)),
         }
     }
 
@@ -1224,7 +1265,7 @@ impl SefaApp {
         match Clipboard::copy_secret(code.expose()) {
             Ok(()) => self.invite_copied = true,
             Err(_) => {
-                self.message = Some(("Pano kullanılamadı; kodu elle seçip kopyalayın.", true));
+                self.message = Some((CLIPBOARD_UNAVAILABLE, true));
             }
         }
     }
@@ -1243,7 +1284,7 @@ impl SefaApp {
         self.stun_enabled = o.enabled;
         self.stun_server = o.server_field;
         if let Some(msg) = o.error {
-            self.message = Some((msg, true));
+            self.message = Some((Message::App(msg), true));
         }
         if o.save {
             self.settings_changed();
@@ -1267,7 +1308,7 @@ impl SefaApp {
                 // Kayıt öncesi aynı doğrulamadan geçti; yine de reddedilirse onay geri alınır
                 // ve motor kapalı kalır.
                 self.stun_enabled = false;
-                self.message = Some((vm::settings::STUN_SERVER_INVALID, true));
+                self.message = Some((Message::App(tx::STUN_SERVER_INVALID), true));
                 if vm::settings::record_stun_choice(&mut self.settings.settings.network, false, "")
                     == Ok(true)
                 {
@@ -1335,7 +1376,7 @@ impl SefaApp {
         match Clipboard::copy_secret(code.expose()) {
             Ok(()) => self.response_copied = true,
             Err(_) => {
-                self.message = Some(("Pano kullanılamadı; kodu elle seçip kopyalayın.", true));
+                self.message = Some((CLIPBOARD_UNAVAILABLE, true));
             }
         }
     }
@@ -1343,7 +1384,7 @@ impl SefaApp {
     pub fn paste_response(&mut self) {
         match Clipboard::paste_text() {
             Ok(t) => self.response_input = t.trim().to_owned(),
-            Err(_) => self.message = Some(("Panoda metin bulunamadı.", true)),
+            Err(_) => self.message = Some((CLIPBOARD_EMPTY, true)),
         }
     }
 
@@ -1361,7 +1402,7 @@ impl SefaApp {
     pub fn paste_invite(&mut self) {
         match Clipboard::paste_text() {
             Ok(t) => self.invite_input = t.trim().to_owned(),
-            Err(_) => self.message = Some(("Panoda metin bulunamadı.", true)),
+            Err(_) => self.message = Some((CLIPBOARD_EMPTY, true)),
         }
     }
 
@@ -1521,7 +1562,7 @@ impl eframe::App for SefaApp {
         self.mic_test_logic();
         let now = Instant::now();
         if self.key_assign.tick(now) == AssignOutcome::TimedOut {
-            self.key_note = Some("Tuş beklenirken süre doldu; yeniden deneyin.");
+            self.key_note = Some(tx::KEY_TIMEOUT);
         }
         self.poll_devices();
         if self.stun_pending {

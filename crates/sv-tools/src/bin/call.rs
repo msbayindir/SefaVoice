@@ -82,6 +82,9 @@ KULLANIM: call (--local | --listen | --connect ADRES) [SECENEKLER]
                              (uygulama varsayilani); strong = Guclu kip (NS VeryHigh + konusma
                              algilayici gudumlu kapi)+AGC2+limiter; strong gonderen yola
                              ~10 ms ek gecikme ekler (480 ornek ileri bakis).
+                             Ozet satiri: noise_suppressor_sent=true = gurultu azaltma
+                             asamasi kuruldu ve zincir pipeline'a gonderildi; calistigini
+                             kanitlamaz.
                              Ozet satirlari: max_at_frame/max_at_ms = en uzun karenin
                              goruldugu yoklama araligi (normalde ~100 ms; en uzun kare
                              1 s'lik isinmadaysa aralik isinmanin tamamidir, ornegin
@@ -782,7 +785,7 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
     let log = Arc::new(LatencyLog::new());
     // A'nın gönderen zincirinde gürültü azaltma aşaması kuruldu ve zincir pipeline'a gönderildi
     // mi (araç tarafı bilgi; `summary.a.ns` satırı ve testler için).
-    let mut ns_attached = false;
+    let mut ns_sent = false;
     if a.latency || a.ns.is_some() {
         let mut chain = TxChain::new();
         if a.latency {
@@ -810,7 +813,7 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
         {
             return Err("gonderen zinciri kurulamadi".into());
         }
-        ns_attached = has_ns;
+        ns_sent = has_ns;
     }
     eprintln!("call: gurultu azaltma (A gonderen): {}", ns_label(a.ns));
 
@@ -907,7 +910,7 @@ async fn run_local(a: &Args) -> Result<Totals, String> {
     let p1 = ta.path_stats();
     let mut totals = Totals::new();
     totals.lines.push(format!(
-        "summary.a.ns mode={} noise_suppressor_attached={ns_attached}",
+        "summary.a.ns mode={} noise_suppressor_sent={ns_sent}",
         ns_short(a.ns)
     ));
     {
@@ -1549,7 +1552,7 @@ mod tests {
         let text = t.lines.join("\n");
         assert!(
             text.contains(&format!(
-                "summary.a.ns mode={mode} noise_suppressor_attached=true"
+                "summary.a.ns mode={mode} noise_suppressor_sent=true"
             )),
             "chain not attached: {text}"
         );

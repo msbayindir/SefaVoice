@@ -14,6 +14,8 @@ workspace'in üyesi değildir** (kendi `[workspace]`'i ve `Cargo.lock`'u var); �
 | `response_code` | `sv_net::invite::ResponseCode::decode` / `decode_binary` (T010 iki yönlü davet yanıt kodu) | 600 |
 | `stun_response` | `sv_net::discovery::stun::parse_binding_response` (T010; güvenilmeyen STUN yanıtı, işlem kimliği girdiden) | 600 |
 
+`response_code` hedefi T016-C'den beri adres kodunu da sınar (`sv_net::invite::AddressCode::decode` / `decode_binary`, `SVA1` + base32; çözülen kod gidiş-dönüş denetlenir) — ayrı hedef yoktur.
+
 `seeds/<hedef>/` elle/`src/bin/gen_seeds.rs` ile üretilmiş tohumlar, `corpus/<hedef>/` fuzz
 koşusunun bulduğu küçültülmemiş derlem (sürüm denetiminde; regresyon koşusu bunu okur).
 

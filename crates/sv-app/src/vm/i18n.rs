@@ -1,0 +1,2700 @@
+//! Interface language (T019 step 1): the single table of every text the app shows, in Turkish
+//! and English, plus the engine's fixed texts.
+//!
+//! - **One table:** every user-visible text of `ui.rs`, `app.rs` and the `vm` modules is a
+//!   [`Text`] constant here (labels, hints, warnings, confirm dialogs, user-visible
+//!   diagnostics). Formatted texts are templates with named `{placeholders}` filled by
+//!   [`fill`]; both languages carry the same placeholders (tested).
+//! - **Engine texts** (`sv_engine::session::text` and the controller's network error texts)
+//!   stay Turkish keys: the engine knows no language. [`engine_text`] turns a key into the text
+//!   of the chosen language and build (the macOS trial replaces the texts that name Windows).
+//!   Windows + Turkish returns the key itself, byte for byte.
+//! - **Language choice:** the setting `ui.language` (`Auto` / `Tr` / `En`); `Auto` follows the
+//!   operating system's language read once at start (Windows: display language,
+//!   `lang_from_langid`; macOS: preferred language, `lang_from_locale`): Turkish when its
+//!   primary language is `tr`, otherwise English. Texts are resolved when drawn, so a change
+//!   applies at once, also during a call.
+//! - Language-neutral texts stay where they are used: key names that are the same in both
+//!   languages (Tab, Enter, Ctrl, F1 …), the product name, code-format hints (`SV1…`) and the
+//!   dash for an unmeasured value ([`super::format::DASH`]). The two language names are
+//!   endonyms ([`ENDONYM_TR`], [`ENDONYM_EN`]).
+//!
+//! Nothing here logs; no text contains a code, key or address (addresses are only filled into
+//! the one template that shows this computer's own address in the window).
+
+use sv_core::settings::UiLanguage;
+use sv_engine::session::text as et;
+
+use super::caps::Caps;
+
+/// Interface language in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lang {
+    /// Türkçe.
+    Tr,
+    /// English.
+    En,
+}
+
+impl Lang {
+    /// A text in this language.
+    pub const fn t(self, text: Text) -> &'static str {
+        text.get(self)
+    }
+}
+
+/// One text in both languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Text {
+    /// Turkish.
+    pub tr: &'static str,
+    /// English.
+    pub en: &'static str,
+}
+
+impl Text {
+    /// The text in `lang`.
+    pub const fn get(self, lang: Lang) -> &'static str {
+        match lang {
+            Lang::Tr => self.tr,
+            Lang::En => self.en,
+        }
+    }
+}
+
+const fn t(tr: &'static str, en: &'static str) -> Text {
+    Text { tr, en }
+}
+
+/// A message line: an app text, or an engine text resolved for the language and build when
+/// drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Message {
+    /// A text of this table.
+    App(Text),
+    /// An engine text (Turkish key from `sv_engine`).
+    Engine(&'static str),
+}
+
+impl Message {
+    /// The text to show.
+    pub fn get(self, lang: Lang, c: Caps) -> &'static str {
+        match self {
+            Self::App(t) => t.get(lang),
+            Self::Engine(m) => engine_text(lang, c, m),
+        }
+    }
+}
+
+/// Language of a Windows display-language id (`LANGID` from `GetUserDefaultUILanguage`):
+/// Turkish when its primary language (`id & 0x3ff`) is `LANG_TURKISH` (0x1f), English
+/// otherwise (also for 0 = failure).
+#[cfg(any(windows, test))]
+pub const fn lang_from_langid(id: u16) -> Lang {
+    if id & 0x3ff == 0x1f {
+        Lang::Tr
+    } else {
+        Lang::En
+    }
+}
+
+/// Language of an operating-system locale name (`tr-TR`, `tr_TR`, `en-US`, `tr` …): Turkish
+/// when its primary language subtag is `tr` (any case), English otherwise and when unknown.
+/// Used on macOS (preferred languages).
+#[cfg(any(target_os = "macos", test))]
+pub fn lang_from_locale(locale: Option<&str>) -> Lang {
+    let primary = locale
+        .map(str::trim)
+        .and_then(|l| l.split(['-', '_', '.', '@']).next())
+        .unwrap_or("");
+    if primary.eq_ignore_ascii_case("tr") {
+        Lang::Tr
+    } else {
+        Lang::En
+    }
+}
+
+/// Language in use for a setting (`os`: the operating system's language, read at start).
+pub const fn resolve(setting: UiLanguage, os: Lang) -> Lang {
+    match setting {
+        UiLanguage::Auto => os,
+        UiLanguage::Tr => Lang::Tr,
+        UiLanguage::En => Lang::En,
+    }
+}
+
+/// Fills `{name}` placeholders of a template. Unknown names stay as written; values are
+/// inserted as they are (not scanned again).
+pub fn fill(template: &str, args: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let (before, from_brace) = rest.split_at(start);
+        out.push_str(before);
+        let after = from_brace.get(1..).unwrap_or("");
+        let Some(end) = after.find('}') else {
+            out.push_str(from_brace);
+            return out;
+        };
+        let (name, close) = after.split_at(end);
+        match args.iter().find(|(n, _)| *n == name) {
+            Some((_, v)) => out.push_str(v),
+            None => {
+                out.push('{');
+                out.push_str(name);
+                out.push('}');
+            }
+        }
+        rest = close.get(1..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Language name in Turkish (shown as is in both languages).
+pub const ENDONYM_TR: &str = "Türkçe";
+/// Language name in English (shown as is in both languages).
+pub const ENDONYM_EN: &str = "English";
+
+/// Choices of the language picker: setting and label, in display order.
+pub const fn language_choices(lang: Lang) -> [(UiLanguage, &'static str); 3] {
+    [
+        (UiLanguage::Auto, LANG_AUTO.get(lang)),
+        (UiLanguage::Tr, ENDONYM_TR),
+        (UiLanguage::En, ENDONYM_EN),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Window: pages, first-use note, status line
+// ---------------------------------------------------------------------------
+
+/// Page tab.
+pub const PAGE_CALL: Text = t("Görüşme", "Call");
+/// Page tab.
+pub const PAGE_SETTINGS: Text = t("Ayarlar", "Settings");
+/// Page tab.
+pub const PAGE_TRUST: Text = t("Güven", "Trust");
+/// Page tab.
+pub const PAGE_STATS: Text = t("İstatistik", "Statistics");
+/// Page tab.
+pub const PAGE_DIAG: Text = t("Tanılama", "Diagnostics");
+
+/// Title of the first-use note.
+pub const BEFORE_YOU_START: Text = t("Başlamadan önce", "Before you start");
+/// First-use note: continue.
+pub const UNDERSTOOD_CONTINUE: Text = t("Anladım, devam et", "Got it, continue");
+/// "Vazgeç" (cancel a question, a key wait, a ringing call).
+pub const CANCEL: Text = t("Vazgeç", "Cancel");
+
+/// Firewall note before the first network action (Windows; macOS: [`MAC_FIRST_USE_NOTE`]).
+pub const FIREWALL_NOTE: Text = t(
+    "SefaVoice görüşme için bu bilgisayarda bir UDP portu açar. \
+Windows birazdan \"Windows Güvenlik Duvarı bu uygulamanın bazı özelliklerini engelledi\" \
+penceresini gösterebilir.\n\n\
+• Ev ağınızdaysanız \"Özel ağlar\" işaretliyken \"Erişime izin ver\"e basın.\n\
+• \"Ortak ağlar\"ı işaretlemeniz gerekmez.\n\
+• İzin vermezseniz karşı taraf size bağlanamayabilir; siz yine de arayabilirsiniz.\n\n\
+SefaVoice güvenlik duvarı kuralı eklemez, yönetici izni istemez ve modem ayarlarına dokunmaz.",
+    "SefaVoice opens a UDP port on this computer for calls. \
+Windows may soon show the window \"Windows Defender Firewall has blocked some features of this \
+app\".\n\n\
+• If you are on your home network, keep \"Private networks\" ticked and click \"Allow access\".\n\
+• You do not need to tick \"Public networks\".\n\
+• If you do not allow it, the other side may not be able to reach you; you can still call them.\n\n\
+SefaVoice adds no firewall rule, asks for no administrator rights and does not touch your router \
+settings.",
+);
+
+/// macOS: shown before the first network action (the Windows variant is [`FIREWALL_NOTE`]).
+/// macOS asks for the microphone and — for calls on the same network — the Local Network
+/// permission; neither is granted or changed by SefaVoice itself.
+pub const MAC_FIRST_USE_NOTE: Text = t(
+    "SefaVoice görüşme için bu bilgisayarda bir UDP portu \
+açar. macOS birazdan izin sorabilir:\n\n\
+• \"SefaVoice mikrofona erişmek istiyor\": görüşme için \"İzin Ver\"e basın.\n\
+• \"SefaVoice yerel ağınızdaki aygıtları bulmak ve onlara bağlanmak istiyor\": aynı evdeki \
+ağda görüşecekseniz \"İzin Ver\"e basın.\n\
+• Güvenlik duvarı açıksa gelen bağlantılar için izin isteyebilir: \"İzin Ver\".\n\n\
+Bu deneme sürümü imzasız olduğu için bu sorular her yeni sürümde yeniden gelebilir. \
+SefaVoice güvenlik duvarı kuralı eklemez, yönetici izni istemez ve modem ayarlarına dokunmaz.",
+    "SefaVoice opens a UDP port on this computer for \
+calls. macOS may soon ask for permission:\n\n\
+• \"SefaVoice would like to access the microphone\": click \"Allow\" to make calls.\n\
+• \"SefaVoice would like to find and connect to devices on your local network\": click \
+\"Allow\" if you will call on the same home network.\n\
+• If the firewall is on, it may ask about incoming connections: \"Allow\".\n\n\
+This trial build is unsigned, so these questions may come back with every new version. \
+SefaVoice adds no firewall rule, asks for no administrator rights and does not touch your \
+router settings.",
+);
+
+/// Status line (`{state}`: a `STATE_*` text).
+pub const STATUS_LINE: Text = t("Durum: {state}", "Status: {state}");
+/// Connection type line (`{mode}`: a `MODE_*` text or the dash; never an address).
+pub const CONNECTION_LINE: Text = t("Bağlantı: {mode}", "Connection: {mode}");
+/// Push-to-talk key held.
+pub const PTT_HELD: Text = t(
+    "Bas-konuş: tuş basılı — sesiniz gidiyor",
+    "Push-to-talk: key held — your voice is being sent",
+);
+/// Push-to-talk key released.
+pub const PTT_RELEASED: Text = t(
+    "Bas-konuş: tuş bırakıldı — sesiniz gitmiyor",
+    "Push-to-talk: key released — your voice is not being sent",
+);
+/// The other side deafened.
+pub const PEER_DEAFENED: Text = t(
+    "Karşı taraf sesi kapattı (sizi duymuyor).",
+    "The other side turned their sound off (they cannot hear you).",
+);
+/// The other side muted.
+pub const PEER_MUTED: Text = t(
+    "Karşı tarafın mikrofonu kapalı.",
+    "The other side's microphone is off.",
+);
+/// The other side's microphone is on.
+pub const PEER_MIC_ON: Text = t(
+    "Karşı tarafın mikrofonu açık.",
+    "The other side's microphone is on.",
+);
+
+// ---------------------------------------------------------------------------
+// Call page
+// ---------------------------------------------------------------------------
+
+/// This computer's own address, shown in the window only (`{ip}`, `{port}`).
+pub const THIS_ADDRESS: Text = t(
+    "Bu bilgisayarın adresi: {ip}:{port}",
+    "This computer's address: {ip}:{port}",
+);
+/// While connecting.
+pub const CONNECTING_HINT: Text = t(
+    "Bağlantı kuruluyor. Karşı tarafın uygulaması açık olmalı.",
+    "Connecting. The app must be open on the other side.",
+);
+/// Under the safety words.
+pub const SAS_TIMEOUT_HINT: Text = t(
+    "Onay 2 dakika içinde tamamlanmazsa bağlantı kendiliğinden kapanır.",
+    "If the confirmation is not completed within 2 minutes, the connection closes by itself.",
+);
+/// Retry while reconnecting.
+pub const RETRY_NOW: Text = t("Şimdi yeniden dene", "Retry now");
+/// Hang up while connecting.
+pub const HANGUP_CONNECTING: Text = t("İptal", "Cancel");
+/// Hang up while the pairing is not confirmed.
+pub const HANGUP_PROVISIONAL: Text = t("Kapat (eşleşmeden çık)", "Close (leave without pairing)");
+/// Hang up a call.
+pub const HANGUP: Text = t("Görüşmeyi kapat", "End call");
+/// Create a room.
+pub const CREATE_ROOM: Text = t(
+    "Oda oluştur (davet kodu üret)",
+    "Create room (make an invite code)",
+);
+/// Hint of the optional internet address field.
+pub const INTERNET_ADDR_HINT: Text = t(
+    "İnternet adresi (ayrı evlerdeyseniz; modeminizin dış IP'si, isterseniz adres:port)",
+    "Internet address (if you live apart: your router's outside IP, optionally address:port)",
+);
+/// Join with an invite.
+pub const JOIN_WITH_INVITE: Text = t("Davet koduyla katıl:", "Join with an invite code:");
+/// Paste from the clipboard.
+pub const PASTE: Text = t("Panodan yapıştır", "Paste");
+/// Join button.
+pub const JOIN: Text = t("Katıl", "Join");
+/// Title of the paired-call section.
+pub const CALL_PAIRED_TITLE: Text = t(
+    "Eşleşmiş kardeşini davetsiz ara:",
+    "Call your paired sibling without an invite:",
+);
+/// Hint of the other side's address field.
+pub const PEER_ADDR_HINT: Text = t(
+    "Karşı tarafın adresi (isteğe bağlı), ör. 192.168.1.20:47820",
+    "Other side's address (optional), e.g. 192.168.1.20:47820",
+);
+/// Call button.
+pub const CALL: Text = t("Ara", "Call");
+/// Paired call: a stored address exists (never shown itself).
+pub const STORED_ADDRESS_YES: Text = t(
+    "Kayıtlı adres var: ikiniz de adres yazmadan \"Ara\"ya basabilirsiniz. Adres \
+yazarsanız yazdığınız adres kullanılır.",
+    "A saved address exists: you can both press \"Call\" without typing an address. If you \
+type an address, the typed one is used.",
+);
+/// Paired call: no stored address.
+pub const STORED_ADDRESS_NO: Text = t(
+    "İkiniz de \"Ara\"ya basın. Adres bilinmiyorsa biriniz diğerinin aşağıdaki \
+adresini girsin.",
+    "Both of you press \"Call\". If the address is not known, one of you enters the other's \
+address shown below.",
+);
+/// Create an address code.
+pub const CREATE_ADDRESS_CODE: Text = t("Adres kodu oluştur", "Create address code");
+/// Copy the address code.
+pub const COPY_ADDRESS_CODE: Text = t("Adres kodunu kopyala", "Copy address code");
+/// Use the pasted address code.
+pub const USE_ADDRESS_CODE: Text = t("Adres kodunu yapıştır", "Use address code");
+/// Invite ready.
+pub const INVITE_READY: Text = t(
+    "Davet kodu hazır. Kodu yalnız kardeşinize gönderin: 5 dakika geçerli ve tek \
+kullanımlık.",
+    "The invite code is ready. Send it only to your sibling: it is valid for 5 minutes and \
+works once.",
+);
+/// Copy the invite.
+pub const COPY_INVITE: Text = t("Daveti kopyala", "Copy invite");
+/// Invite being prepared.
+pub const INVITE_PREPARING: Text = t("Davet hazırlanıyor…", "Preparing the invite…");
+/// Host: paste the reply code.
+pub const RESPONSE_PROMPT: Text = t(
+    "Karşı taraf size bir yanıt kodu gönderdiyse buraya yapıştırın:",
+    "If the other side sent you a reply code, paste it here:",
+);
+/// Host: enter the reply code.
+pub const ENTER_RESPONSE: Text = t("Yanıt kodunu gir", "Enter reply code");
+/// Close the room.
+pub const CLOSE_ROOM: Text = t(
+    "Odayı kapat (daveti iptal et)",
+    "Close room (cancel the invite)",
+);
+/// Joiner: send the reply code back.
+pub const RESPONSE_OUT_HINT: Text = t(
+    "Karşı tarafa doğrudan ulaşılamazsa: aşağıdaki yanıt kodunu davet sahibine gönderin; \
+o yapıştırınca bağlantı iki yönden denenir.",
+    "If the other side cannot be reached directly: send the reply code below to the person \
+who invited you; once they paste it, the connection is tried from both sides.",
+);
+/// Copy the reply code.
+pub const COPY_RESPONSE: Text = t("Yanıt kodunu kopyala", "Copy reply code");
+/// Warning next to the reply code.
+pub const RESPONSE_HAS_ADDRESS: Text = t(
+    "Yanıt kodu bu bilgisayarın ağ adresini içerir; yalnız davet sahibine gönderin.",
+    "The reply code contains this computer's network address; send it only to the person who \
+invited you.",
+);
+/// STUN checkbox.
+pub const STUN_LABEL: Text = t(
+    "Dış adresimi otomatik bul (STUN)",
+    "Find my outside address automatically (STUN)",
+);
+/// Safety words not ready yet.
+pub const SAS_PREPARING: Text = t(
+    "Güvenlik kelimeleri hazırlanıyor…",
+    "Preparing the safety words…",
+);
+/// Safety words title.
+pub const SAS_TITLE: Text = t("Güvenlik kelimeleri", "Safety words");
+/// How to compare the safety words.
+pub const SAS_COMPARE: Text = t(
+    "Kardeşinizle sesli olarak karşılaştırın. Dört kelime de aynı olmalı.",
+    "Compare them with your sibling BY VOICE (read them aloud). All four words must be the \
+same.",
+);
+/// Confirming replaces the saved pairing.
+pub const SAS_REPLACES: Text = t(
+    "Dikkat: onaylarsanız şu an kayıtlı olan eşleşmenin yerini bu kişi alır.",
+    "Careful: if you confirm, this person replaces the pairing that is saved now.",
+);
+/// The other side confirmed.
+pub const SAS_PEER_CONFIRMED: Text = t(
+    "Karşı taraf kelimeleri onayladı.",
+    "The other side confirmed the words.",
+);
+/// Same words.
+pub const SAS_SAME: Text = t(
+    "Kelimeler aynı, bu benim kardeşim",
+    "Same words, this is my sibling",
+);
+/// Different words.
+pub const SAS_DIFFERENT: Text = t("Kelimeler farklı", "The words are different");
+/// Microphone muted (applied).
+pub const MIC_STATE_OFF: Text = t("Mikrofon: KAPALI", "Microphone: OFF");
+/// Microphone on (applied).
+pub const MIC_STATE_ON: Text = t("Mikrofon: açık", "Microphone: on");
+/// Mute being applied.
+pub const MIC_STATE_APPLYING: Text = t("Mikrofon: uygulanıyor…", "Microphone: applying…");
+/// Mute not confirmed.
+pub const MUTE_UNCONFIRMED: Text = t(
+    "Susturma doğrulanamadı! Mikrofonunuz açık olabilir.",
+    "Mute could not be confirmed! Your microphone may be on.",
+);
+/// Deafened (applied).
+pub const DEAFENED_STATE: Text = t(
+    "Ses: KAPALI (karşı tarafı duymuyorsunuz)",
+    "Sound: OFF (you cannot hear the other side)",
+);
+/// Unmute button.
+pub const UNMUTE: Text = t("Mikrofonu aç", "Unmute");
+/// Mute button.
+pub const MUTE: Text = t("Sustur", "Mute");
+/// Undeafen button.
+pub const UNDEAFEN: Text = t("Sesi aç", "Sound on");
+/// Deafen button.
+pub const DEAFEN: Text = t("Sesi kapat (sağırlaştır)", "Sound off (deafen)");
+/// The audio pipeline does not run during a call.
+pub const AUDIO_DEVICE_NOT_RUNNING: Text =
+    t("Ses aygıtı çalışmıyor.", "The audio device is not working.");
+
+// ---------------------------------------------------------------------------
+// Microphone test (`vm::mic_test`)
+// ---------------------------------------------------------------------------
+
+/// Title.
+pub const MIC_TEST_TITLE: Text = t("Mikrofon testi", "Microphone test");
+/// Hear-yourself checkbox.
+pub const LOOPBACK_LABEL: Text = t(
+    "Kendimi duy (sesimi kulaklıktan dinlet)",
+    "Hear myself (play my voice in the headphones)",
+);
+/// Stop button.
+pub const STOP_TEST: Text = t("Testi durdur", "Stop test");
+/// Start button.
+pub const START_TEST: Text = t("Mikrofonu test et", "Test microphone");
+/// Countdown (`{secs}`).
+pub const TIME_LEFT: Text = t("Kalan: {secs} sn", "Left: {secs} s");
+/// Shown with the test controls.
+pub const PRIVACY_NOTE: Text = t(
+    "Test yalnız bu bilgisayarda çalışır: ses kaydedilmez, diske \
+yazılmaz ve hiçbir yere gönderilmez. En çok 10 saniye sürer.",
+    "The test runs only on this computer: nothing is recorded, written to disk or sent \
+anywhere. It lasts at most 10 seconds.",
+);
+/// Hear-yourself hint (feedback with speakers).
+pub const LOOPBACK_HINT: Text = t(
+    "Kendinizi duymak için kulaklık takın. Hoparlörle denerseniz \
+ses mikrofona geri döner ve çınlama yapabilir.",
+    "Wear headphones to hear yourself. With speakers, the sound goes back into the microphone \
+and may ring.",
+);
+/// A/B hint.
+pub const AB_HINT: Text = t(
+    "Karşılaştırma (yalnız bu test için; ayarınız değişmez):",
+    "Compare (for this test only; your setting does not change):",
+);
+/// The test cannot start because a call is on.
+pub const BLOCKED_IN_CALL: Text = t(
+    "Görüşme sürerken mikrofon testi yapılamaz.",
+    "The microphone test is not possible during a call.",
+);
+/// Test phase.
+pub const PHASE_STARTING: Text = t("Mikrofon açılıyor…", "Opening the microphone…");
+/// Test phase.
+pub const PHASE_RUNNING: Text = t(
+    "Test sürüyor. Bir şeyler söyleyin.",
+    "The test is running. Say something.",
+);
+/// Test phase.
+pub const PHASE_TIME_UP: Text = t(
+    "Test bitti (10 saniye doldu).",
+    "The test is over (10 seconds are up).",
+);
+/// Test phase.
+pub const PHASE_STOPPED: Text = t("Test durduruldu.", "The test was stopped.");
+/// Test phase.
+pub const PHASE_NO_BACKEND: Text = t(
+    "Ses sistemi başlatılamadı. Uygulamayı yeniden açmayı deneyin.",
+    "The audio system could not start. Try opening the app again.",
+);
+/// Test phase.
+pub const PHASE_FAILED: Text = t(
+    "Test sırasında ses cihazı hata verdi.",
+    "The audio device reported an error during the test.",
+);
+/// The microphone could not be opened (Windows).
+pub const CAPTURE_FAILED_WINDOWS: Text = t(
+    "Mikrofon açılamadı. Seçili mikrofonun takılı \
+olduğunu ve Windows gizlilik ayarlarında mikrofon iznini kontrol edin.",
+    "The microphone could not be opened. Check that the selected microphone is plugged in and \
+that microphone access is allowed in the Windows privacy settings.",
+);
+/// The microphone could not be opened (macOS trial, T015-B). The first open can fail or time
+/// out while the macOS permission prompt is still on screen.
+pub const CAPTURE_FAILED_MAC: Text = t(
+    "Mikrofon açılamadı. macOS mikrofon izni sorduysa \
+\"İzin Ver\"e basın ve testi yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → \
+Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Seçili \
+mikrofonun takılı olduğunu da kontrol edin.",
+    "The microphone could not be opened. If macOS asked for microphone access, click \"Allow\" \
+and try the test again. If you refused it before, turn SefaVoice on under System Settings → \
+Privacy & Security → Microphone, then try again. Also check that the selected microphone is \
+plugged in.",
+);
+/// The output could not be opened (level only).
+pub const NO_LOOPBACK: Text = t(
+    "Kulaklık/hoparlör açılamadı; yalnız mikrofon seviyesi gösteriliyor.",
+    "The headphones/speakers could not be opened; only the microphone level is shown.",
+);
+
+// ---------------------------------------------------------------------------
+// Level meters (`vm::meter`)
+// ---------------------------------------------------------------------------
+
+/// My meter: muted.
+pub const METER_ME_MUTED: Text = t(
+    "Sesiniz: mikrofon kapalı, ses gitmiyor",
+    "You: microphone off, nothing is sent",
+);
+/// My meter: speech while the push-to-talk key is released.
+pub const METER_ME_BLOCKED: Text = t(
+    "Sesiniz: ses var ama gitmiyor (bas-konuş tuşu bırakıldı)",
+    "You: sound detected but not sent (push-to-talk key released)",
+);
+/// My meter: talking.
+pub const METER_ME_TALKING: Text = t("Sesiniz: konuşuyorsunuz", "You: talking");
+/// My meter: silent.
+pub const METER_ME_SILENT: Text = t("Sesiniz: sessiz", "You: silent");
+/// Sibling's meter: talking.
+pub const METER_PEER_TALKING: Text = t("Kardeşiniz: konuşuyor", "Your sibling: talking");
+/// Sibling's meter: silent.
+pub const METER_PEER_SILENT: Text = t("Kardeşiniz: sessiz", "Your sibling: silent");
+/// Microphone test: sound.
+pub const METER_TEST_SOUND: Text = t("Mikrofon: ses algılanıyor", "Microphone: sound detected");
+/// Microphone test: silent.
+pub const METER_TEST_SILENT: Text = t(
+    "Mikrofon: sessiz (konuşun ya da mikrofonu kontrol edin)",
+    "Microphone: silent (speak, or check the microphone)",
+);
+
+// ---------------------------------------------------------------------------
+// Settings page (`vm::settings`, `vm::devices`, `vm::hotkey`)
+// ---------------------------------------------------------------------------
+
+/// Section title.
+pub const SECTION_DEVICES: Text = t("Ses cihazları", "Audio devices");
+/// Section title.
+pub const SECTION_QUALITY: Text = t("Giden ses kalitesi", "Outgoing voice quality");
+/// Section title.
+pub const SECTION_KEYS: Text = t("Bas-konuş ve kısayollar", "Push-to-talk and shortcuts");
+/// Section title.
+pub const SECTION_NETWORK: Text = t("Ağ", "Network");
+/// Section title.
+pub const SECTION_WINDOW: Text = t("Pencere", "Window");
+/// Language picker label (both languages, so it can be found in either).
+pub const LANGUAGE_LABEL: Text = t("Dil / Language", "Language / Dil");
+/// Language picker: follow the operating system.
+pub const LANG_AUTO: Text = t("Otomatik (sistem dili)", "Automatic (system language)");
+/// Adaptation checkbox.
+pub const ADAPTIVE_LABEL: Text = t(
+    "Ağa göre uyarla (kayıp artınca bitrate ve kayıp korumasını ayarla)",
+    "Adapt to the network (adjust the bitrate and loss protection when loss rises)",
+);
+/// Port field label.
+pub const PORT_LABEL: Text = t("Port (boş = 47820):", "Port (empty = 47820):");
+/// No UPnP.
+pub const NO_UPNP: Text = t(
+    "Modem port yönlendirme (UPnP) yoktur.",
+    "There is no router port forwarding (UPnP).",
+);
+/// Tray checkbox.
+pub const CLOSE_TO_TRAY_LABEL: Text = t(
+    "Kapatınca simge durumuna (tepsiye) küçült",
+    "Minimize to the tray when closed",
+);
+/// Tray checkbox.
+pub const START_HIDDEN_LABEL: Text = t("Tepside gizli başla", "Start hidden in the tray");
+/// Hide now.
+pub const HIDE_NOW: Text = t("Şimdi tepsiye küçült", "Minimize to the tray now");
+/// Device row label.
+pub const MIC_LABEL: Text = t("Mikrofon", "Microphone");
+/// Device row label.
+pub const SPEAKER_LABEL: Text = t("Kulaklık/hoparlör", "Headphones/speakers");
+/// Device list button.
+pub const REFRESH_DEVICES: Text = t("Cihazları yenile", "Refresh devices");
+/// Device list button.
+pub const LIST_DEVICES: Text = t("Cihazları listele", "List devices");
+/// Listing in progress.
+pub const LISTING: Text = t("Listeleniyor…", "Listing…");
+/// Listing failed.
+pub const DEVICES_FAILED: Text = t(
+    "Cihazlar listelenemedi.",
+    "The devices could not be listed.",
+);
+/// Push-to-talk checkbox.
+pub const PTT_LABEL: Text = t(
+    "Bas-konuş (tuşa basılıyken konuş)",
+    "Push-to-talk (talk while the key is held)",
+);
+/// No key set.
+pub const KEY_UNASSIGNED: Text = t("atanmadı", "not set");
+/// Waiting for a key.
+pub const PRESS_A_KEY: Text = t(
+    "Bir tuşa ya da fare yan tuşuna basın (Esc: vazgeç)…",
+    "Press a key or a mouse side button (Esc: cancel)…",
+);
+/// Assign a key.
+pub const ASSIGN_KEY: Text = t("Tuş ata", "Set key");
+/// Remove a key.
+pub const REMOVE_KEY: Text = t("Kaldır", "Remove");
+
+/// Mode name.
+pub const MODE_RAW_LABEL: Text = t("Ham (işlem yok)", "Raw (no processing)");
+/// Mode name.
+pub const MODE_STRONG_LABEL: Text = t(
+    "Güçlü (klavye ve fare sesini de kısar)",
+    "Strong (also lowers keyboard and mouse sounds)",
+);
+/// Mode name.
+pub const MODE_LIGHT_LABEL: Text = t("Hafif (gürültü azaltma)", "Light (noise reduction)");
+/// Mode explanation.
+pub const MODE_RAW_HINT: Text = t(
+    "Sesiniz hiç işlenmeden gider. Sesiniz tuhaf gelirse bunu deneyin.",
+    "Your voice is sent without any processing. Try this if your voice sounds odd.",
+);
+/// Mode explanation (T008-B1: every measured caveat is stated).
+pub const MODE_STRONG_HINT: Text = t(
+    "Konuşmadığınız anlarda klavye, fare ve arka plan seslerini kısar (tamamen yok \
+etmez). Konuşurken basılan tuşlar yine duyulabilir. 's', 'f', 'p', 't' gibi \
+seslerle ya da çok alçak sesle başlayan kelimelerin ilk anı kısılabilir; uzun \
+süren sesler (sürükleme, hışırtı) yalnızca biraz kısılır. Sesiniz karşıya \
+yaklaşık 10 ms daha geç gider.",
+    "Lowers keyboard, mouse and background sounds while you are not speaking (it does not \
+remove them completely). Keys pressed while you speak can still be heard. The first moment of \
+words that start with sounds like 's', 'f', 'p', 't', or very quietly, may be lowered; long \
+sounds (dragging, rustling) are only lowered a little. Your voice reaches the other side about \
+10 ms later.",
+);
+/// Mode explanation.
+pub const MODE_LIGHT_HINT: Text = t(
+    "Fan, uğultu ve oda gürültüsünü azaltır (önerilen).",
+    "Reduces fan, hum and room noise (recommended).",
+);
+/// Not available yet (disabled).
+pub const NOT_YET_HIGH: Text = t(
+    "Yüksek (yapay zekâ ile gürültü bastırma) — henüz yok",
+    "High (AI noise suppression) — not available yet",
+);
+/// Not available yet (disabled).
+pub const NOT_YET_ECHO: Text = t(
+    "Yankı giderme (\"hoparlör kullanıyorum\") — henüz yok",
+    "Echo cancellation (\"I use speakers\") — not available yet",
+);
+/// Not available yet (disabled).
+pub const NOT_YET_RX: Text = t(
+    "Gelen sesi işleme — henüz yok",
+    "Processing of incoming audio — not available yet",
+);
+
+/// T016-B "Hazır bekle" switch label.
+pub const STANDBY_LABEL: Text = t("Hazır bekle", "Stay ready for calls");
+/// T016-B explanation under the switch (user-approved Turkish wording, 2026-12-14).
+pub const STANDBY_EXPLAIN: Text = t(
+    "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken ve ağınız ya da bağlantınız değiştiğinde (ör. uykudan dönüşte) dış adresinizi o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.",
+    "When on, the app waits for a call from the person you paired with for as long as it is \
+open, and sends a very small packet every 20 seconds to keep the connection path open. A call \
+rings; no audio starts until you accept. If 'Find my outside address automatically' is also on, \
+the app asks that server for your outside address when it starts standing by and when your \
+network or connection changes (e.g. after waking from sleep). The other side needs the current \
+version too. When off, you both have to press 'Call'.",
+);
+/// T016-C (T016B-D7): macOS variant of [`STANDBY_EXPLAIN`] without the network-change/wake
+/// sentence (the macOS trial gets no such notifications, ADR-011).
+pub const STANDBY_EXPLAIN_MAC: Text = t(
+    "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken dış adresinizi o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.",
+    "When on, the app waits for a call from the person you paired with for as long as it is \
+open, and sends a very small packet every 20 seconds to keep the connection path open. A call \
+rings; no audio starts until you accept. If 'Find my outside address automatically' is also on, \
+the app asks that server for your outside address when it starts standing by. The other side \
+needs the current version too. When off, you both have to press 'Call'.",
+);
+
+/// Load note: values corrected.
+pub const LOAD_SANITIZED: Text = t(
+    "Ayar dosyasındaki bazı değerler geçersizdi ve düzeltildi (ör. aynı tuş iki işe \
+             atanmıştı). Bas-konuş ve kısayol ayarlarınızı kontrol edin.",
+    "Some values in the settings file were invalid and were corrected (e.g. the same key was \
+set for two things). Check your push-to-talk and shortcut settings.",
+);
+/// Load note: unknown noise reduction mode.
+pub const LOAD_NS_RESET: Text = t(
+    "Kayıtlı gürültü azaltma ayarı tanınmadı; Hafif kullanılıyor. Ayarlar'dan yeniden \
+             seçebilirsiniz.",
+    "The saved noise reduction setting was not recognized; Light is used. You can choose again \
+in Settings.",
+);
+/// Load note: file from a newer version.
+pub const LOAD_TOO_NEW: Text = t(
+    "Ayar dosyası bu sürümden daha yeni bir SefaVoice ile yazılmış. Varsayılan \
+             ayarlar kullanılıyor: bas-konuş ve kısayollar kapalı, mikrofonunuz sürekli açık. \
+             Dosyaya dokunulmaz; burada yaptığınız değişiklikler kaydedilmez.",
+    "The settings file was written by a newer SefaVoice. Default settings are used: \
+push-to-talk and shortcuts are off, your microphone is always on. The file is not touched; \
+changes you make here are not saved.",
+);
+/// Load note: damaged file.
+pub const LOAD_INVALID: Text = t(
+    "Ayar dosyası bozuk olduğu için okunamadı. Varsayılan ayarlar kullanılıyor: \
+             bas-konuş ve kısayollar kapalı, mikrofonunuz sürekli açık. Bir ayarı \
+             değiştirdiğinizde eski dosya \"settings.toml.invalid\" adıyla saklanır.",
+    "The settings file is damaged and could not be read. Default settings are used: \
+push-to-talk and shortcuts are off, your microphone is always on. When you change a setting, \
+the old file is kept as \"settings.toml.invalid\".",
+);
+/// Load note: file not accessible.
+pub const LOAD_UNREADABLE: Text = t(
+    "Ayar dosyasına erişilemedi. Varsayılan ayarlar kullanılıyor: bas-konuş ve \
+             kısayollar kapalı, mikrofonunuz sürekli açık. Bu çalıştırmada değişiklikler \
+             kaydedilmez.",
+    "The settings file could not be accessed. Default settings are used: push-to-talk and \
+shortcuts are off, your microphone is always on. Changes are not saved in this run.",
+);
+/// Changes cannot be saved in this run.
+pub const SAVE_BLOCKED: Text = t(
+    "Bu çalıştırmada ayar değişiklikleri kaydedilmez (yalnız şimdilik geçerli).",
+    "Setting changes are not saved in this run (they apply only for now).",
+);
+/// Listening-port field error.
+pub const PORT_INVALID: Text = t(
+    "Port 1 ile 65535 arasında bir sayı olmalı. Boş bırakırsanız 47820 kullanılır.",
+    "The port must be a number from 1 to 65535. If you leave it empty, 47820 is used.",
+);
+/// Applies at the next start.
+pub const RESTART_NOTE: Text = t(
+    "Bu değişiklik uygulama yeniden açılınca geçerli olur.",
+    "This change applies when the app is opened again.",
+);
+/// "Start with Windows" checkbox label (T012-E).
+pub const AUTOSTART_LABEL: Text = t(
+    "Windows açılınca SefaVoice'u başlat",
+    "Start SefaVoice when Windows starts",
+);
+/// macOS: the "start at login" label (disabled).
+pub const AUTOSTART_LABEL_MAC: Text = t(
+    "Oturum açılınca SefaVoice'u başlat",
+    "Start SefaVoice when I log in",
+);
+/// The registry entry starts a SefaVoice in another folder (moved portable copy).
+pub const AUTOSTART_OTHER: Text = t(
+    "Windows başka bir klasördeki SefaVoice'u başlatıyor. Bu \
+kopyanın başlaması için kutuyu kaldırıp yeniden işaretleyin.",
+    "Windows starts a SefaVoice in another folder. To start this copy instead, untick the box \
+and tick it again.",
+);
+/// The registry state could not be read.
+pub const AUTOSTART_UNREADABLE: Text = t(
+    "Windows ile başlatma ayarı okunamadı.",
+    "The start-with-Windows setting could not be read.",
+);
+/// The user's last change could not be written (T012E-D6).
+pub const AUTOSTART_CHANGE_FAILED: Text = t(
+    "Windows ile başlatma ayarı değiştirilemedi. Kutu \
+şu anki gerçek durumu gösteriyor; yeniden deneyebilirsiniz.",
+    "The start-with-Windows setting could not be changed. The box shows the real current \
+state; you can try again.",
+);
+/// Explains the checkbox (no system-wide change).
+pub const AUTOSTART_HINT: Text = t(
+    "Yalnız sizin Windows hesabınız için geçerlidir; yönetici \
+izni gerekmez. Kutuyu kaldırınca kayıt silinir.",
+    "Applies only to your own Windows account; no administrator rights are needed. Unticking \
+the box removes the entry.",
+);
+/// STUN consent text (T016-A: off by default; saved; withdrawn by unticking).
+pub const STUN_CONSENT: Text = t(
+    "Açarsanız oda açarken, davete katılırken ya da kardeşinizi \
+ararken bu sunucuya tek bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; \
+ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.",
+    "If you turn this on, one request is sent to this server when you create a room, join an \
+invite or call your sibling. The server only sees your outside IP address and the time; no \
+audio goes through it. Your choice is saved; untick the box to take it back at any time.",
+);
+/// The STUN server text could not be understood.
+pub const STUN_SERVER_INVALID: Text = t(
+    "Sunucu adresi anlaşılamadı. Örnek: stun.cloudflare.com:3478",
+    "The server address was not understood. Example: stun.cloudflare.com:3478",
+);
+
+/// First device entry (Windows).
+pub const FOLLOW_DEFAULT_WINDOWS: Text = t(
+    "Windows varsayılanı (önerilen)",
+    "Windows default (recommended)",
+);
+/// First device entry (macOS trial).
+pub const FOLLOW_DEFAULT_MAC: Text = t(
+    "Sistem varsayılanı (önerilen)",
+    "System default (recommended)",
+);
+/// The stored device is not connected now.
+pub const DEVICE_MISSING: Text = t(
+    "Seçili cihaz (şu an bağlı değil)",
+    "Selected device (not connected now)",
+);
+/// The stored device, before the list is known.
+pub const DEVICE_SELECTED: Text = t("Seçili cihaz", "Selected device");
+/// A device without a name.
+pub const DEVICE_UNNAMED: Text = t("Adsız cihaz", "Unnamed device");
+/// The system's current default device (`{name}`: the device name).
+pub const DEVICE_IS_DEFAULT: Text = t("{name} (şu an varsayılan)", "{name} (current default)");
+/// Warning for a missing stored device (Windows).
+pub const MISSING_WARNING_WINDOWS: Text = t(
+    "Seçtiğiniz cihaz şu an bağlı değil. Bağlayın ya \
+da \"Windows varsayılanı\"nı seçin; yoksa ses açılamayabilir.",
+    "The device you chose is not connected right now. Connect it or choose \"Windows default\"; \
+otherwise the sound may not open.",
+);
+/// Warning for a missing stored device (macOS trial).
+pub const MISSING_WARNING_MAC: Text = t(
+    "Seçtiğiniz cihaz şu an bağlı değil. Bağlayın ya da \
+\"Sistem varsayılanı\"nı seçin; yoksa ses açılamayabilir.",
+    "The device you chose is not connected right now. Connect it or choose \"System default\"; \
+otherwise the sound may not open.",
+);
+/// No microphone found (Windows).
+pub const NO_MIC_WINDOWS: Text = t(
+    "Mikrofon bulunamadı. Bağlı olduğundan ve Windows gizlilik \
+ayarlarında mikrofon izninin açık olduğundan emin olun.",
+    "No microphone found. Make sure one is connected and that microphone access is on in the \
+Windows privacy settings.",
+);
+/// No microphone found (macOS trial).
+pub const NO_MIC_MAC: Text = t(
+    "Mikrofon bulunamadı. Bağlı olduğundan ve Sistem Ayarları → \
+Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'a izin verildiğinden emin olun.",
+    "No microphone found. Make sure one is connected and that SefaVoice is allowed under \
+System Settings → Privacy & Security → Microphone.",
+);
+/// No output device found.
+pub const NO_SPEAKER: Text = t(
+    "Kulaklık/hoparlör bulunamadı.",
+    "No headphones or speakers found.",
+);
+
+/// Hotkey slot.
+pub const SLOT_PTT: Text = t("Bas-konuş tuşu", "Push-to-talk key");
+/// Hotkey slot.
+pub const SLOT_MUTE: Text = t("Mikrofonu kapat/aç kısayolu", "Mute/unmute shortcut");
+/// Hotkey slot.
+pub const SLOT_DEAFEN: Text = t(
+    "Sesi kapat/aç (sağırlaştır) kısayolu",
+    "Sound off/on (deafen) shortcut",
+);
+/// Left/right mouse button refused.
+pub const REFUSE_LEFT_RIGHT: Text = t(
+    "Sol ve sağ fare tuşu atanamaz. Orta tuş ya da yan tuşlardan birini deneyin.",
+    "The left and right mouse buttons cannot be used. Try the middle button or one of the side \
+buttons.",
+);
+/// Layout-dependent or unknown key.
+pub const REFUSE_KEY: Text = t(
+    "Bu tuş atanamaz. Bir harf, rakam, F tuşu, Ctrl/Shift/Alt ya da fare yan tuşu deneyin.",
+    "This key cannot be used. Try a letter, a digit, an F key, Ctrl/Shift/Alt or a mouse side \
+button.",
+);
+/// Windows key.
+pub const REFUSE_WIN: Text = t("Windows tuşu atanamaz.", "The Windows key cannot be used.");
+/// The key was taken from another slot.
+pub const MOVED_FROM_OTHER: Text = t(
+    "Bu tuş başka bir kısayolda kullanılıyordu; oradan kaldırıldı.",
+    "This key was used by another shortcut; it was removed there.",
+);
+/// PTT on needs a key first.
+pub const PTT_NEEDS_KEY: Text = t(
+    "Önce bir bas-konuş tuşu atayın.",
+    "Set a push-to-talk key first.",
+);
+/// Waiting for a key timed out.
+pub const KEY_TIMEOUT: Text = t(
+    "Tuş beklenirken süre doldu; yeniden deneyin.",
+    "Time ran out while waiting for a key; try again.",
+);
+/// Key name.
+pub const KEY_MOUSE_MIDDLE: Text = t("Fare orta tuşu", "Middle mouse button");
+/// Key name.
+pub const KEY_MOUSE_SIDE1: Text = t("Fare yan tuşu 1 (geri)", "Mouse side button 1 (back)");
+/// Key name.
+pub const KEY_MOUSE_SIDE2: Text = t("Fare yan tuşu 2 (ileri)", "Mouse side button 2 (forward)");
+/// Key name (`{n}`: button number).
+pub const KEY_MOUSE_N: Text = t("Fare tuşu {n}", "Mouse button {n}");
+/// Key name.
+pub const KEY_SPACE: Text = t("Boşluk", "Space");
+/// Key name.
+pub const KEY_BACKSPACE: Text = t("Geri silme", "Backspace");
+/// Key name.
+pub const KEY_LEFT: Text = t("Sol ok", "Left arrow");
+/// Key name.
+pub const KEY_UP: Text = t("Yukarı ok", "Up arrow");
+/// Key name.
+pub const KEY_RIGHT: Text = t("Sağ ok", "Right arrow");
+/// Key name.
+pub const KEY_DOWN: Text = t("Aşağı ok", "Down arrow");
+/// Key name.
+pub const KEY_LSHIFT: Text = t("Sol Shift", "Left Shift");
+/// Key name.
+pub const KEY_RSHIFT: Text = t("Sağ Shift", "Right Shift");
+/// Key name.
+pub const KEY_LCTRL: Text = t("Sol Ctrl", "Left Ctrl");
+/// Key name.
+pub const KEY_RCTRL: Text = t("Sağ Ctrl", "Right Ctrl");
+/// Key name.
+pub const KEY_LALT: Text = t("Sol Alt", "Left Alt");
+/// Key name.
+pub const KEY_RALT: Text = t("Sağ Alt (AltGr)", "Right Alt (AltGr)");
+/// Key name of any other key (`{code}`: two hex digits).
+pub const KEY_OTHER: Text = t("Tuş 0x{code}", "Key 0x{code}");
+
+// ---------------------------------------------------------------------------
+// Connection (`vm::connection`)
+// ---------------------------------------------------------------------------
+
+/// Session state.
+pub const STATE_IDLE: Text = t("Boşta", "Idle");
+/// Session state.
+pub const STATE_LISTENING: Text = t(
+    "Oda açık: davet bekleniyor",
+    "Room open: waiting for the invite to be used",
+);
+/// Session state.
+pub const STATE_CONNECTING: Text = t("Bağlanıyor…", "Connecting…");
+/// Session state.
+pub const STATE_AUTHENTICATING: Text = t("Doğrulanıyor…", "Checking identity…");
+/// Session state.
+pub const STATE_PROVISIONAL: Text = t(
+    "Bağlandı (eşleşme onayı bekleniyor)",
+    "Connected (waiting for the pairing to be confirmed)",
+);
+/// Session state.
+pub const STATE_CONNECTED: Text = t("Görüşmede", "In a call");
+/// Session state.
+pub const STATE_RECONNECTING: Text = t("Yeniden bağlanıyor…", "Reconnecting…");
+/// Session state.
+pub const STATE_NEW_INVITE: Text = t("Yeni davet gerekli", "A new invite is needed");
+/// Session state.
+pub const STATE_RINGING_IN: Text = t("Gelen arama", "Incoming call");
+/// Session state.
+pub const STATE_RINGING_OUT: Text = t("Çalıyor…", "Ringing…");
+/// T016-B: incoming call view (callee). No audio flows before "Kabul et".
+pub const INCOMING_CALL: Text = t(
+    "Eşleşmiş kardeşiniz arıyor. Siz kabul etmeden ses başlamaz.",
+    "Your paired sibling is calling. No audio starts until you accept.",
+);
+/// T016-B: outgoing call view (caller) while the other side rings.
+pub const CALLER_RINGING: Text = t(
+    "Çalıyor… Karşı tarafın kabul etmesi bekleniyor.",
+    "Ringing… Waiting for the other side to accept.",
+);
+/// T016-B: idle line while standby is active.
+pub const STANDBY_ON: Text = t(
+    "Hazır bekleniyor: eşleştiğiniz kişi arayınca çalar (onda da \
+güncel sürüm olmalı).",
+    "Ready for calls: it rings when the person you paired with calls (they need the current \
+version too).",
+);
+/// T016-B accept button.
+pub const ACCEPT_LABEL: Text = t("Kabul et", "Accept");
+/// T016-B reject button.
+pub const REJECT_LABEL: Text = t("Reddet", "Reject");
+/// Reconnect indicator.
+pub const RECONNECTING: Text = t(
+    "Bağlantı koptu; otomatik olarak yeniden bağlanılıyor. \
+Ses birkaç saniye kesilebilir.",
+    "The connection dropped; reconnecting automatically. The sound may cut out for a few \
+seconds.",
+);
+/// Guidance after the reconnect window ran out (paired). The Turkish text names an older
+/// button label ("Kardeşimi ara"; the button is "Ara" today) and is kept byte for byte in
+/// step 1 (reported); the English text names today's button.
+pub const NEW_INVITE_GUIDE_PAIRED: Text = t(
+    "Bağlantı yeniden kurulamadı. Önce \"Kardeşimi ara\" \
+ile tekrar deneyin (ikiniz de basın). Olmazsa yeni bir davet oluşturup kardeşinize gönderin.",
+    "The connection could not be restored. First try again with \"Call\" (both of you press \
+it). If that does not work, create a new invite and send it to your sibling.",
+);
+/// Same, without a pairing.
+pub const NEW_INVITE_GUIDE_UNPAIRED: Text = t(
+    "Bağlantı kurulamadı. Yeni bir davet oluşturup kardeşinize gönderin.",
+    "The connection could not be made. Create a new invite and send it to your sibling.",
+);
+/// Warning next to every invite code.
+pub const INVITE_HAS_ADDRESS: Text = t(
+    "Davet kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız kardeşinizle paylaşın.",
+    "The invite code contains this computer's network address (IP); share it only with your \
+sibling.",
+);
+/// T016-C: explanation under the address-code controls.
+pub const ADDRESS_CODE_HINT: Text = t(
+    "Eşleştiğiniz kişiye ulaşılamıyorsa (ör. modemin dış \
+adresi değiştiyse) bir taraf adres kodu oluşturup diğerine gönderir. Kod yalnız adres içerir; \
+kimliği yine kayıtlı anahtar doğrular.",
+    "If the person you paired with cannot be reached (e.g. the router's outside address \
+changed), one of you creates an address code and sends it to the other. The code holds only \
+addresses; the identity is still checked with the saved key.",
+);
+/// T016-C: warning next to this side's address code.
+pub const ADDRESS_CODE_HAS_ADDRESS: Text = t(
+    "Adres kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız eşleştiğiniz kişiye gönderin.",
+    "The address code contains this computer's network address (IP); send it only to the \
+person you paired with.",
+);
+
+// ---------------------------------------------------------------------------
+// App messages (`app.rs`)
+// ---------------------------------------------------------------------------
+
+/// The command queue is full.
+pub const BUSY: Text = t(
+    "Uygulama şu an meşgul; işlem alınamadı. Lütfen tekrar deneyin.",
+    "The app is busy right now and could not take the action. Please try again.",
+);
+/// The session could not start (other than store/network errors).
+pub const START_FAILED: Text = t(
+    "Uygulama başlatılamadı. Yeniden başlatmayı deneyin.",
+    "The app could not start. Try restarting it.",
+);
+/// The platform thread refused the new bindings.
+pub const HOTKEYS_NOT_APPLIED: Text = t(
+    "Kısayollar uygulanamadı; uygulamayı yeniden başlatın.",
+    "The shortcuts could not be applied; restart the app.",
+);
+/// The peer address field is not an address.
+pub const ADDRESS_FORMAT: Text = t(
+    "Adres biçimi: 192.168.1.20:47820",
+    "Address format: 192.168.1.20:47820",
+);
+/// Pairing done.
+pub const PAIRED_DONE: Text = t(
+    "Eşleşme tamamlandı. Artık davetsiz arayabilirsiniz.",
+    "Pairing complete. You can now call without an invite.",
+);
+/// Copying failed.
+pub const CLIPBOARD_UNAVAILABLE: Text = t(
+    "Pano kullanılamadı; kodu elle seçip kopyalayın.",
+    "The clipboard is not available; select the code and copy it by hand.",
+);
+/// Pasting found no text.
+pub const CLIPBOARD_EMPTY: Text = t(
+    "Panoda metin bulunamadı.",
+    "No text found on the clipboard.",
+);
+
+// ---------------------------------------------------------------------------
+// Build capabilities (`vm::caps`)
+// ---------------------------------------------------------------------------
+
+/// Shown next to every control the macOS trial does not offer.
+pub const NOT_IN_MAC_TRIAL: Text = t("Mac deneme sürümünde yok", "Not in the Mac trial");
+/// Windows: the hotkey/platform thread did not start in this run.
+pub const HOTKEYS_NOT_STARTED: Text = t(
+    "Kısayol altyapısı başlatılamadı: kısayollar ve bas-konuş bu çalıştırmada çalışmaz.",
+    "The shortcut system could not start: shortcuts and push-to-talk will not work in this run.",
+);
+/// After copying a code (Windows: the three exclusion formats).
+pub const COPIED_WINDOWS: Text = t(
+    "Kopyalandı (pano geçmişine ve buluta alınmaz).",
+    "Copied (kept out of the clipboard history and the cloud).",
+);
+/// After copying on macOS: marked `org.nspasteboard.ConcealedType`; nothing more promised.
+pub const COPIED_MAC: Text = t(
+    "Kopyalandı (pano geçmişi uygulamalarına \"gizli\" diye işaretlendi).",
+    "Copied (marked as \"concealed\" for clipboard history apps).",
+);
+/// macOS help: permissions.
+pub const HELP_MAC_PERMISSIONS: Text = t(
+    "Mikrofon ya da aynı ağdaki görüşme çalışmıyorsa: \
+Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon ve Yerel Ağ bölümlerinde SefaVoice'un açık \
+olduğunu kontrol edin. SefaVoice bu ayarları kendisi değiştirmez.",
+    "If the microphone or calls on the same network do not work: check that SefaVoice is \
+turned on under System Settings → Privacy & Security → Microphone and Local Network. SefaVoice \
+does not change these settings itself.",
+);
+/// macOS help: Keychain prompt.
+pub const HELP_MAC_KEYCHAIN: Text = t(
+    "Kimliğiniz ve eşleşmiş kardeşiniz Anahtar Zinciri'nde \
+saklanır. macOS SefaVoice'un Anahtar Zinciri'ni kullanmasına izin isterse \"Her Zaman İzin \
+Ver\"i seçin; reddederseniz eşleşme hatırlanmaz.",
+    "Your identity and your paired sibling are kept in the Keychain. If macOS asks whether \
+SefaVoice may use the Keychain, choose \"Always Allow\"; if you refuse, the pairing is not \
+remembered.",
+);
+/// macOS help: what the trial does not have.
+pub const HELP_MAC_TRIAL: Text = t(
+    "Mac deneme sürümünde bas-konuş ve kısayol tuşları, menü \
+çubuğu/tepsi simgesi ve oturum açılınca başlatma yoktur. Pencereyi kapatınca uygulama \
+kapanır.",
+    "The Mac trial has no push-to-talk or shortcut keys, no menu bar/tray icon and no start at \
+login. Closing the window quits the app.",
+);
+/// macOS (T015 fix 2, L2): an audio stream ended by itself; no automatic reopening promised.
+pub const AUDIO_STREAM_LOST_MAC: Text = t(
+    "Ses cihazı kayboldu. Ses geri gelmezse görüşmeyi \
+bitirip yeniden başlatın; mikrofonun ve hoparlörün bağlı olduğunu kontrol edin.",
+    "The audio device disappeared. If the sound does not come back, end the call and start it \
+again; check that the microphone and speakers are connected.",
+);
+
+// ---------------------------------------------------------------------------
+// Warnings and help (`vm::warnings`)
+// ---------------------------------------------------------------------------
+
+/// Bluetooth hands-free.
+pub const BLUETOOTH: Text = t(
+    "Bluetooth mikrofon algılandı. Bluetooth kulaklıklar mikrofon \
+açıkken \"eller serbest\" kipine geçer ve ses kalitesi belirgin düşer. Mümkünse kablolu \
+mikrofon kullanın.",
+    "A Bluetooth microphone was detected. Bluetooth headsets switch to \"hands-free\" mode \
+while the microphone is on, and the sound quality drops a lot. Use a wired microphone if you \
+can.",
+);
+/// Hotkey registration failed.
+pub const HOTKEYS_FAILED: Text = t(
+    "Kısayol tuşları Windows'a kaydedilemedi; bas-konuş ve kısayollar şu an çalışmıyor.",
+    "The shortcut keys could not be registered with Windows; push-to-talk and shortcuts do not \
+work right now.",
+);
+/// PTT is on in the settings but the hotkey thread did not start (T012 LOW-6).
+pub const PTT_UNAVAILABLE: Text = t(
+    "Bas-konuş çalışmıyor; mikrofonunuz sürekli açık. \
+Uygulamayı yeniden başlatmayı deneyin; olmazsa \"Sustur\" düğmesini kullanın.",
+    "Push-to-talk is not working; your microphone is always on. Try restarting the app; if \
+that does not help, use the \"Mute\" button.",
+);
+/// macOS trial (T015-B): the settings ask for push-to-talk, which the trial does not offer.
+pub const PTT_NOT_IN_MAC_TRIAL: Text = t(
+    "Bas-konuş Mac deneme sürümünde yok; mikrofonunuz \
+sürekli açık. Konuşmadığınızda \"Sustur\" düğmesini kullanın.",
+    "The Mac trial has no push-to-talk; your microphone is always on. Use the \"Mute\" button \
+when you are not talking.",
+);
+/// PTT with an elevated foreground program.
+pub const ELEVATED_PTT: Text = t(
+    "Öndeki program yönetici olarak çalışıyor: bas-konuş tuşunuz \
+SefaVoice'a ulaşmayabilir. SefaVoice'u yönetici olarak çalıştırmayın; oyunu yönetici \
+olmadan açmayı deneyin.",
+    "The program in front is running as administrator: your push-to-talk key may not reach \
+SefaVoice. Do not run SefaVoice as administrator; try starting the game without administrator \
+rights.",
+);
+/// An audio stream was lost (Windows: reopened automatically).
+pub const AUDIO_STREAM_LOST: Text = t(
+    "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağlayın; SefaVoice yeniden açmayı dener.",
+    "The audio device disappeared or was turned off. Connect it again; SefaVoice will try to \
+open it again.",
+);
+/// Noise reduction fell back (deadline guard, T012-E).
+pub const NS_FALLBACK: Text = t(
+    "Gürültü azaltma, bilgisayar zamanında yetişemediği için daha \
+hafif kipe geçti. Sesiniz gitmeye devam ediyor; oyun ya da başka programlar işlemciyi \
+yoruyor olabilir.",
+    "Noise reduction switched to a lighter mode because the computer could not keep up. Your \
+voice is still being sent; a game or other programs may be keeping the processor busy.",
+);
+/// Settings could not be saved.
+pub const SAVE_FAILED: Text = t(
+    "Ayarlar kaydedilemedi. Değişiklikler yalnız bu çalıştırmada geçerli.",
+    "The settings could not be saved. Changes apply only in this run.",
+);
+/// T016-A: my code carries only home-network addresses and STUN is off.
+pub const OWN_CODE_LAN_ONLY: Text = t(
+    "Kodunuzda yalnız ev içi adres var; ayrı evlerdeyseniz \
+bu kodla büyük olasılıkla bağlanılamaz. En kolay yol: \"Dış adresimi otomatik bul\"u açıp kodu \
+yeniden oluşturun. (İleri düzey: modeminizin dış IP adresini elle de girebilirsiniz.)",
+    "Your code only contains home-network addresses; if you live apart, it will most likely \
+not connect. The easiest fix: turn on \"Find my outside address automatically\" and create the \
+code again. (Advanced: you can also type your router's outside IP address by hand.)",
+);
+/// T016-A: STUN is on but the server did not answer.
+pub const STUN_FAILED: Text = t(
+    "Dış adres bulunamadı: STUN sunucusu yanıt vermedi. İnternet \
+bağlantınızı ve sunucu adresini kontrol edip kodu yeniden oluşturun; ayrı evlerdeyseniz bu kodla \
+bağlanılamayabilir.",
+    "The outside address was not found: the STUN server did not answer. Check your internet \
+connection and the server address, then create the code again; if you live apart, this code \
+may not connect.",
+);
+/// T016-A: the fixed port could not be used; this run listens on a random port.
+pub const PORT_FALLBACK: Text = t(
+    "Ayarlardaki sabit port kullanılamadı (başka bir program \
+kullanıyor olabilir); bu çalıştırmada rastgele bir port kullanılıyor. Modeminizde port \
+yönlendirmesi yaptıysanız şimdilik çalışmaz. Uygulamayı kapatıp yeniden açmayı deneyin.",
+    "The fixed port from the settings could not be used (another program may be using it); \
+this run uses a random port. If you set up port forwarding on your router, it will not work for \
+now. Try closing the app and opening it again.",
+);
+/// T016-A, Diagnostics only: the port STUN saw differs from the local port.
+pub const DIAG_PORT_MAPPED_DIFFERS: Text = t(
+    "Modeminiz dış portu değiştiriyor (STUN'un gördüğü \
+port yerel porttan farklı). Bu yalnız bilgi içindir; doğrudan bağlantı yine kurulabilir.",
+    "Your router changes the outside port (the port STUN sees differs from the local port). \
+This is for information only; a direct connection can still work.",
+);
+/// Help: firewall (the app never changes firewall rules).
+pub const HELP_FIREWALL: Text = t(
+    "Windows Güvenlik Duvarı ilk görüşmede SefaVoice için izin \
+isteyebilir. Ev ağındaysanız \"Özel ağlar\" işaretliyken izin verin. SefaVoice güvenlik \
+duvarı kuralı eklemez ve modem ayarlarına dokunmaz.",
+    "Windows Firewall may ask for permission for SefaVoice on the first call. On a home \
+network, allow it with \"Private networks\" ticked. SefaVoice adds no firewall rule and does \
+not touch your router settings.",
+);
+/// Help: Smart App Control (text only).
+pub const HELP_SMART_APP_CONTROL: Text = t(
+    "Windows 11'de \"Akıllı Uygulama Denetimi\" açıksa \
+imzasız programları engelleyebilir. SefaVoice açılmıyorsa Windows Güvenliği → Uygulama ve \
+tarayıcı denetimi bölümüne bakın. Bu ayarı kapatmak sizin kararınızdır; SefaVoice bu ayarı \
+değiştirmez.",
+    "On Windows 11, \"Smart App Control\" may block unsigned programs when it is on. If \
+SefaVoice does not open, look under Windows Security → App & browser control. Turning this \
+setting off is your decision; SefaVoice does not change it.",
+);
+/// Help: PTT in elevated games.
+pub const HELP_ELEVATED_GAME: Text = t(
+    "Bazı oyunlar yönetici olarak çalışır. O oyun öndeyken \
+Windows, tuş basışlarını yönetici olmayan programlara iletmeyebilir; bas-konuş çalışmazsa \
+açık mikrofon kipine dönün. SefaVoice güvenlik için hiçbir zaman yönetici olarak çalışmaz.",
+    "Some games run as administrator. While such a game is in front, Windows may not pass key \
+presses to programs that are not administrator; if push-to-talk does not work, go back to \
+open-microphone mode. For security, SefaVoice never runs as administrator.",
+);
+
+// ---------------------------------------------------------------------------
+// Trust page and confirmations (`vm::confirm`, `vm::sas`)
+// ---------------------------------------------------------------------------
+
+/// Section title.
+pub const FINGERPRINTS_TITLE: Text = t("Parmak izleri", "Fingerprints");
+/// What a fingerprint is.
+pub const FINGERPRINT_HINT: Text = t(
+    "Parmak izi, kimlik anahtarının kısa özetidir. Kardeşinizle karşılaştırmak \
+isterseniz sesli okuyun; kimseyle paylaşmanız gerekmez.",
+    "A fingerprint is a short summary of the identity key. If you want to compare it with \
+your sibling, read it out loud; you do not need to share it with anyone.",
+);
+/// Row label.
+pub const THIS_COMPUTER: Text = t("Bu bilgisayar", "This computer");
+/// Row label.
+pub const PAIRED_SIBLING: Text = t("Eşleşmiş kardeş", "Paired sibling");
+/// No pairing.
+pub const NOT_PAIRED_YET: Text = t("eşleşme yok", "not paired");
+/// Fingerprints before the session starts.
+pub const FINGERPRINTS_LATER: Text = t(
+    "Parmak izleri ilk ağ işleminden (oda oluştur / katıl / ara) sonra görünür.",
+    "Fingerprints appear after the first network action (create room / join / call).",
+);
+/// Trust actions only outside a call.
+pub const TRUST_ONLY_OUTSIDE_CALL: Text = t(
+    "Bu işlemler yalnız görüşme dışında yapılabilir.",
+    "These actions are only possible outside a call.",
+);
+/// Question title.
+pub const FORGET_TITLE: Text = t("Eşleşme silinsin mi?", "Delete the pairing?");
+/// Question title.
+pub const RENEW_TITLE: Text = t("Kimliğiniz yenilensin mi?", "Renew your identity?");
+/// Question body.
+pub const FORGET_BODY: Text = t(
+    "Kayıtlı kardeşiniz ve bilinen adresi bu bilgisayardan silinir. Yeniden \
+                 konuşmak için yeni bir davetle eşleşmeniz ve güvenlik kelimelerini yeniden \
+                 karşılaştırmanız gerekir. Bu işlem geri alınamaz.",
+    "Your saved sibling and their known address are deleted from this computer. To talk \
+again, you must pair with a new invite and compare the safety words again. This cannot be \
+undone.",
+);
+/// Question body.
+pub const RENEW_BODY: Text = t(
+    "Bu bilgisayarın SefaVoice kimliği yeniden oluşturulur ve eşleşme silinir. \
+                 Kardeşiniz sizi yeniden eşleşene kadar arayamaz. Uygulamayı yeniden \
+                 başlatmanız gerekir. Bu işlem geri alınamaz.",
+    "This computer's SefaVoice identity is created again and the pairing is deleted. Your \
+sibling cannot call you until you pair again. You need to restart the app. This cannot be \
+undone.",
+);
+/// Confirm button.
+pub const FORGET_CONFIRM: Text = t("Evet, eşleşmeyi sil", "Yes, delete the pairing");
+/// Confirm button.
+pub const RENEW_CONFIRM: Text = t("Evet, kimliğimi yenile", "Yes, renew my identity");
+/// "Bu bilgisayar" after a renewal (T012 LOW-2).
+pub const RENEWED_FINGERPRINT: Text = t("— (yeniden başlatın)", "— (restart the app)");
+/// Note on the trust page after a renewal.
+pub const RENEWED_NOTE: Text = t(
+    "Kimliğiniz yenilendi. Yeni parmak izi ve güven işlemleri \
+uygulamayı yeniden başlattıktan sonra kullanılabilir.",
+    "Your identity was renewed. The new fingerprint and the trust actions are available after \
+you restart the app.",
+);
+/// SAS status: buttons open shortly.
+pub const SAS_READ_FIRST: Text = t(
+    "Kelimeleri kardeşinizle sesli karşılaştırın; düğmeler birazdan açılır.",
+    "Compare the words with your sibling BY VOICE; the buttons turn on in a moment.",
+);
+/// SAS status: local confirmation sent.
+pub const SAS_SENT: Text = t(
+    "Onayınız gönderildi; karşı tarafın onayı bekleniyor.",
+    "Your confirmation was sent; waiting for the other side to confirm.",
+);
+/// SAS status: the words changed between drawing and clicking.
+pub const SAS_CHANGED: Text = t(
+    "Kelimeler değişti (yeni bağlantı). Lütfen yeni kelimeleri yeniden karşılaştırın.",
+    "The words changed (new connection). Please compare the new words again.",
+);
+
+// ---------------------------------------------------------------------------
+// Statistics and diagnostics (`vm::format`, `vm::diag`)
+// ---------------------------------------------------------------------------
+
+/// Statistics page note.
+pub const STATS_HINT: Text = t(
+    "Yalnız gerçekten ölçülen değerler gösterilir; ölçülmeyenler \"—\". Konuşma gecikmesi \
+(ağızdan kulağa) ölçülmüyor.",
+    "Only values that are really measured are shown; the others show \"—\". The speech delay \
+(mouth to ear) is not measured.",
+);
+/// Diagnostics: help title.
+pub const HELP_TITLE: Text = t("Yardım", "Help");
+/// RTT row label: says what it is and what it is not.
+pub const RTT_LABEL: Text = t(
+    "Ağ gidiş-dönüş süresi (RTT; konuşma gecikmesi değildir)",
+    "Network round-trip time (RTT; this is not the speech delay)",
+);
+/// Connection type.
+pub const MODE_LAN: Text = t("yerel ağ", "local network");
+/// Connection type.
+pub const MODE_DIRECT_V4: Text = t("doğrudan (IPv4)", "direct (IPv4)");
+/// Connection type.
+pub const MODE_IPV6: Text = t("doğrudan (IPv6)", "direct (IPv6)");
+/// Connection type.
+pub const MODE_PUNCHED: Text = t("doğrudan (NAT delindi)", "direct (through NAT)");
+/// Connection type.
+pub const MODE_OVERLAY: Text = t(
+    "sanal ağ (ör. Tailscale)",
+    "virtual network (e.g. Tailscale)",
+);
+/// State word.
+pub const ON: Text = t("açık", "on");
+/// State word.
+pub const OFF: Text = t("kapalı", "off");
+/// Adaptation on (`{rate}`, `{fec}`: [`ON`]/[`OFF`], `{changes}`: a count).
+pub const ADAPT_ON: Text = t(
+    "açık — hedef {rate}, kayıp koruması (FEC) {fec}, {changes} değişiklik",
+    "on — target {rate}, loss protection (FEC) {fec}, {changes} changes",
+);
+/// Statistics row.
+pub const STAT_MODE: Text = t("Bağlantı türü", "Connection type");
+/// Statistics row.
+pub const STAT_JITTER: Text = t("Gelen ses titreşimi (jitter)", "Incoming audio jitter");
+/// Statistics row.
+pub const STAT_RX_LOSS: Text = t("Gelen kayıp (bu görüşme)", "Incoming loss (this call)");
+/// Statistics row.
+pub const STAT_TX_LOSS: Text = t(
+    "Giden kayıp (karşı tarafın son raporu)",
+    "Outgoing loss (the other side's last report)",
+);
+/// Statistics row.
+pub const STAT_WIRE_TX: Text = t("Ağa giden (UDP)", "Sent to the network (UDP)");
+/// Statistics row.
+pub const STAT_WIRE_RX: Text = t("Ağdan gelen (UDP)", "Received from the network (UDP)");
+/// Statistics row.
+pub const STAT_BITRATE: Text = t("Ses kodlayıcı bit hızı", "Voice encoder bitrate");
+/// Statistics row.
+pub const STAT_JITTER_BUFFER: Text = t(
+    "Jitter tamponu (derinlik / hedef)",
+    "Jitter buffer (depth / target)",
+);
+/// Statistics row.
+pub const STAT_PLC: Text = t("Gizlenen ses (PLC) oranı", "Concealed audio (PLC) rate");
+/// Statistics row.
+pub const STAT_LATE: Text = t("Geç gelen paket", "Late packets");
+/// Statistics row.
+pub const STAT_TX_MISS: Text = t(
+    "Zamanında işlenemeyen ses dilimi (gönderme)",
+    "Audio blocks not processed in time (sending)",
+);
+/// Statistics row.
+pub const STAT_RX_MISS: Text = t(
+    "Zamanında işlenemeyen ses dilimi (alma)",
+    "Audio blocks not processed in time (receiving)",
+);
+/// Statistics row.
+pub const STAT_TX_DROPPED: Text = t(
+    "Gönderim kuyruğunda atılan paket",
+    "Packets dropped in the send queue",
+);
+/// Statistics row.
+pub const STAT_RESTARTS: Text = t("Ses motoru yeniden başlatma", "Audio engine restarts");
+/// Statistics row.
+pub const STAT_ADAPT: Text = t("Ağa uyarlama", "Network adaptation");
+/// Statistics and diagnostics row.
+pub const DROPPED_EVENTS: Text = t("Gösterilemeyen bildirim", "Notices that could not be shown");
+/// Answer.
+pub const YES: Text = t("evet", "yes");
+/// Answer.
+pub const NO: Text = t("hayır", "no");
+/// Hotkey state.
+pub const HK_NOT_RUNNING: Text = t(
+    "kısayol altyapısı çalışmıyor",
+    "shortcut system not running",
+);
+/// Hotkey state.
+pub const HK_NONE: Text = t("atanmış kısayol yok", "no shortcut set");
+/// Hotkey state.
+pub const HK_FAILED: Text = t(
+    "KAYIT BAŞARISIZ — kısayollar çalışmıyor",
+    "REGISTRATION FAILED — shortcuts not working",
+);
+/// Hotkey state.
+pub const HK_OK: Text = t("kayıtlı", "registered");
+/// Settings file state.
+pub const LN_OK: Text = t("okundu", "read");
+/// Settings file state.
+pub const LN_MISSING: Text = t(
+    "yoktu, varsayılanlar yazıldı",
+    "was missing, defaults written",
+);
+/// Settings file state.
+pub const LN_SANITIZED: Text = t(
+    "okundu, bazı değerler düzeltildi",
+    "read, some values corrected",
+);
+/// Settings file state.
+pub const LN_NS_RESET: Text = t(
+    "okundu, gürültü azaltma ayarı tanınmadı (Hafif)",
+    "read, noise reduction setting not recognized (Light)",
+);
+/// Settings file state.
+pub const LN_TOO_NEW: Text = t(
+    "daha yeni sürümün dosyası — varsayılanlar, dosyaya dokunulmadı",
+    "file from a newer version — defaults, file not touched",
+);
+/// Settings file state.
+pub const LN_INVALID: Text = t(
+    "bozuk — varsayılanlar kullanılıyor",
+    "damaged — defaults in use",
+);
+/// Settings file state.
+pub const LN_TOO_LARGE: Text = t(
+    "çok büyük — varsayılanlar kullanılıyor",
+    "too large — defaults in use",
+);
+/// Settings file state.
+pub const LN_UNREADABLE: Text = t(
+    "erişilemedi — varsayılanlar kullanılıyor",
+    "not accessible — defaults in use",
+);
+/// Diagnostics row.
+pub const DIAG_HOTKEYS: Text = t("Kısayollar", "Shortcuts");
+/// Diagnostics row.
+pub const DIAG_ELEVATED: Text = t(
+    "Ön plandaki program yönetici olarak çalışıyor",
+    "Program in front runs as administrator",
+);
+/// Diagnostics row.
+pub const DIAG_PTT_MODE: Text = t("Bas-konuş kipi", "Push-to-talk mode");
+/// Diagnostics row.
+pub const DIAG_PTT_SENDING: Text = t("Bas-konuş şu an gönderiyor", "Push-to-talk sending now");
+/// Diagnostics row.
+pub const DIAG_REL_WATCHDOG: Text = t(
+    "Bas-konuş zorla bırakıldı: tuş bekçisi",
+    "Push-to-talk force-released: key watchdog",
+);
+/// Diagnostics row.
+pub const DIAG_REL_DESKTOP: Text = t("… masaüstü değişimi (UAC)", "… desktop switch (UAC)");
+/// Diagnostics row.
+pub const DIAG_REL_SESSION: Text = t("… oturum kilidi / kapanış", "… session lock / sign-out");
+/// Diagnostics row.
+pub const DIAG_REL_ELEVATED: Text = t(
+    "… yönetici olarak çalışan program",
+    "… program running as administrator",
+);
+/// Diagnostics row.
+pub const DIAG_REL_REG_FAILED: Text = t(
+    "… kısayol kaydı başarısız",
+    "… shortcut registration failed",
+);
+/// Diagnostics row.
+pub const DIAG_REL_REBIND: Text = t(
+    "… kısayollar yeniden kaydedildi",
+    "… shortcuts registered again",
+);
+/// Diagnostics row.
+pub const DIAG_TRAY: Text = t("Tepsi simgesi", "Tray icon");
+/// Diagnostics row.
+pub const DIAG_SETTINGS_FILE: Text = t("Ayar dosyası", "Settings file");
+/// Diagnostics row.
+pub const DIAG_LAST_SAVE: Text = t("Son ayar kaydı", "Last settings save");
+/// Last save failed.
+pub const DIAG_SAVE_FAILED: Text = t("BAŞARISIZ", "FAILED");
+/// Last save fine.
+pub const DIAG_SAVE_OK: Text = t("sorun yok", "no problem");
+
+// ---------------------------------------------------------------------------
+// Tray menu (Windows; labels are handed to `sv_platform::tray` at start)
+// ---------------------------------------------------------------------------
+
+/// Tray menu: show the window.
+#[cfg(any(windows, test))]
+pub const TRAY_SHOW: Text = t("Göster", "Show");
+// Tray menu "mute" (check item) reuses `MUTE` (same text as the mute button).
+/// Tray menu: deafen (check item).
+#[cfg(any(windows, test))]
+pub const TRAY_DEAFEN: Text = t("Sağırlaştır", "Deafen");
+/// Tray menu: quit.
+#[cfg(any(windows, test))]
+pub const TRAY_QUIT: Text = t("Çıkış", "Quit");
+
+// ---------------------------------------------------------------------------
+// Engine texts
+// ---------------------------------------------------------------------------
+
+/// macOS: the session could not open the audio device (engine `AUDIO_FAILED` names Windows).
+pub const AUDIO_FAILED_MAC: Text = t(
+    "Ses aygıtı açılamadı. macOS mikrofon izni sorduysa \"İzin Ver\"e basın ve yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Mikrofon/hoparlör bağlantısını da kontrol edin.",
+    "The audio device could not be opened. If macOS asked for microphone access, click \
+\"Allow\" and try again. If you refused it before, turn SefaVoice on under System Settings → \
+Privacy & Security → Microphone, then try again. Also check the microphone/speaker connection.",
+);
+/// macOS: the Keychain could not be read or written (engine `STORE_FAILED` names a file).
+pub const STORE_FAILED_MAC: Text = t(
+    "Anahtar Zinciri'ne erişilemedi. macOS izin sorarsa \
+\"Her Zaman İzin Ver\"i seçin ve SefaVoice'u yeniden açın.",
+    "The Keychain could not be accessed. If macOS asks for permission, choose \"Always Allow\" \
+and open SefaVoice again.",
+);
+/// macOS (T016-C, T016-D10): `PEER_INVITE_LAN_ONLY` with the neutral "güvenlik duvarı".
+pub const PEER_INVITE_LAN_ONLY_MAC: Text = t(
+    "Karşı tarafa ulaşılamadı: davet kodunda yalnız ev içi adres var. Aynı evdeyseniz güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz bu kodla bağlanılamaz; karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.",
+    "The other side could not be reached: the invite code only has home-network addresses. If \
+you are in the same home, the firewall may be blocking it. If you live apart, this code cannot \
+connect; the other side should turn on \"Find my outside address automatically\" and create a \
+new invite.",
+);
+/// macOS (T016-C, T016-D10): `RESPONSE_LAN_ONLY` with the neutral "güvenlik duvarı".
+pub const RESPONSE_LAN_ONLY_MAC: Text = t(
+    "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Oda açık. Aynı evdeyseniz güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.",
+    "The addresses in the reply code could not be reached: the code only has home-network \
+addresses. The room is open. If you are in the same home, the firewall may be blocking it. If \
+you live apart, the other side should turn on \"Find my outside address automatically\", join \
+the invite again and send the new reply code.",
+);
+
+/// One engine text: the Turkish key (= `text.tr`), its English text and, where the Windows
+/// wording does not fit the macOS trial, the macOS variant.
+#[derive(Debug, Clone, Copy)]
+struct EngineRow {
+    text: Text,
+    mac: Option<Text>,
+}
+
+const fn row(tr: &'static str, en: &'static str) -> EngineRow {
+    EngineRow {
+        text: t(tr, en),
+        mac: None,
+    }
+}
+
+const fn row_mac(tr: &'static str, en: &'static str, mac: Text) -> EngineRow {
+    EngineRow {
+        text: t(tr, en),
+        mac: Some(mac),
+    }
+}
+
+/// Every text the engine gives the UI: `sv_engine::session::text` (all of `text::ALL`, tested)
+/// and the network error texts of `sv_engine::controller::describe_net_error` (copied here as
+/// keys; every `NetError` is tested against this table).
+const ENGINE: &[EngineRow] = &[
+    row(
+        et::INVITE_USED,
+        "This invite code was already used. Ask for a new invite.",
+    ),
+    row(
+        et::INVITE_EXPIRED,
+        "The invite code has expired. Ask for a new invite.",
+    ),
+    row(
+        et::INVITE_NOT_OPEN,
+        "This invite was already used or was cancelled. If you did not use it, someone else may \
+have; tell the person who invited you.",
+    ),
+    row(
+        et::KEY_MISMATCH,
+        "The other side's identity is not the expected one (the key does not match). For safety, \
+no connection was made.",
+    ),
+    row(
+        et::FIREWALL,
+        "The other side could not be reached. A firewall may be blocking it; make sure the app is \
+open on both sides.",
+    ),
+    row(
+        et::OWN_INVITE,
+        "This is your own invite. Send the code to the other side.",
+    ),
+    row(
+        et::NO_CANDIDATES,
+        "The invite code has no usable address. Ask for a new invite.",
+    ),
+    row(
+        et::NOT_PAIRED,
+        "You are not paired with anyone yet. Pair with an invite first.",
+    ),
+    row(
+        et::BUSY_LOCAL,
+        "First end the current call or close the room.",
+    ),
+    row(
+        et::PEER_REJECTED_SAS,
+        "The other side did not confirm the safety words. No pairing was made and nothing was \
+saved.",
+    ),
+    row(
+        et::LOCAL_REJECTED_SAS,
+        "The words were not confirmed. No pairing was made and nothing was saved.",
+    ),
+    row(
+        et::PROVISIONAL_TIMEOUT,
+        "The safety words were not confirmed by both sides within 2 minutes; the connection was \
+closed. Nothing was saved.",
+    ),
+    row(
+        et::PROVISIONAL_CLOSED,
+        "The connection closed before the pairing was finished. Nothing was saved.",
+    ),
+    row(
+        et::PIN_FAILED,
+        "The pairing could not be saved. The connection was closed; try again.",
+    ),
+    row(et::HUNG_UP, "The call ended."),
+    row(et::PEER_HUNG_UP, "The other side ended the call."),
+    row(
+        et::PEER_UNPAIRED,
+        "The other side deleted the pairing or renewed their identity. To talk again, pair with \
+a new invite.",
+    ),
+    row(et::LINK_LOST, "The connection was lost."),
+    row(et::ROOM_EXPIRED, "The invite expired; the room was closed."),
+    row(
+        et::NEW_INVITE_REQUIRED,
+        "Could not reconnect. Call the paired person again or create a new invite.",
+    ),
+    row(et::PEER_FORGOTTEN, "The pairing was deleted."),
+    row(
+        et::IDENTITY_RENEWED,
+        "The identity was renewed and the pairing was deleted. Restart the app for it to take \
+effect.",
+    ),
+    row(
+        et::RESTART_REQUIRED,
+        "The identity was renewed; restart the app first.",
+    ),
+    row_mac(
+        et::STORE_FAILED,
+        "The record file could not be read or written.",
+        STORE_FAILED_MAC,
+    ),
+    row(
+        et::UNSUPPORTED,
+        "This action is not supported in this version.",
+    ),
+    row(
+        et::RESPONSE_INVALID,
+        "The reply code does not belong to this invite or was copied wrongly. Ask the other side \
+for the reply code again.",
+    ),
+    row(
+        et::RESPONSE_NO_ROOM,
+        "A reply code can only be entered while a room is open. Open a room and send an invite \
+first.",
+    ),
+    row(
+        et::RESPONSE_ACCEPTED,
+        "Reply code received; calling the other side.",
+    ),
+    row(
+        et::RESPONSE_UNREACHABLE,
+        "The addresses in the reply code could not be reached. The room is open; you are waiting \
+for the other side to connect.",
+    ),
+    row(
+        et::WAITING_FOR_HOST,
+        "The other side could not be reached directly. Send the reply code to the other side; \
+once they paste it, the connection is tried from both sides.",
+    ),
+    row_mac(
+        et::AUDIO_FAILED,
+        "The audio device could not be opened. Check the microphone/speaker connection and the \
+Windows privacy settings.",
+        AUDIO_FAILED_MAC,
+    ),
+    row(
+        et::WAITING_FOR_PEER,
+        "You are waiting for the other side to call. If you know their address, you can enter \
+it and start the call.",
+    ),
+    row(
+        et::PROTOCOL,
+        "An unexpected message came from the other side; the connection was closed.",
+    ),
+    row(
+        et::INTERNAL_ADDRESS_WARNING,
+        "This looks like a home-network address; it will not work over the internet. Enter your \
+router's outside IP address.",
+    ),
+    row(
+        et::ADDRESS_INVALID,
+        "The internet address was not understood. Enter only an IP address, e.g. 203.0.113.7 \
+or 203.0.113.7:47820 (IPv6: [2001:db8::7]:47820). Domain names cannot be used.",
+    ),
+    row(
+        et::ADDRESS_UNUSABLE,
+        "This address cannot be used (loopback, 0.0.0.0, broadcast or multicast address). Enter \
+your router's outside IP address.",
+    ),
+    row(
+        et::ADDRESS_PORT_ZERO,
+        "The port cannot be 0. Leave the port empty or enter a value from 1 to 65535.",
+    ),
+    row(
+        et::PEER_INVITE_LAN_ONLY_WAIT,
+        "The other side's invite code only has home-network addresses; if you live apart, they \
+cannot be reached directly. Send the reply code to the other side. If that does not work, the \
+other side should turn on \"Find my outside address automatically\" and create a new invite.",
+    ),
+    row_mac(
+        et::PEER_INVITE_LAN_ONLY,
+        "The other side could not be reached: the invite code only has home-network addresses. \
+If you are in the same home, the Windows firewall may be blocking it. If you live apart, this \
+code cannot connect; the other side should turn on \"Find my outside address automatically\" \
+and create a new invite.",
+        PEER_INVITE_LAN_ONLY_MAC,
+    ),
+    row(
+        et::PEER_REJECTED_CALL,
+        "The other side did not accept the call.",
+    ),
+    row(et::NO_ANSWER, "The other side did not answer the call."),
+    row(et::MISSED_CALL, "Missed call"),
+    row(et::YOU_REJECTED, "You rejected the call."),
+    row(et::CALL_CANCELLED, "The call was cancelled."),
+    row(
+        et::ADDRESS_CODE_INVALID,
+        "The address code was not understood or was copied wrongly. Ask the other side for a \
+new address code.",
+    ),
+    row(
+        et::ADDRESS_CODE_IS_INVITE,
+        "This is an invite code, not an address code. Paste the invite code into the \"Join \
+with an invite code\" field.",
+    ),
+    row(
+        et::ADDRESS_CODE_IS_RESPONSE,
+        "This is a reply code, not an address code. A reply code goes into the \"Enter reply \
+code\" field while a room is open.",
+    ),
+    row(
+        et::ADDRESS_CODE_WRONG_FIELD,
+        "This is an address code, not an invite or reply code. Paste the address code into the \
+address code field of the \"Call your paired sibling without an invite\" section.",
+    ),
+    row(
+        et::ADDRESS_CODE_OWN,
+        "This is your own address code. Send the code to the person you paired with.",
+    ),
+    row(
+        et::ADDRESS_CODE_NO_USABLE,
+        "The address code has no usable address. Ask the other side for a new address code.",
+    ),
+    row(
+        et::ADDRESS_CODE_ACCEPTED,
+        "Address code received. Now press \"Call\": the addresses in the code are tried only for \
+this call (within 10 minutes).",
+    ),
+    row(
+        et::ADDRESS_CODE_LAN_ONLY,
+        "Your address code only has home-network addresses; it will not help if you live apart. \
+Turn on \"Find my outside address automatically\" and create the code again.",
+    ),
+    row(
+        et::ADDRESS_CODE_STUN_FAILED,
+        "Your outside address was not found; the address code only has this computer's local \
+addresses. Try creating the code again a little later.",
+    ),
+    row(
+        et::ADDRESS_CODE_FAILED,
+        "The address code could not be created: this computer's network address was not found.",
+    ),
+    row_mac(
+        et::RESPONSE_LAN_ONLY,
+        "The addresses in the reply code could not be reached: the code only has home-network \
+addresses. The room is open. If you are in the same home, the Windows firewall may be blocking \
+it. If you live apart, the other side should turn on \"Find my outside address automatically\", \
+join the invite again and send the new reply code.",
+        RESPONSE_LAN_ONLY_MAC,
+    ),
+    // `describe_net_error` (sv-engine controller.rs), the texts not already above.
+    row(
+        "Bağlantı ayarlarında bir sorun var. Uygulamayı yeniden başlatmayı deneyin.",
+        "There is a problem with the connection settings. Try restarting the app.",
+    ),
+    row(
+        "Ağ bağlantısı kullanılamıyor. İnternet bağlantınızı kontrol edin.",
+        "The network is not available. Check your internet connection.",
+    ),
+    row(
+        "Karşı tarafa ulaşılamadı. Uygulamanın açık olduğundan ve internetin çalıştığından emin olun; güvenlik duvarı engelliyor olabilir.",
+        "The other side could not be reached. Make sure the app is open and the internet works; \
+a firewall may be blocking it.",
+    ),
+    row("Bağlantı kapandı.", "The connection closed."),
+    row(
+        "Karşı taraftan anlaşılamayan veri geldi; bağlantı kapatıldı.",
+        "Data that could not be understood came from the other side; the connection was closed.",
+    ),
+    row(
+        "İki uygulamanın sürümü uyumsuz. İkiniz de güncel sürümü kullanın.",
+        "The two apps' versions do not match. Both of you should use the current version.",
+    ),
+    row(
+        "Bu davet artık geçerli değil. Yeni bir davet isteyin.",
+        "This invite is no longer valid. Ask for a new invite.",
+    ),
+    row(
+        "Karşı taraf şu anda başka bir görüşmede. Biraz sonra yeniden deneyin.",
+        "The other side is in another call right now. Try again a little later.",
+    ),
+    row(
+        "Karşı taraf bağlantıyı kabul etmedi. Davet kodunu kontrol edin.",
+        "The other side did not accept the connection. Check the invite code.",
+    ),
+    row(
+        "Davet kodu geçersiz. Kodu eksiksiz kopyaladığınızdan emin olun.",
+        "The invite code is not valid. Make sure you copied the whole code.",
+    ),
+    row(
+        "Karşı tarafın kimliği beklenenden farklı. Güvenlik için bağlantı kurulmadı.",
+        "The other side's identity is not the expected one. For safety, no connection was made.",
+    ),
+    row("Bağlantı kurulamadı.", "The connection could not be made."),
+];
+
+/// An engine text as this build shows it in `lang`. Windows + Turkish: the key itself, byte
+/// for byte. macOS: the texts that name Windows (or its record file) get their macOS variant.
+/// A text missing from the table (none today; tested) is shown as the engine gave it.
+pub fn engine_text(lang: Lang, c: Caps, m: &'static str) -> &'static str {
+    if lang == Lang::Tr && c.windows_texts {
+        return m;
+    }
+    match ENGINE.iter().find(|r| r.text.tr == m) {
+        Some(r) => {
+            let text = if c.windows_texts {
+                r.text
+            } else {
+                r.mac.unwrap_or(r.text)
+            };
+            text.get(lang)
+        }
+        None => m,
+    }
+}
+
+/// Every app text of this table (completeness against this file's source is tested).
+#[cfg(test)]
+pub const ALL: &[Text] = &[
+    PAGE_CALL,
+    PAGE_SETTINGS,
+    PAGE_TRUST,
+    PAGE_STATS,
+    PAGE_DIAG,
+    BEFORE_YOU_START,
+    UNDERSTOOD_CONTINUE,
+    CANCEL,
+    FIREWALL_NOTE,
+    MAC_FIRST_USE_NOTE,
+    STATUS_LINE,
+    CONNECTION_LINE,
+    PTT_HELD,
+    PTT_RELEASED,
+    PEER_DEAFENED,
+    PEER_MUTED,
+    PEER_MIC_ON,
+    THIS_ADDRESS,
+    CONNECTING_HINT,
+    SAS_TIMEOUT_HINT,
+    RETRY_NOW,
+    HANGUP_CONNECTING,
+    HANGUP_PROVISIONAL,
+    HANGUP,
+    CREATE_ROOM,
+    INTERNET_ADDR_HINT,
+    JOIN_WITH_INVITE,
+    PASTE,
+    JOIN,
+    CALL_PAIRED_TITLE,
+    PEER_ADDR_HINT,
+    CALL,
+    STORED_ADDRESS_YES,
+    STORED_ADDRESS_NO,
+    CREATE_ADDRESS_CODE,
+    COPY_ADDRESS_CODE,
+    USE_ADDRESS_CODE,
+    INVITE_READY,
+    COPY_INVITE,
+    INVITE_PREPARING,
+    RESPONSE_PROMPT,
+    ENTER_RESPONSE,
+    CLOSE_ROOM,
+    RESPONSE_OUT_HINT,
+    COPY_RESPONSE,
+    RESPONSE_HAS_ADDRESS,
+    STUN_LABEL,
+    SAS_PREPARING,
+    SAS_TITLE,
+    SAS_COMPARE,
+    SAS_REPLACES,
+    SAS_PEER_CONFIRMED,
+    SAS_SAME,
+    SAS_DIFFERENT,
+    MIC_STATE_OFF,
+    MIC_STATE_ON,
+    MIC_STATE_APPLYING,
+    MUTE_UNCONFIRMED,
+    DEAFENED_STATE,
+    UNMUTE,
+    MUTE,
+    UNDEAFEN,
+    DEAFEN,
+    AUDIO_DEVICE_NOT_RUNNING,
+    MIC_TEST_TITLE,
+    LOOPBACK_LABEL,
+    STOP_TEST,
+    START_TEST,
+    TIME_LEFT,
+    PRIVACY_NOTE,
+    LOOPBACK_HINT,
+    AB_HINT,
+    BLOCKED_IN_CALL,
+    PHASE_STARTING,
+    PHASE_RUNNING,
+    PHASE_TIME_UP,
+    PHASE_STOPPED,
+    PHASE_NO_BACKEND,
+    PHASE_FAILED,
+    CAPTURE_FAILED_WINDOWS,
+    CAPTURE_FAILED_MAC,
+    NO_LOOPBACK,
+    METER_ME_MUTED,
+    METER_ME_BLOCKED,
+    METER_ME_TALKING,
+    METER_ME_SILENT,
+    METER_PEER_TALKING,
+    METER_PEER_SILENT,
+    METER_TEST_SOUND,
+    METER_TEST_SILENT,
+    SECTION_DEVICES,
+    SECTION_QUALITY,
+    SECTION_KEYS,
+    SECTION_NETWORK,
+    SECTION_WINDOW,
+    LANGUAGE_LABEL,
+    LANG_AUTO,
+    ADAPTIVE_LABEL,
+    PORT_LABEL,
+    NO_UPNP,
+    CLOSE_TO_TRAY_LABEL,
+    START_HIDDEN_LABEL,
+    HIDE_NOW,
+    MIC_LABEL,
+    SPEAKER_LABEL,
+    REFRESH_DEVICES,
+    LIST_DEVICES,
+    LISTING,
+    DEVICES_FAILED,
+    PTT_LABEL,
+    KEY_UNASSIGNED,
+    PRESS_A_KEY,
+    ASSIGN_KEY,
+    REMOVE_KEY,
+    MODE_RAW_LABEL,
+    MODE_STRONG_LABEL,
+    MODE_LIGHT_LABEL,
+    MODE_RAW_HINT,
+    MODE_STRONG_HINT,
+    MODE_LIGHT_HINT,
+    NOT_YET_HIGH,
+    NOT_YET_ECHO,
+    NOT_YET_RX,
+    STANDBY_LABEL,
+    STANDBY_EXPLAIN,
+    STANDBY_EXPLAIN_MAC,
+    LOAD_SANITIZED,
+    LOAD_NS_RESET,
+    LOAD_TOO_NEW,
+    LOAD_INVALID,
+    LOAD_UNREADABLE,
+    SAVE_BLOCKED,
+    PORT_INVALID,
+    RESTART_NOTE,
+    AUTOSTART_LABEL,
+    AUTOSTART_LABEL_MAC,
+    AUTOSTART_OTHER,
+    AUTOSTART_UNREADABLE,
+    AUTOSTART_CHANGE_FAILED,
+    AUTOSTART_HINT,
+    STUN_CONSENT,
+    STUN_SERVER_INVALID,
+    FOLLOW_DEFAULT_WINDOWS,
+    FOLLOW_DEFAULT_MAC,
+    DEVICE_MISSING,
+    DEVICE_SELECTED,
+    DEVICE_UNNAMED,
+    DEVICE_IS_DEFAULT,
+    MISSING_WARNING_WINDOWS,
+    MISSING_WARNING_MAC,
+    NO_MIC_WINDOWS,
+    NO_MIC_MAC,
+    NO_SPEAKER,
+    SLOT_PTT,
+    SLOT_MUTE,
+    SLOT_DEAFEN,
+    REFUSE_LEFT_RIGHT,
+    REFUSE_KEY,
+    REFUSE_WIN,
+    MOVED_FROM_OTHER,
+    PTT_NEEDS_KEY,
+    KEY_TIMEOUT,
+    KEY_MOUSE_MIDDLE,
+    KEY_MOUSE_SIDE1,
+    KEY_MOUSE_SIDE2,
+    KEY_MOUSE_N,
+    KEY_SPACE,
+    KEY_BACKSPACE,
+    KEY_LEFT,
+    KEY_UP,
+    KEY_RIGHT,
+    KEY_DOWN,
+    KEY_LSHIFT,
+    KEY_RSHIFT,
+    KEY_LCTRL,
+    KEY_RCTRL,
+    KEY_LALT,
+    KEY_RALT,
+    KEY_OTHER,
+    STATE_IDLE,
+    STATE_LISTENING,
+    STATE_CONNECTING,
+    STATE_AUTHENTICATING,
+    STATE_PROVISIONAL,
+    STATE_CONNECTED,
+    STATE_RECONNECTING,
+    STATE_NEW_INVITE,
+    STATE_RINGING_IN,
+    STATE_RINGING_OUT,
+    INCOMING_CALL,
+    CALLER_RINGING,
+    STANDBY_ON,
+    ACCEPT_LABEL,
+    REJECT_LABEL,
+    RECONNECTING,
+    NEW_INVITE_GUIDE_PAIRED,
+    NEW_INVITE_GUIDE_UNPAIRED,
+    INVITE_HAS_ADDRESS,
+    ADDRESS_CODE_HINT,
+    ADDRESS_CODE_HAS_ADDRESS,
+    BUSY,
+    START_FAILED,
+    HOTKEYS_NOT_APPLIED,
+    ADDRESS_FORMAT,
+    PAIRED_DONE,
+    CLIPBOARD_UNAVAILABLE,
+    CLIPBOARD_EMPTY,
+    NOT_IN_MAC_TRIAL,
+    HOTKEYS_NOT_STARTED,
+    COPIED_WINDOWS,
+    COPIED_MAC,
+    HELP_MAC_PERMISSIONS,
+    HELP_MAC_KEYCHAIN,
+    HELP_MAC_TRIAL,
+    AUDIO_STREAM_LOST_MAC,
+    BLUETOOTH,
+    HOTKEYS_FAILED,
+    PTT_UNAVAILABLE,
+    PTT_NOT_IN_MAC_TRIAL,
+    ELEVATED_PTT,
+    AUDIO_STREAM_LOST,
+    NS_FALLBACK,
+    SAVE_FAILED,
+    OWN_CODE_LAN_ONLY,
+    STUN_FAILED,
+    PORT_FALLBACK,
+    DIAG_PORT_MAPPED_DIFFERS,
+    HELP_FIREWALL,
+    HELP_SMART_APP_CONTROL,
+    HELP_ELEVATED_GAME,
+    FINGERPRINTS_TITLE,
+    FINGERPRINT_HINT,
+    THIS_COMPUTER,
+    PAIRED_SIBLING,
+    NOT_PAIRED_YET,
+    FINGERPRINTS_LATER,
+    TRUST_ONLY_OUTSIDE_CALL,
+    FORGET_TITLE,
+    RENEW_TITLE,
+    FORGET_BODY,
+    RENEW_BODY,
+    FORGET_CONFIRM,
+    RENEW_CONFIRM,
+    RENEWED_FINGERPRINT,
+    RENEWED_NOTE,
+    SAS_READ_FIRST,
+    SAS_SENT,
+    SAS_CHANGED,
+    STATS_HINT,
+    HELP_TITLE,
+    RTT_LABEL,
+    MODE_LAN,
+    MODE_DIRECT_V4,
+    MODE_IPV6,
+    MODE_PUNCHED,
+    MODE_OVERLAY,
+    ON,
+    OFF,
+    ADAPT_ON,
+    STAT_MODE,
+    STAT_JITTER,
+    STAT_RX_LOSS,
+    STAT_TX_LOSS,
+    STAT_WIRE_TX,
+    STAT_WIRE_RX,
+    STAT_BITRATE,
+    STAT_JITTER_BUFFER,
+    STAT_PLC,
+    STAT_LATE,
+    STAT_TX_MISS,
+    STAT_RX_MISS,
+    STAT_TX_DROPPED,
+    STAT_RESTARTS,
+    STAT_ADAPT,
+    DROPPED_EVENTS,
+    YES,
+    NO,
+    HK_NOT_RUNNING,
+    HK_NONE,
+    HK_FAILED,
+    HK_OK,
+    LN_OK,
+    LN_MISSING,
+    LN_SANITIZED,
+    LN_NS_RESET,
+    LN_TOO_NEW,
+    LN_INVALID,
+    LN_TOO_LARGE,
+    LN_UNREADABLE,
+    DIAG_HOTKEYS,
+    DIAG_ELEVATED,
+    DIAG_PTT_MODE,
+    DIAG_PTT_SENDING,
+    DIAG_REL_WATCHDOG,
+    DIAG_REL_DESKTOP,
+    DIAG_REL_SESSION,
+    DIAG_REL_ELEVATED,
+    DIAG_REL_REG_FAILED,
+    DIAG_REL_REBIND,
+    DIAG_TRAY,
+    DIAG_SETTINGS_FILE,
+    DIAG_LAST_SAVE,
+    DIAG_SAVE_FAILED,
+    DIAG_SAVE_OK,
+    AUDIO_FAILED_MAC,
+    STORE_FAILED_MAC,
+    PEER_INVITE_LAN_ONLY_MAC,
+    RESPONSE_LAN_ONLY_MAC,
+    TRAY_SHOW,
+    TRAY_DEAFEN,
+    TRAY_QUIT,
+];
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::super::caps::{MAC_TRIAL, WINDOWS};
+    use super::*;
+
+    const TURKISH_LETTERS: &[char] = &['ç', 'ğ', 'ı', 'ö', 'ş', 'ü', 'Ç', 'Ğ', 'İ', 'Ö', 'Ş', 'Ü'];
+
+    fn has_turkish_letter(s: &str) -> bool {
+        s.chars().any(|c| TURKISH_LETTERS.contains(&c))
+    }
+
+    /// `{name}` placeholders of a text, sorted.
+    fn placeholders(s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = s;
+        while let Some(i) = rest.find('{') {
+            let after = &rest[i + 1..];
+            match after.find('}') {
+                Some(j) => {
+                    let name = &after[..j];
+                    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    {
+                        out.push(name);
+                    }
+                    rest = &after[j + 1..];
+                }
+                None => break,
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Every `pub const NAME: Text` of this file's non-test part is in [`ALL`] exactly once.
+    #[test]
+    fn all_lists_every_text_of_the_table() {
+        let src = include_str!("i18n.rs");
+        // rustfmt may break a long declaration after `=`.
+        let body = src
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .unwrap()
+            .replace(": Text =\n    t(", ": Text = t(");
+        let mut declared: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("pub const "))
+            .filter_map(|l| {
+                l.strip_suffix(": Text = t(")
+                    .or_else(|| l.split_once(": Text = t(\"").map(|(name, _)| name))
+            })
+            .collect();
+        declared.sort_unstable();
+        let n = declared.len();
+        declared.dedup();
+        assert_eq!(declared.len(), n, "duplicate names");
+        assert!(n > 250, "{n}");
+        assert_eq!(
+            n,
+            ALL.len(),
+            "a Text constant is missing from ALL (or listed twice)"
+        );
+        // The entries are distinct values (no constant listed twice by mistake).
+        for (i, a) in ALL.iter().enumerate() {
+            for b in &ALL[i + 1..] {
+                assert_ne!(a, b, "{a:?} listed twice or two equal constants");
+            }
+        }
+    }
+
+    /// No empty text; English never contains a Turkish letter and differs from the Turkish;
+    /// both languages carry the same placeholders.
+    #[test]
+    fn every_table_text_is_translated() {
+        for x in ALL {
+            assert!(!x.tr.trim().is_empty(), "{x:?}");
+            assert!(!x.en.trim().is_empty(), "{x:?}");
+            assert!(
+                !has_turkish_letter(x.en),
+                "Turkish letter in English: {}",
+                x.en
+            );
+            assert_ne!(x.tr, x.en, "not translated: {}", x.tr);
+            assert_eq!(placeholders(x.tr), placeholders(x.en), "{x:?}");
+            // No leftover source indentation inside an English text.
+            assert!(!x.en.contains("  "), "double space: {}", x.en);
+        }
+        for e in [ENDONYM_TR, ENDONYM_EN] {
+            assert!(!e.is_empty());
+        }
+    }
+
+    /// Every engine text (`text::ALL`) and every network error text has a row; every row's
+    /// English is a real translation.
+    #[test]
+    fn every_engine_text_has_an_english_row() {
+        for m in et::ALL {
+            let rows: Vec<_> = ENGINE.iter().filter(|r| r.text.tr == *m).collect();
+            assert_eq!(rows.len(), 1, "missing or duplicate row: {m}");
+        }
+        for (i, r) in ENGINE.iter().enumerate() {
+            for o in &ENGINE[i + 1..] {
+                assert_ne!(r.text.tr, o.text.tr, "duplicate key");
+            }
+            for x in [Some(r.text), r.mac].into_iter().flatten() {
+                assert!(!x.en.trim().is_empty(), "{x:?}");
+                assert!(!x.tr.trim().is_empty(), "{x:?}");
+                assert_ne!(x.tr, x.en, "{}", x.tr);
+                assert!(!has_turkish_letter(x.en), "{}", x.en);
+                assert!(!x.en.contains("  "), "double space: {}", x.en);
+                assert_eq!(placeholders(x.tr), placeholders(x.en));
+            }
+        }
+        for m in et::ALL {
+            for lang in [Lang::Tr, Lang::En] {
+                for c in [WINDOWS, MAC_TRIAL] {
+                    let s = engine_text(lang, c, m);
+                    assert!(!s.is_empty());
+                    if lang == Lang::En {
+                        assert!(!has_turkish_letter(s), "{s}");
+                        assert_ne!(s, *m);
+                    }
+                    if c == MAC_TRIAL {
+                        assert!(!s.contains("Windows"), "{s}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The texts the engine builds from a `NetError` (`net_error_text`, `join_error_text`,
+    /// `describe_net_error`) are all rows of the table.
+    #[test]
+    fn every_network_error_text_has_a_row() {
+        use sv_core::net::CloseCode;
+        use sv_core::net::control::AuthResultCode;
+        use sv_engine::controller::describe_net_error;
+        use sv_engine::session::{join_error_text, net_error_text};
+        use sv_net::error::NetError;
+        let codes = [
+            AuthResultCode::Accepted,
+            AuthResultCode::InviteAlreadyUsed,
+            AuthResultCode::InviteExpired,
+            AuthResultCode::InviteRevoked,
+            AuthResultCode::AuthFailed,
+            AuthResultCode::VersionMismatch,
+            AuthResultCode::Busy,
+        ];
+        let mut all = vec![
+            NetError::Crypto,
+            NetError::Config,
+            NetError::Io(std::io::ErrorKind::AddrInUse),
+            NetError::ConnectFailed,
+            NetError::Closed(None),
+            NetError::Closed(Some(CloseCode::Normal)),
+            NetError::Timeout,
+            NetError::Wire(sv_core::error::WireError::TooShort),
+            NetError::ProtocolViolation,
+            NetError::VersionMismatch,
+            NetError::InvalidInvite,
+            NetError::InviteExpired,
+            NetError::EndpointClosed,
+            NetError::PeerKeyMismatch,
+            NetError::RejectedByPeer,
+            NetError::InvalidResponse,
+            NetError::StunDisabled,
+            NetError::StunFailed,
+        ];
+        all.extend(codes.map(NetError::AuthRejected));
+        for e in all {
+            for m in [
+                net_error_text(&e),
+                join_error_text(&e),
+                describe_net_error(&e),
+            ] {
+                assert!(
+                    ENGINE.iter().any(|r| r.text.tr == m),
+                    "{e:?}: no row for {m}"
+                );
+                assert!(
+                    !has_turkish_letter(engine_text(Lang::En, WINDOWS, m)),
+                    "{m}"
+                );
+            }
+        }
+    }
+
+    /// Windows + Turkish shows the engine's own bytes; macOS gets its variants; English never
+    /// falls back to Turkish.
+    #[test]
+    fn engine_text_per_language_and_build() {
+        for m in et::ALL {
+            assert!(core::ptr::eq(engine_text(Lang::Tr, WINDOWS, m), *m));
+        }
+        assert_eq!(
+            engine_text(Lang::Tr, MAC_TRIAL, et::AUDIO_FAILED),
+            AUDIO_FAILED_MAC.tr
+        );
+        assert_eq!(
+            engine_text(Lang::En, MAC_TRIAL, et::AUDIO_FAILED),
+            AUDIO_FAILED_MAC.en
+        );
+        assert_eq!(
+            engine_text(Lang::Tr, MAC_TRIAL, et::STORE_FAILED),
+            STORE_FAILED_MAC.tr
+        );
+        assert_eq!(
+            engine_text(Lang::Tr, MAC_TRIAL, et::RESPONSE_ACCEPTED),
+            et::RESPONSE_ACCEPTED
+        );
+        assert_eq!(
+            engine_text(Lang::En, WINDOWS, et::RESPONSE_ACCEPTED),
+            "Reply code received; calling the other side."
+        );
+        // The macOS variants say the same with the neutral firewall wording.
+        for (w, m) in [
+            (et::PEER_INVITE_LAN_ONLY, PEER_INVITE_LAN_ONLY_MAC),
+            (et::RESPONSE_LAN_ONLY, RESPONSE_LAN_ONLY_MAC),
+        ] {
+            assert_eq!(
+                w.replace("Windows güvenlik duvarı", "güvenlik duvarı"),
+                m.tr
+            );
+            let we = engine_text(Lang::En, WINDOWS, w);
+            assert_eq!(we.replace("the Windows firewall", "the firewall"), m.en);
+        }
+        // Unknown text: shown as given.
+        assert_eq!(engine_text(Lang::En, WINDOWS, "x"), "x");
+        assert_eq!(
+            Message::Engine(et::HUNG_UP).get(Lang::En, WINDOWS),
+            "The call ended."
+        );
+        assert_eq!(Message::App(BUSY).get(Lang::Tr, MAC_TRIAL), BUSY.tr);
+    }
+
+    /// Security wording kept in English: the codes carry the network address and go only to
+    /// the sibling, the words are compared by voice, no call starts audio before accepting, and
+    /// the STUN consent says what the server sees.
+    #[test]
+    fn english_security_texts_keep_their_meaning() {
+        for x in [INVITE_HAS_ADDRESS, ADDRESS_CODE_HAS_ADDRESS] {
+            assert!(x.en.contains("network address (IP)"), "{}", x.en);
+            assert!(x.en.contains("only"), "{}", x.en);
+        }
+        assert!(RESPONSE_HAS_ADDRESS.en.contains("network address"));
+        assert!(SAS_COMPARE.en.contains("BY VOICE"));
+        assert!(SAS_COMPARE.en.contains("All four words"));
+        assert!(SAS_READ_FIRST.en.contains("BY VOICE"));
+        assert!(
+            INCOMING_CALL
+                .en
+                .contains("No audio starts until you accept")
+        );
+        assert!(
+            STANDBY_EXPLAIN
+                .en
+                .contains("no audio starts until you accept")
+        );
+        assert!(
+            STUN_CONSENT
+                .en
+                .contains("only sees your outside IP address and the time")
+        );
+        assert!(STUN_CONSENT.en.contains("no audio goes through it"));
+        assert!(STUN_CONSENT.en.contains("take it back"));
+        assert!(STORED_ADDRESS_YES.tr.contains("Kayıtlı adres var"));
+        for x in [STORED_ADDRESS_YES, STORED_ADDRESS_NO] {
+            for s in [x.tr, x.en] {
+                assert!(!s.chars().any(|c| c.is_ascii_digit()), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn locale_mapping() {
+        for l in [
+            "tr",
+            "tr-TR",
+            "tr_TR",
+            "TR-tr",
+            " tr-TR ",
+            "tr_TR.UTF-8",
+            "tr@x",
+        ] {
+            assert_eq!(lang_from_locale(Some(l)), Lang::Tr, "{l}");
+        }
+        for l in [
+            "en-US",
+            "de-DE",
+            "",
+            "t",
+            "tra",
+            "az-Latn-AZ",
+            "en_GB",
+            "tR-",
+        ] {
+            let want = if l.trim().to_ascii_lowercase().starts_with("tr-") {
+                Lang::Tr
+            } else {
+                Lang::En
+            };
+            assert_eq!(lang_from_locale(Some(l)), want, "{l}");
+        }
+        assert_eq!(lang_from_locale(None), Lang::En);
+        // Windows display language (LANGID).
+        assert_eq!(lang_from_langid(0x041F), Lang::Tr);
+        assert_eq!(lang_from_langid(0x001F), Lang::Tr);
+        assert_eq!(lang_from_langid(0x0409), Lang::En);
+        assert_eq!(lang_from_langid(0x0809), Lang::En);
+        assert_eq!(lang_from_langid(0x0407), Lang::En);
+        assert_eq!(lang_from_langid(0), Lang::En);
+        assert_eq!(
+            lang_from_langid(0xFC1F),
+            Lang::Tr,
+            "sublanguage bits are ignored"
+        );
+        assert_eq!(resolve(UiLanguage::Auto, Lang::Tr), Lang::Tr);
+        assert_eq!(resolve(UiLanguage::Auto, Lang::En), Lang::En);
+        for os in [Lang::Tr, Lang::En] {
+            assert_eq!(resolve(UiLanguage::Tr, os), Lang::Tr);
+            assert_eq!(resolve(UiLanguage::En, os), Lang::En);
+        }
+        let c = language_choices(Lang::En);
+        assert_eq!(
+            c.map(|(l, _)| l),
+            [UiLanguage::Auto, UiLanguage::Tr, UiLanguage::En]
+        );
+        assert_eq!(c[0].1, LANG_AUTO.en);
+        assert_eq!(language_choices(Lang::Tr)[0].1, LANG_AUTO.tr);
+        assert_eq!((c[1].1, c[2].1), ("Türkçe", "English"));
+    }
+
+    #[test]
+    fn fill_templates() {
+        assert_eq!(fill(STATUS_LINE.en, &[("state", "Idle")]), "Status: Idle");
+        assert_eq!(
+            fill(THIS_ADDRESS.tr, &[("ip", "1.2.3.4"), ("port", "5")]),
+            "Bu bilgisayarın adresi: 1.2.3.4:5"
+        );
+        assert_eq!(fill("a {x} b", &[]), "a {x} b");
+        assert_eq!(fill("{x}{x}", &[("x", "{x}")]), "{x}{x}");
+        assert_eq!(fill("open {", &[("x", "1")]), "open {");
+        assert_eq!(fill("ü{n}ş", &[("n", "ç")]), "üçş");
+        // Every template's placeholders are filled in both languages.
+        for x in ALL {
+            for s in [x.tr, x.en] {
+                let names = placeholders(s);
+                let args: Vec<(&str, &str)> = names.iter().map(|n| (*n, "V")).collect();
+                let out = fill(s, &args);
+                assert!(placeholders(&out).is_empty(), "{s}");
+            }
+        }
+    }
+
+    /// Raw string start at `i` (`r"`, `r#"`, `br"`, `br#"` …): index after the opening quote
+    /// and the number of `#`.
+    fn raw_start(c: &[char], i: usize) -> Option<(usize, usize)> {
+        let mut j = i;
+        if c.get(j) == Some(&'b') {
+            j += 1;
+        }
+        if c.get(j) != Some(&'r') {
+            return None;
+        }
+        j += 1;
+        let mut hashes = 0;
+        while c.get(j) == Some(&'#') {
+            hashes += 1;
+            j += 1;
+        }
+        (c.get(j) == Some(&'"')).then_some((j + 1, hashes))
+    }
+
+    /// Strips comments and returns the string literals of Rust source (enough of a lexer for
+    /// this crate: line/block comments, normal/byte/raw strings, char literals, lifetimes).
+    fn string_literals(src: &str) -> Vec<String> {
+        let c: Vec<char> = src.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+        while i < c.len() {
+            let prev = if i > 0 { c[i - 1] } else { ' ' };
+            match c[i] {
+                '/' if c.get(i + 1) == Some(&'/') => {
+                    while i < c.len() && c[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '/' if c.get(i + 1) == Some(&'*') => {
+                    let mut depth = 1;
+                    i += 2;
+                    while i < c.len() && depth > 0 {
+                        if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                'r' | 'b' if !ident(prev) && raw_start(&c, i).is_some() => {
+                    let (mut j, hashes) = raw_start(&c, i).unwrap();
+                    let mut s = String::new();
+                    while j < c.len() {
+                        if c[j] == '"' && (0..hashes).all(|k| c.get(j + 1 + k) == Some(&'#')) {
+                            j += 1 + hashes;
+                            break;
+                        }
+                        s.push(c[j]);
+                        j += 1;
+                    }
+                    out.push(s);
+                    i = j;
+                }
+                '"' => {
+                    let mut j = i + 1;
+                    let mut s = String::new();
+                    while j < c.len() && c[j] != '"' {
+                        if c[j] == '\\' {
+                            s.push(c[j]);
+                            j += 1;
+                        }
+                        if j < c.len() {
+                            s.push(c[j]);
+                        }
+                        j += 1;
+                    }
+                    out.push(s);
+                    i = j + 1;
+                }
+                '\'' => {
+                    // Char literal ('x', '\n', '\''), or a lifetime / label ('a).
+                    if c.get(i + 1) == Some(&'\\') {
+                        let mut j = i + 3;
+                        while j < c.len() && c[j] != '\'' {
+                            j += 1;
+                        }
+                        i = j + 1;
+                    } else if c.get(i + 2) == Some(&'\'') {
+                        out.push(c[i + 1].to_string());
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn lexer_finds_literals_and_skips_comments() {
+        let src = "// \"çok\"\n/* \"ğ\" /* \"ş\" */ */ let a = \"ı\"; let b = r#\"ö\"#; \
+                   let c = 'ü'; let q = '\\''; let d: &'static str = \"x\\\"ş\"; fn f<'a>() {} // ç\n\
+                   let e = b\"z\"; let f = br\"y\"; let g = r\"\\\";";
+        let l = string_literals(src);
+        assert_eq!(l, ["ı", "ö", "ü", "x\\\"ş", "z", "y", "\\"]);
+    }
+
+    /// The scan the task asks for: no string literal with a Turkish letter is left in `ui.rs`,
+    /// `app.rs` or the non-test part of the `vm` modules (comments do not count).
+    #[test]
+    fn no_turkish_string_literals_left_in_ui_app_and_vm() {
+        let files: [(&str, &str); 17] = [
+            ("ui.rs", include_str!("../ui.rs")),
+            ("app.rs", include_str!("../app.rs")),
+            ("vm/mod.rs", include_str!("mod.rs")),
+            ("vm/beep.rs", include_str!("beep.rs")),
+            ("vm/caps.rs", include_str!("caps.rs")),
+            ("vm/confirm.rs", include_str!("confirm.rs")),
+            ("vm/connection.rs", include_str!("connection.rs")),
+            ("vm/devices.rs", include_str!("devices.rs")),
+            ("vm/diag.rs", include_str!("diag.rs")),
+            ("vm/format.rs", include_str!("format.rs")),
+            ("vm/hotkey.rs", include_str!("hotkey.rs")),
+            ("vm/meter.rs", include_str!("meter.rs")),
+            ("vm/mic_test.rs", include_str!("mic_test.rs")),
+            ("vm/repaint.rs", include_str!("repaint.rs")),
+            ("vm/sas.rs", include_str!("sas.rs")),
+            ("vm/settings.rs", include_str!("settings.rs")),
+            ("vm/warnings.rs", include_str!("warnings.rs")),
+        ];
+        let mut found = Vec::new();
+        for (name, src) in files {
+            let body = src.split("\n#[cfg(test)]\n").next().unwrap();
+            for s in string_literals(body) {
+                if has_turkish_letter(&s) {
+                    found.push(format!("{name}: {s}"));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        // The scan does see literals (guards against a lexer that finds nothing).
+        assert!(!string_literals(include_str!("../ui.rs")).is_empty());
+    }
+}

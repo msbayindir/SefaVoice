@@ -531,6 +531,67 @@ pub mod text {
     /// T016-A, host: yanıt kodunda yalnız ev içi adres var ve ulaşılamadı
     /// ([`RESPONSE_UNREACHABLE`] yerine; oda açık kalır).
     pub const RESPONSE_LAN_ONLY: &str = "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Oda açık. Aynı evdeyseniz Windows güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.";
+
+    /// T019: every text above, so the app's translation table can be checked against it
+    /// (the texts stay the stable keys; the engine knows no language). Completeness is checked
+    /// against this module's source (`tests::text_all_is_complete`).
+    pub const ALL: &[&str] = &[
+        INVITE_USED,
+        INVITE_EXPIRED,
+        INVITE_NOT_OPEN,
+        KEY_MISMATCH,
+        FIREWALL,
+        OWN_INVITE,
+        NO_CANDIDATES,
+        NOT_PAIRED,
+        BUSY_LOCAL,
+        PEER_REJECTED_SAS,
+        LOCAL_REJECTED_SAS,
+        PROVISIONAL_TIMEOUT,
+        PROVISIONAL_CLOSED,
+        PIN_FAILED,
+        HUNG_UP,
+        PEER_HUNG_UP,
+        PEER_UNPAIRED,
+        LINK_LOST,
+        ROOM_EXPIRED,
+        NEW_INVITE_REQUIRED,
+        PEER_FORGOTTEN,
+        IDENTITY_RENEWED,
+        RESTART_REQUIRED,
+        STORE_FAILED,
+        UNSUPPORTED,
+        RESPONSE_INVALID,
+        RESPONSE_NO_ROOM,
+        RESPONSE_ACCEPTED,
+        RESPONSE_UNREACHABLE,
+        WAITING_FOR_HOST,
+        AUDIO_FAILED,
+        WAITING_FOR_PEER,
+        PROTOCOL,
+        INTERNAL_ADDRESS_WARNING,
+        ADDRESS_INVALID,
+        ADDRESS_UNUSABLE,
+        ADDRESS_PORT_ZERO,
+        PEER_INVITE_LAN_ONLY_WAIT,
+        PEER_INVITE_LAN_ONLY,
+        PEER_REJECTED_CALL,
+        NO_ANSWER,
+        MISSED_CALL,
+        YOU_REJECTED,
+        CALL_CANCELLED,
+        ADDRESS_CODE_INVALID,
+        ADDRESS_CODE_IS_INVITE,
+        ADDRESS_CODE_IS_RESPONSE,
+        ADDRESS_CODE_WRONG_FIELD,
+        ADDRESS_CODE_OWN,
+        ADDRESS_CODE_NO_USABLE,
+        ADDRESS_CODE_ACCEPTED,
+        ADDRESS_CODE_LAN_ONLY,
+        ADDRESS_CODE_STUN_FAILED,
+        ADDRESS_CODE_FAILED,
+        RESPONSE_LAN_ONLY,
+    ];
 }
 
 // ---------------------------------------------------------------------------
@@ -6034,6 +6095,40 @@ fn run_loop(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// T019: `text::ALL` names exactly the `pub const …: &str` items of the `text` module
+    /// (read from this file's source), each once, and holds no duplicate or empty text.
+    #[test]
+    fn text_all_is_complete() {
+        let src = include_str!("session.rs");
+        let start = src.find("\npub mod text {\n").unwrap();
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let consts: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("pub const "))
+            .filter_map(|l| l.split_once(": &str"))
+            .map(|(name, _)| name.trim())
+            .collect();
+        let list = &body[body.find("pub const ALL: &[&str] = &[").unwrap()..];
+        let list = &list[list.find('[').unwrap() + 1..];
+        let list = &list[list.find('[').unwrap() + 1..list.find("];").unwrap()];
+        let listed: Vec<&str> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect();
+        assert!(consts.len() > 50, "{consts:?}");
+        assert_eq!(consts.len(), text::ALL.len(), "text::ALL is not complete");
+        let mut a = consts.clone();
+        let mut b = listed.clone();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "text::ALL names differ from the module's constants");
+        let distinct: HashSet<&str> = text::ALL.iter().copied().collect();
+        assert_eq!(distinct.len(), text::ALL.len(), "duplicate text");
+        assert!(text::ALL.iter().all(|t| !t.trim().is_empty()));
+    }
 
     /// T010-B DÜŞÜK-E (DÜŞÜK-7 kanıtı): `CancelDials` yalnız arama görevlerini iptal eder;
     /// davet üretimi (burada yanıtsız yerel STUN sunucusu yüzünden ~3,5 s süren) sürer ve

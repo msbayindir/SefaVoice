@@ -3,8 +3,11 @@
 //! - Created and pumped on the platform thread (S3 / ADR-007 Ek A: the tray and the message
 //!   pump live on the platform thread; the eframe window is hidden, not destroyed, and the app
 //!   stops requesting repaints while hidden).
-//! - Menu: Göster (show), Sustur (mute, check), Sağırlaştır (deafen, check), Çıkış (quit).
-//!   Left click on the icon = show. The status icon colour follows mute/deafen.
+//! - Menu: show, mute (check), deafen (check), quit. Left click on the icon = show. The status
+//!   icon colour follows mute/deafen.
+//! - T019: the four menu texts come from the app ([`set_labels`], in the app's language, before
+//!   the platform thread starts); this crate knows no language. Without them the previous
+//!   Turkish texts are used. The texts are fixed when the icon is created (language at launch).
 //! - `tray-icon`/`muda` event handlers are process-global; they only post a small command code
 //!   to the platform window and return.
 //!
@@ -61,6 +64,45 @@ impl TrayItem {
             _ => None,
         }
     }
+}
+
+/// Menu texts, given by the app (this crate does not choose a language).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayLabels {
+    /// "Show the window".
+    pub show: String,
+    /// "Mute" (check item).
+    pub mute: String,
+    /// "Deafen" (check item).
+    pub deafen: String,
+    /// "Quit".
+    pub quit: String,
+}
+
+impl Default for TrayLabels {
+    /// The texts used before T019 (Turkish).
+    fn default() -> Self {
+        Self {
+            show: "Göster".to_owned(),
+            mute: "Sustur".to_owned(),
+            deafen: "Sağırlaştır".to_owned(),
+            quit: "Çıkış".to_owned(),
+        }
+    }
+}
+
+static LABELS: std::sync::OnceLock<TrayLabels> = std::sync::OnceLock::new();
+
+/// Sets the menu texts for the icon created later in this process (call before the platform
+/// thread starts). Only the first call counts; `false` if texts were already set.
+pub fn set_labels(labels: TrayLabels) -> bool {
+    LABELS.set(labels).is_ok()
+}
+
+/// Texts for a new icon: the app's, else the defaults.
+#[cfg(any(windows, test))]
+fn labels() -> TrayLabels {
+    LABELS.get().cloned().unwrap_or_default()
 }
 
 /// Icon state.
@@ -120,7 +162,7 @@ mod win {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-    use super::{ICON_SIZE, TrayItem, TrayState, icon_rgba};
+    use super::{ICON_SIZE, TrayItem, TrayState, icon_rgba, labels};
     use crate::message_window::WM_SV_TRAY;
 
     /// Live tray icon (platform thread only).
@@ -152,17 +194,18 @@ mod win {
         /// Creates the icon; events are posted to `hwnd` as `WM_SV_TRAY(wparam = code)`.
         pub(crate) fn create(hwnd: HWND) -> Option<Self> {
             let menu = Menu::new();
-            let show = MenuItem::with_id(TrayItem::Show.id(), "Göster", true, None);
+            let text = labels();
+            let show = MenuItem::with_id(TrayItem::Show.id(), &text.show, true, None);
             let mute =
-                CheckMenuItem::with_id(TrayItem::ToggleMute.id(), "Sustur", true, false, None);
+                CheckMenuItem::with_id(TrayItem::ToggleMute.id(), &text.mute, true, false, None);
             let deafen = CheckMenuItem::with_id(
                 TrayItem::ToggleDeafen.id(),
-                "Sağırlaştır",
+                &text.deafen,
                 true,
                 false,
                 None,
             );
-            let quit = MenuItem::with_id(TrayItem::Quit.id(), "Çıkış", true, None);
+            let quit = MenuItem::with_id(TrayItem::Quit.id(), &text.quit, true, None);
             menu.append(&show).ok()?;
             menu.append(&mute).ok()?;
             menu.append(&deafen).ok()?;
@@ -239,6 +282,29 @@ mod tests {
         assert_eq!(TrayItem::from_id("sv.other"), None);
         assert_eq!(TrayItem::from_code(0), None);
         assert_eq!(TrayItem::from_code(99), None);
+    }
+
+    /// T019: defaults are the old Turkish texts; the app's texts are taken once.
+    #[test]
+    fn labels_from_the_app_are_set_once() {
+        let d = TrayLabels::default();
+        assert_eq!(
+            [d.show.as_str(), &d.mute, &d.deafen, &d.quit],
+            ["Göster", "Sustur", "Sağırlaştır", "Çıkış"]
+        );
+        let en = TrayLabels {
+            show: "Show".into(),
+            mute: "Mute".into(),
+            deafen: "Deafen".into(),
+            quit: "Quit".into(),
+        };
+        // The only test in this binary that sets the process-wide texts.
+        assert!(set_labels(en.clone()));
+        assert!(
+            !set_labels(TrayLabels::default()),
+            "only the first call counts"
+        );
+        assert_eq!(labels(), en);
     }
 
     #[test]
