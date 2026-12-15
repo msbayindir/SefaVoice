@@ -965,6 +965,24 @@ Entegratör kararları:
 | T019-D3 | DÜŞÜK | İngilizce ifade düzeltmeleri; ayrıca STUN onay metni (TR+EN) hazır beklemedeki sorguları anmıyor — onay metni olduğundan eksik söylüyor (T016-B'den beri). | Düzeltme turu 1; Türkçe onay metni de düzeltilecek (platforma göre). |
 | T019-D4 | DÜŞÜK | `USE_ADDRESS_CODE` TR "yapıştır" / EN "Use"; "Kardeşimi ara" yönlendirmesi eski. | T017. |
 
-### Düzeltme turu 1 (2026-12-15) — `7623270` (birleştirme `a8a9c86`) — inceleme 2 bekliyor
+### Düzeltme turu 1 (2026-12-15) — `7623270` (birleştirme `a8a9c86`)
 
 T019-Y1: üç kaynak tarama testi satır sonlarını normalleştiriyor; CRLF kanıt testleri eklendi (yazar taranan dosyaları gerçekten CRLF'e çevirip testleri koşturdu: geçti). T019-O1: iki paketleme betiği `README.txt`'yi kopyalıyor, iki `BENIOKU.txt` listeliyor (betikler yerelde ÇALIŞTIRILMADI). T019-D1: `ui.rs`/`app.rs` içinde harf içeren her dize sabiti, 24 girdili açık izin listesi dışında testi düşürüyor. T019-D2: `AuthResultCode` tüketici `match` ile; `NetError` `#[non_exhaustive]` olduğundan kapsamı sv-net kaynağı okunarak denetleniyor (sapma, kabul edildi). T019-D3: STUN onay metni (TR+EN) hazır beklemedeki sorguları anıyor; macOS çeşitlemesi ağ değişimi cümlesini içermiyor; İngilizce ifade düzeltmeleri. Yazarın bildirdiği (Linux): `fmt` 0; `clippy -D warnings` 0 (Linux, Windows hedefi `sv-app`+`sv-platform`, macOS hedefi `sv-platform`); `cargo test --workspace --locked` 1046 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0. ÇALIŞTIRILMADI: paketleme betikleri, gerçek Windows CRLF çekimi (CI gösterecek), macOS `sv-app` `clippy`'si, gerçek cihaz.
+
+### İnceleme 2 (2026-12-15, yazardan ayrı `sv-reviewer`): ACCEPT
+
+Kritik/yüksek/orta açık bulgu yok. Fark iddia edilen 9 dosya; `ui.rs`'te tek kod satırı, `session.rs`'te yalnız test. Türkçe metinler onay metni dışında bayt bayt aynı. İncelemecinin bildirdiği (Linux bulut VM): `fmt` 0; `clippy -D warnings` 0; `cargo test --workspace --locked` 1046 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; taranan kaynaklar CRLF'e çevrilerek ilgili testler koşuldu: geçti; `ui.label("Kapat")` mutasyonu artık yakalanıyor.
+
+**CI 49508486386 (`a8a9c86`): üç iş de yeşil.** Windows: 1063 geçti / 0 kaldı / 12 yok sayıldı; çağrı adımları varsayılan/hafif/güçlü/uyarlamalı 2/2 CLEAN; paketleme koştu, pakette `README.txt` var ve SHA256SUMS'taki özeti depodaki dosyayla aynı. macOS arm64: 1110 geçti / 0 kaldı / 14 yok sayıldı; çağrı adımları varsayılan 2/2, hafif 3 denemede 2 CLEAN (bir koşu DIRTY, deadline_miss=0, render_underruns 2/1), güçlü 3 denemede 2 CLEAN (bir koşu deadline_miss=1) — 2/3 kapısı içinde, bu turda ses yolu kodu değişmedi (T008B-D9 ile aynı koşucu zamanlama sorusu; gerçek M1 ölçümü bekliyor); pakette `README.txt` var, özeti eşleşiyor. Supply-chain yeşil.
+
+ÇALIŞTIRILMADI: gerçek Windows/macOS'ta arayüz, dil seçimi, paketler; İngilizce/Türkçe yeni cümlelerin ana dili konuşan biri tarafından okunması; `cargo deny`/`audit` yerelde (CI geçti).
+
+**Karar: T019 adım 1 ACCEPTED (kısmi)** — elle deneme kullanıcıda. Ertelenenler (T017 turuna eklendi):
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T019-D5 | DÜŞÜK | STUN onay metni (TR+EN, iki platform) "adres kodu oluştururken" de sorgu yapıldığını anmıyor (T016-C'den beri). | T017 turunda düzeltilecek. |
+| T019-D6 | DÜŞÜK | Harf taraması yalnız `ui.rs`/`app.rs`'i kapsıyor; `vm/*` içindeki ASCII Türkçe kelime yakalanmaz. | T017 turunda. |
+| T019-D7 | DÜŞÜK | İki kaynak satırı 100 karakteri aşıyor (dize sabiti). | T017 turunda. |
+| T019-D4 | DÜŞÜK | (önceki) `USE_ADDRESS_CODE` TR/EN farkı; "Kardeşimi ara" yönlendirmesi. | T017. |
+| — | not | Tepsi menüsü dili yalnız açılışta alır; canlı değişim `message_window.rs` ister. | Sonraya. |
