@@ -2152,7 +2152,7 @@ fn v1_record_is_upgraded_on_first_address_write() {
     let _p = connected(&mut r, BIG_PEER, true);
     let b = blob(&st);
     assert_eq!(b.len(), sv_secrets::store::RECORD_LEN);
-    assert_eq!(b[4], 2);
+    assert_eq!(b[4], sv_secrets::store::RECORD_VERSION);
     let rec = st.load().unwrap().unwrap();
     assert_eq!(rec.identity_seed().expose(), &[7u8; 32]);
     assert_eq!(rec.peer().unwrap().public_key.as_bytes(), &[BIG_PEER; 32]);
@@ -2912,7 +2912,10 @@ fn joiner_pairing_stores_invite_address_before_incoming_source() {
     p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
     r.tick();
     assert_eq!(r.s.state(), SessionState::Connected);
-    assert_eq!(stored(st.as_ref()), vec![addr(), nat_src]);
+    // T016-B (T016-D3 kalanı): listenin başında yalnız el sıkışmasıyla kanıtlanmış adres
+    // durabilir; davetteki adres kanıtsızdır, gelen bacağın kaynağı kanıtlıdır. Davet adresi
+    // korunur (O3: kayıttan atılmaz).
+    assert_eq!(stored(st.as_ref()), vec![nat_src, addr()]);
 }
 
 /// O3, host: yanıt kodundaki adres kararlıdır; katılımcının (gelen) bacağının kaynak adresi
@@ -2941,7 +2944,8 @@ fn host_pairing_stores_response_address_before_incoming_source() {
     p.push(TransportEvent::Control(ControlMessage::SasConfirmed));
     r.tick();
     assert_eq!(r.s.state(), SessionState::Connected);
-    assert_eq!(stored(st.as_ref()), vec![joiner_addr, nat_src]);
+    // T016-B: yalnız kanıtlı adres başta (yanıt kodundaki adres kanıtsız; korunur).
+    assert_eq!(stored(st.as_ref()), vec![nat_src, joiner_addr]);
 }
 
 // ---------------------------------------------------------------------------
@@ -3116,8 +3120,9 @@ fn re_pairing_with_new_key_clears_skipped_addresses() {
     r.cmd(SessionCommand::CallPairedPeer);
     let (_, addrs) = pinned_dial_addrs(&r).unwrap();
     assert!(addrs.contains(&sock(x)), "X aranmadı: {addrs:?}");
-    assert_eq!(addrs.first(), Some(&sock(x)));
-    assert_eq!(stored(st.as_ref()), vec![sock(x), nat_src]);
+    // T016-B: kanıtlı (gelen bacağın) adres başta; X kanıtsız ama aranır.
+    assert_eq!(addrs.first(), Some(&nat_src));
+    assert_eq!(stored(st.as_ref()), vec![nat_src, sock(x)]);
     assert_eq!(r.s.skipped_addr_count(), 0);
 }
 
@@ -3592,13 +3597,16 @@ fn incoming_working_address_survives_peer_announcement() {
         ]),
     }));
     r.tick();
+    // T016-D8: gelen bağlantının kaynağı kayıttaki yerinde kalır, eşin duyurdukları yalnız boş
+    // yuvalara; T016-B: baştaki kanıtsız adres (.20) yerine kanıtlı olan (.21, el sıkışması
+    // tamamlandı) başa geçer.
     assert_eq!(
         stored(st.as_ref()),
         vec![
             sock("198.51.100.21:47000"),
+            sock("198.51.100.20:47000"),
             sock("203.0.113.30:47000"),
             sock("203.0.113.31:47000"),
-            sock("198.51.100.20:47000"),
         ]
     );
     // Aynı görüşmede ikinci bir dörtlü bildirim de (60 s sonra yazılır) önceki bildirimi
@@ -3618,9 +3626,9 @@ fn incoming_working_address_survives_peer_announcement() {
         stored(st.as_ref()),
         vec![
             sock("198.51.100.21:47000"),
+            sock("198.51.100.20:47000"),
             sock("203.0.113.40:47000"),
             sock("203.0.113.41:47000"),
-            sock("198.51.100.20:47000"),
         ]
     );
 }
@@ -3805,10 +3813,11 @@ fn reserved_ranges_are_never_learned_or_stored() {
         }));
         r.tick();
         r.advance(Duration::from_secs(61));
-        // Değişiklik yok, yazım yok (kayıttaki eski ayrılmış adres yalnız bellekte atıldı).
+        // Değişiklik yok, yazım yok. (T016-B: bağlanılan adresin kanıt zamanı bağlantıda bir
+        // kez yazıldı; o yazımda kayıttaki eski ayrılmış adres de düştü.)
         assert_eq!(
             stored(st.as_ref()),
-            vec![sock("192.0.2.10:47000"), sock("8.8.4.20:47000")],
+            vec![sock("8.8.4.20:47000")],
             "{chunk:?}"
         );
     }

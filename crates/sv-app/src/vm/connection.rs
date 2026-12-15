@@ -14,7 +14,28 @@ pub const fn state_text(s: SessionState) -> &'static str {
         SessionState::Connected => "Görüşmede",
         SessionState::Reconnecting => "Yeniden bağlanıyor…",
         SessionState::NewInviteRequired => "Yeni davet gerekli",
+        SessionState::Ringing { incoming: true } => "Gelen arama",
+        SessionState::Ringing { incoming: false } => "Çalıyor…",
     }
+}
+
+/// T016-B: incoming call view (callee). No audio flows before "Kabul et".
+pub const INCOMING_CALL: &str = "Eşleşmiş kardeşiniz arıyor. Siz kabul etmeden ses başlamaz.";
+/// T016-B: outgoing call view (caller) while the other side rings.
+pub const CALLER_RINGING: &str = "Çalıyor… Karşı tarafın kabul etmesi bekleniyor.";
+/// T016-B: idle line while standby is active (setting on and paired).
+pub const STANDBY_ON: &str = "Hazır bekleniyor: kardeşiniz arayınca çalar.";
+/// T016-B button labels.
+pub const ACCEPT_LABEL: &str = "Kabul et";
+/// "Reject" button.
+pub const REJECT_LABEL: &str = "Reddet";
+/// "Give up" button (caller while ringing).
+pub const CANCEL_RING_LABEL: &str = "Vazgeç";
+
+/// T016-B: ask for the user's attention (window to front + attention request) only on
+/// *entry* into an incoming ring (one shot per call).
+pub fn incoming_ring_started(prev: SessionState, now: SessionState) -> bool {
+    now == (SessionState::Ringing { incoming: true }) && prev != now
 }
 
 /// Reconnect indicator (only while reconnecting).
@@ -46,6 +67,8 @@ pub struct ConnActions {
     pub hang_up: bool,
     /// Retry now while reconnecting.
     pub reconnect_now: bool,
+    /// T016-B: "Kabul et" / "Reddet" (incoming ring only).
+    pub answer: bool,
     /// Forget peer / renew identity (destructive; confirmed separately).
     pub trust_changes: bool,
     /// Guidance text (`NewInviteRequired`).
@@ -60,7 +83,8 @@ pub const fn actions(state: SessionState, paired: bool, has_session: bool) -> Co
         create_or_join: idle,
         call_paired: idle && (paired || !has_session),
         cancel_invite: matches!(state, SessionState::Listening),
-        // T006 behaviour kept: "İptal" while connecting is a hang-up.
+        // T006 behaviour kept: "İptal" while connecting is a hang-up. T016-B: the caller's
+        // "Vazgeç" while ringing is a hang-up too; the callee answers with accept/reject.
         hang_up: matches!(
             state,
             SessionState::Connecting
@@ -68,8 +92,10 @@ pub const fn actions(state: SessionState, paired: bool, has_session: bool) -> Co
                 | SessionState::ConnectedProvisional
                 | SessionState::Reconnecting
                 | SessionState::Authenticating
+                | SessionState::Ringing { incoming: false }
         ),
         reconnect_now: matches!(state, SessionState::Reconnecting),
+        answer: matches!(state, SessionState::Ringing { incoming: true }),
         trust_changes: idle && has_session,
         guide: if matches!(state, SessionState::NewInviteRequired) {
             Some(if paired {
@@ -109,7 +135,7 @@ mod tests {
     use super::*;
     use sv_core::redact::SecretString;
 
-    const ALL: [SessionState; 8] = [
+    const ALL: [SessionState; 10] = [
         SessionState::Idle,
         SessionState::Listening,
         SessionState::Connecting,
@@ -118,6 +144,8 @@ mod tests {
         SessionState::Connected,
         SessionState::Reconnecting,
         SessionState::NewInviteRequired,
+        SessionState::Ringing { incoming: true },
+        SessionState::Ringing { incoming: false },
     ];
 
     #[test]
@@ -131,7 +159,14 @@ mod tests {
             assert_eq!(a.reconnect_now, s == SessionState::Reconnecting);
             assert_eq!(a.guide.is_some(), s == SessionState::NewInviteRequired);
             assert!(!state_text(s).is_empty());
+            assert!(!(a.answer && (a.hang_up || a.create_or_join)), "{s:?}");
         }
+        // T016-B: the callee answers (accept/reject), the caller can give up; neither can
+        // start a room or another call meanwhile.
+        let callee = actions(SessionState::Ringing { incoming: true }, true, true);
+        assert!(callee.answer && !callee.hang_up && !callee.call_paired);
+        let caller = actions(SessionState::Ringing { incoming: false }, true, true);
+        assert!(caller.hang_up && !caller.answer && !caller.call_paired);
         // Destructive changes never during a call.
         assert!(!actions(SessionState::Connected, true, true).trust_changes);
         assert!(!actions(SessionState::ConnectedProvisional, true, true).trust_changes);
@@ -199,6 +234,24 @@ mod tests {
                 assert_eq!(c.expose(), "SVR1x");
             }
         }
+    }
+
+    /// T016-B: attention only on entry into an incoming ring, never for the caller.
+    #[test]
+    fn attention_only_on_entering_an_incoming_ring() {
+        let ring_in = SessionState::Ringing { incoming: true };
+        for prev in ALL {
+            for now in ALL {
+                assert_eq!(
+                    incoming_ring_started(prev, now),
+                    now == ring_in && prev != ring_in,
+                    "{prev:?} -> {now:?}"
+                );
+            }
+        }
+        assert!(INCOMING_CALL.contains("kabul etmeden ses başlamaz"));
+        assert!(!INCOMING_CALL.contains("Windows"));
+        assert!(!CALLER_RINGING.contains("Windows"));
     }
 
     #[test]

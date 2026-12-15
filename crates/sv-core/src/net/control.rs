@@ -29,6 +29,7 @@
 //! | 0x08 | `KeepLeg` | bağlantı kimliği 16 B |
 //! | 0x09 | `Bye` | neden u8 ([`ByeReason`]) |
 //! | 0x0A | `SasConfirmed` | gövde yok |
+//! | 0x0B | `CallAccepted` | gövde yok (v1.2; yalnız iki uç da [`Capabilities::RING`] bildirdiyse) |
 //!
 //! İki yönlü davet akışındaki **yanıt kodu** (kullanıcının host'a ilettiği kısa metin)
 //! bu tabloda yoktur ve kontrol stream'inde taşınmaz: kullanıcıdan kullanıcıya metindir
@@ -103,8 +104,13 @@ impl Capabilities {
     /// bildirmedikçe oturum tek bacak kuralına (T006) düşer. Eski eşler bilinmeyen biti
     /// korur ve yok sayar; tel biçimi değişmez.
     pub const KEEP_LEG: Self = Self(1 << 3);
+    /// Arama çalar (T016-B; v1.2): sabitlenmiş eşle kurulan bağlantıda ses, iki taraf da
+    /// [`ControlMessage::CallAccepted`] gönderene kadar başlamaz. Biti bildirmeyen eş (v1.1
+    /// ve öncesi) `CallAccepted` almaz ve göndermez: iki uç da biti bildirmedikçe bugünkü
+    /// kural (bağlantı kurulunca ses) geçerlidir.
+    pub const RING: Self = Self(1 << 4);
     /// Bu sürümün tanıdığı tüm bitler.
-    pub const KNOWN: Self = Self(0b1111);
+    pub const KNOWN: Self = Self(0b1_1111);
 
     /// Ham değerden oluşturur (tüm bitler korunur).
     pub const fn from_bits(bits: u32) -> Self {
@@ -201,6 +207,12 @@ pub enum ByeReason {
     /// bırakmadan kapanır (ARCHITECTURE §4 "Eşleşme", T006). Karşı taraf UI'da
     /// "kardeşin kelimeleri onaylamadı" gösterebilir.
     SasRejected,
+    /// T016-B: aranan taraf çalan aramayı reddetti. Yalnız [`Capabilities::RING`] bildiren
+    /// eşe gönderilir.
+    CallRejected,
+    /// T016-B: çalan arama süresinde (45 s) yanıtlanmadı. Yalnız [`Capabilities::RING`]
+    /// bildiren eşe gönderilir.
+    NoAnswer,
 }
 
 impl ByeReason {
@@ -212,6 +224,8 @@ impl ByeReason {
             Self::PeerForgotten => 2,
             Self::IdentityRenewed => 3,
             Self::SasRejected => 4,
+            Self::CallRejected => 5,
+            Self::NoAnswer => 6,
         }
     }
 
@@ -223,6 +237,8 @@ impl ByeReason {
             2 => Self::PeerForgotten,
             3 => Self::IdentityRenewed,
             4 => Self::SasRejected,
+            5 => Self::CallRejected,
+            6 => Self::NoAnswer,
             _ => return None,
         })
     }
@@ -444,6 +460,11 @@ pub enum ControlMessage {
     /// Başka durumda gelirse ya da tekrarlanırsa oturum katmanı bunu tel ihlali sayar.
     /// Kullanıcı reddederse onay gönderilmez; bağlantı `Bye` ile kapanır, iz kalmaz.
     SasConfirmed,
+    /// T016-B (v1.2): gönderen taraf bu sabitlenmiş aramayı kabul etti (arayan: aramayı
+    /// başlatmak kabuldür; aranan: kullanıcı "Kabul et"e bastı). Gövdesizdir. Yalnız iki uç da
+    /// [`Capabilities::RING`] bildirdiyse ve sabitlenmiş kipte gönderilir; ses iki taraf da
+    /// kabul edince başlar. Tekrarı zararsızdır (yok sayılır).
+    CallAccepted,
 }
 
 const KIND_HELLO: u8 = 0x01;
@@ -456,6 +477,7 @@ const KIND_BITRATE_HINT: u8 = 0x07;
 const KIND_KEEP_LEG: u8 = 0x08;
 const KIND_BYE: u8 = 0x09;
 const KIND_SAS_CONFIRMED: u8 = 0x0A;
+const KIND_CALL_ACCEPTED: u8 = 0x0B;
 
 const FAMILY_V4: u8 = 4;
 const FAMILY_V6: u8 = 6;
@@ -474,6 +496,7 @@ impl ControlMessage {
             Self::KeepLeg { .. } => KIND_KEEP_LEG,
             Self::Bye { .. } => KIND_BYE,
             Self::SasConfirmed => KIND_SAS_CONFIRMED,
+            Self::CallAccepted => KIND_CALL_ACCEPTED,
         }
     }
 
@@ -519,7 +542,7 @@ impl ControlMessage {
             }
             Self::KeepLeg { leg } => w.put(leg.as_bytes())?,
             Self::Bye { reason } => w.put_u8(reason.code())?,
-            Self::SasConfirmed => {}
+            Self::SasConfirmed | Self::CallAccepted => {}
         }
         let len = w.position();
         if len > MAX_BODY_LEN {
@@ -617,6 +640,7 @@ impl ControlMessage {
                 Self::Bye { reason }
             }
             KIND_SAS_CONFIRMED => Self::SasConfirmed,
+            KIND_CALL_ACCEPTED => Self::CallAccepted,
             other => return Err(WireError::UnknownKind(other)),
         };
         r.finish()?;
@@ -749,6 +773,7 @@ mod tests {
                 reason: ByeReason::PeerForgotten,
             },
             ControlMessage::SasConfirmed,
+            ControlMessage::CallAccepted,
         ]
     }
 
@@ -799,6 +824,8 @@ mod tests {
             (ByeReason::PeerForgotten, 2),
             (ByeReason::IdentityRenewed, 3),
             (ByeReason::SasRejected, 4),
+            (ByeReason::CallRejected, 5),
+            (ByeReason::NoAnswer, 6),
         ];
         for (reason, byte) in pinned {
             assert_eq!(reason.code(), byte);
@@ -806,7 +833,7 @@ mod tests {
             let body = encode(&ControlMessage::Bye { reason });
             assert_eq!(body, vec![KIND_BYE, byte], "{reason:?}");
         }
-        assert_eq!(ByeReason::from_code(5), None);
+        assert_eq!(ByeReason::from_code(7), None);
         assert_eq!(ByeReason::from_code(0xFF), None);
     }
 
@@ -895,7 +922,7 @@ mod tests {
     #[test]
     fn rejects_unknown_kinds_and_bad_fields() {
         assert_eq!(kind_of(&[0x00]), Err(WireError::UnknownKind(0)));
-        assert_eq!(kind_of(&[0x0B]), Err(WireError::UnknownKind(0x0B)));
+        assert_eq!(kind_of(&[0x0C]), Err(WireError::UnknownKind(0x0C)));
         assert_eq!(kind_of(&[0xFF]), Err(WireError::UnknownKind(0xFF)));
         assert_eq!(kind_of(&[]), Err(WireError::TooShort));
         // Ayrılmış bitler.
@@ -912,7 +939,7 @@ mod tests {
             kind_of(&[KIND_AUTH_RESULT, 7]),
             Err(WireError::InvalidField)
         );
-        assert_eq!(kind_of(&[KIND_BYE, 5]), Err(WireError::InvalidField));
+        assert_eq!(kind_of(&[KIND_BYE, 7]), Err(WireError::InvalidField));
         // Aday: fazla sayı, bilinmeyen aile, port 0.
         assert_eq!(
             kind_of(&[KIND_CANDIDATE_UPDATE, (MAX_CANDIDATES + 1) as u8]),
@@ -963,6 +990,28 @@ mod tests {
             kind_of(&[KIND_SAS_CONFIRMED, 1]),
             Err(WireError::TrailingBytes)
         );
+    }
+
+    /// T016-B: `CallAccepted` (0x0B) gövdesizdir; fazladan bayt reddedilir, tip kodu sabittir.
+    #[test]
+    fn call_accepted_is_bodyless_and_pinned_to_0x0b() {
+        assert_eq!(KIND_CALL_ACCEPTED, 0x0B);
+        assert_eq!(encode(&ControlMessage::CallAccepted), vec![0x0B]);
+        assert_eq!(kind_of(&[0x0B]), Ok(KIND_CALL_ACCEPTED));
+        for tail in [0u8, 1, 0xFF] {
+            assert_eq!(kind_of(&[0x0B, tail]), Err(WireError::TrailingBytes));
+        }
+        assert_eq!(kind_of(&[0x0B, 0, 0]), Err(WireError::TrailingBytes));
+        let mut frame = [0u8; MAX_FRAME_LEN];
+        let n = ControlMessage::CallAccepted
+            .encode_frame(&mut frame)
+            .unwrap();
+        assert_eq!(&frame[..n], &[0, 1, 0x0B]);
+        // Yetenek biti: RING bilinir, eski bitlerle çakışmaz.
+        assert_eq!(Capabilities::RING.bits(), 1 << 4);
+        assert!(Capabilities::KNOWN.contains(Capabilities::RING));
+        assert!(Capabilities::KNOWN.contains(Capabilities::KEEP_LEG));
+        assert!(!Capabilities::KEEP_LEG.contains(Capabilities::RING));
     }
 
     #[test]

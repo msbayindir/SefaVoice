@@ -51,6 +51,22 @@ pub const fn mode_hint(m: NsMode) -> &'static str {
     }
 }
 
+/// T016-B "Hazır bekle" switch label.
+pub const STANDBY_LABEL: &str = "Hazır bekle";
+
+/// T016-B explanation shown under the switch (user-approved wording, 2026-12-14).
+pub const STANDBY_EXPLAIN: &str = "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. Kapalıyken ikinizin de 'Ara'ya basması gerekir.";
+
+/// T016-B: record the standby choice in the settings (`network.standby`, default off).
+/// `true`: the value changed (the caller saves the file and tells the engine).
+pub const fn record_standby(net: &mut sv_core::settings::NetworkSettings, on: bool) -> bool {
+    if net.standby == on {
+        return false;
+    }
+    net.standby = on;
+    true
+}
+
 /// Features shown as "not yet available" (disabled), never as working.
 pub const NOT_YET: [&str; 3] = [
     "Yüksek (yapay zekâ ile gürültü bastırma) — henüz yok",
@@ -460,6 +476,29 @@ mod tests {
 
     /// T016-A: the consent is saved with its server, survives a save/load round trip, and is
     /// withdrawn by unticking; nothing but the server name is stored.
+    /// T016-B: standby is off by default, recorded only on change, and the explanation says
+    /// what the user agreed to (listening while open, 20 s probe, ring, no audio before accept).
+    #[test]
+    fn standby_switch_default_off_and_change_detection() {
+        let mut net = sv_core::settings::NetworkSettings::default();
+        assert!(!net.standby);
+        assert!(!record_standby(&mut net, false));
+        assert!(record_standby(&mut net, true));
+        assert!(net.standby);
+        assert!(!record_standby(&mut net, true));
+        assert!(record_standby(&mut net, false));
+        assert!(!net.standby);
+        for needle in [
+            "20 saniyede",
+            "çalar",
+            "kabul etmeden ses başlamaz",
+            "ikinizin de",
+        ] {
+            assert!(STANDBY_EXPLAIN.contains(needle), "{needle}");
+        }
+        assert!(!STANDBY_EXPLAIN.contains("Windows"));
+    }
+
     #[test]
     fn stun_consent_round_trip_and_revocation() {
         use sv_net::discovery::stun::DEFAULT_STUN_SERVER;

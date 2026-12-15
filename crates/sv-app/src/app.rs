@@ -187,6 +187,9 @@ pub struct SefaApp {
     /// STUN seçimi dolu kuyruk yüzünden motora henüz verilemedi (özellikle geri alma; yeniden
     /// denenir).
     pub stun_pending: bool,
+    /// T016-B: "Hazır bekle" seçimi dolu kuyruk yüzünden motora henüz verilemedi (yeniden
+    /// denenir; kapatma kaybolmaz). Seçimin kendisi `settings.network.standby`'de.
+    pub standby_pending: bool,
     /// T016-A: sabit port alınamadı, bu çalıştırmada rastgele port kullanılıyor.
     pub port_fallback: bool,
     pub peer_addr_input: String,
@@ -289,7 +292,7 @@ impl SefaApp {
         let mode = vm::settings::effective_mode(settings.settings.voice.ns_mode);
         // T016-A: kalıcı STUN onayı (geçersiz sunucu = onay yok).
         let stun_consent = vm::settings::stun_consent(&settings.settings.network);
-        Self {
+        let mut app = Self {
             show_firewall_note: false,
             handle: None,
             start_error: None,
@@ -304,6 +307,7 @@ impl SefaApp {
             stun_server: stun_consent
                 .unwrap_or_else(|| vm::settings::stun_server_text(&settings.settings.network)),
             stun_pending: false,
+            standby_pending: false,
             port_fallback: false,
             peer_addr_input: String::new(),
             internet_addr_input: String::new(),
@@ -377,7 +381,17 @@ impl SefaApp {
                 crate::platform::autostart_state,
             ),
             startup: Some(startup),
+        };
+        // T016-B: "Hazır bekle" açıksa uygulama açılınca dinlemeye başlanır (oturum burada
+        // başlar). Güvenlik duvarı ön açıklaması hiç görülmediyse önce o gösterilir.
+        if app.settings.settings.network.standby {
+            if app.startup.as_ref().is_some_and(|s| s.firewall_note_seen) {
+                app.start_session();
+            } else {
+                app.show_firewall_note = true;
+            }
         }
+        app
     }
 
     /// PTT modu gerçekten açık (tuş + anahtar + platform thread'i).
@@ -615,9 +629,14 @@ impl SefaApp {
                 {
                     self.message = Some((BUSY_TEXT, true));
                 }
-                // Kalıcı onay motora verilir; sorgu yalnız oda/katılma/eşleşmiş aramada.
+                // Kalıcı onay motora verilir; sorgu yalnız oda/katılma/eşleşmiş aramada (ve
+                // T016-B hazır bekleme açıksa başlangıçta ve ağ değişiminde).
                 if self.stun_enabled {
                     self.apply_stun();
+                }
+                // T016-B: kalıcı "Hazır bekle" seçimi (oturum kapalı başlar).
+                if self.settings.settings.network.standby {
+                    self.apply_standby();
                 }
                 let _ = self.apply_peer_address();
                 if let Some(cmd) = self.pending.take() {
@@ -1173,6 +1192,56 @@ impl SefaApp {
         }
     }
 
+    /// T016-B "Hazır bekle" düğmesi: seçim ayarlara kaydedilir ve motora verilir. Açılırken
+    /// oturum yoksa başlatılır (güvenlik duvarı ön açıklaması görülmediyse önce o). Kapatmak
+    /// dinlemeyi ve yoklamayı hemen durdurur.
+    pub fn set_standby(&mut self, on: bool) {
+        if vm::settings::record_standby(&mut self.settings.settings.network, on) {
+            self.settings_changed();
+        }
+        if self.handle.is_none() {
+            if on {
+                if self.startup.as_ref().is_some_and(|s| s.firewall_note_seen) {
+                    self.start_session();
+                } else {
+                    self.show_firewall_note = true;
+                }
+            }
+            return;
+        }
+        self.apply_standby();
+    }
+
+    /// Kayıtlı "Hazır bekle" seçimini motora verir; dolu kuyrukta sonraki karede yeniden.
+    pub fn apply_standby(&mut self) {
+        self.standby_pending = false;
+        let on = self.settings.settings.network.standby;
+        if let Some(h) = self.handle.as_ref()
+            && !h.set_standby(on)
+        {
+            self.standby_pending = true;
+        }
+    }
+
+    /// T016-B: gelen arama çalmaya başladı: işletim sisteminden dikkat istenir (Windows: görev
+    /// çubuğu düğmesi yanıp söner; macOS: Dock simgesi zıplar). Odak **çalınmaz** (oyun açıkken
+    /// tam ekran bozulmasın); pencere tepsiye gizliyse görev çubuğunda simge durumunda görünür
+    /// hale gelir. Ses yoluna dokunulmaz. Sistem bip sesi bu turda yok (bağımlılıkta yeni
+    /// özellik gerekir; entegratöre bildirildi).
+    fn incoming_call_attention(&mut self, ctx: &egui::Context) {
+        self.page = Page::Call;
+        self.confirm.cancel();
+        if self.hidden {
+            self.hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Critical,
+        ));
+        ctx.request_repaint();
+    }
+
     pub fn copy_response(&mut self) {
         let Some(code) = self.response.as_ref() else {
             return;
@@ -1337,6 +1406,10 @@ impl eframe::App for SefaApp {
             self.page = Page::Call;
             self.confirm.cancel();
         }
+        // T016-B: gelen arama: pencere + dikkat isteği (bir kez, çalmaya girişte).
+        if vm::connection::incoming_ring_started(prev_state, self.status.state) {
+            self.incoming_call_attention(ctx);
+        }
         // T012-E: NS düşüş uyarısı bu görüşmeye aittir; yeni görüşmede ölçer izleri sıfırlanır.
         let in_call = matches!(
             self.status.state,
@@ -1364,6 +1437,12 @@ impl eframe::App for SefaApp {
         if self.stun_pending {
             self.apply_stun();
             if self.stun_pending {
+                ctx.request_repaint_after(Duration::from_millis(10));
+            }
+        }
+        if self.standby_pending {
+            self.apply_standby();
+            if self.standby_pending {
                 ctx.request_repaint_after(Duration::from_millis(10));
             }
         }

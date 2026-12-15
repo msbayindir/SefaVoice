@@ -305,7 +305,9 @@ impl Default for EndpointOptions {
     fn default() -> Self {
         Self {
             max_audio_bitrate_bps: tls::DEFAULT_MAX_AUDIO_BITRATE_BPS,
-            capabilities: Capabilities::RECEIVER_REPORT.union(Capabilities::KEEP_LEG),
+            capabilities: Capabilities::RECEIVER_REPORT
+                .union(Capabilities::KEEP_LEG)
+                .union(Capabilities::RING),
             tx_queue: TxQueuePolicy::default(),
             rx_queue_capacity: 16,
             keepalive: Duration::from_millis(u64::from(limits::KEEPALIVE_INTERVAL_MS)),
@@ -639,9 +641,10 @@ impl SvEndpoint {
                     }
                 };
                 let invite_host = matches!(how, DialKind::HostToJoiner);
-                let mut t = QuicTransport::finish(core, peer, mode, send, recv, caps, true);
+                let local = self.shared.opts.capabilities;
+                let mut t =
+                    QuicTransport::finish(core, peer, mode, send, recv, (caps, local), true);
                 t.invite_host = invite_host;
-                t.local_caps = self.shared.opts.capabilities;
                 Ok(t)
             }
             Err(e) => {
@@ -728,9 +731,46 @@ impl SvEndpoint {
         self.shared.trust.set_joining(invite);
     }
 
-    /// QUIC dışı (STUN) gönderilen datagram sayısı. STUN kapalıyken 0 kalır (test kanıtı).
+    /// QUIC dışı gönderilen datagram sayısı: STUN istekleri ve hazır bekleme yoklamaları
+    /// (T016-B). STUN ve hazır bekleme kapalıyken 0 kalır (test kanıtı).
     pub fn raw_datagrams_sent(&self) -> u64 {
         self.demux.raw_sent()
+    }
+
+    /// T016-B hazır bekleme yoklaması: QUIC ile **aynı UDP soketinden** `addr`'e tek, 20 baytlık
+    /// STUN Binding isteği biçiminde datagram (geçerli başlık, rastgele işlem kimliği, öznitelik
+    /// yok; [`PROBE_LEN`]). Amaç yalnız kendi NAT eşlememizi eşe doğru açık tutmaktır; yanıt
+    /// beklenmez ve işlenmez (işlem kaydı yapılmaz: gelen bir yanıt QUIC'e düşer ve atılır).
+    /// Karşıdaki SefaVoice ucu bunu sessizce atar: quinn 20 baytlık, sabit biti sıfır kısa
+    /// başlıklı paketi bilinmeyen bağlantı kimliği ile atar ve durumsuz sıfırlama için en az
+    /// 22 bayt ister (`tests/probe.rs`). Adres loglanmaz. Sayaç: [`Self::raw_datagrams_sent`].
+    pub fn send_probe(&self, addr: SocketAddr) -> Result<(), NetError> {
+        use crate::discovery::stun::encode_binding_request;
+        use ring::rand::SecureRandom;
+        let mut txid = [0u8; 12];
+        ring::rand::SystemRandom::new()
+            .fill(&mut txid)
+            .map_err(|_| NetError::Crypto)?;
+        let req = encode_binding_request(&txid);
+        self.demux.send_raw(addr, &req).map_err(|e| io_err(&e))
+    }
+
+    /// [`Self::send_probe`], soket o an yazılamıyorsa (`WouldBlock`: tokio soketin yazılabilir
+    /// olduğunu henüz görmedi) 10 ms arayla en çok [`PROBE_SEND_ATTEMPTS`] kez dener (STUN
+    /// sorgusunun gönderimiyle aynı yaklaşım). Ağ görevinde çalışır; ses yolunda değildir.
+    pub async fn probe(&self, addr: SocketAddr) -> Result<(), NetError> {
+        let mut last = NetError::Io(std::io::ErrorKind::WouldBlock);
+        for _ in 0..PROBE_SEND_ATTEMPTS {
+            match self.send_probe(addr) {
+                Ok(()) => return Ok(()),
+                Err(e @ NetError::Io(std::io::ErrorKind::WouldBlock)) => {
+                    last = e;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
     }
 
     /// İsteğe bağlı dış adres keşfi (STUN; T010 "Devir ekleri" STUN kararı).
@@ -829,6 +869,12 @@ pub fn stun_mapping_acceptable(addr: SocketAddr, allow_loopback: bool) -> bool {
         AddrClass::Private | AddrClass::LinkLocal | AddrClass::Unusable => false,
     }
 }
+
+/// T016-B hazır bekleme yoklamasının boyu (B): yalnız STUN başlığı.
+pub const PROBE_LEN: usize = crate::discovery::stun::STUN_HEADER_LEN;
+
+/// Yoklama gönderiminin soket meşgulken en çok deneme sayısı.
+pub const PROBE_SEND_ATTEMPTS: u32 = 5;
 
 /// STUN isteği en çok bu kadar gönderilir (aynı işlem kimliği).
 pub const STUN_ATTEMPTS: u32 = 3;
@@ -966,10 +1012,10 @@ async fn server_session(
                     return Err(e);
                 }
             };
-            let mut t = QuicTransport::finish(core, peer, mode, send, recv, caps, false);
+            let local = shared.opts.capabilities;
+            let mut t = QuicTransport::finish(core, peer, mode, send, recv, (caps, local), false);
             // Gelen davet bacağında host biziz; katılımcı rolünde (`InviteHost`) değiliz.
             t.invite_host = class == PeerClass::InviteCandidate;
-            t.local_caps = shared.opts.capabilities;
             Ok(t)
         }
         Err(e) => {
@@ -1713,17 +1759,22 @@ impl QuicTransport {
         mode: ConnMode,
         send: quinn::SendStream,
         recv: quinn::RecvStream,
-        peer_caps: Capabilities,
+        (peer_caps, local_caps): (Capabilities, Capabilities),
         initiated_locally: bool,
     ) -> Self {
         let (ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(CONTROL_SEND_QUEUE);
+        let invited = matches!(mode, ConnMode::Invited { .. });
+        // T016-B: `CallAccepted` yalnız sabitlenmiş kipte ve iki uç da RING bildirdiyse.
+        let rings = !invited
+            && local_caps.contains(Capabilities::RING)
+            && peer_caps.contains(Capabilities::RING);
         let reader = tokio::spawn(control_reader(
             core.conn.clone(),
             core.shared.clone(),
             recv,
             ev_tx,
-            matches!(mode, ConnMode::Invited { .. }),
+            (invited, rings),
         ));
         let writer = tokio::spawn(control_writer(send, ctrl_rx));
         Self {
@@ -1731,7 +1782,7 @@ impl QuicTransport {
             peer,
             mode,
             peer_caps,
-            local_caps: Capabilities::default(),
+            local_caps,
             initiated_locally,
             events: ev_rx,
             ctrl_tx,
@@ -1769,6 +1820,15 @@ impl QuicTransport {
     pub fn keeps_legs(&self) -> bool {
         self.local_caps.contains(Capabilities::KEEP_LEG)
             && self.peer_caps.contains(Capabilities::KEEP_LEG)
+    }
+
+    /// T016-B: bu bağlantıda arama **çalar** mı: sabitlenmiş kip ve **iki uç da**
+    /// [`Capabilities::RING`] bildirdi. O zaman ses iki taraf da `CallAccepted` gönderince
+    /// başlar; aksi halde (v1.1 ve öncesi eş) bugünkü kural (oturum katmanı).
+    pub fn rings(&self) -> bool {
+        matches!(self.mode, ConnMode::Pinned)
+            && self.local_caps.contains(Capabilities::RING)
+            && self.peer_caps.contains(Capabilities::RING)
     }
 
     /// Bu bağlantıyı yerel taraf mı başlattı (istemci rolü)?
@@ -1853,7 +1913,7 @@ async fn control_reader(
     shared: Arc<Shared>,
     mut recv: quinn::RecvStream,
     events: mpsc::Sender<ControlMessage>,
-    invited: bool,
+    (invited, rings): (bool, bool),
 ) {
     let mut buf = [0u8; MAX_BODY_LEN];
     let mut bucket = control_rate_limiter(Instant::now());
@@ -1885,6 +1945,8 @@ async fn control_reader(
                 sas_seen = true;
                 ok
             }
+            // T016-B: yalnız çalan (iki uç RING, sabitlenmiş) bağlantıda; tekrarı zararsız.
+            ControlMessage::CallAccepted => rings,
             _ => true,
         };
         if !allowed {
@@ -1911,6 +1973,12 @@ impl Transport for QuicTransport {
             len: 0,
             buf: [0u8; MAX_FRAME_LEN],
         };
+        if matches!(message, ControlMessage::CallAccepted) && !self.rings() {
+            // Eşin tanımadığı ileti gönderilmez (eski eş bağlantıyı tel ihlaliyle kapatırdı).
+            return Err(TransportError::Wire(
+                sv_core::error::WireError::UnknownKind(ControlMessage::CallAccepted.kind_code()),
+            ));
+        }
         frame.len = message.encode_frame(&mut frame.buf)?;
         self.ctrl_tx.try_send(frame).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => TransportError::ControlQueueFull,
