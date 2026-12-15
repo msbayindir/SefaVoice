@@ -922,3 +922,7 @@ Güvenlik denetimi (kod okuma + mutasyon): adres kodu ve içindeki adresler hiç
 | T016C-D2 | DÜŞÜK | Pencere simge durumunda/tepsideyken bipin 3 sn'de bir yinelendiği doğrulanmadı. | T016-GC elle test listesine eklendi. |
 | T016C-D3 | DÜŞÜK | Sistem saati açılışta 300 sn'den fazla gerideyse doğru tarihli kanıtlar kalıcı olarak "kanıtsız" yazılır; hazır bekleme bir sonraki başarılı görüşmeye kadar yoklamaz. | Bilinçli (güvenli yön); SECURITY.md'ye yazıldı. |
 | T016C-D4 | DÜŞÜK (süreç) | T016-C için yetkili dosya listesi ve sv-core onayları depoda yazılı değildi. | Yukarıdaki "Entegratör notları" + görev dosyası eki. |
+
+### Düzeltme turu 1 (2026-12-15) — `da77f09` (birleştirme `4b03fb7`) — inceleme 2 bekliyor
+
+T016C-Y1: `BeepTimer::ringing()` kaldırıldı; testler `BeepTimer::new()` eşitliği ve `wake_after` ile denetliyor. T016C-D1: `own_address_in_mixed_code_is_never_dialed` testi eklendi (incelemecinin hayatta kalan mutasyonu artık yakalanıyor — yazarın bildirimi). Yazar, farktaki her yeni öğenin çağrı yerlerini okuyarak aynı türden başka ölü kod bulmadığını bildirdi. Yazarın bildirdiği (Linux): `fmt` 0; `clippy -D warnings` 0; testler 670 + 353 = 1023 geçti / 0 kaldı (iki parça hâlinde); release derleme 0. `sv-app`'in Windows/macOS `clippy`'si yerelde ÇALIŞTIRILMADI (C araç zinciri yok) — hatanın düzeldiğini yalnız CI gösterecek.
