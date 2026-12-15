@@ -936,3 +936,16 @@ Kritik/yüksek/orta açık bulgu yok. Fark yalnız iddia edilen iki dosya. Bip t
 ÇALIŞTIRILMADI: gerçek Windows/M1 cihazı (bipin duyulması, simge durumunda/tepside yinelenmesi), iki evde adres kodu (T016-GC), cargo-fuzz (incelemeci ortamında; yazar 66 sn koşmuştu), `cargo deny`/`audit` bu turda ayrıca (Cargo değişmedi; CI geçti). `app.rs`/`ui.rs` yalnız CI'da derlendi.
 
 **Karar: T016-C ACCEPTED (kısmi)** — elle testler T016-GC'de. Ertelenenler: T016C-D2 (elle test), `fuzz/Cargo.lock` yenilemesi ve `fuzz/README.md` satırı (T019 turuna eklendi), iki yapıştırma düğmesinin teke inmesi (T017).
+
+## T019 — İngilizce arayüz (adım 1: metin tablosu)
+
+### Uygulama (2026-12-15) — `c1ead57` (birleştirme `6107885`) — inceleme bekliyor
+
+Tüm kullanıcı metinleri `sv-app/src/vm/i18n.rs` tablosunda (308 uygulama metni + motorun 55 sabit metni ve 12 ağ hatası metni için İngilizce satır); `UiSettings.language` = `Auto`/`Tr`/`En` (eski dosya ve bilinmeyen değer → `Auto`); Ayarlar → Pencere'de "Dil / Language"; dil değişimi anında geçerli. Görünüm değişmedi (amaç). Yazarın bildirdiği (yalnız Linux bulut VM): `fmt` 0; `check` 0; `clippy -D warnings` 0 (ayrıca Windows hedefi için `sv-app` ve `sv-platform`, macOS hedefi için yalnız `sv-platform`); `cargo test --workspace --locked` 1042 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny --offline check` temiz; 5 elle mutasyon yakalandı; Türkçe metinler betikle karşılaştırıldı (281/281, iki şablonda yalnız yer tutucu adı değişti). ÇALIŞTIRILMADI: macOS `sv-app` derlemesi/`clippy`'si, gerçek Windows/macOS'ta hiçbir şey (arayüz, dil seçimi, işletim sistemi dil sorgusu), `cargo audit`, İngilizce metinlerin ana dili İngilizce olan biri tarafından okunması.
+
+Entegratör kararları:
+- `Auto` Windows'ta **görüntü dilini** izler (`GetUserDefaultUILanguage`); ilk talimattaki bölge ayarı (`GetUserDefaultLocaleName`) hatalıydı, birleştirmeden önce düzeltildi.
+- Tepsi menüsü etiketleri uygulamanın tablosundan gelir ama yalnız **açılıştaki dille** (canlı değişim `message_window.rs` değişikliği ister — ertelendi). Bunun için `sv-platform/src/tray.rs` ve `sv-app/src/platform.rs` yetkilendirildi.
+- Cargo: yalnız özellik bayrakları (`Win32_Globalization`; `objc2-foundation` `NSArray`, `NSLocale`); `Cargo.lock` değişmedi. `fuzz/Cargo.lock` yenilendi (T015-B'den beri eskiydi).
+- Kabul edilen sapmalar: dil seçici "Pencere" bölümünde; bilinmeyen dil değeri mevcut "düzeltildi" notunu gösterir (metni tam oturmuyor); "Kardeşimi ara" yönlendirme metni T017'ye bırakıldı.
+- T008B-O6/D10/D12/D13 bu turda kapatıldı (yazarın bildirimi; inceleme doğrulayacak); ADR-005 Ek D'deki sayı entegratörce düzeltildi.
