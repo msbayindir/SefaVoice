@@ -139,9 +139,20 @@ pub enum ProfilePreference {
 }
 
 /// Ses işleme ve gönderim ayarları.
+///
+/// **Dosya biçimi (T008-B1 düzeltme 1, MEDIUM-1):** `NsMode::Strong` dosyaya
+/// `ns_mode = "Light"` + `ns_strong = true` olarak yazılır. `Strong`'u tanımayan eski bir
+/// sürüm `ns_strong`'u bilinmeyen alan olarak yok sayar ve `Hafif` açar (önceden `"Strong"`
+/// adı eski sürümde tüm dosyayı geçersiz kılıp varsayılanlara döndürüyordu). Okurken
+/// `ns_strong = true` yalnız `ns_mode = "Light"` ile birlikte `Strong`'dur (elle yazılmış
+/// `Raw` + `ns_strong` `Raw` kalır); eski biçimdeki `ns_mode = "Strong"` da `Strong` okunur.
+/// Bellekte alan her zaman [`NsMode`]'dur.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(
+    feature = "serde",
+    serde(from = "VoiceSettingsRepr", into = "VoiceSettingsRepr")
+)]
 pub struct VoiceSettings {
     /// Gürültü bastırma kipi.
     pub ns_mode: NsMode,
@@ -157,6 +168,68 @@ pub struct VoiceSettings {
     pub deafen_key: Option<Hotkey>,
     /// Opus DTX (varsayılan kapalı; A/B).
     pub dtx: bool,
+}
+
+/// [`VoiceSettings`]'in dosyadaki biçimi (yalnız serileştirme; tür belgesi).
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct VoiceSettingsRepr {
+    ns_mode: NsMode,
+    #[serde(skip_serializing_if = "is_false")]
+    ns_strong: bool,
+    profile: ProfilePreference,
+    ptt: PttConfig,
+    ptt_key: Option<Hotkey>,
+    mute_key: Option<Hotkey>,
+    deafen_key: Option<Hotkey>,
+    dtx: bool,
+}
+
+#[cfg(feature = "serde")]
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` imzası.
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[cfg(feature = "serde")]
+impl From<VoiceSettingsRepr> for VoiceSettings {
+    fn from(r: VoiceSettingsRepr) -> Self {
+        let ns_mode = if r.ns_strong && r.ns_mode == NsMode::Light {
+            NsMode::Strong
+        } else {
+            r.ns_mode
+        };
+        Self {
+            ns_mode,
+            profile: r.profile,
+            ptt: r.ptt,
+            ptt_key: r.ptt_key,
+            mute_key: r.mute_key,
+            deafen_key: r.deafen_key,
+            dtx: r.dtx,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<VoiceSettings> for VoiceSettingsRepr {
+    fn from(v: VoiceSettings) -> Self {
+        let (ns_mode, ns_strong) = match v.ns_mode {
+            NsMode::Strong => (NsMode::Light, true),
+            m => (m, false),
+        };
+        Self {
+            ns_mode,
+            ns_strong,
+            profile: v.profile,
+            ptt: v.ptt,
+            ptt_key: v.ptt_key,
+            mute_key: v.mute_key,
+            deafen_key: v.deafen_key,
+            dtx: v.dtx,
+        }
+    }
 }
 
 /// Ağ ayarları. STUN/UPnP **varsayılan kapalı** ve yalnızca açık kullanıcı onayıyla

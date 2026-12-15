@@ -238,6 +238,80 @@ fn strong_engine_cross_thread_with_vad_resets_does_not_allocate() {
     }
 }
 
+/// Fix round 1: the new internal state (onset detector with sustain check, provisional
+/// opening, extra delay line, computed floor) does not allocate either. Every remedy shape
+/// is built on this thread and processed on a new one, with garbage blocks (NaN/±inf/±1e30, subnormals),
+/// silence, a mid-run reset, and a sharp click to fire the onset detector.
+#[test]
+fn strong_engine_param_variants_cross_thread_do_not_allocate() {
+    use sv_dsp::chain::BlockProcessor;
+    use sv_dsp::strong::{MAX_EXTRA_DELAY, Provisional, StrongNs, StrongParams};
+    let x = test_signal();
+    let prov = |sustain| {
+        Some(Provisional {
+            gain_db: -6.0,
+            confirm_ms: 30,
+            rise_db: 12.0,
+            sustain,
+        })
+    };
+    let variants = [
+        StrongParams::SHIPPED,
+        StrongParams::MERGED,
+        StrongParams::LOOKAHEAD_480,
+        StrongParams {
+            floor_db: -12.0,
+            provisional: prov(0),
+            extra_delay: 0,
+        },
+        StrongParams {
+            floor_db: -15.0,
+            provisional: prov(8),
+            extra_delay: MAX_EXTRA_DELAY,
+        },
+    ];
+    for p in variants {
+        let mut s = StrongNs::with_params(p);
+        let xs = x.clone();
+        let blocks = std::thread::spawn(move || {
+            let mut out = [0.0f32; BLOCK_10MS];
+            // NaN/±inf/±1e30 and subnormals: the engine sanitises both of its paths.
+            let garbage = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e-39];
+            assert_no_alloc(|| {
+                let mut n = 0u32;
+                for (k, c) in xs.as_chunks::<BLOCK_10MS>().0.iter().enumerate() {
+                    if k == 150 {
+                        s.reset();
+                    }
+                    let mut b = [0.0f32; BLOCK_10MS];
+                    if (100..130).contains(&k) {
+                        // silence
+                    } else if (60..63).contains(&k) {
+                        for (i, v) in b.iter_mut().enumerate() {
+                            *v = garbage[(i + k) % garbage.len()];
+                        }
+                    } else {
+                        b.copy_from_slice(c);
+                        if k % 40 == 7 {
+                            b[200] += 0.5;
+                            b[201] -= 0.4;
+                        }
+                    }
+                    n += u32::from(s.process(&b, &mut out));
+                }
+                n
+            })
+        })
+        .join()
+        .unwrap();
+        // Garbage blocks may report failure; every other block is processed.
+        assert!(
+            blocks as usize >= x.len() / BLOCK_10MS - 3,
+            "{p:?}: {blocks}"
+        );
+    }
+}
+
 /// RX zinciri de çapraz thread.
 #[test]
 fn rx_chain_cross_thread_does_not_allocate() {

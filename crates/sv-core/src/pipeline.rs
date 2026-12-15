@@ -180,11 +180,18 @@ pub enum NsMode {
 impl NsMode {
     /// Saklanan ad → kip; bilinmeyen ad `Light` (tür belgesi).
     pub fn from_stored_name(name: &str) -> Self {
+        Self::from_known_stored_name(name).unwrap_or(Self::Light)
+    }
+
+    /// Saklanan ad → kip; bilinmeyen ad `None` (ayar okuyucusu "düzeltildi" bildirebilsin;
+    /// T008-B1 düzeltme 1, LOW-1).
+    pub fn from_known_stored_name(name: &str) -> Option<Self> {
         match name {
-            "Raw" => Self::Raw,
-            "Strong" => Self::Strong,
-            "High" => Self::High,
-            _ => Self::Light,
+            "Raw" => Some(Self::Raw),
+            "Light" => Some(Self::Light),
+            "Strong" => Some(Self::Strong),
+            "High" => Some(Self::High),
+            _ => None,
         }
     }
 }
@@ -865,6 +872,8 @@ mod tests {
             ("", NsMode::Light),
         ] {
             assert_eq!(NsMode::from_stored_name(n), m, "{n}");
+            let known = matches!(n, "Raw" | "Light" | "Strong" | "High");
+            assert_eq!(NsMode::from_known_stored_name(n).is_some(), known, "{n}");
         }
     }
 

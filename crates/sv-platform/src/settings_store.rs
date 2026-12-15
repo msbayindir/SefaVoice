@@ -29,6 +29,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sv_core::pipeline::NsMode;
 use sv_core::settings::{Hotkey, SETTINGS_VERSION, Settings};
 
 /// Settings file name.
@@ -249,10 +250,24 @@ pub fn parse(text: &str) -> Loaded {
     if Settings::check_version(version).is_err() {
         return defaults(LoadNote::Invalid, false);
     }
+    // LOW-1 (T008-B1 fix 1): an unknown stored noise suppression mode (newer build, hand
+    // edit, wrong type) loads as `Light` without invalidating the file; report it.
+    let ns_mode_unknown = table
+        .get("voice")
+        .and_then(|v| v.get("ns_mode"))
+        .is_some_and(|m| {
+            m.as_str()
+                .and_then(NsMode::from_known_stored_name)
+                .is_none()
+        });
     let Ok(mut file) = table.try_into::<SettingsFile>() else {
         return defaults(LoadNote::Invalid, false);
     };
-    let mut note = LoadNote::Ok;
+    let mut note = if ns_mode_unknown {
+        LoadNote::Sanitized
+    } else {
+        LoadNote::Ok
+    };
     if file.settings.validate().is_err() {
         file.settings = file.settings.sanitized();
         note = LoadNote::Sanitized;
@@ -529,6 +544,151 @@ mod tests {
         assert_eq!(v.deafen_key, None, "duplicate of mute");
         assert_eq!(l.file.settings.network.listen_port, None);
         assert!(l.file.settings.validate().is_ok());
+    }
+
+    /// MEDIUM-1 (T008-B1 fix 1): `Strong` is written as `ns_mode = "Light"` +
+    /// `ns_strong = true` and reads back as `Strong`; other modes write no `ns_strong`.
+    #[test]
+    fn strong_mode_round_trip_and_file_form() {
+        for mode in [NsMode::Raw, NsMode::Light, NsMode::Strong, NsMode::High] {
+            let mut f = SettingsFile::default();
+            f.settings.voice.ns_mode = mode;
+            f.settings.voice.dtx = true;
+            let text = to_text(&f).unwrap();
+            let want_name = if mode == NsMode::Strong {
+                "Light".to_owned()
+            } else {
+                format!("{mode:?}")
+            };
+            assert!(
+                text.contains(&format!("ns_mode = \"{want_name}\"")),
+                "{mode:?}: {text}"
+            );
+            assert_eq!(
+                text.contains("ns_strong = true"),
+                mode == NsMode::Strong,
+                "{mode:?}: {text}"
+            );
+            assert!(!text.contains("ns_strong = false"), "{text}");
+            let back = parse(&text);
+            assert_eq!(back.note, LoadNote::Ok, "{mode:?}");
+            assert_eq!(back.file, f, "{mode:?}");
+        }
+    }
+
+    /// MEDIUM-1: a build that predates `Strong` (copy of its types: derived enum without
+    /// `Strong`, which rejects unknown names) reads the file written for `Strong` as `Light`
+    /// — not as an invalid file that falls back to defaults — and every other field intact.
+    #[test]
+    fn strong_file_reads_as_light_in_an_older_build() {
+        #[derive(Debug, PartialEq, Eq, Default, Deserialize)]
+        enum OldNsMode {
+            Raw,
+            #[default]
+            Light,
+            High,
+        }
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct OldVoice {
+            ns_mode: OldNsMode,
+            profile: sv_core::settings::ProfilePreference,
+            ptt: PttConfig,
+            ptt_key: Option<Hotkey>,
+            mute_key: Option<Hotkey>,
+            deafen_key: Option<Hotkey>,
+            dtx: bool,
+        }
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct OldFile {
+            version: u32,
+            audio: sv_core::settings::AudioSettings,
+            voice: OldVoice,
+            network: sv_core::settings::NetworkSettings,
+            ui: sv_core::settings::UiSettings,
+            platform: PlatformPrefs,
+        }
+        let mut f = SettingsFile::default();
+        f.settings.voice.ns_mode = NsMode::Strong;
+        f.settings.voice.ptt = PttConfig {
+            enabled: true,
+            preroll_ms: 30,
+            tail_ms: 160,
+        };
+        f.settings.voice.ptt_key = Some(Hotkey::Mouse(4));
+        f.settings.voice.dtx = true;
+        f.settings.audio.input_device = Some(DeviceId::new("{dev}".into()));
+        f.settings.network.listen_port = Some(47_820);
+        f.settings.ui.close_to_tray = true;
+        f.platform.adaptive_network = false;
+        let text = to_text(&f).unwrap();
+        let old: OldFile = toml::from_str(&text).unwrap();
+        assert_eq!(old.voice.ns_mode, OldNsMode::Light);
+        assert_eq!(old.version, f.settings.version);
+        assert_eq!(old.audio, f.settings.audio);
+        assert_eq!(old.network, f.settings.network);
+        assert_eq!(old.ui, f.settings.ui);
+        assert_eq!(old.platform, f.platform);
+        let v = &f.settings.voice;
+        assert_eq!(
+            (old.voice.profile, old.voice.ptt, old.voice.ptt_key),
+            (v.profile, v.ptt, v.ptt_key)
+        );
+        assert_eq!(
+            (old.voice.mute_key, old.voice.deafen_key, old.voice.dtx),
+            (v.mute_key, v.deafen_key, v.dtx)
+        );
+        // Teeth: the legacy form (`ns_mode = "Strong"`) is what the older build rejected.
+        let legacy = text.replace("ns_mode = \"Light\"", "ns_mode = \"Strong\"");
+        assert!(toml::from_str::<OldFile>(&legacy).is_err());
+    }
+
+    /// MEDIUM-1: files written by the first `Strong` build (`ns_mode = "Strong"`) still load
+    /// as `Strong`; `ns_strong` only upgrades `Light` (a hand-written `Raw` stays `Raw`).
+    #[test]
+    fn legacy_strong_name_and_ns_strong_combinations() {
+        for (text, want) in [
+            ("[voice]\nns_mode = \"Strong\"\n", NsMode::Strong),
+            (
+                "[voice]\nns_mode = \"Light\"\nns_strong = true\n",
+                NsMode::Strong,
+            ),
+            ("[voice]\nns_strong = true\n", NsMode::Strong),
+            (
+                "[voice]\nns_mode = \"Light\"\nns_strong = false\n",
+                NsMode::Light,
+            ),
+            (
+                "[voice]\nns_mode = \"Raw\"\nns_strong = true\n",
+                NsMode::Raw,
+            ),
+            (
+                "[voice]\nns_mode = \"High\"\nns_strong = true\n",
+                NsMode::High,
+            ),
+        ] {
+            let l = parse(text);
+            assert_eq!(l.note, LoadNote::Ok, "{text}");
+            assert_eq!(l.file.settings.voice.ns_mode, want, "{text}");
+        }
+    }
+
+    /// LOW-1: an unknown stored mode loads as `Light` and is reported as sanitised; the rest
+    /// of the file is kept.
+    #[test]
+    fn unknown_ns_mode_is_reported_as_sanitized() {
+        for bad in ["\"Ultra\"", "\"strong\"", "3", "true", "{ a = 1 }"] {
+            let text = format!("[voice]\nns_mode = {bad}\ndtx = true\n");
+            let l = parse(&text);
+            assert_eq!(l.note, LoadNote::Sanitized, "{bad}");
+            assert_eq!(l.file.settings.voice.ns_mode, NsMode::Light, "{bad}");
+            assert!(l.file.settings.voice.dtx, "{bad}");
+        }
+        for good in ["Raw", "Light", "Strong", "High"] {
+            let l = parse(&format!("[voice]\nns_mode = \"{good}\"\n"));
+            assert_eq!(l.note, LoadNote::Ok, "{good}");
+        }
     }
 
     #[test]

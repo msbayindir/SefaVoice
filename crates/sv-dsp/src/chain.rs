@@ -13,14 +13,18 @@
 //!   `Hafif` = hepsi açık (sonora NS Moderate), `Güçlü` = hepsi açık, NS yerine
 //!   [`crate::strong::StrongNs`] (T008-B1). `Yüksek (AI)` yoktur, `Hafif` gibi davranır.
 //! - **Ürün NS aşaması** ([`SonoraSwitch`], `NsEngineKind::Sonora`): `Hafif` ve `Güçlü`
-//!   motorları **ikisi de her blokta çalışır** (durumları sıcak kalır; ikisinin gecikmesi
-//!   aynı, 334 örnek). Kip yalnız çıkışta hangi yolun duyulacağını seçer: Ham↔işlenmiş
-//!   ve Hafif↔Güçlü geçişleri aynı [`CROSSFADE_SAMPLES`] doğrusal karışımıyla yapılır.
+//!   motorları **ikisi de her blokta çalışır** (durumları sıcak kalır). Gecikme: `Ham` ve
+//!   `Hafif` 334 örnek, `Güçlü` 814 örnek (334 + 480 örnek ileri bakış; T008-B1 düzeltme 1,
+//!   değişken G). Kip yalnız çıkışta hangi yolun duyulacağını seçer: Ham↔işlenmiş ve
+//!   Hafif↔Güçlü geçişleri aynı [`CROSSFADE_SAMPLES`] doğrusal karışımıyla yapılır.
 //! - **Kip değişimi** ses yolunda kilit/allocation olmadan: her blok başında atomik okunur;
 //!   işlenmiş (ıslak) ve işlenmemiş (kuru) yol [`CROSSFADE_SAMPLES`] boyunca doğrusal olarak
 //!   karıştırılır. Motorlar her iki kipte de çalışır (durumları sıcak kalır), kuru yol
-//!   motorun gecikmesi kadar geciktirilir: **zincir gecikmesi kipten bağımsız sabittir**
-//!   (gecikme beyanı kip değişince değişmez; zaman sıçraması ve tıkırtı yok).
+//!   motorun gecikmesi kadar geciktirilir. [`Moded`] için zincir gecikmesi kipten
+//!   bağımsızdır; [`SonoraSwitch`]'te `Güçlü` kipi 480 örnek daha geç gelir: gecikme
+//!   beyanı kipe göredir ve `Güçlü` ile diğerleri arasındaki geçişte 960 örneklik karışım
+//!   boyunca tarak süzgeci ve 10 ms'lik tekrar/atlama olur (kullanıcı eylemine bağlı tek
+//!   seferlik yapay ses; kabul edildi).
 //! - **Susturma:** pipeline susturma sırasında zincire sıfır verir (T005-N3); aşamalar
 //!   sıfırla çalışmaya devam eder (iç gecikme hatları sessizlikle dolar). Aşama durumu
 //!   `TxContext::muted`'a göre değişmez.
@@ -254,13 +258,13 @@ pub trait BlockProcessor: Send {
 
 /// Sabit gecikme hattı (önceden ayrılmış halka).
 #[derive(Debug)]
-struct DelayLine {
+pub(crate) struct DelayLine {
     buf: Vec<f32>,
     pos: usize,
 }
 
 impl DelayLine {
-    fn new(delay: usize) -> Self {
+    pub(crate) fn new(delay: usize) -> Self {
         Self {
             buf: vec![0.0; delay],
             pos: 0,
@@ -269,7 +273,7 @@ impl DelayLine {
 
     /// `x`'i gecikmeli değeriyle değiştirir.
     #[inline]
-    fn tick(&mut self, x: f32) -> f32 {
+    pub(crate) fn tick(&mut self, x: f32) -> f32 {
         match self.buf.get_mut(self.pos) {
             Some(slot) => {
                 let y = *slot;
@@ -284,7 +288,7 @@ impl DelayLine {
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.buf.fill(0.0);
         self.pos = 0;
     }
@@ -437,8 +441,11 @@ impl<P: BlockProcessor> NoiseSuppressor for Moded<P> {
     }
 }
 
-// İki motorun gecikmesi aynı olmalı: Hafif↔Güçlü geçişinde zaman kayması olmasın.
-const _: () = assert!(crate::strong::STRONG_NS_LATENCY == crate::sonora_stage::SONORA_NS_LATENCY);
+// Ürün `Güçlü` motoru 480 örnek ileri bakışlıdır (T008-B1 düzeltme 1, değişken G; Fable
+// kararı). Kip başına gecikme beyanı ve `Güçlü` kuru yedek hattı buna dayanır.
+const _: () = assert!(crate::strong::StrongParams::SHIPPED.extra_delay == 480);
+const _: () =
+    assert!(crate::strong::STRONG_NS_LATENCY == crate::sonora_stage::SONORA_NS_LATENCY + 480);
 
 /// Ürün NS aşaması (`NsEngineKind::Sonora`): `Hafif` (sonora NS, `DspConfig::sonora_level`)
 /// ve `Güçlü` ([`StrongNs`]) motorlarını birlikte taşır ve kipe göre karıştırır (T008-B1b).
@@ -446,18 +453,24 @@ const _: () = assert!(crate::strong::STRONG_NS_LATENCY == crate::sonora_stage::S
 /// - İki motor da **her blokta** aynı girdiyi işler (Ham kipte de): kip değişince geçilen
 ///   motor zaten uyarlanmıştır (gürültü kestirimi, VAD durumu). Bedel: CPU iki motor kadar.
 /// - Çıkış = `d·(1−mix) + mix·(h·(1−sel) + g·sel)`; `d` kuru (334 örnek gecikmeli) giriş,
+///   `g` Güçlü çıkışı (814 örnek gecikmeli),
 ///   `h`/`g` Hafif/Güçlü çıkışı. Hedefler: Ham → `mix 0` (`sel` korunur), Hafif → `mix 1,
 ///   sel 0`, Güçlü → `mix 1, sel 1`. İkisi de örnek başına `1/CROSSFADE_SAMPLES` adımla
 ///   ilerler ([`Moded`] ile aynı geçiş; tıkırtı yok). Uçlarda (0/1) karışım yapılmaz, seçilen
 ///   yol bit düzeyinde aynen çıkar.
-/// - Gecikme üç kipte de [`crate::sonora_stage::SONORA_NS_LATENCY`] (zaman sıçraması yok).
-/// - Bir motor bloğu işleyemezse (ya da sonlu olmayan örnek üretirse) o yolun yerine kuru
-///   yol kullanılır.
+/// - Gecikme kipe göre: `Ham`/`Hafif` [`crate::sonora_stage::SONORA_NS_LATENCY`] (334),
+///   `Güçlü` [`crate::strong::STRONG_NS_LATENCY`] (814). `Güçlü` ile diğerleri arasındaki
+///   geçişte gecikmeleri farklı iki yol karışır (tarak süzgeci + 10 ms tekrar/atlama;
+///   `tests/strong.rs` `mode_switch_between_unequal_delays_is_bounded`).
+/// - Bir motor bloğu işleyemezse (ya da sonlu olmayan örnek üretirse) o yolun yerine kendi
+///   gecikmesine eşit kuru yol kullanılır (Güçlü için 814 örnek gecikmeli kuru hat).
 pub struct SonoraSwitch {
     light: SonoraNs,
     strong: StrongNs,
     control: DspControl,
     dry: DelayLine,
+    /// Kuru giriş, `Güçlü` yolunun gecikmesiyle (yalnız o motor başarısız olunca).
+    dry_strong: DelayLine,
     input: Box<[f32; BLOCK_10MS]>,
     wet_light: Box<[f32; BLOCK_10MS]>,
     wet_strong: Box<[f32; BLOCK_10MS]>,
@@ -466,6 +479,9 @@ pub struct SonoraSwitch {
     /// Hafif (0) ↔ Güçlü (1).
     sel: f32,
     step: f32,
+    /// Test-only fault injection: `[hafif, güçlü]` engine reports failure.
+    #[cfg(test)]
+    fault: [bool; 2],
 }
 
 impl core::fmt::Debug for SonoraSwitch {
@@ -486,12 +502,15 @@ impl SonoraSwitch {
             strong: StrongNs::new(),
             control,
             dry: DelayLine::new(crate::sonora_stage::SONORA_NS_LATENCY as usize),
+            dry_strong: DelayLine::new(crate::strong::STRONG_NS_LATENCY as usize),
             input: Box::new([0.0; BLOCK_10MS]),
             wet_light: Box::new([0.0; BLOCK_10MS]),
             wet_strong: Box::new([0.0; BLOCK_10MS]),
             mix,
             sel,
             step: 1.0 / CROSSFADE_SAMPLES as f32,
+            #[cfg(test)]
+            fault: [false; 2],
         }
     }
 
@@ -529,6 +548,8 @@ impl SonoraSwitch {
         let ok_s = self
             .strong
             .process(&self.input[..], &mut self.wet_strong[..]);
+        #[cfg(test)]
+        let (ok_l, ok_s) = (ok_l && !self.fault[0], ok_s && !self.fault[1]);
         let _ = flush_denormals(&mut self.wet_light[..]);
         let _ = flush_denormals(&mut self.wet_strong[..]);
         let mode = self.control.effective_mode();
@@ -542,10 +563,11 @@ impl SonoraSwitch {
             .zip(self.input.iter())
         {
             let d = self.dry.tick(*xin);
+            let ds = self.dry_strong.tick(*xin);
             mix = approach(mix, tm, step);
             sel = approach(sel, ts, step);
             let lv = if ok_l && l.is_finite() { *l } else { d };
-            let gv = if ok_s && g.is_finite() { *g } else { d };
+            let gv = if ok_s && g.is_finite() { *g } else { ds };
             let w = if sel <= 0.0 {
                 lv
             } else if sel >= 1.0 {
@@ -593,8 +615,12 @@ impl NoiseSuppressor for SonoraSwitch {
         self.control.effective_mode()
     }
 
+    /// Kipe göre (hedef kip; geçiş sırasında da hedefinki): `Güçlü` 814, diğerleri 334.
     fn latency_samples(&self) -> u32 {
-        crate::sonora_stage::SONORA_NS_LATENCY
+        match self.control.effective_mode() {
+            NsMode::Strong => crate::strong::STRONG_NS_LATENCY,
+            NsMode::Raw | NsMode::Light | NsMode::High => crate::sonora_stage::SONORA_NS_LATENCY,
+        }
     }
 
     fn suppress(&mut self, block: &mut AudioFrame, _ctx: &TxContext) -> StageStatus {
@@ -606,6 +632,7 @@ impl NoiseSuppressor for SonoraSwitch {
     fn reset(&mut self) {
         BlockProcessor::reset(&mut self.strong);
         self.dry.clear();
+        self.dry_strong.clear();
         let (mix, sel) = Self::targets(self.control.effective_mode(), self.sel);
         self.mix = mix;
         self.sel = sel;
@@ -847,7 +874,12 @@ mod tests {
         for mode in [NsMode::Raw, NsMode::Light, NsMode::Strong, NsMode::High] {
             let control = DspControl::new(mode);
             let mut sw = SonoraSwitch::new(SonoraNsLevel::Moderate, control.clone());
-            assert_eq!(NoiseSuppressor::latency_samples(&sw), SONORA_NS_LATENCY);
+            let want_lat = if mode == NsMode::Strong {
+                crate::strong::STRONG_NS_LATENCY
+            } else {
+                SONORA_NS_LATENCY
+            };
+            assert_eq!(NoiseSuppressor::latency_samples(&sw), want_lat);
             assert_eq!(NoiseSuppressor::mode(&sw), control.effective_mode());
             let mut light = SonoraNs::new(SonoraNsLevel::Moderate);
             let mut strong = StrongNs::new();
@@ -903,7 +935,8 @@ mod tests {
                 let _ = sw.suppress(&mut b, &ctx);
             }
             assert_eq!((sw.mix(), sw.sel()), (mix, sel), "{mode:?}");
-            assert_eq!(NoiseSuppressor::latency_samples(&sw), SONORA_NS_LATENCY);
+            let want_lat = if mode == NsMode::Strong { 814 } else { 334 };
+            assert_eq!(NoiseSuppressor::latency_samples(&sw), want_lat, "{mode:?}");
         }
         // Reset: gate of the strong engine closed, weights at the targets.
         control.set_mode(NsMode::Strong);
@@ -913,6 +946,55 @@ mod tests {
             sw.strong().expander().gain(),
             crate::strong::EXPANDER_FLOOR_GAIN
         );
+    }
+
+    /// T008-B1 fix 1 (LOW-2): a failing engine is replaced by the dry path, and the status
+    /// follows the engine of the current mode (`Raw` needs both). Fault injected per engine.
+    #[test]
+    fn switch_failed_engine_falls_back_to_dry_and_reports_status() {
+        use crate::strong::StrongNs;
+        let x: Vec<f32> = (0..40 * BLOCK_10MS)
+            .map(|i| (i as f32 * 0.013).sin() * 0.2)
+            .collect();
+        let mut dry = vec![0.0f32; SONORA_NS_LATENCY as usize];
+        dry.extend_from_slice(&x);
+        // The strong path falls back to a dry line with its own (longer) delay.
+        let mut dry_s = vec![0.0f32; crate::strong::STRONG_NS_LATENCY as usize];
+        dry_s.extend_from_slice(&x);
+        for mode in [NsMode::Light, NsMode::Strong, NsMode::Raw] {
+            for fault in [[false, true], [true, false]] {
+                let control = DspControl::new(mode);
+                let mut sw = SonoraSwitch::new(SonoraNsLevel::Moderate, control.clone());
+                sw.fault = fault;
+                let mut light = SonoraNs::new(SonoraNsLevel::Moderate);
+                let mut strong = StrongNs::new();
+                let (mut ol, mut os) = ([0.0f32; BLOCK_10MS], [0.0f32; BLOCK_10MS]);
+                let mut b = AudioFrame::silence(BLOCK_10MS).unwrap();
+                for (k, c) in x.chunks(BLOCK_10MS).enumerate() {
+                    b.as_mut_slice().copy_from_slice(c);
+                    let st = sw.suppress(&mut b, &TxContext::default());
+                    assert!(light.process(c, &mut ol) && strong.process(c, &mut os));
+                    let _ = flush_denormals(&mut ol);
+                    let _ = flush_denormals(&mut os);
+                    let d = &dry[k * BLOCK_10MS..(k + 1) * BLOCK_10MS];
+                    let ds = &dry_s[k * BLOCK_10MS..(k + 1) * BLOCK_10MS];
+                    let (want, ok): (&[f32], bool) = match (mode, fault) {
+                        (NsMode::Raw, _) => (d, false),
+                        (NsMode::Strong, [_, true]) => (ds, false),
+                        (NsMode::Light, [true, _]) => (d, false),
+                        (NsMode::Strong, _) => (&os, true),
+                        _ => (&ol, true),
+                    };
+                    let want_st = if ok {
+                        StageStatus::Processed
+                    } else {
+                        StageStatus::Bypassed
+                    };
+                    assert_eq!(st, want_st, "{mode:?} {fault:?} block {k}");
+                    assert_eq!(b.as_slice(), want, "{mode:?} {fault:?} block {k}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1069,7 +1151,11 @@ mod tests {
             sonora.noise_suppressor.as_deref().map(|n| n.mode()),
             Some(NsMode::Raw)
         );
+        // T008-B1 fix 1: `Güçlü` carries 480 samples of look-ahead; reported per mode.
+        control.set_mode(NsMode::Strong);
+        assert_eq!(sonora.latency_samples(), 334 + 480);
         control.set_mode(NsMode::Light);
+        assert_eq!(sonora.latency_samples(), 334);
         #[cfg(feature = "eval-engines")]
         {
             let cfg = DspConfig {

@@ -350,3 +350,162 @@ pub fn pumping(out: &[f32], active: &[bool], delay: usize, from: usize) -> (f32,
         - levels.iter().copied().fold(f32::MAX, f32::min);
     (rise, if levels.is_empty() { 0.0 } else { spread })
 }
+
+// --- Word starts (T008-B1 fix round 1) -------------------------------------------------
+//
+// Synthetic word onsets for measuring how much of a word start the `Güçlü` gate removes.
+// NOT speech: a harmonic "vowel" (f0 110–210 Hz, two formant-like peaks), a fricative-like
+// burst of high-passed noise, a plosive-like broadband burst plus aspiration. Onsets are
+// placed at chosen offsets inside the 480-sample block, because the gate decides once per
+// block (the reviewer's finding: block-aligned onsets hide the loss).
+
+/// Kind of word start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WordStart {
+    /// Vowel with a raised-cosine attack of `attack` samples.
+    Vowel { attack: usize },
+    /// 60 ms fricative-like noise (+12 dB/oct high-passed white noise, 12 dB below the
+    /// vowel), then the vowel (5 ms attack).
+    Fricative,
+    /// Plosive-like: 3 ms broadband burst (τ = 1 ms, peak ≈ vowel RMS × 4), 25 ms
+    /// aspiration (high-passed noise 15 dB below the vowel), then the vowel (5 ms attack).
+    Plosive,
+}
+
+impl WordStart {
+    /// Length (samples) of the consonant before the vowel (0 for a vowel).
+    pub fn head(self) -> usize {
+        match self {
+            Self::Vowel { .. } => 0,
+            Self::Fricative => 2_880,
+            Self::Plosive => 144 + 1_200,
+        }
+    }
+}
+
+/// Words every 1.2 s from 2.2 s on (first two seconds = warm-up), 350 ms of vowel each, at
+/// `vowel_dbfs` RMS. Word `k` starts `offsets[k % offsets.len()]` samples after a block
+/// boundary. Returns the signal (without noise) and the start of each word (consonant start
+/// when there is one).
+pub fn word_starts(
+    n: usize,
+    seed: u64,
+    vowel_dbfs: f32,
+    kind: WordStart,
+    offsets: &[usize],
+) -> (Vec<f32>, Vec<usize>) {
+    let mut rng = Rng::new(seed);
+    let mut x = vec![0.0f32; n];
+    let mut starts = Vec::new();
+    let amp = 10f32.powf(vowel_dbfs / 20.0);
+    let vowel_len = (0.35 * SR) as usize;
+    let mut k = 0usize;
+    loop {
+        let base = 96_000 + 9_600 + k * 57_600;
+        let at = base + offsets.get(k % offsets.len().max(1)).copied().unwrap_or(0);
+        if at + kind.head() + vowel_len + 4_800 >= n {
+            break;
+        }
+        starts.push(at);
+        let v_at = at + kind.head();
+        match kind {
+            WordStart::Vowel { attack } => add_vowel(&mut x, at, vowel_len, attack, amp, &mut rng),
+            WordStart::Fricative => {
+                add_hp_noise(&mut x, at, 2_880, amp * 0.25, &mut rng);
+                add_vowel(&mut x, v_at, vowel_len, 240, amp, &mut rng);
+            }
+            WordStart::Plosive => {
+                for i in 0..144 {
+                    x[at + i] += 4.0 * amp * rng.bipolar() * (-(i as f32) / 48.0).exp();
+                }
+                add_hp_noise(&mut x, at + 144, 1_200, amp * 0.178, &mut rng);
+                add_vowel(&mut x, v_at, vowel_len, 240, amp, &mut rng);
+            }
+        }
+        k += 1;
+    }
+    (x, starts)
+}
+
+/// Harmonic "vowel" at `amp` RMS with a raised-cosine attack and a 50 ms linear decay.
+pub fn add_vowel(x: &mut [f32], at: usize, len: usize, attack: usize, amp: f32, rng: &mut Rng) {
+    let f0 = 110.0 + 100.0 * rng.next_f32();
+    let nh = (4_000.0 / f0) as usize;
+    let mut norm = 0.0f32;
+    let w: Vec<f32> = (1..=nh)
+        .map(|h| {
+            let fh = f0 * h as f32;
+            let a = (1.0 / h as f32)
+                * (1.0 + 2.0 * (-((fh - 600.0) / 200.0).powi(2)).exp())
+                * (1.0 + 1.5 * (-((fh - 1_400.0) / 300.0).powi(2)).exp());
+            norm += a * a / 2.0;
+            a
+        })
+        .collect();
+    let g = amp / norm.sqrt();
+    for i in 0..len {
+        let t = i as f32 / SR;
+        let env = if i < attack {
+            0.5 - 0.5 * (core::f32::consts::PI * i as f32 / attack as f32).cos()
+        } else if i > len - 2_400 {
+            (len - i) as f32 / 2_400.0
+        } else {
+            1.0
+        };
+        let mut v = 0.0;
+        for (h, a) in w.iter().enumerate() {
+            v += a * (2.0 * core::f32::consts::PI * f0 * (h + 1) as f32 * t).sin();
+        }
+        x[at + i] += g * env * v;
+    }
+}
+
+/// High-passed (second difference, +12 dB/oct) white noise at `amp` RMS with 5 ms
+/// raised-cosine fades.
+pub fn add_hp_noise(x: &mut [f32], at: usize, len: usize, amp: f32, rng: &mut Rng) {
+    let (mut p1, mut p2) = (0.0f32, 0.0f32);
+    // Second difference of unit-variance white noise has variance 6.
+    let g = amp / 6f32.sqrt() * 3f32.sqrt();
+    let fade = 240.min(len / 2);
+    for i in 0..len {
+        let w = rng.bipolar();
+        let v = w - 2.0 * p1 + p2;
+        p2 = p1;
+        p1 = w;
+        let env = if i < fade {
+            0.5 - 0.5 * (core::f32::consts::PI * i as f32 / fade as f32).cos()
+        } else if i >= len - fade {
+            0.5 - 0.5 * (core::f32::consts::PI * (len - i) as f32 / fade as f32).cos()
+        } else {
+            1.0
+        };
+        x[at + i] += g * v * env;
+    }
+}
+
+/// Energy (dB, mean square) of `y[a..a + len]` (−200 if out of range).
+pub fn win_db(y: &[f32], a: usize, len: usize) -> f32 {
+    let Some(s) = y.get(a..a + len) else {
+        return -200.0;
+    };
+    let e: f64 = s.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / len as f64;
+    (10.0 * e.max(1e-20).log10()) as f32
+}
+
+/// Keyboard/mouse-like click: two short broadband transients ("press" and a weaker
+/// "release" 4 ms later), each decaying with τ = 1 ms; 8 ms in total. Peak ≈ `amp`.
+pub const CLICK_LEN: usize = 384;
+
+/// Adds a click at `at`.
+pub fn add_click(x: &mut [f32], at: usize, amp: f32, seed: u64) {
+    let mut r = Rng::new(seed);
+    for i in 0..CLICK_LEN {
+        let t1 = (-(i as f32) / 48.0).exp();
+        let t2 = if i >= 192 {
+            0.6 * (-((i - 192) as f32) / 48.0).exp()
+        } else {
+            0.0
+        };
+        x[at + i] += amp * r.bipolar() * (t1 + t2);
+    }
+}
