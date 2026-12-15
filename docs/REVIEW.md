@@ -767,7 +767,7 @@ CI 49443948253: **Windows BAŞARISIZ** (623 geçti / 1 kaldı; adım ilk hatada 
 
 Süreç notu (inceleyici sordu): T016-B'nin `sv-core` değişiklikleri entegratör onaylıdır (görev özetinde tek tek sayıldı: `Ringing`, `AcceptCall/RejectCall`, `CallAccepted` 0x0B, `RING`, `PROTOCOL_MINOR = 2`, `standby` ayarı, yeni kapanış nedenleri). Yetkili dosya listesi görev dosyasına işlenmedi — eksiklik Fable'da.
 
-### Düzeltme turu 1 (2026-12-15) — `2aaa765` (birleştirme `7104e73`) — inceleme 2 sürüyor
+### Düzeltme turu 1 (2026-12-15) — `2aaa765` (birleştirme `7104e73`)
 
 Yazarın bildirdiği (Linux, loopback): `fmt` 0, `check`, `clippy` 0, release derleme 0; `cargo test --workspace --locked` üç koşu: biri 948 geçti / **1 kaldı** (`sv-tools` `local_fake_call_with_ns_chain_reaches_b`, yük altında `played=72` < 80; tek başına 3/3 geçti; oturum kodu kullanmıyor — T008-B1 testinin yüke duyarlılığı olarak ayrıca soruldu), ikisi 990 geçti / 0 kaldı; yeni testler 10×; eşzamanlı arama 20/20; STUN testleri yük altında 20/20; 13 mutasyon (12 yakalandı, 1 eşdeğer). `deny`/`audit`, fuzz, Windows/macOS hedefli clippy ÇALIŞTIRILMADI; `app.rs`/`ui.rs` Linux'ta derlenmedi.
 
@@ -775,6 +775,24 @@ Yazarın bildirdiği (Linux, loopback): `fmt` 0, `check`, `clippy` 0, release de
 - **O1:** eşleşmiş gelen bağlantı (bizim başlatmadığımız) karşının yeteneği ne olursa olsun yerelde çalar; eski sürümlü eşe `CallAccepted` gönderilmez, kabulümüzden önce ses alınmaz/gönderilmez/çalınmaz. Boşta hazır beklemede eski sürümlü eş "meşgul" alır (çalmaz). Yan etki: eski sürümlü taraf, biz kabul edene kadar (en çok 45 sn) kendi ekranında sessiz bir "Bağlı" görür.
 - **O2:** taşımada kanıt zamanı 0 → güncellemeden sonra hazır bekleme ilk normal aramadan sonra çalışır.
 - **D1, D2, D3(a), D4, D5:** düzeltildi. **D3(b) YAPILMADI:** arama çalınca açık oda hâlâ kapanıyor (geri dönüş `sv-core` geçişi gerektirir) — inceleyiciye soruldu.
+
+### İnceleme 2 (2026-12-15) — `6517aec..2aaa765` — ACCEPT → **T016-B ACCEPTED (kısmi)**
+
+Bağımsız inceleyici (yazardan ve ilk inceleyiciden ayrı ajan). KRİTİK/YÜKSEK/ORTA yok. Linux (4 çekirdekli VM): `fmt`/`check`/`clippy` 0; `cargo test --workspace --locked` iki kez 990 geçti / 0 kaldı / 9 yok sayıldı (ikincisi CPU yükü altında); yeni testler 10× (190/190); eşzamanlı arama 20/20; release derleme 0; `cargo deny check` ok; `cargo audit` 421 crate, açık yok; 20 mutasyon (15 yakalandı, 3 eşdeğer, 2 gerçek test boşluğu). Fuzz ÇALIŞTIRILMADI. `app.rs`/`ui.rs` yalnız okundu (CI derledi).
+
+CI 49459152388 (`7104e73`), üç iş başarılı. **Windows:** 1009 geçti / 0 kaldı / 11 yok sayıldı (`--no-fail-fast`); iki STUN testi geçti; çağrı adımları (varsayılan, light, strong, adapt) hepsi 2/2 CLEAN. **macOS arm64:** 1055 geçti / 0 kaldı / 14 yok sayıldı; çağrı adımları (varsayılan, light, strong) 2/2 CLEAN; tekrar döngüleri 20/20 ve 20/20; uygulama paketi üretildi.
+
+Kapananlar: **Y1** (ham gönderimin iki çağıranı ve STUN sorgusunun üç kaynağı tek tek izlendi; "tek sorgu + tek işlem kimliği" kuralı sınanıyor; Windows'taki gerçek gecikme DOĞRULANMADI ama CI yeşil), **O1** (sesin başlayabildiği her yol izlendi: yalnız kendi komutumuz — eşleşmiş arama, kabul, ilk eşleşme akışı — ya da önceden kabul edilmiş görüşmenin bacak yenilemesi; denenen 8 atlatma yolu sonuç vermedi), **O2**, **D2**, **D3(a)**, **D4**, **D5**.
+
+"Kısmi" gerekçesi: iki evde elle deneme yapılmadı (gerçek modemde 20 sn'lik yoklama yeter mi; boşta beklerken çalıyor mu; karışık sürümler; pencere dikkat isteği; macOS'ta uykudan dönüş); **bip sesi ve adres kodu yok** (T016-C). Ertelenen DÜŞÜK bulgular → T016-C:
+
+| No | Bulgu | Gerekçe |
+|---|---|---|
+| T016B-D1 (kısmi) | Gelecek tarihli kanıt zamanı diskte öyle kalıyor; her yeniden başlatma 14 günlük yoklamayı yeniden kuruyor. | Yalnız sistem saati yanlışken oluşur; hacim çok küçük, yansıtma yok. T016-C: gelecekteki kanıtı kanıtsız say ya da kırpılmış değeri yaz + yeniden başlatma testi. |
+| T016B-D3(b) | Gelen arama açık odayı kapatıyor (reddedilse de). | `sv-core` geçişi gerektirir; eş 5 sn'de en çok bir kez yapabilir. T016-C'de değerlendirilecek. |
+| T016B-D7 | "Hazır bekle" açıklaması ağ değişiminde/uykudan dönüşte STUN sorulduğunu söylüyor; bu olaylar yalnız Windows'ta üretiliyor (macOS'ta sorgu yapılmıyor). Fazla beyan — gizlilik açısından güvenli yön. | T017/T019 metin tablosunda platforma göre. |
+| T016B-D8 | Test boşluğu: gelen RING aramada, karşının `CallAccepted`'ı gelmeden yerel kabulün yetmediği sınanmıyor. | T016-C'de test eklenecek. |
+| T016B-D6 | (önceki) kanıtsız duyurulan adresler saklanıyor ve kullanıcının aramasında deneniyor. | Kabul edilen kalan risk. |
 
 ## T008-B1 — `Güçlü` gürültü engelleme kipi — `main-ns-ui`
 
@@ -853,4 +871,8 @@ CI 49451437089 (`64d25f0`), üç iş de başarılı. **Windows:** 996 geçti / 0
 | T008B-D8 | DÜŞÜK | `call` yardımı "~100 ms pencere" diyor; ilk pencere 1 sn'lik ısınmanın tamamı. Bir mutasyon yakalanmıyor (ikinci başlangıç geçici pencereyi uzatır); sessiz oda testi 30 ms'lik çift tıkı atlıyor. | Aynı metin/test işi. |
 | T008B-D9 | DÜŞÜK | arm64 koşucusunda DSP zinciri Windows koşucusuna göre ~4 kat pahalı görünüyor; neden bilinmiyor. | Gerçek M1 ölçümünden sonra; gerekirse ayrı araştırma. |
 | T008B-D3/D4/D6 | DÜŞÜK | (önceki turlardan) klavye/fare iddiası gerçek cihazda doğrulanmadı; bilinmeyen kip uyarı metni; arayüz ipucu. | T008-GC / metin işi. |
+
+### Metin işi (2026-12-15) — `6db4904` — inceleme bekliyor
+
+T008B-O4, O5, D4, D6, D8 için: modül belgesindeki sınırlar ortanca + kuyruk olarak yeniden yazıldı (inceleme 3 sayıları), "gürültü soluması" sınırı eklendi; arayüz ipucu sınırlarıyla yeniden yazıldı; bilinmeyen kip kendi uyarısını gösteriyor (`LoadNote::NsModeReset`); iki test boşluğu kapandı; `call` yardım metni düzeltildi. Ayrıca `local_fake_call_with_ns_chain_reaches_b` testi makine hızından bağımsız yapıldı (B, A'nın gönderdiğinin ≥ %80'ini çalmalı; A en az 50 çerçeve göndermeli; zincirin takılı olduğu özet satırından denetleniyor) — eski eşik (`played > 80`) yük altında oynaktı ve sesin yarısı kaybolsa bile geçiyordu. Yazarın bildirdiği (Linux): `fmt` 0, `clippy` 0, 991 geçti / 0 kaldı, release derleme 0, yük altında 10/10. Motor davranışı değişmedi.
 
