@@ -176,8 +176,9 @@ fn muted_audio_never_leaks_through_dsp_chain() {
 /// Kısa susturma (20 ms): gönderilen her ses paketinin **içerdiği girdi aralığı** (zincir
 /// gecikmesi kadar geride: `[ts − L, ts + 960 − L)`) susturma penceresiyle kesişmez ve
 /// alıcıda işaret yoktur. L = zincirin beyanı (`sv-dsp/tests/latency.rs` ile ölçülüp
-/// sabitlendi). L < 480 olduğundan susturma öncesi gecikme hattı içeriği susturma sırasında
-/// (kirli frame'lerde) boşalır; açılıştaki tutma (`unmute_hold`) bu zincirde ek güvenliktir.
+/// sabitlendi): `Ham`/`Hafif` 334, `Güçlü` 814 (T008-B1 düzeltme 1). Susturma (960 örnek)
+/// L'den uzun olduğundan susturma öncesi gecikme hattı içeriği susturma sırasında (kirli
+/// frame'lerde) boşalır; L'den kısa susturma `short_mute_shorter_than_strong_latency_*`.
 #[test]
 fn short_mute_through_delayed_chain_never_sends_muted_input() {
     for (engine, mode) in CHAINS {
@@ -365,5 +366,65 @@ fn muted_burst_does_not_change_any_sent_byte() {
                 BURST_MUTE
             );
         }
+    }
+}
+
+/// Bir blokluk (10 ms) susturma — `Güçlü` gecikmesinden (814 örnek) kısa — sonra gönderilen
+/// paketlerin içerdiği girdi aralığı `[ts − L, ts + 960 − L)`, susturmadan önceki son L örnek
+/// ile susturma penceresinin birleşimiyle (`[ms − L, me)`) kesişmez: zincirin gecikme
+/// hattında kalan susturma öncesi ses de açılıştan sonra gitmez (T005-N3 tutma). Üç durum:
+/// 1. `Güçlü` (L = 814);
+/// 2. `Hafif` ile açılış, bir blok sonra (334 örneklik tutma bitmeden) `Güçlü`'ye geçiş
+///    (tutma o anki kipin gecikmesini izler: 814; eski kod açılıştaki 334'ü kullanırdı);
+/// 3. `Hafif` (L = 334): tutma gereğinden uzun değil (dişler: açılıştan sonraki ilk frame
+///    `Hafif`'te gider, `Güçlü`'de gitmez).
+#[test]
+fn short_mute_shorter_than_strong_latency_never_sends_pre_mute_tail() {
+    use sv_dsp::strong::STRONG_NS_LATENCY;
+    let sonora = sv_dsp::sonora_stage::SONORA_NS_LATENCY as u64;
+    let strong = u64::from(STRONG_NS_LATENCY);
+    for (start, at_unmute, l) in [
+        (NsMode::Strong, NsMode::Strong, strong),
+        (NsMode::Light, NsMode::Strong, strong),
+        (NsMode::Light, NsMode::Light, sonora),
+    ] {
+        let mut s = sim(400, &[], PttConfig::default());
+        let control = DspControl::new(start);
+        let chain = build_tx_chain(&DspConfig::default(), &control).unwrap();
+        s.tx_cmd(PipelineCommand::ReplaceTxChain(chain));
+        s.run_ms(2_000);
+        s.tx_cmd(PipelineCommand::SetMuted(true));
+        s.run_ms(10);
+        s.tx_cmd(PipelineCommand::SetMuted(false));
+        // One block after unmuting (inside the hold of the old mode), the mode changes.
+        s.run_ms(10);
+        control.set_mode(at_unmute);
+        s.run_ms(1_000);
+        // Reported TX latency (encoder look-ahead + chain) follows the mode.
+        assert!(u64::from(s.tx.latency_samples()) >= l);
+        assert!(u64::from(s.tx.latency_samples()) < l + 480);
+        let sent = s.sent();
+        let (ms, me) = ((200 * BLOCK) as u64, (201 * BLOCK) as u64);
+        let forbidden = (ms - l, me);
+        for p in sent.iter().filter(|p| !p.silence) {
+            let a = u64::from(p.ts).saturating_sub(l);
+            let b = u64::from(p.ts) + 960 - l;
+            assert!(
+                b <= forbidden.0 || a >= forbidden.1,
+                "{start:?}->{at_unmute:?}: susturma öncesi/sırası girdi gönderildi: ts {} \
+                 (girdi {a}..{b}, yasak {forbidden:?})",
+                p.ts
+            );
+        }
+        // Dişler: açılıştan sonraki ilk frame (ts 202·480) yalnız Hafif'te gider.
+        let first_after = sent
+            .iter()
+            .any(|p| !p.silence && u64::from(p.ts) == (202 * BLOCK) as u64);
+        assert_eq!(
+            first_after,
+            at_unmute == NsMode::Light,
+            "{start:?}->{at_unmute:?}: ilk frame"
+        );
+        assert!(sent.iter().any(|p| !p.silence && u64::from(p.ts) >= me + l));
     }
 }

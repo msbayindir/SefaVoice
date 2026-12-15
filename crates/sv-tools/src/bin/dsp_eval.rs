@@ -53,19 +53,26 @@ use synth::{
     pink, pumping, si_sdr, speech_like, white,
 };
 
-const USAGE: &str = "KULLANIM: dsp_eval [--secs N (5..=600, varsayilan 20)] [--seed S]";
+const USAGE: &str = "KULLANIM: dsp_eval [--secs N (5..=600, varsayilan 20)] [--seed S] \
+                     [--strong-only (yalniz Guclu degisken tablolari)]";
 
 struct Args {
     secs: u32,
     seed: u64,
+    strong_only: bool,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
-    let mut a = Args { secs: 20, seed: 7 };
+    let mut a = Args {
+        secs: 20,
+        seed: 7,
+        strong_only: false,
+    };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         match k.as_str() {
             "--help" | "-h" => return Ok(None),
+            "--strong-only" => a.strong_only = true,
             "--secs" => {
                 a.secs = it
                     .next()
@@ -335,6 +342,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if a.strong_only {
+        strong_variants::report(a.secs, a.seed);
+        return ExitCode::SUCCESS;
+    }
     let n = a.secs as usize * 48_000;
     let warm = 2 * 48_000;
     println!("# dsp_eval (T008 kademe A) - SENTETIK sinyal, konusma DEGIL");
@@ -530,5 +541,564 @@ fn main() -> ExitCode {
             over
         );
     }
+    strong_variants::report(a.secs, a.seed);
     ExitCode::SUCCESS
+}
+
+/// `Güçlü` kapı değişkenleri (T008-B1 düzeltme turu 1): sözcük başı kaybı, tık, ara düzeyi,
+/// gecikme ve süre, değişken başına. `dsp_eval`'in alt modülü (`#[path]` ile içerilir).
+///
+/// Ölçülen: çıplak motorlar (`BlockProcessor`; zincirin giriş koruması/AGC2/limiter yok),
+/// sentetik sinyal (konuşma DEĞİL). Kayıp = referans pencere enerjisi − değişken pencere
+/// enerjisi (dB, pozitif = değişken daha sessiz). "Yalnız kapı" referansı aynı NS
+/// (`VeryHigh`) kapısız; "Hafif'e göre" referansı sonora NS `Moderate`. Her çıkış kendi
+/// gecikmesiyle hizalanır (değişken D'de 334 + ek gecikme).
+mod strong_variants {
+
+    use std::time::Instant;
+
+    use sv_core::audio::BLOCK_10MS;
+    use sv_dsp::chain::BlockProcessor;
+    use sv_dsp::sonora_stage::{SONORA_NS_LATENCY, SonoraNs, SonoraNsLevel};
+    use sv_dsp::strong::{Provisional, StrongNs, StrongParams};
+
+    use super::synth::{
+        CLICK_LEN, WordStart, add, add_click, gaps, percentile, pink, speech_like, white, win_db,
+        word_starts,
+    };
+
+    const SR: usize = 48_000;
+    const WARM: usize = 2 * SR;
+    const D: usize = SONORA_NS_LATENCY as usize;
+    /// Blok içi sözcük başı konumları (örnek).
+    pub const OFFSETS: [usize; 4] = [0, 120, 240, 360];
+
+    /// Değerlendirilen değişkenler.
+    pub fn variants() -> Vec<(&'static str, StrongParams)> {
+        let p = |floor_db: f32, prov: Option<(f32, u32)>, extra_delay: u32| StrongParams {
+            floor_db,
+            provisional: prov.map(|(gain_db, confirm_ms)| Provisional {
+                gain_db,
+                confirm_ms,
+                rise_db: 12.0,
+                sustain: 0,
+            }),
+            extra_delay,
+        };
+        // G: ek gecikme + daha uzun süreklilik denetimi.
+        let g = |extra_delay: u32, sustain: u32| StrongParams {
+            floor_db: -24.0,
+            provisional: Some(Provisional {
+                gain_db: 0.0,
+                confirm_ms: 50,
+                rise_db: 12.0,
+                sustain,
+            }),
+            extra_delay,
+        };
+        // F: geçici açılış yalnız süren yükselişte (tık süzgeci, `sustain` alt blok).
+        let f = |floor_db: f32, gain_db: f32, sustain: u32, rise_db: f32| StrongParams {
+            floor_db,
+            provisional: Some(Provisional {
+                gain_db,
+                confirm_ms: 50,
+                rise_db,
+                sustain,
+            }),
+            extra_delay: 0,
+        };
+        vec![
+            (
+                "A taban -24 (birlesen fbf994e, gecikmesiz)",
+                StrongParams::MERGED,
+            ),
+            ("B taban -15", p(-15.0, None, 0)),
+            ("B taban -12", p(-12.0, None, 0)),
+            ("C -24, gecici -6/30ms", p(-24.0, Some((-6.0, 30)), 0)),
+            ("C -24, gecici -6/50ms", p(-24.0, Some((-6.0, 50)), 0)),
+            ("C -24, gecici -10/30ms", p(-24.0, Some((-10.0, 30)), 0)),
+            ("C -24, gecici -10/50ms", p(-24.0, Some((-10.0, 50)), 0)),
+            ("D -24, +240 ornek", p(-24.0, None, 240)),
+            ("D -24, +480 ornek", p(-24.0, None, 480)),
+            ("E -15 + gecici -6/50ms", p(-15.0, Some((-6.0, 50)), 0)),
+            ("E -12 + gecici -6/50ms", p(-12.0, Some((-6.0, 50)), 0)),
+            ("E -15 + gecici -3/50ms", p(-15.0, Some((-3.0, 50)), 0)),
+            (
+                "E -24 + gecici -6/50ms + 240",
+                p(-24.0, Some((-6.0, 50)), 240),
+            ),
+            ("E -15 + 480", p(-15.0, None, 480)),
+            (
+                "F -24, surenli gecici 0 dB, 2 alt blok",
+                f(-24.0, 0.0, 2, 12.0),
+            ),
+            (
+                "F -24, surenli gecici -3 dB, 2 alt blok",
+                f(-24.0, -3.0, 2, 12.0),
+            ),
+            (
+                "F -24, surenli gecici 0 dB, 1 alt blok",
+                f(-24.0, 0.0, 1, 12.0),
+            ),
+            (
+                "F -24, surenli gecici 0 dB, 2 alt blok, esik 9 dB",
+                f(-24.0, 0.0, 2, 9.0),
+            ),
+            (
+                "F -15, surenli gecici 0 dB, 2 alt blok",
+                f(-15.0, 0.0, 2, 12.0),
+            ),
+            ("G -24, +240, surenli gecici 0 dB, 4 alt blok", g(240, 4)),
+            (
+                "G -24, +480, surenli gecici 0 dB, 4 alt blok (URUN)",
+                StrongParams::SHIPPED,
+            ),
+            ("G -24, +480, surenli gecici 0 dB, 6 alt blok", g(480, 6)),
+        ]
+    }
+
+    /// Çıplak motoru blok blok çalıştırır; çıkış ve blok süreleri (µs).
+    pub fn run_proc(p: &mut dyn BlockProcessor, x: &[f32]) -> (Vec<f32>, Vec<f64>) {
+        let mut y = vec![0.0f32; x.len()];
+        let mut t = Vec::with_capacity(x.len() / BLOCK_10MS);
+        for (i, o) in x.chunks(BLOCK_10MS).zip(y.chunks_mut(BLOCK_10MS)) {
+            if i.len() == BLOCK_10MS {
+                let s = Instant::now();
+                let _ = p.process(i, o);
+                t.push(s.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        (y, t)
+    }
+
+    fn ns(level: SonoraNsLevel, x: &[f32]) -> Vec<f32> {
+        run_proc(&mut SonoraNs::new(level), x).0
+    }
+
+    /// Pencere kaybı (dB): `r` (gecikmesi `rl`) − `y` (gecikmesi `yl`), her başlangıç için
+    /// `[s + skip, s + skip + win)`.
+    fn loss(
+        r: &[f32],
+        rl: usize,
+        y: &[f32],
+        yl: usize,
+        starts: &[usize],
+        skip: usize,
+        win: usize,
+    ) -> Vec<f32> {
+        starts
+            .iter()
+            .map(|s| win_db(r, s + rl + skip, win) - win_db(y, s + yl + skip, win))
+            .collect()
+    }
+
+    fn med_max(v: &[f32]) -> (f32, f32) {
+        let mut s = v.to_vec();
+        s.sort_by(f32::total_cmp);
+        match (s.get(s.len() / 2), s.last()) {
+            (Some(m), Some(x)) => (*m, *x),
+            _ => (f32::NAN, f32::NAN),
+        }
+    }
+
+    fn mm(v: &[f32]) -> String {
+        let (m, x) = med_max(v);
+        format!("{m:.1}/{x:.1}")
+    }
+
+    /// Bir değişkenin bir durumdaki koşusu: çıkış, gecikme, blok süreleri (µs).
+    type Run = (Vec<f32>, usize, Vec<f64>);
+
+    /// Bir sözcük başı durumu: girdi (gürültülü), başlangıçlar, referans çıkışlar.
+    struct Case {
+        name: String,
+        kind: WordStart,
+        x: Vec<f32>,
+        starts: Vec<usize>,
+        hafif: Vec<f32>,
+        vh: Vec<f32>,
+    }
+
+    fn cases(n: usize, seed: u64) -> Vec<Case> {
+        let noise = pink(n, seed + 30, -50.0);
+        let mut out = Vec::new();
+        let mut push = |name: String, kind: WordStart, db: f32| {
+            let (s, starts) = word_starts(n, seed + 31, db, kind, &OFFSETS);
+            let x = add(&s, &noise);
+            let hafif = ns(SonoraNsLevel::Moderate, &x);
+            let vh = ns(SonoraNsLevel::VeryHigh, &x);
+            out.push(Case {
+                name,
+                kind,
+                x,
+                starts,
+                hafif,
+                vh,
+            });
+        };
+        for db in [-20.0f32, -35.0] {
+            for (a, an) in [(240usize, "5ms"), (48, "1ms")] {
+                push(
+                    format!("unlu {db} dBFS atak {an}"),
+                    WordStart::Vowel { attack: a },
+                    db,
+                );
+            }
+        }
+        push(
+            "surtunmeli 60ms + unlu -20".into(),
+            WordStart::Fricative,
+            -20.0,
+        );
+        push("patlamali + unlu -20".into(), WordStart::Plosive, -20.0);
+        out
+    }
+
+    /// Tık sahnesi (pembe −50, konuşma −23): aralarda (son sözcükten ≈450 ms sonra, blok içinde
+    /// her konumda) ve konuşma içinde tıklar.
+    fn click_scene(n: usize, seed: u64, amp: f32) -> (Vec<f32>, Vec<usize>, Vec<usize>) {
+        let sp = speech_like(n, seed, -23.0);
+        let mut x = add(&sp.x, &pink(n, seed + 20, -50.0));
+        let (mut pause, mut speech) = (Vec::new(), Vec::new());
+        let win = CLICK_LEN + 576;
+        for (k, (a, b)) in gaps(&sp.active, WARM).into_iter().enumerate() {
+            let (s, e) = (a - 4_800, b + 2_400);
+            // Blok içindeki her konum: bloğa yuvarla, ofset + 0..120 kaydır.
+            let at = (s + 21_600) / BLOCK_10MS * BLOCK_10MS + OFFSETS[k % 4] + (k * 37) % 120;
+            if at + win + 4_800 < e {
+                add_click(&mut x, at, amp, 100 + k as u64);
+                pause.push(at);
+            }
+            let mid = (e + 28_800..e + 48_000)
+                .find(|&i| i + win < n && sp.active[i..i + win].iter().all(|v| *v));
+            if let Some(mid) = mid {
+                add_click(&mut x, mid, amp, 500 + k as u64);
+                speech.push(mid);
+            }
+        }
+        (x, pause, speech)
+    }
+
+    fn settled(y: &[f32], active: &[bool], delay: usize) -> f32 {
+        let mut lv: Vec<f32> = gaps(active, WARM)
+            .into_iter()
+            .filter_map(|(_, e)| (e + delay).checked_sub(4_800).map(|a| win_db(y, a, 4_800)))
+            .collect();
+        lv.sort_by(f32::total_cmp);
+        lv.get(lv.len() / 2).copied().unwrap_or(f32::NAN)
+    }
+
+    /// Raporu basar.
+    pub fn report(secs: u32, seed: u64) {
+        let n = (secs.max(40) as usize) * SR;
+        println!("\n## Guclu kapi degiskenleri (T008-B1 duzeltme 1)\n");
+        println!(
+            "Ciplak motorlar, sentetik sinyal (konusma DEGIL), {} s, tohum {seed}. Sozcuk \
+             baslari blok icinde {:?} ornek kaydirilmis (her konum esit sayida). Gurultu pembe \
+             -50 dBFS. Kayip = referans - degisken (dB, pozitif = degisken daha sessiz); \
+             hucreler ortanca/en kotu. 'yalniz kapi' = ayni NS VeryHigh kapisiz; 'Hafif'e gore' \
+             = sonora NS Moderate.\n",
+            n / SR,
+            OFFSETS
+        );
+        let cs = cases(n, seed);
+        let vs = variants();
+        // Çıkışlar: [değişken][durum].
+        let mut outs: Vec<Vec<Run>> = Vec::new();
+        for (_, p) in &vs {
+            let mut row = Vec::new();
+            for c in &cs {
+                let mut s = StrongNs::with_params(*p);
+                let lat = s.latency_samples() as usize;
+                let (y, t) = run_proc(&mut s, &c.x);
+                row.push((y, lat, t));
+            }
+            outs.push(row);
+        }
+
+        for (title, gate_only) in [
+            ("yalniz kapi (Guclu - VeryHigh kapisiz)", true),
+            ("Hafif'e gore", false),
+        ] {
+            println!("### Sozcuk basi kaybi, unluler: {title}\n");
+            let mut hdr = String::from("| degisken |");
+            let mut sep = String::from("|---|");
+            for c in cs
+                .iter()
+                .filter(|c| matches!(c.kind, WordStart::Vowel { .. }))
+            {
+                hdr.push_str(&format!(" {} 5/10/30 ms |", c.name));
+                sep.push_str("---|");
+            }
+            println!("{hdr}\n{sep}");
+            for ((name, _), row) in vs.iter().zip(&outs) {
+                let mut line = format!("| {name} |");
+                for (c, (y, lat, _)) in cs.iter().zip(row) {
+                    if !matches!(c.kind, WordStart::Vowel { .. }) {
+                        continue;
+                    }
+                    let r = if gate_only { &c.vh } else { &c.hafif };
+                    let cells: Vec<String> = [240usize, 480, 1_440]
+                        .iter()
+                        .map(|w| mm(&loss(r, D, y, *lat, &c.starts, 0, *w)))
+                        .collect();
+                    line.push_str(&format!(" {} |", cells.join(" ; ")));
+                }
+                println!("{line}");
+            }
+            println!();
+        }
+
+        println!(
+            "### Yalniz kapi kaybi, unlu -20 dBFS atak 5 ms, blok ici konuma gore (ortanca, 5 ms ; 10 ms)\n"
+        );
+        println!("| degisken | ofset 0 | ofset 120 | ofset 240 | ofset 360 |");
+        println!("|---|---|---|---|---|");
+        for ((name, _), row) in vs.iter().zip(&outs) {
+            let (c, (y, lat, _)) = (&cs[0], &row[0]);
+            let mut line = format!("| {name} |");
+            for (k, _) in OFFSETS.iter().enumerate() {
+                let st: Vec<usize> = c
+                    .starts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % OFFSETS.len() == k)
+                    .map(|(_, s)| *s)
+                    .collect();
+                let a = med_max(&loss(&c.vh, D, y, *lat, &st, 0, 240)).0;
+                let b = med_max(&loss(&c.vh, D, y, *lat, &st, 0, 480)).0;
+                line.push_str(&format!(" {a:.1} ; {b:.1} |"));
+            }
+            println!("{line}");
+        }
+
+        println!("\n### Unsuz baslangic kaybi (yalniz kapi | Hafif'e gore)\n");
+        println!(
+            "| degisken | surtunmeli tamami 60 ms | surtunmeli ilk 10 ms | patlamali patlama 3 ms | \
+             patlamali patlama+soluk 28 ms |"
+        );
+        println!("|---|---|---|---|---|");
+        for ((name, _), row) in vs.iter().zip(&outs) {
+            let mut line = format!("| {name} |");
+            for (c, (y, lat, _)) in cs.iter().zip(row) {
+                let wins: &[usize] = match c.kind {
+                    WordStart::Fricative => &[2_880, 480],
+                    WordStart::Plosive => &[144, 1_344],
+                    WordStart::Vowel { .. } => continue,
+                };
+                for w in wins {
+                    line.push_str(&format!(
+                        " {} \\| {} |",
+                        mm(&loss(&c.vh, D, y, *lat, &c.starts, 0, *w)),
+                        mm(&loss(&c.hafif, D, y, *lat, &c.starts, 0, *w))
+                    ));
+                }
+            }
+            println!("{line}");
+        }
+
+        // Tık, ara düzeyi, gecikme, süre.
+        let (cx3, cp3, cs3) = click_scene(n, seed, 0.3);
+        let (cx05, cp05, _) = click_scene(n, seed, 0.05);
+        let h3 = ns(SonoraNsLevel::Moderate, &cx3);
+        let h05 = ns(SonoraNsLevel::Moderate, &cx05);
+        let sp = speech_like(n, seed, -23.0);
+        let sx = add(&sp.x, &white(n, seed + 40, -45.0));
+        let hs = ns(SonoraNsLevel::Moderate, &sx);
+        let hafif_settled = settled(&hs, &sp.active, D);
+        let win = CLICK_LEN + 576;
+        let click = |r: &[f32], y: &[f32], yl: usize, at: &[usize]| -> Vec<f32> {
+            at.iter()
+                .map(|c| win_db(r, c + D, win) - win_db(y, c + yl, win))
+                .collect()
+        };
+        println!("\n### Tik, ara duzeyi, gecikme, sure (Hafif'e gore; tik: ortanca/en az)\n");
+        println!(
+            "| degisken | aradaki tik 0.3 azalma dB | aradaki tik 0.05 azalma dB | konusma ici tik \
+             0.3 azalma dB (ortanca/en cok) | sizan tik (<10 dB) 0.3 / 0.05 | kacan sozcuk basi \
+             (unluler, 10 ms yalniz kapi > 6 dB) | yalniz gurultu: kapi tabandan yukarida blok % \
+             (pembe -50 / beyaz -45 / pembe -40 / pembe -35) | yerlesik ara dBFS (Hafif {hafif_settled:.1}) | ek \
+             gecikme ornek | blok suresi p50/p99 us |"
+        );
+        println!("|---|---|---|---|---|---|---|---|---|---|");
+        let noise_only = [
+            pink(n, seed + 50, -50.0),
+            white(n, seed + 51, -45.0),
+            pink(n, seed + 52, -40.0),
+            pink(n, seed + 53, -35.0),
+        ];
+        for ((name, p), row) in vs.iter().zip(&outs) {
+            let run = |x: &[f32]| {
+                let mut s = StrongNs::with_params(*p);
+                let l = s.latency_samples() as usize;
+                (run_proc(&mut s, x).0, l)
+            };
+            let (y3, l) = run(&cx3);
+            let (y05, _) = run(&cx05);
+            let (ys, _) = run(&sx);
+            let min_med = |v: &[f32]| {
+                let mut s = v.to_vec();
+                s.sort_by(f32::total_cmp);
+                format!(
+                    "{:.1}/{:.1}",
+                    s.get(s.len() / 2).copied().unwrap_or(f32::NAN),
+                    s.first().copied().unwrap_or(f32::NAN)
+                )
+            };
+            let t: Vec<f64> = row[0].2.iter().skip(200).copied().collect();
+            let leaks = |v: Vec<f32>| {
+                let k = v.iter().filter(|d| **d < 10.0).count();
+                format!("{k}/{}", v.len())
+            };
+            let (mut missed, mut total) = (0usize, 0usize);
+            for (c, (y, lat, _)) in cs.iter().zip(row) {
+                if matches!(c.kind, WordStart::Vowel { .. }) {
+                    let v = loss(&c.vh, D, y, *lat, &c.starts, 0, 480);
+                    missed += v.iter().filter(|d| **d > 6.0).count();
+                    total += v.len();
+                }
+            }
+            let open_pct: Vec<String> = noise_only
+                .iter()
+                .map(|x| {
+                    let mut s = StrongNs::with_params(*p);
+                    let floor = s.expander().floor();
+                    let mut y = [0.0f32; BLOCK_10MS];
+                    let (mut up, mut cnt) = (0usize, 0usize);
+                    for (k, b) in x.as_chunks::<BLOCK_10MS>().0.iter().enumerate() {
+                        let _ = s.process(b, &mut y);
+                        if k >= WARM / BLOCK_10MS {
+                            cnt += 1;
+                            up += usize::from(s.expander().gain() > floor * 1.01);
+                        }
+                    }
+                    format!("{:.1}", 100.0 * up as f32 / cnt.max(1) as f32)
+                })
+                .collect();
+            println!(
+                "| {name} | {} | {} | {} | {} / {} | {missed}/{total} | {} | {:.1} | {} | \
+                 {:.0}/{:.0} |",
+                min_med(&click(&h3, &y3, l, &cp3)),
+                min_med(&click(&h05, &y05, l, &cp05)),
+                mm(&click(&h3, &y3, l, &cs3)),
+                leaks(click(&h3, &y3, l, &cp3)),
+                leaks(click(&h05, &y05, l, &cp05)),
+                open_pct.join(" / "),
+                settled(&ys, &sp.active, l),
+                l - D,
+                percentile(&t, 50.0),
+                percentile(&t, 99.0)
+            );
+        }
+
+        // D: Hafif↔Güçlü geçişi farklı gecikmeli iki yol arasında (960 örnek doğrusal karışım).
+        println!(
+            "\n### D: Hafif <-> Guclu gecisi gecikmeleri farkli iki yol arasinda (960 ornek \
+             karisim)\n"
+        );
+        println!(
+            "Konusma benzeri -23 dBFS + pembe -50; her 2 s'de bir gecis (yalniz konusma \
+             icinde). Deger: karisimin orta 480 orneginin enerjisi - iki yolun o penceredeki \
+             ortalama enerjisi farki (dB; 0 = renklenme yok, pozitif = tarak suzgeci sonumu), \
+             ortanca/en kotu.\n"
+        );
+        println!("| Guclu yolu | gecis basina olcum | sonum dB |");
+        println!("|---|---|---|");
+        let sp2 = speech_like(n, seed + 1, -23.0);
+        let x2 = add(&sp2.x, &pink(n, seed + 41, -50.0));
+        let h2 = ns(SonoraNsLevel::Moderate, &x2);
+        for (name, extra) in [
+            ("A (+0)", 0u32),
+            ("D +240", 240),
+            ("D/G +480 (URUN gecikmesi)", 480),
+        ] {
+            let mut s = StrongNs::with_params(StrongParams {
+                extra_delay: extra,
+                ..StrongParams::MERGED
+            });
+            let (g, _) = run_proc(&mut s, &x2);
+            let mut dips = Vec::new();
+            let mut at = WARM;
+            while at + 960 < n {
+                // Yalnız konuşma içinde (karışım penceresi tamamen etkin).
+                let a0 = at.saturating_sub(D + extra as usize);
+                if sp2
+                    .active
+                    .get(a0..a0 + 960 + extra as usize)
+                    .is_some_and(|w| w.iter().all(|v| *v))
+                {
+                    let mid = at + 240;
+                    let mut e = 0.0f64;
+                    for i in mid..mid + 480 {
+                        let a = (i - at) as f32 / 960.0;
+                        let v = (1.0 - a) * h2[i] + a * g[i];
+                        e += f64::from(v) * f64::from(v);
+                    }
+                    let mix = (10.0 * (e / 480.0).max(1e-20).log10()) as f32;
+                    let r = 0.5 * (win_db(&h2, mid, 480) + win_db(&g, mid, 480));
+                    dips.push(r - mix);
+                    at += 2 * SR;
+                } else {
+                    at += 480;
+                }
+            }
+            println!("| {name} | {} | {} |", dips.len(), mm(&dips));
+        }
+
+        // VAD sıfırlama süresi: yüksek durağan gürültüde VAD'ın "konuşma"ya kilitlenmesi.
+        println!(
+            "\n### VAD sifirlama suresi (urun motoru; yalniz gurultu, {} s): kapi tabandan \
+             yukarida blok % / ilk acilis s\n",
+            n / SR
+        );
+        println!(
+            "| VAD sifirlama | pembe -50 | beyaz -45 | pembe -40 | pembe -35 | kacan sozcuk basi \
+             (unluler, 10 ms > 6 dB) | aradaki tik 0.3 azalma ortanca dB |"
+        );
+        println!("|---|---|---|---|---|---|---|");
+        for period in [1_500i32, 10_000, sv_dsp::strong::VAD_RESET_PERIOD_MS] {
+            let cells: Vec<String> = noise_only
+                .iter()
+                .map(|x| {
+                    let mut s = StrongNs::with_vad_reset_period(period);
+                    let floor = s.expander().floor();
+                    let mut y = [0.0f32; BLOCK_10MS];
+                    let (mut up, mut cnt, mut first) = (0usize, 0usize, None);
+                    for (k, b) in x.as_chunks::<BLOCK_10MS>().0.iter().enumerate() {
+                        let _ = s.process(b, &mut y);
+                        if k >= WARM / BLOCK_10MS {
+                            cnt += 1;
+                            let open = s.expander().gain() > floor * 1.01;
+                            up += usize::from(open);
+                            if open && first.is_none() {
+                                first = Some(k as f32 * BLOCK_10MS as f32 / SR as f32);
+                            }
+                        }
+                    }
+                    let f = first.map_or("-".to_string(), |t| format!("{t:.1}"));
+                    format!("{:.1} / {f}", 100.0 * up as f32 / cnt.max(1) as f32)
+                })
+                .collect();
+            let (mut missed, mut total) = (0usize, 0usize);
+            for c in cs
+                .iter()
+                .filter(|c| matches!(c.kind, WordStart::Vowel { .. }))
+            {
+                let mut s = StrongNs::with_vad_reset_period(period);
+                let lat = s.latency_samples() as usize;
+                let (y, _) = run_proc(&mut s, &c.x);
+                let v = loss(&c.vh, D, &y, lat, &c.starts, 0, 480);
+                missed += v.iter().filter(|d| **d > 6.0).count();
+                total += v.len();
+            }
+            let mut s = StrongNs::with_vad_reset_period(period);
+            let l = s.latency_samples() as usize;
+            let (y3, _) = run_proc(&mut s, &cx3);
+            let (md, _) = med_max(&click(&h3, &y3, l, &cp3));
+            println!(
+                "| {period} ms | {} | {missed}/{total} | {md:.1} |",
+                cells.join(" | ")
+            );
+        }
+    }
 }

@@ -248,8 +248,12 @@ pub struct TxCore {
     flush_on_arrival: bool,
     /// Bu saate (100 ns) kadar gelen yakalama da atılır (birikimin geri kalanı; N4).
     flush_hold_until: u64,
-    /// Susturmadan çıkışta zincirin gecikmesi kadar (örnek) çıkış gönderilmez (N3).
-    unmute_hold_samples: u32,
+    /// Son susturma/sağırlık açılışından beri zincire verilen gerçek örnek sayısı (doygun;
+    /// hiç susturulmadıysa `u32::MAX`). Bu sayı zincirin **o anki** gecikmesinden küçükken
+    /// çıkış gönderilmez (N3). Gecikme kipe bağlıdır (T008-B1 düzeltme 1: `Güçlü` 814,
+    /// diğerleri 334 örnek) ve her blokta yeniden okunur: susturma açıldıktan hemen sonra
+    /// `Güçlü`'ye geçilirse bekleme uzar, susturma öncesi ses daha uzun hattan da çıkmaz.
+    since_unmute: u32,
     pending_params: Option<EncoderParams>,
     clock: MonotonicClock,
     frame_cost_us: u32,
@@ -296,7 +300,7 @@ impl TxCore {
             flush_capture: false,
             flush_on_arrival: false,
             flush_hold_until: 0,
-            unmute_hold_samples: 0,
+            since_unmute: u32::MAX,
             pending_params: None,
             clock: MonotonicClock::new(),
             frame_cost_us: 0,
@@ -397,7 +401,7 @@ impl TxCore {
             self.flush_capture = true;
             // N3: zincirin iç tamponunda susturma öncesinden kalan ses (susturma sırasında
             // zincire yalnız sıfır verilir) susturma sonrası gönderilmez.
-            self.unmute_hold_samples = self.chain.latency_samples();
+            self.since_unmute = 0;
             self.close_gate_for_privacy();
         }
     }
@@ -532,11 +536,6 @@ impl TxCore {
             // sürmeye devam eder (zaman ve AEC referansı tüketimi kesintisiz, iç gecikme
             // hatları susturma süresince sıfırla dolar).
             self.block.as_mut_slice().fill(0.0);
-        } else if self.unmute_hold_samples > 0 {
-            // Susturmadan çıkış: zincirin gecikmesi kadar çıkış (susturma öncesinden kalan)
-            // gönderilmez; içeren frame kirlidir.
-            self.frame_muted = true;
-            self.unmute_hold_samples = self.unmute_hold_samples.saturating_sub(BLOCK_10MS as u32);
         }
         self.block.set_timestamp(ts);
         let ctx = TxContext {
@@ -544,6 +543,15 @@ impl TxCore {
             muted: silenced,
         };
         let report = self.chain.process(&mut self.block, &ctx);
+        if !silenced {
+            // Susturmadan çıkış (N3): zincirin gecikmesi kadar çıkış (susturma öncesinden
+            // kalan) gönderilmez; içeren frame kirlidir. Gecikme bloğun işlendiği kipte
+            // okunur (atomik yükleme; RT güvenli).
+            if self.since_unmute < self.chain.latency_samples() {
+                self.frame_muted = true;
+            }
+            self.since_unmute = self.since_unmute.saturating_add(BLOCK_10MS as u32);
+        }
         // N1: zincir çıkışı (ve 48 kHz yolunda doğrudan yakalama) sayısal sıfıra yakın
         // değer taşıyabilir; kodlayıcıya subnormal girmesin.
         let _ = flush_denormals(self.block.as_mut_slice());

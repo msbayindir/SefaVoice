@@ -45,7 +45,7 @@ pub const fn mode_hint(m: NsMode) -> &'static str {
         NsMode::Raw => "Sesiniz hiç işlenmeden gider. Sesiniz tuhaf gelirse bunu deneyin.",
         NsMode::Strong => {
             "Konuşmadığınız anlarda klavye, fare ve arka plan seslerini kısar. Konuşurken \
-             basılan tuşlar yine duyulabilir; kelime başlarını çok hafif yumuşatabilir."
+             basılan tuşlar yine duyulabilir. Sesiniz karşıya yaklaşık 10 ms daha geç gider."
         }
         NsMode::Light | NsMode::High => "Fan, uğultu ve oda gürültüsünü azaltır (önerilen).",
     }
@@ -347,6 +347,9 @@ mod tests {
         }
         assert!(mode_label(NsMode::Strong).starts_with("Güçlü"));
         assert!(mode_hint(NsMode::Strong).contains("Konuşurken basılan tuşlar yine duyulabilir"));
+        // T008-B1 fix 1 (variant G): the extra 480 samples (10 ms; pinned at compile time in
+        // `sv-dsp/src/chain.rs`) are stated.
+        assert!(mode_hint(NsMode::Strong).contains("yaklaşık 10 ms daha geç"));
         let mut f = SettingsFile::default();
         assert_eq!(f.settings.voice.ns_mode, NsMode::Light, "default");
         for m in [NsMode::Raw, NsMode::Strong, NsMode::Light] {
@@ -367,26 +370,33 @@ mod tests {
     /// T008-B1: files written before `Güçlü` existed still load; a stored `High` (never
     /// offered) and an unknown or damaged mode value run as `Hafif` **without** discarding the
     /// rest of the file (PTT and hotkeys stay as the user set them, no "defaults in use" note).
+    /// T008-B1 fix 1 (LOW-1): an unknown value is reported as "some values were corrected"
+    /// (`Sanitized`), not silently `Ok`.
     #[test]
     fn stored_mode_values_old_unknown_and_strong() {
         let file = |mode: &str| {
             format!("version = 1\n[voice]\nns_mode = {mode}\n[voice.ptt]\nenabled = true\n")
         };
-        for (text, want) in [
-            ("\"Raw\"", NsMode::Raw),
-            ("\"Light\"", NsMode::Light),
-            ("\"Strong\"", NsMode::Strong),
-            ("\"High\"", NsMode::High),
-            ("\"Ultra\"", NsMode::Light),
-            ("\"\"", NsMode::Light),
-            ("\"strong\"", NsMode::Light),
-            ("3", NsMode::Light),
-            ("true", NsMode::Light),
-            ("[\"Strong\"]", NsMode::Light),
-            ("{ a = 1 }", NsMode::Light),
+        for (text, want, known) in [
+            ("\"Raw\"", NsMode::Raw, true),
+            ("\"Light\"", NsMode::Light, true),
+            ("\"Strong\"", NsMode::Strong, true),
+            ("\"High\"", NsMode::High, true),
+            ("\"Ultra\"", NsMode::Light, false),
+            ("\"\"", NsMode::Light, false),
+            ("\"strong\"", NsMode::Light, false),
+            ("3", NsMode::Light, false),
+            ("true", NsMode::Light, false),
+            ("[\"Strong\"]", NsMode::Light, false),
+            ("{ a = 1 }", NsMode::Light, false),
         ] {
             let back = parse(&file(text));
-            assert_eq!(back.note, LoadNote::Ok, "{text}");
+            let note = if known {
+                LoadNote::Ok
+            } else {
+                LoadNote::Sanitized
+            };
+            assert_eq!(back.note, note, "{text}");
             assert_eq!(back.file.settings.voice.ns_mode, want, "{text}");
             assert!(
                 back.file.settings.voice.ptt.enabled,
