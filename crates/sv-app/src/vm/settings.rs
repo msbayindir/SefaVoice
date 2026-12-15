@@ -524,6 +524,37 @@ mod tests {
         );
     }
 
+    /// T019 fix 1: the consent also names standby's queries; Windows adds the network-change
+    /// query, macOS (no such query) does not. The rest of the Turkish is unchanged.
+    #[test]
+    fn stun_consent_names_standby_queries_per_platform() {
+        use super::super::caps::{MAC_TRIAL, WINDOWS, pick};
+        use super::super::i18n::STUN_CONSENT_MAC;
+        const OLD_TR: &str = "Açarsanız oda açarken, davete katılırken ya da kardeşinizi \
+ararken bu sunucuya tek bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; \
+ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.";
+        let win_added = " 'Hazır bekle' de açıksa, hazır beklemeye başlarken ve ağınız ya da \
+bağlantınız değiştiğinde de birer istek gönderilir.";
+        let mac_added = " 'Hazır bekle' de açıksa, hazır beklemeye başlarken de bir istek \
+gönderilir.";
+        assert_eq!(STUN_CONSENT.tr.replace(win_added, ""), OLD_TR);
+        assert_eq!(STUN_CONSENT_MAC.tr.replace(mac_added, ""), OLD_TR);
+        assert!(STUN_CONSENT.en.contains("'Stay ready for calls'"));
+        assert!(STUN_CONSENT_MAC.en.contains("'Stay ready for calls'"));
+        assert!(STUN_CONSENT.en.contains("network or connection changes"));
+        assert!(!STUN_CONSENT_MAC.en.contains("network"));
+        assert!(!STUN_CONSENT_MAC.tr.contains("ağınız"));
+        assert_eq!(pick(WINDOWS, STUN_CONSENT, STUN_CONSENT_MAC), STUN_CONSENT);
+        assert_eq!(
+            pick(MAC_TRIAL, STUN_CONSENT, STUN_CONSENT_MAC),
+            STUN_CONSENT_MAC
+        );
+        for x in [STANDBY_EXPLAIN, STANDBY_EXPLAIN_MAC] {
+            assert!(x.en.contains("address-finding server (STUN)"), "{}", x.en);
+            assert!(!x.en.contains("that server"), "{}", x.en);
+        }
+    }
+
     #[test]
     fn stun_consent_round_trip_and_revocation() {
         use sv_net::discovery::stun::DEFAULT_STUN_SERVER;

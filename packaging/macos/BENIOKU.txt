@@ -19,6 +19,7 @@ program açılmaz. Sürümünüzü görmek için: Apple menüsü → Bu Mac Hakk
                   (Lisans metinleri: SefaVoice.app/Contents/Resources/licenses)
   SHA256SUMS      Dosyaların "parmak izleri" (aşağıda 6. bölüm).
   BENİOKU.txt     Bu dosya.
+  README.txt      Bu dosyanın İngilizcesi.
 
 Ayarlar ve kayıt (log) dosyaları şu klasöre yazılır:
   ~/Library/Application Support/SefaVoice
