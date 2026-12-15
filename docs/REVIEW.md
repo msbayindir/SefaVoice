@@ -707,6 +707,12 @@ Bağımsız inceleyici (yazardan ayrı ajan). KRİTİK/YÜKSEK yok; 4 ORTA, 6 D�
 | T016-D5 | DÜŞÜK | Metinler: "bağlanılamaz" fazla kesin; modemin dış IP'sini elle girme önerisi kullanıcının "modeme dokunmayalım" kararıyla uyumsuz; "çoğu zaman yine kurulur" ölçülmemiş. | Düzeltme turu 1 |
 | T016-D6 | DÜŞÜK | Ürün kodunda yalnız debug derlemede var olan test kancası. | Kabul edildi (release'te yok; hiçbir ayar tetiklemiyor) |
 
+### Düzeltme turu 1 (2026-12-15) — `902aaa4` (birleştirme `b64e295`) — inceleme 2 sürüyor
+
+Yazarın bildirdiği (Linux): `fmt` 0, `clippy` 0, `cargo test --workspace --locked` iki kez 921 geçti / 0 kaldı, release derleme 0, 9 mutasyon yakalandı. Windows/macOS hedefli clippy ÇALIŞTIRILMADI (çapraz C derleyicisi yok); `deny`/`audit` ÇALIŞTIRILMADI (Cargo dosyaları değişmedi). O1–O4 ve D1–D5 için düzeltme ve test eklendi; D6 olduğu gibi. Sapmalar: D2 (60 sn'de en çok bir yazma) yüzünden bir QUIC testi görüşme bitince denetleyecek biçimde değiştirildi; O2'ye bağlantı başına `learned_base` anlık görüntüsü eklendi.
+
+Yazarın açık notları: (1) D3 süzgeci yalnız öğrenilen/saklanan/yeniden aranan adreslerde; davet/yanıt kodundaki adaylar `sv-net` içinde süzülmüyor (entegratör kuyruğu, ertelendi). (2) Ağ değişirken yolda olan bir STUN yanıtı eski ağın adresini geri ekleyebilir. (3) Metinlerdeki "Windows güvenlik duvarı" macOS deneme sürümünde de görünüyor → T017/T019 metin tablosunda platforma göre ayrılacak.
+
 ## T008-B1 — `Güçlü` gürültü engelleme kipi — `main-ns-ui`
 
 Uygulama `fbf994e` (birleştirme `c48a54c`). Yazarın bildirdiği (Linux, bulut VM, yapay sinyal — gerçek dinleme ÇALIŞTIRILMADI): 912 test geçti; sessiz aralarda tıkırtı Hafif'e göre 25–31 dB düşük, konuşma sırasında 0–3 dB; gecikme üç kipte de 334 örnek.
@@ -717,7 +723,7 @@ Entegratör notları (inceleme sonucundan bağımsız kayıt):
 
 ### İnceleme 1 (2026-12-14) — `d97fecc..fbf994e` — FIX_REQUIRED (1 YÜKSEK)
 
-Bağımsız inceleyici (yazardan ayrı ajan). Linux'ta (bulut Xeon 2.1 GHz, 4 vCPU): `fmt`/`check`/`clippy -D warnings` 0; `cargo test --workspace --locked` iki kez 912 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny check` ok; `cargo audit` 421 crate, açık yok; `call --ns strong --expect-clean` 2/2 CLEAN; 14 mutasyon (3 gerçek test boşluğu, 1 eşdeğer). Windows/macOS CI inceleme sırasında ÇALIŞTIRILMADI (henüz push edilmemişti; sonradan koşan CI 49417174035 sonucu aşağıya yazılacak). `ui.rs` Linux'ta derlenmiyor: yalnız okundu. Gerçek konuşma, gerçek klavye/fare, dinleme: ÇALIŞTIRILMADI.
+Bağımsız inceleyici (yazardan ayrı ajan). Linux'ta (bulut Xeon 2.1 GHz, 4 vCPU): `fmt`/`check`/`clippy -D warnings` 0; `cargo test --workspace --locked` iki kez 912 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny check` ok; `cargo audit` 421 crate, açık yok; `call --ns strong --expect-clean` 2/2 CLEAN; 14 mutasyon (3 gerçek test boşluğu, 1 eşdeğer). Windows/macOS CI inceleme sırasında ÇALIŞTIRILMADI (henüz push edilmemişti; sonradan koşan CI 49417174035 (`c48a54c`): Windows, macOS arm64 ve supply-chain işlerinin üçü de başarılı — ayrıntılı sayılar okunmadı). `ui.rs` Linux'ta derlenmiyor: yalnız okundu. Gerçek konuşma, gerçek klavye/fare, dinleme: ÇALIŞTIRILMADI.
 
 Gerçek zaman kuralları, sıfır ek gecikme, bit-birebir uç noktalar, tıkırtısız geçiş, sessize alma/gizlilik, bağımlılık kuralları: karşılandı (inceleyici sonora-agc2 kaynağını okudu: VAD sıfırlama yolu ayırma/kilit/log içermiyor). Blok süresi (µs, p50/p99/en çok): Hafif 8.4/18.8/157.7; Güçlü 41.6/84.5/1062 (en çok değerler büyük olasılıkla VM zamanlaması — DOĞRULANMADI).
 
