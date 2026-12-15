@@ -872,7 +872,23 @@ CI 49451437089 (`64d25f0`), üç iş de başarılı. **Windows:** 996 geçti / 0
 | T008B-D9 | DÜŞÜK | arm64 koşucusunda DSP zinciri Windows koşucusuna göre ~4 kat pahalı görünüyor; neden bilinmiyor. | Gerçek M1 ölçümünden sonra; gerekirse ayrı araştırma. |
 | T008B-D3/D4/D6 | DÜŞÜK | (önceki turlardan) klavye/fare iddiası gerçek cihazda doğrulanmadı; bilinmeyen kip uyarı metni; arayüz ipucu. | T008-GC / metin işi. |
 
-### Metin işi (2026-12-15) — `6db4904` — inceleme bekliyor
+### Metin işi (2026-12-15) — `6db4904` — inceleme: ACCEPT
 
 T008B-O4, O5, D4, D6, D8 için: modül belgesindeki sınırlar ortanca + kuyruk olarak yeniden yazıldı (inceleme 3 sayıları), "gürültü soluması" sınırı eklendi; arayüz ipucu sınırlarıyla yeniden yazıldı; bilinmeyen kip kendi uyarısını gösteriyor (`LoadNote::NsModeReset`); iki test boşluğu kapandı; `call` yardım metni düzeltildi. Ayrıca `local_fake_call_with_ns_chain_reaches_b` testi makine hızından bağımsız yapıldı (B, A'nın gönderdiğinin ≥ %80'ini çalmalı; A en az 50 çerçeve göndermeli; zincirin takılı olduğu özet satırından denetleniyor) — eski eşik (`played > 80`) yük altında oynaktı ve sesin yarısı kaybolsa bile geçiyordu. Yazarın bildirdiği (Linux): `fmt` 0, `clippy` 0, 991 geçti / 0 kaldı, release derleme 0, yük altında 10/10. Motor davranışı değişmedi.
+
+**Bağımsız inceleme (2026-12-15, yazardan ayrı `sv-reviewer`): ACCEPT.** Kritik/yüksek yok; 1 orta + 4 düşük, hepsi belge/araç metni. T008B-O4, O5, D4, D6, D8 kapandı.
+
+İncelemecinin bildirdiği (Linux bulut VM, 4 vCPU; gerçek cihaz değil): `fmt` 0; `clippy -D warnings` 0; `cargo test --workspace --locked` iki kez 991 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; release `call --ns strong|light --expect-clean` 4/4 CLEAN. `strong.rs` farkı yalnız `//!` satırları (yorumlar çıkarılınca kod aynı). İki mutasyon (geçici pencerenin uzamaması; pencerenin birikmesi) yalnız yeni testle yakalandı; 30 ms çift tık üç zeminde de sınanıyor ve tur 1 motoruna karşı kalıyor. `call` testi: zincir takılmazsa, %50 kayıpta ve A hiç göndermezse kalıyor; yük altında 10/10. `LoadNote::NsModeReset` kullanımlarının hepsi denetlendi. CI 49464405159 (`b803095`, `2dec348`'i içerir): Windows 1002/0, macOS 1015/0, supply-chain yeşil; çağrı adımları 2/2 CLEAN. `cargo deny`/`cargo audit` yerelde ÇALIŞTIRILMADI (Cargo değişmedi; CI'da geçti). Gerçek konuşma/klavye dinlemesi, gerçek Windows/M1: ÇALIŞTIRILMADI. `sv-app`'in platforma özgü dosyaları yalnız okundu; CI derledi.
+
+Yöntem notu: mutasyonlar ortak `CARGO_TARGET_DIR` ile koşulursa cargo değişmemiş derlemeyi yeniden kullanıp mutantı "hayatta" gösterebiliyor; bundan sonra her mutant kendi hedef dizininde koşulur.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T008B-O6 | ORTA (yalnız belge) | `strong.rs:68` "−35 dBFS sessiz ünsüz, −50 zemin: ≈15–18 dB" — bölüm başlığı "ilk 10 ms" diyor; ilk 10 ms'de ölçülen kayıp ≈24 dB (VAD onayına kadar tam kapalı), 15–18 dB 60/28 ms penceresinin değeri. Aynı sayı bu dosyada ve ADR-005 Ek D'de de geçiyor. −60/−70 zeminde patlamalı kuyruğu (12,7 / 24 dB) yazılmamış. | Ertelendi: bir sonraki metin geçişinde (T017/T019 ile) düzeltilecek; davranış değişmiyor. |
+| T008B-D10 | DÜŞÜK | Modül belgesindeki bazı "R3" sayıları (20 ms atak p90, −50 zeminde %7, 15 ms'de %0–1, soluma frekansları) depoda başka yerde kayıtlı değil; sonradan denetlenemez. | Aynı metin geçişinde: ya tablo buraya eklenir ya sayılar çıkarılır. |
+| T008B-D11 | DÜŞÜK | Güçlü ipucu "gürültü solumasını" ve kelimeden hemen önceki tıkı anmıyor. | T008-GC dinleme testinden sonra karar. |
+| T008B-D12 | DÜŞÜK | `call` özetindeki `noise_suppressor_attached=true` "çalışıyor" değil "gönderildi" demek; yardım metninde satır anlatılmıyor. | Aynı metin geçişinde. |
+| T008B-D13 | DÜŞÜK | İki belge satırı 100 karakteri aşıyor. | Aynı metin geçişinde. |
+
+Süreç notu: bu işin kapsamı (`sv-platform/src/settings_store.rs`, `call.rs` testleri) görev dosyasının "Yetkili dosyalar" listesinde yoktu; entegratör onayıyla verildi (bu kayıt o onayın yazılı hâlidir).
 
