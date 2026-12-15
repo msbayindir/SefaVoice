@@ -767,6 +767,15 @@ CI 49443948253: **Windows BAŞARISIZ** (623 geçti / 1 kaldı; adım ilk hatada 
 
 Süreç notu (inceleyici sordu): T016-B'nin `sv-core` değişiklikleri entegratör onaylıdır (görev özetinde tek tek sayıldı: `Ringing`, `AcceptCall/RejectCall`, `CallAccepted` 0x0B, `RING`, `PROTOCOL_MINOR = 2`, `standby` ayarı, yeni kapanış nedenleri). Yetkili dosya listesi görev dosyasına işlenmedi — eksiklik Fable'da.
 
+### Düzeltme turu 1 (2026-12-15) — `2aaa765` (birleştirme `7104e73`) — inceleme 2 sürüyor
+
+Yazarın bildirdiği (Linux, loopback): `fmt` 0, `check`, `clippy` 0, release derleme 0; `cargo test --workspace --locked` üç koşu: biri 948 geçti / **1 kaldı** (`sv-tools` `local_fake_call_with_ns_chain_reaches_b`, yük altında `played=72` < 80; tek başına 3/3 geçti; oturum kodu kullanmıyor — T008-B1 testinin yüke duyarlılığı olarak ayrıca soruldu), ikisi 990 geçti / 0 kaldı; yeni testler 10×; eşzamanlı arama 20/20; STUN testleri yük altında 20/20; 13 mutasyon (12 yakalandı, 1 eşdeğer). `deny`/`audit`, fuzz, Windows/macOS hedefli clippy ÇALIŞTIRILMADI; `app.rs`/`ui.rs` Linux'ta derlenmedi.
+
+- **Y1 nedeni (kanıtlı mekanizma):** ikinci bir sorgu yok; yanıt 500 ms'den geç gelince **aynı** STUN sorgusunun yeniden gönderimi. Sahte sunucunun ilk yanıtı 800 ms geciktirilince hata Linux'ta birebir üretildi. Windows koşucusundaki gecikmenin kendisi DOĞRULANMADI. Test artık kuralın kendisini sınıyor (tek sorgu, tek işlem kimliği, ham gönderim ≤ yeniden gönderim sınırı). Windows test adımı `--no-fail-fast`.
+- **O1:** eşleşmiş gelen bağlantı (bizim başlatmadığımız) karşının yeteneği ne olursa olsun yerelde çalar; eski sürümlü eşe `CallAccepted` gönderilmez, kabulümüzden önce ses alınmaz/gönderilmez/çalınmaz. Boşta hazır beklemede eski sürümlü eş "meşgul" alır (çalmaz). Yan etki: eski sürümlü taraf, biz kabul edene kadar (en çok 45 sn) kendi ekranında sessiz bir "Bağlı" görür.
+- **O2:** taşımada kanıt zamanı 0 → güncellemeden sonra hazır bekleme ilk normal aramadan sonra çalışır.
+- **D1, D2, D3(a), D4, D5:** düzeltildi. **D3(b) YAPILMADI:** arama çalınca açık oda hâlâ kapanıyor (geri dönüş `sv-core` geçişi gerektirir) — inceleyiciye soruldu.
+
 ## T008-B1 — `Güçlü` gürültü engelleme kipi — `main-ns-ui`
 
 Uygulama `fbf994e` (birleştirme `c48a54c`). Yazarın bildirdiği (Linux, bulut VM, yapay sinyal — gerçek dinleme ÇALIŞTIRILMADI): 912 test geçti; sessiz aralarda tıkırtı Hafif'e göre 25–31 dB düşük, konuşma sırasında 0–3 dB; gecikme üç kipte de 334 örnek.
