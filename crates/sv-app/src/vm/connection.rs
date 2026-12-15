@@ -23,8 +23,10 @@ pub const fn state_text(s: SessionState) -> &'static str {
 pub const INCOMING_CALL: &str = "Eşleşmiş kardeşiniz arıyor. Siz kabul etmeden ses başlamaz.";
 /// T016-B: outgoing call view (caller) while the other side rings.
 pub const CALLER_RINGING: &str = "Çalıyor… Karşı tarafın kabul etmesi bekleniyor.";
-/// T016-B: idle line while standby is active (setting on and paired).
-pub const STANDBY_ON: &str = "Hazır bekleniyor: kardeşiniz arayınca çalar.";
+/// T016-B: idle line while standby is active (setting on and paired). Review L5c: it only
+/// rings when the other side runs a current version (an older build cannot ring).
+pub const STANDBY_ON: &str = "Hazır bekleniyor: eşleştiğiniz kişi arayınca çalar (onda da \
+güncel sürüm olmalı).";
 /// T016-B button labels.
 pub const ACCEPT_LABEL: &str = "Kabul et";
 /// "Reject" button.
@@ -36,6 +38,18 @@ pub const CANCEL_RING_LABEL: &str = "Vazgeç";
 /// *entry* into an incoming ring (one shot per call).
 pub fn incoming_ring_started(prev: SessionState, now: SessionState) -> bool {
     now == (SessionState::Ringing { incoming: true }) && prev != now
+}
+
+/// Review L5a: "Kabul et" is armed only after the incoming-call view has been on screen this
+/// long, so a click aimed at another control (or one already in progress when the view
+/// appeared) cannot accept the call. Keyboard activation is never accepted (pointer click
+/// only; see `ui::incoming_call`). "Reddet" is never delayed.
+pub const ACCEPT_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Review L5a: can a pointer click on "Kabul et" accept now (`shown_at`: when the incoming
+/// view first appeared; `None` = not shown yet).
+pub fn accept_armed(shown_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    shown_at.is_some_and(|t| now.saturating_duration_since(t) >= ACCEPT_ARM_DELAY)
 }
 
 /// Reconnect indicator (only while reconnecting).
@@ -257,5 +271,21 @@ mod tests {
     #[test]
     fn invite_warning_mentions_the_ip_address() {
         assert!(INVITE_HAS_ADDRESS.contains("IP"));
+    }
+
+    /// Review L5a/L5c.
+    #[test]
+    fn accept_is_armed_only_after_the_view_was_visible_and_standby_text_is_honest() {
+        let t = std::time::Instant::now();
+        assert!(!accept_armed(None, t));
+        assert!(!accept_armed(Some(t), t));
+        assert!(!accept_armed(
+            Some(t),
+            t + ACCEPT_ARM_DELAY - std::time::Duration::from_millis(1)
+        ));
+        assert!(accept_armed(Some(t), t + ACCEPT_ARM_DELAY));
+        assert!(ACCEPT_ARM_DELAY <= std::time::Duration::from_secs(1));
+        assert!(STANDBY_ON.contains("güncel sürüm"));
+        assert!(!STANDBY_ON.contains("Windows"));
     }
 }

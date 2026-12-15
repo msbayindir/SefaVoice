@@ -190,6 +190,9 @@ pub struct SefaApp {
     /// T016-B: "Hazır bekle" seçimi dolu kuyruk yüzünden motora henüz verilemedi (yeniden
     /// denenir; kapatma kaybolmaz). Seçimin kendisi `settings.network.standby`'de.
     pub standby_pending: bool,
+    /// T016-B inceleme DÜŞÜK-5a: gelen arama görünümünün ilk göründüğü an ("Kabul et" ancak
+    /// `vm::connection::ACCEPT_ARM_DELAY` sonra, yalnız fare/dokunma tıklamasıyla çalışır).
+    pub ring_shown_at: Option<std::time::Instant>,
     /// T016-A: sabit port alınamadı, bu çalıştırmada rastgele port kullanılıyor.
     pub port_fallback: bool,
     pub peer_addr_input: String,
@@ -308,6 +311,7 @@ impl SefaApp {
                 .unwrap_or_else(|| vm::settings::stun_server_text(&settings.settings.network)),
             stun_pending: false,
             standby_pending: false,
+            ring_shown_at: None,
             port_fallback: false,
             peer_addr_input: String::new(),
             internet_addr_input: String::new(),
@@ -1409,6 +1413,9 @@ impl eframe::App for SefaApp {
         // T016-B: gelen arama: pencere + dikkat isteği (bir kez, çalmaya girişte).
         if vm::connection::incoming_ring_started(prev_state, self.status.state) {
             self.incoming_call_attention(ctx);
+        }
+        if self.status.state != (SessionState::Ringing { incoming: true }) {
+            self.ring_shown_at = None;
         }
         // T012-E: NS düşüş uyarısı bu görüşmeye aittir; yeni görüşmede ölçer izleri sıfırlanır.
         let in_call = matches!(

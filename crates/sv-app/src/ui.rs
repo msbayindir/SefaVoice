@@ -303,13 +303,39 @@ fn call_page(app: &mut SefaApp, ui: &mut egui::Ui) {
 }
 
 /// T016-B: gelen arama — kabul etmeden ses başlamaz (otomatik kabul yok).
+///
+/// İnceleme DÜŞÜK-5a: düğmelerin kimlikleri sabittir (başka bir denetimden odak taşınmaz) ve
+/// "Kabul et" yalnız **fare/dokunma** tıklamasıyla çalışır (klavyeyle Enter/Boşluk kabul
+/// etmez; `clicked_by`), görünüm ekranda `ACCEPT_ARM_DELAY` kadar kaldıktan sonra. "Reddet"
+/// her yolla hemen çalışır (güvenli yön).
 fn incoming_call(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let now = std::time::Instant::now();
+    let shown_at = *app.ring_shown_at.get_or_insert(now);
+    let armed = vm::connection::accept_armed(Some(shown_at), now);
+    if !armed {
+        // Silahlanınca düğme yeniden çizilsin.
+        ui.ctx()
+            .request_repaint_after(vm::connection::ACCEPT_ARM_DELAY);
+    }
     ui.label(RichText::new(vm::connection::INCOMING_CALL).strong());
     ui.horizontal(|ui| {
-        if ui.button(vm::connection::ACCEPT_LABEL).clicked() {
+        let accept = ui
+            .push_id("sv_ring_accept", |ui| {
+                ui.add_enabled(armed, egui::Button::new(vm::connection::ACCEPT_LABEL))
+            })
+            .inner;
+        if accept.has_focus() {
+            accept.surrender_focus();
+        }
+        if armed && accept.clicked_by(egui::PointerButton::Primary) {
             app.send(SessionCommand::AcceptCall);
         }
-        if ui.button(vm::connection::REJECT_LABEL).clicked() {
+        let reject = ui
+            .push_id("sv_ring_reject", |ui| {
+                ui.button(vm::connection::REJECT_LABEL)
+            })
+            .inner;
+        if reject.clicked() {
             app.send(SessionCommand::RejectCall);
         }
     });

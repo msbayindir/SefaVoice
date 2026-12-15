@@ -760,6 +760,10 @@ pub struct SessionConfig {
     /// derlemesinde etkisizdir** (her zaman [`LEARNED_PERSIST_MIN_INTERVAL`]).
     #[doc(hidden)]
     pub learned_persist_interval: Duration,
+    /// Yalnız testler (T016-B DÜŞÜK-2): duvar saati kaynağı (Unix s). **Sürüm derlemesinde
+    /// etkisizdir** (her zaman sistem saati, [`unix_now`]).
+    #[doc(hidden)]
+    pub wall_clock: fn() -> u64,
     /// Pipeline yapılandırması (`for_transport` ile kuyruk politikası uç noktadan alınmış).
     pub pipeline: PipelineConfig,
     /// Uç nokta seçenekleri (kuyruk politikasının tek kaynağı; `check_transport`).
@@ -787,6 +791,7 @@ impl Default for SessionConfig {
             probe_interval: PROBE_INTERVAL,
             ring_timeout: RING_TIMEOUT,
             learned_persist_interval: LEARNED_PERSIST_MIN_INTERVAL,
+            wall_clock: unix_now,
             pipeline: PipelineConfig::default().for_transport(&endpoint),
             endpoint,
         }
@@ -1056,19 +1061,21 @@ impl<L: PeerLink> Session<L> {
                 .collect(),
             _ => Vec::new(),
         };
-        // T016-B: adres kanıt zamanları (v2 kayıttan gelenler bir kez "şimdi" sayılır ve v3
-        // olarak yazılır; veri kaybı yok — SECURITY §5 sürüm geri dönüşü notu).
-        let now_unix = unix_now();
+        // T016-B: adres kanıt zamanları. v2 kayıttan gelen adresler korunur ama **kanıtsız**
+        // v3 olarak yazılır (ORTA-2: yalnız gerçek el sıkışması kanıtlar; güncellemeden sonra
+        // hazır bekleme ilk normal aramadan sonra çalışır — SECURITY §5 sürüm geri dönüşü
+        // notu). Gelecekteki kanıt zamanı (saat ileri ayarlanmıştı) "şimdi"ye kırpılır (DÜŞÜK-1).
+        let now_unix = wall_clock(&cfg);
         let mut proven: Vec<(PeerAddr, u64)> = Vec::new();
         if let (Some(mut r), Some(_)) = (rec, pinned) {
-            if r.migrate_legacy_proofs(now_unix)
+            if r.migrate_legacy_proofs()
                 && let Err(e) = store.save(&r)
             {
                 tracing::warn!(error = %e, "session: address proof migration not stored");
             }
             proven = r
                 .peer_addrs_proven()
-                .map(|(a, t)| (normalized(&a), t))
+                .map(|(a, t)| (normalized(&a), t.min(now_unix)))
                 .filter(|(a, t)| *t > 0 && stored_addrs.contains(a))
                 .collect();
         }
@@ -1267,6 +1274,19 @@ impl<L: PeerLink> Session<L> {
         unix.saturating_add(now.saturating_duration_since(at).as_secs())
     }
 
+    /// Duvar saati tabanını sistem saatinden yeniler (T016-B DÜŞÜK-2): macOS'ta `Instant`
+    /// uykuda durur ve uyku dönüşü olayı yalnız Windows'ta gelir; tekdüze tahmin bu yüzden
+    /// "uyanık süre" olabilir. Sistem saati ileri ise o alınır; **geri** gittiyse tekdüze
+    /// tahmin korunur (saat geri alınarak kanıtın 14 günlük süresi uzatılamaz).
+    fn rebase_wall(&mut self, now: Instant) {
+        // Yalnız ileri düzeltme: taban her turda yeniden alınsaydı saniye altı kesirler
+        // kaybolur, tekdüze tahmin ilerlemezdi.
+        let sys = wall_clock(&self.cfg);
+        if sys > self.wall_now(now) {
+            self.wall_base = (now, sys);
+        }
+    }
+
     /// Adresin kanıt zamanı (Unix s; `0` kanıtsız).
     fn proof_of(&self, a: &PeerAddr) -> u64 {
         let a = normalized(a);
@@ -1280,6 +1300,7 @@ impl<L: PeerLink> Session<L> {
     /// [`PROOF_REFRESH`]'ten eskiyse yenilenir (her bağlantıda yazım olmasın). `true`: değişti.
     fn mark_proven(&mut self, a: &PeerAddr, now: Instant) -> bool {
         let a = normalized(a);
+        self.rebase_wall(now);
         let wall = self.wall_now(now);
         match self.proven.iter_mut().find(|(p, _)| *p == a) {
             Some((_, t)) if wall.saturating_sub(*t) < PROOF_REFRESH.as_secs() => false,
@@ -1299,8 +1320,10 @@ impl<L: PeerLink> Session<L> {
     /// başka anahtarla yanıt vermemiş adres. Eşin yalnız duyurduğu adres hiç yoklanmaz.
     fn probe_eligible(&self, a: &PeerAddr, now: Instant) -> bool {
         use sv_net::discovery::candidates::{AddrClass, classify_ip};
-        let t = self.proof_of(a);
-        if t == 0 || self.wall_now(now).saturating_sub(t) > PROBE_MAX_AGE.as_secs() {
+        let wall = self.wall_now(now);
+        // DÜŞÜK-1: gelecekteki kanıt zamanı "şimdi"den ileri sayılmaz (süre uzamaz).
+        let t = self.proof_of(a).min(wall);
+        if t == 0 || wall.saturating_sub(t) > PROBE_MAX_AGE.as_secs() {
             return false;
         }
         let class_ok = match classify_ip(a.expose().ip()) {
@@ -1316,6 +1339,9 @@ impl<L: PeerLink> Session<L> {
     /// Hazır bekleme bakımı (her `tick`): etkinleşince tek STUN yenilemesi (sürücü yalnız
     /// onay açıksa sorar), boştayken yoklama turları. Koşullar bozulunca yoklama durur.
     fn run_standby(&mut self, now: Instant) {
+        if self.standby_active() {
+            self.rebase_wall(now);
+        }
         if !self.standby_active() {
             self.standby_started = false;
         } else if !self.standby_started {
@@ -1349,7 +1375,12 @@ impl<L: PeerLink> Session<L> {
     /// Gelen sabitlenmiş bağlantı hazır beklemede çalabilir mi (bağlantı çalıyor, yeniden
     /// çalma sınırı geçti).
     fn standby_accepts(&self, rings: bool, now: Instant) -> bool {
-        self.standby_active() && rings && self.ring_block_until.is_none_or(|t| now >= t)
+        self.standby_active() && rings && self.ring_unblocked(now)
+    }
+
+    /// Aynı eşin yeniden çalma sınırı ([`RERING_BLOCK`]) geçti mi (hazır bekleme ve açık oda).
+    fn ring_unblocked(&self, now: Instant) -> bool {
+        self.ring_block_until.is_none_or(|t| now >= t)
     }
 
     /// Ağ sürücüsüne sıradaki eylem.
@@ -1968,10 +1999,12 @@ impl<L: PeerLink> Session<L> {
         if gate.local {
             return;
         }
-        if active
-            .link
-            .send_control(&ControlMessage::CallAccepted)
-            .is_err()
+        // Eski (RING'siz) eş `CallAccepted`'ı tanımaz: gönderilmez (kabulü örtük).
+        if active.link.rings()
+            && active
+                .link
+                .send_control(&ControlMessage::CallAccepted)
+                .is_err()
         {
             // Bağlantı gitti: cevapsız arama gibi biter.
             self.ring_ended_locally(None, now);
@@ -1995,6 +2028,9 @@ impl<L: PeerLink> Session<L> {
     /// çalamaz. `reason`: eşe gönderilecek `Bye` (yoksa yalnız kapanış).
     fn ring_ended_locally(&mut self, reason: Option<ByeReason>, now: Instant) {
         self.ring_block_until = Some(now + RERING_BLOCK);
+        // Eski (RING'siz) eş yeni `Bye` kodlarını (5, 6) tanımaz: ona bugünkü `Hangup` gider.
+        let old_peer = self.active.as_ref().is_some_and(|a| !a.link.rings());
+        let reason = reason.map(|r| if old_peer { ByeReason::Hangup } else { r });
         if reason.is_some() {
             self.end_active(reason, now);
         } else {
@@ -2359,7 +2395,8 @@ impl<L: PeerLink> Session<L> {
                 let accept = match self.state {
                     SessionState::Connecting => self.call.is_some(),
                     SessionState::Reconnecting | SessionState::Connected => true,
-                    SessionState::Listening => true,
+                    // T016-B: açık odada da çalar (yeniden çalma sınırı burada da geçerli).
+                    SessionState::Listening => self.ring_unblocked(now),
                     // T016-B: hazır beklemede yalnız çalabilen (RING) eşin bağlantısı.
                     SessionState::Idle | SessionState::NewInviteRequired => {
                         self.standby_accepts(link.rings(), now)
@@ -2679,9 +2716,9 @@ impl<L: PeerLink> Session<L> {
         let accept = match prev {
             SessionState::Connecting => self.call.is_some(),
             SessionState::Reconnecting | SessionState::Connected => true,
-            // Oda açıkken eşleşmiş kişi ararsa: görüşme olarak kabul edilir, oda kapanır
-            // (T016-B: çalabilen eşte arama çalar, kabul edilmeden ses yok).
-            SessionState::Listening => true,
+            // Oda açıkken eşleşmiş kişi ararsa: arama **her eşte** çalar (T016-B ORTA-1:
+            // otomatik kabul yok), kabul edilmeden ses yok. Yeniden çalma sınırı geçerli.
+            SessionState::Listening => self.ring_unblocked(now),
             // T016-B: hazır beklemede yalnız çalabilen eş (eski eş bugünkü gibi reddedilir).
             SessionState::Idle | SessionState::NewInviteRequired => {
                 self.standby_accepts(rings, now)
@@ -2693,14 +2730,18 @@ impl<L: PeerLink> Session<L> {
             link.close(CloseCode::Busy);
             return;
         }
-        // T016-B çalma kapısı: çalabilen bağlantıda, bu görüşmeye henüz iki taraf da onay
-        // vermediyse (görüşme sürerken yenilenen bacak hariç). Yerel onay: aramayı biz
-        // başlattıysak var; boşta/açık odada gelen arama için kullanıcı kararı beklenir.
-        let gate = rings && !matches!(prev, SessionState::Reconnecting | SessionState::Connected);
+        // T016-B çalma kapısı (görüşme sürerken yenilenen bacak hariç). Yerel onay: aramayı
+        // biz başlattıysak var (iki taraf da bastı = kabul, bugünkü gibi). Boşta/açık odada
+        // gelen sabitlenmiş arama **eşin yeteneğinden bağımsız** yerelde çalar ve ses yerel
+        // kabule kadar başlamaz (ORTA-1). Çalabilen eşte eşin kabulü `CallAccepted` ile gelir;
+        // RING bildirmeyen (eski) eş kendini zaten bağlı sayar: kabulü örtüktür, ona
+        // `CallAccepted` gönderilmez ve kabulümüze kadar gönderdiği ses kapıda atılır.
         let consent = !matches!(
             prev,
             SessionState::Idle | SessionState::NewInviteRequired | SessionState::Listening
         );
+        let gate = (rings || !consent)
+            && !matches!(prev, SessionState::Reconnecting | SessionState::Connected);
         if rings && consent && link.send_control(&ControlMessage::CallAccepted).is_err() {
             link.close(CloseCode::Normal);
             return;
@@ -2741,7 +2782,8 @@ impl<L: PeerLink> Session<L> {
             ring: gate.then_some(RingGate {
                 incoming: !consent,
                 local: consent,
-                peer: false,
+                // Eski (RING'siz) eşin kabulü örtüktür.
+                peer: !rings,
                 deadline: now + self.cfg.ring_timeout,
             }),
         });
@@ -3056,8 +3098,9 @@ impl<L: PeerLink> Session<L> {
                 // Yerel adaylar sürücüde yenilenir; değişmediyse de bir kez bildirilir.
                 self.cand_pending = true;
                 if ev == EngineEvent::ResumedFromSleep {
-                    // Uykuda `Instant` durabilir: duvar saati tabanı yeniden alınır.
-                    self.wall_base = (now, unix_now());
+                    // Uykuda `Instant` durabilir: duvar saati tabanı yeniden alınır (geri
+                    // gitmez; DÜŞÜK-2).
+                    self.rebase_wall(now);
                 }
                 if self.standby_active() {
                     // T016-B: yeni ağda dış adres (onay varsa tek sorgu) ve hemen yoklama.
@@ -4686,6 +4729,15 @@ struct StunEpoch {
     rx: tokio::sync::watch::Receiver<u64>,
     /// T016-D7: görevin başlatıldığı andaki ağ kuşağı.
     net_gen: u64,
+}
+
+/// Duvar saati (Unix s): sistem saati; hata ayıklama derlemesinde testin verdiği kaynak.
+fn wall_clock(cfg: &SessionConfig) -> u64 {
+    if cfg!(debug_assertions) {
+        (cfg.wall_clock)()
+    } else {
+        unix_now()
+    }
 }
 
 /// Tek STUN sorgusu (T016-A). Onay kapalıysa hiçbir şey yapılmaz (DNS/paket yok). Çağ görev

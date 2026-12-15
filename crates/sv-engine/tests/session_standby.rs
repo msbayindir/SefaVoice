@@ -298,3 +298,60 @@ fn standby_rings_accept_reject_and_unknown_key_over_real_quic() {
         assert!(!out.contains(&needle), "logda: {needle}");
     }
 }
+
+/// İnceleme ORTA-1, gerçek QUIC: RING bildirmeyen (eski sürüm) eşleşmiş eş, açık odası olan
+/// tarafı ararsa otomatik kabul yok. Aranan çalar; eski eş kendini `Bağlı` sayar ama aranan
+/// kabul edene kadar aranan tarafta ses kapısı kapalıdır (gelen ses atılır, giden yok,
+/// pipeline yok). Kabulle ses; ret eski eşte bildiği kapanışla biter.
+#[test]
+fn old_peer_call_into_open_room_rings_and_no_audio_before_accept() {
+    let sa = Arc::new(MemoryStore::new());
+    let sb = Arc::new(MemoryStore::new());
+    let a = {
+        let mut cfg = runtime_cfg(64);
+        cfg.session.endpoint.capabilities = sv_core::net::control::Capabilities::RECEIVER_REPORT
+            .union(sv_core::net::control::Capabilities::KEEP_LEG);
+        let s: Arc<dyn SecretStore> = sa.clone();
+        SessionHandle::start(cfg, s, None, None).unwrap()
+    };
+    let b = start(83, &sb);
+    pair(&a, &b);
+
+    // 1) Açık oda → eski eş arar → B çalar; kabulden önce B'de ses yok.
+    assert!(b.command(SessionCommand::CreateRoom));
+    wait_state(&b, SessionState::Listening);
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    wait_state(&b, SessionState::Ringing { incoming: true });
+    wait_state(&a, SessionState::Connected);
+    for _ in 0..50 {
+        let st = b.status();
+        assert!(!st.media_on && !st.pipeline_running, "kabulden önce ses");
+        assert_eq!(st.state, SessionState::Ringing { incoming: true });
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(b.command(SessionCommand::AcceptCall));
+    wait_state(&b, SessionState::Connected);
+    assert!(wait_until(T10, || b.status().media_on));
+    assert!(a.command(SessionCommand::HangUp));
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    drain(&a);
+    drain(&b);
+
+    // 2) Ret: eski eş "kapattı" görür (yeni Bye kodunu tanımaz), B'de hiç ses açılmaz.
+    assert!(b.command(SessionCommand::CreateRoom));
+    wait_state(&b, SessionState::Listening);
+    assert!(a.command(SessionCommand::CallPairedPeer));
+    wait_state(&b, SessionState::Ringing { incoming: true });
+    assert!(!b.status().media_on);
+    assert!(b.command(SessionCommand::RejectCall));
+    wait_event(
+        &a,
+        |e| matches!(e, SessionEvent::Ended(m) if *m == text::PEER_HUNG_UP),
+    );
+    wait_state(&a, SessionState::Idle);
+    wait_state(&b, SessionState::Idle);
+    assert!(!b.status().media_on);
+    a.shutdown();
+    b.shutdown();
+}
