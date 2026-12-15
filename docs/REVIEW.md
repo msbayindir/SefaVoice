@@ -895,7 +895,7 @@ Süreç notu: bu işin kapsamı (`sv-platform/src/settings_store.rs`, `call.rs` 
 
 ## T016-C — bip sesi + adres kodu + ertelenen düşükler
 
-### Uygulama (2026-12-15) — `e4ee59d` (birleştirme `a260258`) — inceleme bekliyor
+### Uygulama (2026-12-15) — `e4ee59d` (birleştirme `a260258`)
 
 Yazarın bildirdiği (yalnız Linux bulut VM; gerçek cihaz değil): `fmt` 0; `check` 0; `clippy -D warnings` 0; testler disk dolduğu için `--workspace` yerine **sandık sandık** koşuldu (sapma): iki kez 1021 geçti / 0 kaldı / 8 yok sayıldı; release derleme 0; `cargo deny --offline check` ve `cargo audit --no-fetch` temiz (önbellekteki veritabanıyla); fuzz `response_code` 66 sn, çökme yok; 13 mutasyondan 12'si yakalandı, 1'i (M1b) yazara göre eşdeğer. `sv-app`'in Windows/macOS derlemesi (`app.rs`, `ui.rs`) ÇALIŞTIRILMADI — yalnız CI derler. Bip sesinin duyulması, simge durumundayken yinelenmesi, iki PC'de adres kodu: ÇALIŞTIRILMADI.
 
@@ -905,3 +905,20 @@ Entegratör notları:
 - sv-core: `Ringing{incoming:true} → Listening` geçişi ve `CreateAddressCode` / `UseAddressCode` komutları (önceden onaylı). Protokol/tel değişikliği yok.
 - Açık: `fuzz/Cargo.lock` bu dalda eski (T015-B macOS paketleri eksik; `--locked` fuzz derlemesi kalıyor) — ayrı entegratör işi. `fuzz/README.md` tablosu adres kodunu anmıyor.
 - Adres kodu kimlik doğrulamasız: sahte kod, kullanıcının başlattığı tek aramada en çok 16 bağlantı denemesi yaptırabilir; kimliği yine sabitlenmiş anahtar belirler. Kod, davetle aynı aday kümesini (elle girilen ek adresler dahil) içerir.
+
+### İnceleme 1 (2026-12-15, yazardan ayrı `sv-reviewer`): FIX_REQUIRED
+
+İncelemecinin bildirdiği (Linux bulut VM, 4 vCPU): `fmt` 0; `check` 0; `clippy -D warnings` 0 (Linux `app.rs`'i görmez); `cargo test --workspace --locked` iki kez 1024 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny --offline check` ve `cargo audit --no-fetch` temiz (çevrimdışı). 19 mutasyon: 13 yakalandı, 3 eşdeğer (yazarın M1b'si dahil), 1 test boşluğu (D1 aşağıda), 1 sonuçsuz, 1 geçersiz koşu yinelendi. Ayrıştırıcıya 3.000.000 rastgele girdi: çökme yok (cargo-fuzz bu ortamda ÇALIŞTIRILMADI).
+
+**CI 49473566298 (`a260258`): KIRMIZI.** Windows ve macOS'ta `clippy` kaldı (aşağıda Y1). Testler: Windows 1042 geçti / 0 kaldı; macOS 1089 geçti / 0 kaldı; release derlemeler geçti. Windows çağrı adımları clippy'den sonra **atlandı** (bu baş için doğrulanmadı); macOS çağrı adımları: varsayılan 2/2, hafif 2/3, güçlü 2/2 CLEAN. Supply-chain yeşil.
+
+Güvenlik denetimi (kod okuma + mutasyon): adres kodu ve içindeki adresler hiçbir log/Debug çıktısında yok; yapıştırılan adresler yalnız bellekte, kanıtlanmadan saklanmıyor/yoklanmıyor; her deneme sabitlenmiş anahtar denetiminden ve çalma kapısından geçiyor; onay yokken kod üretmek hiçbir paket göndermiyor, onay varken tam 1 sorgu; kod davetten fazlasını sızdırmıyor; bip yalnız arayüz iş parçacığında ve yalnız gelen arama çalarken. D1/D3(b)/D7/D8 belirtildiği gibi; değişen eski test beklentileri davranış değişikliğiyle gerekçeli.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T016C-Y1 | YÜKSEK | `vm/beep.rs:40` `BeepTimer::ringing()` yalnız testlerde kullanılıyor → Windows/macOS `clippy -D warnings` kalıyor; Windows çağrı adımları atlandı. | Düzeltme turu 1. |
+| T016C-O1 | ORTA | Görev metni "en çok 2 ek hedef" diyor; uygulama 2 genel + 2 diğer = 4 hedef, 4 tur (yapıştırma başına en çok 16 deneme). | Entegratör kararı: 2 genel + 2 diğer **kabul** (aynı evdeki kullanım yerel adres ister); görev dosyası ve SECURITY.md güncellendi. Kod değişmez. |
+| T016C-D1 | DÜŞÜK | `use_address_code` içindeki kendi-adres süzgeci testsiz (karışık kod). | Düzeltme turu 1 (test). |
+| T016C-D2 | DÜŞÜK | Pencere simge durumunda/tepsideyken bipin 3 sn'de bir yinelendiği doğrulanmadı. | T016-GC elle test listesine eklendi. |
+| T016C-D3 | DÜŞÜK | Sistem saati açılışta 300 sn'den fazla gerideyse doğru tarihli kanıtlar kalıcı olarak "kanıtsız" yazılır; hazır bekleme bir sonraki başarılı görüşmeye kadar yoklamaz. | Bilinçli (güvenli yön); SECURITY.md'ye yazıldı. |
+| T016C-D4 | DÜŞÜK (süreç) | T016-C için yetkili dosya listesi ve sv-core onayları depoda yazılı değildi. | Yukarıdaki "Entegratör notları" + görev dosyası eki. |
