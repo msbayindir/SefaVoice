@@ -798,6 +798,39 @@ mod tests {
         assert!(!bad.file.settings.network.stun_enabled);
     }
 
+    /// T016-B: the "Hazır bekle" choice round-trips, is off by default and in files written
+    /// before T016-B (no `standby` field), the file version does not change, and an older
+    /// build reading a file with the new field still loads it (unknown fields are ignored —
+    /// shown here with a field this build does not know).
+    #[test]
+    fn standby_round_trip_default_off_and_old_files_load() {
+        let mut f = SettingsFile::default();
+        assert!(!f.settings.network.standby);
+        let text = to_text(&f).unwrap();
+        assert!(text.contains("standby = false"), "{text}");
+        f.settings.network.standby = true;
+        let text = to_text(&f).unwrap();
+        assert!(text.contains("standby = true"), "{text}");
+        let back = parse(&text);
+        assert_eq!(back.note, LoadNote::Ok);
+        assert_eq!(back.file, f);
+        assert_eq!(back.file.settings.version, SETTINGS_VERSION);
+        assert_eq!(SETTINGS_VERSION, 1, "T016-B does not bump the version");
+        // A pre-T016-B file: standby off, everything else kept.
+        let old = parse("version = 1\n[network]\nstun_enabled = false\nmdns_enabled = true\n");
+        assert_eq!(old.note, LoadNote::Ok);
+        assert!(!old.file.settings.network.standby);
+        // Forward compatibility as relied on by older builds: an unknown network field does
+        // not invalidate the file.
+        let newer = parse("version = 1\n[network]\nstandby = true\nsome_future_field = 3\n");
+        assert_eq!(newer.note, LoadNote::Ok);
+        assert!(newer.file.settings.network.standby);
+        // Wrong type: invalid file, defaults (standby off).
+        let bad = parse("version = 1\n[network]\nstandby = \"yes\"\n");
+        assert_eq!(bad.note, LoadNote::Invalid);
+        assert!(!bad.file.settings.network.standby);
+    }
+
     /// M3: the secret store stays under `%APPDATA%` in portable mode; only settings move.
     #[test]
     fn secrets_never_follow_portable_mode() {

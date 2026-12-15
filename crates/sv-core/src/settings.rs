@@ -251,6 +251,12 @@ pub struct NetworkSettings {
     pub stun_server: Option<crate::redact::Redacted<String>>,
     /// UPnP/NAT-PMP port açma (her seferinde ayrıca onay istenir).
     pub upnp_enabled: bool,
+    /// T016-B "Hazır bekle" (kullanıcı kararı 2026-12-14; **varsayılan kapalı**): açıkken,
+    /// uygulama açık ve eşleşilmiş kişi varken yalnız o kişinin anahtarını kabul eden dinleme
+    /// açık kalır ve 20 sn'de bir eşin kanıtlı adreslerine küçük bir yoklama paketi gider;
+    /// gelen arama çalar, elle kabul edilmeden ses başlamaz. Eski dosyalarda alan yoktur
+    /// (`false` okunur); eski sürümler bilinmeyen alanı yok sayar.
+    pub standby: bool,
 }
 
 impl Default for NetworkSettings {
@@ -261,6 +267,7 @@ impl Default for NetworkSettings {
             stun_enabled: false,
             stun_server: None,
             upnp_enabled: false,
+            standby: false,
         }
     }
 }
@@ -288,6 +295,10 @@ mod tests {
         assert!(s.validate().is_ok());
         assert!(!s.network.stun_enabled);
         assert!(!s.network.upnp_enabled);
+        assert!(
+            !s.network.standby,
+            "hazır bekleme varsayılan kapalı (T016-B)"
+        );
         assert!(!s.audio.speaker_mode);
         assert_eq!(s.voice.ns_mode, NsMode::Light);
         assert_eq!(s.voice.profile, ProfilePreference::Auto);

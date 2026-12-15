@@ -21,7 +21,8 @@ pub const PROTOCOL_MAJOR: u8 = 1;
 
 /// Protokol ikincil sürümü. Yalnızca bilgi amaçlıdır; yetenekler `Hello` bayraklarıyla bildirilir.
 /// 1: `KeepLeg` çapraz bacak tekilleştirmesi ([`control::Capabilities::KEEP_LEG`], T010).
-pub const PROTOCOL_MINOR: u8 = 1;
+/// 2: çalan arama, `CallAccepted` ([`control::Capabilities::RING`], T016-B).
+pub const PROTOCOL_MINOR: u8 = 2;
 
 /// Davet kipinde Auth anahtarı türetme etiketi: `K = exporter(label, context = oturum_kimliği, 32 B)`.
 pub const EXPORTER_LABEL_PAIR: &[u8] = b"EXPORTER-SefaVoice-pair-v1";

@@ -52,6 +52,14 @@ pub enum SessionState {
     Reconnecting,
     /// `YeniDavetGerekli`: yeniden bağlanma penceresi doldu.
     NewInviteRequired,
+    /// `Çalıyor` (T016-B): sabitlenmiş eşle kimliği doğrulanmış bağlantı var, ama iki taraf
+    /// da aramayı kabul etmedi (`CallAccepted`); **ses akmaz**, mikrofon açılmaz.
+    /// `incoming = true`: aranan taraf (kullanıcının "Kabul et"/"Reddet" kararı bekleniyor);
+    /// `false`: arayan taraf ("Çalıyor…", karşının kabulü bekleniyor).
+    Ringing {
+        /// Gelen arama (aranan taraf) mı.
+        incoming: bool,
+    },
 }
 
 impl SessionState {
@@ -71,6 +79,11 @@ impl SessionState {
             | (S::ConnectedProvisional, S::Connected)
             | (S::Connected, S::Reconnecting)
             | (S::Reconnecting, S::Connected | S::NewInviteRequired) => true,
+            // T016-B: gelen arama hazır beklemede (`Idle`), açık odada ya da yeni davet
+            // gerekli ekranında çalar; arayan taraf bağlantı kurulunca karşının kabulünü bekler.
+            (S::Idle | S::Listening | S::NewInviteRequired, S::Ringing { incoming: true })
+            | (S::Authenticating, S::Ringing { .. })
+            | (S::Ringing { .. }, S::Connected) => true,
             _ => false,
         }
     }
@@ -249,6 +262,13 @@ pub enum SessionCommand {
     /// Sağırlaştır (`true`) / aç: yerel oynatma kapanır ve mute uygulanır; eşe `MediaState`
     /// bildirilir.
     SetDeafened(bool),
+    /// T016-B: çalan gelen aramayı kabul et (`Ringing { incoming: true }`). Eşe
+    /// `CallAccepted` gider; ses iki tarafta da ancak iki kabulden sonra başlar. Başka
+    /// durumda etkisizdir. Otomatik kabul yoktur.
+    AcceptCall,
+    /// T016-B: çalan gelen aramayı reddet: bağlantı `Bye { CallRejected }` ile kapanır,
+    /// hiçbir ses akmamıştır. Başka durumda etkisizdir (görüşmeyi kapatmak `HangUp`).
+    RejectCall,
     /// Gürültü bastırma kipi (ADR-005). Motor yeni TX zincirini RT dışında kurar, pipeline'a
     /// verir ve eşe `NsState` bildirir.
     SetNsMode(NsMode),
@@ -259,7 +279,7 @@ pub enum SessionCommand {
 mod tests {
     use super::*;
 
-    const ALL: [SessionState; 8] = [
+    const ALL: [SessionState; 10] = [
         SessionState::Idle,
         SessionState::Listening,
         SessionState::Connecting,
@@ -268,6 +288,8 @@ mod tests {
         SessionState::Connected,
         SessionState::Reconnecting,
         SessionState::NewInviteRequired,
+        SessionState::Ringing { incoming: true },
+        SessionState::Ringing { incoming: false },
     ];
 
     #[test]
@@ -288,6 +310,15 @@ mod tests {
             (S::Reconnecting, S::NewInviteRequired),
             (S::NewInviteRequired, S::Idle),
             (S::Connected, S::Idle),
+            (S::Idle, S::Ringing { incoming: true }),
+            (S::Listening, S::Ringing { incoming: true }),
+            (S::NewInviteRequired, S::Ringing { incoming: true }),
+            (S::Authenticating, S::Ringing { incoming: false }),
+            (S::Authenticating, S::Ringing { incoming: true }),
+            (S::Ringing { incoming: true }, S::Connected),
+            (S::Ringing { incoming: false }, S::Connected),
+            (S::Ringing { incoming: true }, S::Idle),
+            (S::Ringing { incoming: false }, S::Idle),
         ];
         for (from, to) in edges {
             assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
@@ -306,6 +337,16 @@ mod tests {
             (S::NewInviteRequired, S::Connected),
             (S::Reconnecting, S::ConnectedProvisional),
             (S::Connected, S::ConnectedProvisional),
+            // T016-B: arayan taraf boştan doğrudan çalmaz; çalan bağlantı geçiciye inmez.
+            (S::Idle, S::Ringing { incoming: false }),
+            (S::Connecting, S::Ringing { incoming: false }),
+            (S::Ringing { incoming: true }, S::ConnectedProvisional),
+            (
+                S::Ringing { incoming: true },
+                S::Ringing { incoming: false },
+            ),
+            (S::Connected, S::Ringing { incoming: true }),
+            (S::Reconnecting, S::Ringing { incoming: false }),
         ];
         for (from, to) in forbidden {
             assert!(!from.can_transition_to(to), "{from:?} -> {to:?}");

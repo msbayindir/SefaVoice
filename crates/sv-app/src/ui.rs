@@ -210,6 +210,14 @@ fn status_line(app: &mut SefaApp, ui: &mut egui::Ui) {
     if st.state == SessionState::Reconnecting {
         ui.label(vm::connection::RECONNECTING);
     }
+    if st.standby
+        && matches!(
+            st.state,
+            SessionState::Idle | SessionState::NewInviteRequired
+        )
+    {
+        ui.label(vm::connection::STANDBY_ON);
+    }
     if app.ptt_mode()
         && let Some(h) = app.handle.as_ref()
     {
@@ -268,6 +276,11 @@ fn call_page(app: &mut SefaApp, ui: &mut egui::Ui) {
             ui.label("Onay 2 dakika içinde tamamlanmazsa bağlantı kendiliğinden kapanır.");
         }
         SessionState::Connected | SessionState::Reconnecting => media(app, ui),
+        // T016-B: gelen arama (kabul/ret) ve arayan tarafta "Çalıyor…".
+        SessionState::Ringing { incoming: true } => incoming_call(app, ui),
+        SessionState::Ringing { incoming: false } => {
+            ui.label(vm::connection::CALLER_RINGING);
+        }
         SessionState::Idle | SessionState::NewInviteRequired => {}
     }
     ui.add_space(8.0);
@@ -279,6 +292,7 @@ fn call_page(app: &mut SefaApp, ui: &mut egui::Ui) {
             let label = match st.state {
                 SessionState::Connecting | SessionState::Authenticating => "İptal",
                 SessionState::ConnectedProvisional => "Kapat (eşleşmeden çık)",
+                SessionState::Ringing { .. } => vm::connection::CANCEL_RING_LABEL,
                 _ => "Görüşmeyi kapat",
             };
             if ui.button(label).clicked() {
@@ -286,6 +300,28 @@ fn call_page(app: &mut SefaApp, ui: &mut egui::Ui) {
             }
         }
     });
+}
+
+/// T016-B: gelen arama — kabul etmeden ses başlamaz (otomatik kabul yok).
+fn incoming_call(app: &mut SefaApp, ui: &mut egui::Ui) {
+    ui.label(RichText::new(vm::connection::INCOMING_CALL).strong());
+    ui.horizontal(|ui| {
+        if ui.button(vm::connection::ACCEPT_LABEL).clicked() {
+            app.send(SessionCommand::AcceptCall);
+        }
+        if ui.button(vm::connection::REJECT_LABEL).clicked() {
+            app.send(SessionCommand::RejectCall);
+        }
+    });
+}
+
+/// T016-B "Hazır bekle" (varsayılan kapalı; seçim kaydedilir).
+fn standby_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let mut on = app.settings.settings.network.standby;
+    if ui.checkbox(&mut on, vm::settings::STANDBY_LABEL).changed() {
+        app.set_standby(on);
+    }
+    ui.label(vm::settings::STANDBY_EXPLAIN);
 }
 
 fn create_and_join(app: &mut SefaApp, ui: &mut egui::Ui) {
@@ -674,6 +710,7 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         ui.colored_label(WARN, e);
     }
     stun_switch(app, ui);
+    standby_switch(app, ui);
     ui.label("Modem port yönlendirme (UPnP) yoktur.");
     ui.add_space(8.0);
 

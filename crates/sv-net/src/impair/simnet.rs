@@ -14,14 +14,23 @@
 //!
 //! Benzetim tek-thread kilitlidir (test aracı); kayıp yok, gecikme yok (QUIC zamanlayıcıları
 //! gerçek saatle çalışır). Kara delik: [`SimNet::set_blackhole`].
+//!
+//! **Eşleme süresi (T016-B):** [`SimNet::set_mapping_timeout`] ile NAT eşlemeleri ve
+//! filtre izinleri **sanal saatle** ([`SimNet::advance`]) eskir: yalnız **içeriden dışarı**
+//! giden paket bir eşlemeyi ve o uzak adrese izni tazeler (çoğu ev modeminin davranışı;
+//! RFC 4787 REQ-6 gelen trafiğin de tazelemesine izin verir — burada bilerek en kötü durum).
+//! Süresi dolan izinle gelen paket atılır; süresi dolan eşleme yeniden kullanılırsa yeni dış
+//! port alır. Sanal saat QUIC zamanlayıcılarından bağımsızdır (testler el sıkışmayı gerçek
+//! saatle, NAT yaşlanmasını sanal saatle sürer). Varsayılan: süre yok (T010 davranışı).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
@@ -54,8 +63,10 @@ struct Nat {
     out: HashMap<(SocketAddr, Option<SocketAddr>), u16>,
     /// dış port → iç adres.
     back: HashMap<u16, SocketAddr>,
-    /// (dış port, uzak adres) izinleri.
-    allowed: HashSet<(u16, SocketAddr)>,
+    /// Eşlemenin son dışarı giden paketi (sanal saat).
+    used: HashMap<u16, Duration>,
+    /// (dış port, uzak adres) izinleri ve son tazelenme anı (sanal saat).
+    allowed: HashMap<(u16, SocketAddr), Duration>,
 }
 
 #[derive(Default)]
@@ -67,6 +78,10 @@ struct Net {
     blackhole: bool,
     delivered: u64,
     dropped: u64,
+    /// Sanal saat (yalnız NAT yaşlanması).
+    clock: Duration,
+    /// Eşleme/izin ömrü; `None` = sonsuz.
+    mapping_timeout: Option<Duration>,
 }
 
 /// Sanal ağ.
@@ -101,7 +116,8 @@ impl SimNet {
             next_port: 40_000,
             out: HashMap::new(),
             back: HashMap::new(),
-            allowed: HashSet::new(),
+            used: HashMap::new(),
+            allowed: HashMap::new(),
         });
         for ip in inside {
             n.behind.insert(*ip, idx);
@@ -122,6 +138,17 @@ impl SimNet {
     /// Kara delik: açıkken her datagram atılır.
     pub fn set_blackhole(&self, on: bool) {
         lock(&self.inner).blackhole = on;
+    }
+
+    /// T016-B: NAT eşleme/izin ömrü (sanal saatle; `None` = sonsuz, varsayılan).
+    pub fn set_mapping_timeout(&self, timeout: Option<Duration>) {
+        lock(&self.inner).mapping_timeout = timeout;
+    }
+
+    /// T016-B: sanal saati ilerletir (yalnız NAT yaşlanması).
+    pub fn advance(&self, d: Duration) {
+        let mut n = lock(&self.inner);
+        n.clock = n.clock.saturating_add(d);
     }
 
     /// (teslim edilen, atılan) datagram sayısı.
@@ -158,7 +185,11 @@ impl Net {
         if self.blackhole {
             return None;
         }
-        // Çıkış: kaynak NAT arkasındaysa dış adrese çevir ve izni kaydet.
+        let (clock, timeout) = (self.clock, self.mapping_timeout);
+        let alive = |t: Option<&Duration>| {
+            t.is_some_and(|t| timeout.is_none_or(|ttl| clock.saturating_sub(*t) <= ttl))
+        };
+        // Çıkış: kaynak NAT arkasındaysa dış adrese çevir ve izni kaydet/tazele.
         let src = match self.behind.get(&from.ip()).copied() {
             Some(i) => {
                 let nat = self.nats.get_mut(i)?;
@@ -166,9 +197,20 @@ impl Net {
                     NatKind::Symmetric => (from, Some(to)),
                     _ => (from, None),
                 };
-                let port = match nat.out.get(&key) {
-                    Some(p) => *p,
+                let live = nat
+                    .out
+                    .get(&key)
+                    .copied()
+                    .filter(|p| alive(nat.used.get(p)));
+                let port = match live {
+                    Some(p) => p,
                     None => {
+                        // Süresi dolan eşleme ve izinleri silinir; yeni dış port.
+                        if let Some(old) = nat.out.remove(&key) {
+                            nat.back.remove(&old);
+                            nat.used.remove(&old);
+                            nat.allowed.retain(|(p, _), _| *p != old);
+                        }
                         let p = nat.next_port;
                         nat.next_port = nat.next_port.wrapping_add(1);
                         nat.out.insert(key, p);
@@ -176,7 +218,8 @@ impl Net {
                         p
                     }
                 };
-                nat.allowed.insert((port, to));
+                nat.used.insert(port, clock);
+                nat.allowed.insert((port, to), clock);
                 SocketAddr::new(nat.public_ip, port)
             }
             None => from,
@@ -186,9 +229,9 @@ impl Net {
             Some(nat) => {
                 let inner = *nat.back.get(&to.port())?;
                 let ok = match nat.kind {
-                    NatKind::FullCone => true,
+                    NatKind::FullCone => alive(nat.used.get(&to.port())),
                     NatKind::PortRestricted | NatKind::Symmetric => {
-                        nat.allowed.contains(&(to.port(), src))
+                        alive(nat.allowed.get(&(to.port(), src)))
                     }
                 };
                 if !ok {

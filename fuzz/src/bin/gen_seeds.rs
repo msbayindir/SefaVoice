@@ -78,6 +78,8 @@ fn main() {
             reason: ByeReason::Hangup,
         },
         ControlMessage::SasConfirmed,
+        // T016-B (0x0B, gövdesiz).
+        ControlMessage::CallAccepted,
     ];
     let mut all = Vec::new();
     for (i, m) in msgs.iter().enumerate() {
@@ -158,18 +160,19 @@ fn main() {
         &v1_record(Some(([2; 32], 1_700_000_000)), [1; 32]),
     );
 
-    // v2 tohumları: ürün kodlayıcısıyla (belge aralığı / bağlantı-yerel test adresleri).
+    // v3 tohumları (T016-B: adres kanıt zamanları): ürün kodlayıcısıyla. Önceki `v2_*`
+    // tohumları (171 B) depoda sabit dosya olarak kalır; ürün kodlayıcısı artık v3 yazar.
     let mut rec = SecretRecord::new(SecretBytes::new([0x11; 32]));
-    write(dir, "secrets_record", "v2_no_peer", &rec.encode()[..]);
+    write(dir, "secrets_record", "v3_no_peer", &rec.encode()[..]);
     rec.pin_peer(
         PublicKey::from_bytes([0x22; 32]),
         1_700_000_000,
         PinPolicy::OnlyIfEmpty,
     )
     .expect("sabitle");
-    write(dir, "secrets_record", "v2_peer_no_addrs", &rec.encode()[..]);
+    write(dir, "secrets_record", "v3_peer_no_addrs", &rec.encode()[..]);
     set_addrs(&mut rec, &["192.0.2.10:47820", "[2001:db8::10]:47821"]);
-    write(dir, "secrets_record", "v2_peer_addrs", &rec.encode()[..]);
+    write(dir, "secrets_record", "v3_peer_addrs", &rec.encode()[..]);
     set_addrs(
         &mut rec,
         &[
@@ -179,7 +182,14 @@ fn main() {
             "203.0.113.9:1",
         ],
     );
-    write(dir, "secrets_record", "v2_peer_4_addrs", &rec.encode()[..]);
+    write(dir, "secrets_record", "v3_peer_4_addrs", &rec.encode()[..]);
+    let proven: Vec<(PeerAddr, u64)> = rec
+        .peer_addrs_proven()
+        .zip([1_800_000_000u64, 0, 1_799_000_000, 0])
+        .map(|((a, _), t)| (a, t))
+        .collect();
+    assert!(rec.set_peer_addrs_proven(&proven).expect("kanıt"));
+    write(dir, "secrets_record", "v3_peer_4_addrs_proven", &rec.encode()[..]);
 }
 
 /// v1 sır kaydı (78 B): `"SVSR"`, sürüm `1`, eş bayrağı, 32 B kimlik tohumu,

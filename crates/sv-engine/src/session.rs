@@ -19,7 +19,10 @@
 //! - Geçici (davetle bağlı, onaysız) eşe otomatik yeniden bağlanma yoktur.
 //! - Davet metni, anahtar, SAS kelimeleri ve IP hiçbir düzeyde loglanmaz; olay tiplerinin
 //!   `Debug`'ı bunları basmaz.
-//! - Dinleme yalnız oda açıkken (`Listening`) ya da görüşme/eşleşmiş arama sırasında açıktır.
+//! - Dinleme yalnız oda açıkken (`Listening`) ya da görüşme/eşleşmiş arama sırasında açıktır;
+//!   T016-B: ayrıca **hazır bekleme** açıkken (kullanıcı ayarı, varsayılan kapalı) ve eşleşilmiş
+//!   kişi varken `Boşta` durumunda — o zaman yalnız sabitlenmiş anahtar kabul edilir (TLS) ve
+//!   gelen arama **çalar**: kullanıcı elle kabul edene kadar ses akmaz, mikrofon açılmaz.
 //!
 //! Bu modülde ses sıcak yolu yoktur: tümü kontrol thread'inde çalışır (allocation serbest).
 
@@ -165,6 +168,12 @@ pub trait PeerLink: Transport {
     fn is_invite_host(&self) -> bool {
         !self.locally_initiated()
     }
+    /// T016-B: bu bağlantıda arama çalar mı (sabitlenmiş kip ve **iki uç da** `RING`
+    /// yeteneğini bildirdi). `false` (v1.1 ve öncesi eş; testlerin varsayılan sahte bağlantısı):
+    /// bugünkü kural — bağlantı kurulunca ses.
+    fn rings(&self) -> bool {
+        false
+    }
 }
 
 impl PeerLink for QuicTransport {
@@ -213,6 +222,10 @@ impl PeerLink for QuicTransport {
     fn is_invite_host(&self) -> bool {
         QuicTransport::is_invite_host(self)
     }
+
+    fn rings(&self) -> bool {
+        QuicTransport::rings(self)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +273,13 @@ pub enum NetAction {
     },
     /// Süren aramaları bırak (sonuçları gelirse kuşak uyuşmaz, kapatılır).
     CancelDials,
+    /// T016-B hazır bekleme: her adrese QUIC soketinden tek, 20 baytlık yoklama (yanıt
+    /// beklenmez). Yalnız hazır bekleme açık, eş eşleşmiş, durum `Boşta` ve adres son
+    /// [`PROBE_MAX_AGE`] içinde el sıkışmasıyla kanıtlanmışsa.
+    Probe {
+        /// Yoklanacak adresler (en çok [`MAX_PEER_ADDRS`]).
+        addrs: Vec<PeerAddr>,
+    },
     /// İki yönlü davet, katılımcı: `Some` → uç nokta host'un aramasını kabul eder ve yanıt
     /// kodu üretilir (sonuç [`Session::response_created`]); `None` → katılımcı rolü biter.
     Joining(Option<Arc<InviteCode>>),
@@ -301,6 +321,10 @@ impl core::fmt::Debug for NetAction {
                 .field("addrs", &addrs.len())
                 .finish_non_exhaustive(),
             Self::CancelDials => f.write_str("CancelDials"),
+            Self::Probe { addrs } => f
+                .debug_struct("Probe")
+                .field("addrs", &addrs.len())
+                .finish(),
             Self::Joining(i) => f.debug_tuple("Joining").field(&i.is_some()).finish(),
             Self::DialJoiner {
                 generation, addrs, ..
@@ -460,6 +484,16 @@ pub mod text {
     pub const PEER_INVITE_LAN_ONLY_WAIT: &str = "Karşı tarafın davet kodunda yalnız ev içi adres var; ayrı evlerdeyseniz doğrudan ulaşılamaz. Yanıt kodunu karşı tarafa gönderin. Olmazsa karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.";
     /// T016-A, katılımcı: aynı durumda bekleme bitti ([`FIREWALL`] yerine).
     pub const PEER_INVITE_LAN_ONLY: &str = "Karşı tarafa ulaşılamadı: davet kodunda yalnız ev içi adres var. Aynı evdeyseniz Windows güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz bu kodla bağlanılamaz; karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.";
+    /// T016-B: arayan tarafa — aranan taraf reddetti.
+    pub const PEER_REJECTED_CALL: &str = "Karşı taraf aramayı kabul etmedi.";
+    /// T016-B: arayan tarafa — 45 sn içinde yanıt yok.
+    pub const NO_ANSWER: &str = "Karşı taraf aramayı yanıtlamadı.";
+    /// T016-B: aranan tarafa — arayan vazgeçti ya da süre doldu; hazır beklemeye dönüldü.
+    pub const MISSED_CALL: &str = "Cevapsız arama";
+    /// T016-B: aranan taraf "Reddet"e bastı.
+    pub const YOU_REJECTED: &str = "Aramayı reddettiniz.";
+    /// T016-B: arayan taraf "Vazgeç"e bastı.
+    pub const CALL_CANCELLED: &str = "Arama iptal edildi.";
     /// T016-A, host: yanıt kodunda yalnız ev içi adres var ve ulaşılamadı
     /// ([`RESPONSE_UNREACHABLE`] yerine; oda açık kalır).
     pub const RESPONSE_LAN_ONLY: &str = "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Oda açık. Aynı evdeyseniz Windows güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.";
@@ -717,6 +751,15 @@ pub struct SessionConfig {
     /// kabul etsin. Varsayılan kapalı; **sürüm derlemesinde etkisizdir** (`cfg!(debug_assertions)`).
     #[doc(hidden)]
     pub allow_reserved_test_addrs: bool,
+    /// T016-B: hazır beklemede yoklama aralığı (varsayılan [`PROBE_INTERVAL`], 20 s).
+    pub probe_interval: Duration,
+    /// T016-B: çalan aramanın yanıtsız kalabileceği süre (varsayılan [`RING_TIMEOUT`], 45 s);
+    /// dolunca iki tarafta da arama biter (arayanda "yanıtlamadı", arananda "Cevapsız arama").
+    pub ring_timeout: Duration,
+    /// Yalnız testler (T016-D9): öğrenilen adreslerin kalıcı yazım aralığı. **Sürüm
+    /// derlemesinde etkisizdir** (her zaman [`LEARNED_PERSIST_MIN_INTERVAL`]).
+    #[doc(hidden)]
+    pub learned_persist_interval: Duration,
     /// Pipeline yapılandırması (`for_transport` ile kuyruk politikası uç noktadan alınmış).
     pub pipeline: PipelineConfig,
     /// Uç nokta seçenekleri (kuyruk politikasının tek kaynağı; `check_transport`).
@@ -741,6 +784,9 @@ impl Default for SessionConfig {
             provisional_timeout: Duration::from_secs(120),
             allow_loopback_candidates: false,
             allow_reserved_test_addrs: false,
+            probe_interval: PROBE_INTERVAL,
+            ring_timeout: RING_TIMEOUT,
+            learned_persist_interval: LEARNED_PERSIST_MIN_INTERVAL,
             pipeline: PipelineConfig::default().for_transport(&endpoint),
             endpoint,
         }
@@ -783,6 +829,22 @@ struct Active<L> {
     link: L,
     peer: PublicKey,
     pairing: Option<Pairing>,
+    /// T016-B: çalan bağlantıda iki tarafın kabulü (yalnız `L::rings()` ve aramaya henüz iki
+    /// taraf da onay vermemişken `Some`). `Some` iken ses kapalıdır, pipeline başlatılmaz.
+    ring: Option<RingGate>,
+}
+
+/// T016-B çalma kapısı: ses yalnız iki kabul de gelince başlar.
+#[derive(Debug, Clone, Copy)]
+struct RingGate {
+    /// Gelen arama (aranan taraf) mı: yerel kabul kullanıcıdan beklenir.
+    incoming: bool,
+    /// Yerel kabul (`CallAccepted` gönderildi).
+    local: bool,
+    /// Eşin `CallAccepted`'ı alındı.
+    peer: bool,
+    /// Yanıtsız kalma sınırı.
+    deadline: Instant,
 }
 
 /// Süren eşleşmiş arama.
@@ -820,6 +882,20 @@ pub const MAX_PERSISTED_LEARNED: usize = 2;
 /// aralıkla bir (eşin güdümündeki DPAPI yazımı sınırlı); görüşme bağlantısı kapanırken
 /// (değişiklik varsa) bir son yazım.
 pub const LEARNED_PERSIST_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// T016-B: hazır beklemede yoklama aralığı (kullanıcı kararı 2026-12-14).
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(20);
+/// T016-B: el sıkışmasıyla en son bu süreden önce kanıtlanmış adres yoklanmaz (entegratör
+/// kararı 2026-12-14: 14 gün temassız adrese yoklama bırakılır).
+pub const PROBE_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
+/// T016-B: çalan aramanın yanıtsız kalabileceği süre.
+pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
+/// T016-B: reddedilen ya da yanıtsız kalan aramadan sonra aynı eşin yeniden çalabilmesi için
+/// geçmesi gereken süre (motor tarafı sınır).
+pub const RERING_BLOCK: Duration = Duration::from_secs(5);
+/// T016-B: aynı adresin kanıt zamanı en çok bu aralıkla yeniden yazılır (her bağlantıda DPAPI
+/// yazımı olmasın; zaman kabadır).
+pub const PROOF_REFRESH: Duration = Duration::from_secs(3600);
 
 /// Dönüşte kullanılan yerel/sabit bilgiler.
 struct LocalInfo {
@@ -925,6 +1001,24 @@ pub struct Session<L: PeerLink> {
     peer_code_lan_only: bool,
     /// T016-A: son STUN sorgusunda eşlenen dış port yerel porttan farklıydı (tanılama).
     stun_port_changed: bool,
+    /// T016-B: bellekteki kanıt zamanı kayıttakinden yeni (sonraki adres yazımında yazılır).
+    proven_dirty: bool,
+    /// T016-B: kullanıcının "Hazır bekle" ayarı (varsayılan kapalı).
+    standby: bool,
+    /// T016-B: hazır bekleme etkin görüldü (başlangıçta tek STUN yenilemesi için).
+    standby_started: bool,
+    /// T016-B: sıradaki yoklama turu.
+    probe_at: Option<Instant>,
+    /// T016-B: gönderilen yoklama datagramı sayısı (tanılama/test; adres içermez).
+    probes_sent: u64,
+    /// T016-B: kayıtlı adreslerin kanıt zamanları (duvar saati, Unix s; yalnız bellekte
+    /// kopya, kayıtla birlikte yazılır). En çok [`MAX_PEER_ADDRS`] + kısa süreli fazlası.
+    proven: Vec<(PeerAddr, u64)>,
+    /// T016-B: duvar saati tabanı (`Instant` ↔ Unix s); testlerin sahte saati de duvar saatini
+    /// ilerletir. Uyku dönüşünde yeniden alınır.
+    wall_base: (Instant, u64),
+    /// T016-B: reddedilen/yanıtsız aramadan sonra bu ana kadar yeni çalma yok.
+    ring_block_until: Option<Instant>,
     actions: VecDeque<NetAction>,
     events: VecDeque<SessionEvent>,
 }
@@ -962,7 +1056,22 @@ impl<L: PeerLink> Session<L> {
                 .collect(),
             _ => Vec::new(),
         };
-        drop(rec);
+        // T016-B: adres kanıt zamanları (v2 kayıttan gelenler bir kez "şimdi" sayılır ve v3
+        // olarak yazılır; veri kaybı yok — SECURITY §5 sürüm geri dönüşü notu).
+        let now_unix = unix_now();
+        let mut proven: Vec<(PeerAddr, u64)> = Vec::new();
+        if let (Some(mut r), Some(_)) = (rec, pinned) {
+            if r.migrate_legacy_proofs(now_unix)
+                && let Err(e) = store.save(&r)
+            {
+                tracing::warn!(error = %e, "session: address proof migration not stored");
+            }
+            proven = r
+                .peer_addrs_proven()
+                .map(|(a, t)| (normalized(&a), t))
+                .filter(|(a, t)| *t > 0 && stored_addrs.contains(a))
+                .collect();
+        }
         let peer_addr = stored_addrs.first().copied();
         Ok(Self {
             cfg,
@@ -1019,6 +1128,14 @@ impl<L: PeerLink> Session<L> {
             own_code: None,
             peer_code_lan_only: false,
             stun_port_changed: false,
+            proven_dirty: false,
+            standby: false,
+            standby_started: false,
+            probe_at: None,
+            probes_sent: 0,
+            proven,
+            wall_base: (Instant::now(), now_unix),
+            ring_block_until: None,
             actions: VecDeque::new(),
             events: VecDeque::new(),
         })
@@ -1109,6 +1226,132 @@ impl<L: PeerLink> Session<L> {
         !self.stored_addrs.is_empty()
     }
 
+    // --- T016-B hazır bekleme ------------------------------------------------
+
+    /// T016-B: "Hazır bekle" ayarı (kullanıcı; varsayılan kapalı). Açıkken ve eşleşilmiş kişi
+    /// varken `Boşta`da yalnız sabitlenmiş anahtarı kabul eden dinleme açık kalır, kanıtlı
+    /// adreslere [`PROBE_INTERVAL`]'da bir yoklama gider ve gelen arama çalar. Kapalıyken
+    /// dinleme ve yoklama yoktur (bugünkü davranış).
+    pub fn set_standby(&mut self, on: bool, now: Instant) {
+        if self.standby == on {
+            return;
+        }
+        self.standby = on;
+        self.publish_listening();
+        self.run_standby(now);
+    }
+
+    /// Hazır bekleme ayarı açık mı.
+    pub const fn standby_enabled(&self) -> bool {
+        self.standby
+    }
+
+    /// Hazır bekleme etkin mi: ayar açık, eşleşilmiş kişi var, kimlik geçerli.
+    pub const fn standby_active(&self) -> bool {
+        self.standby && self.pinned.is_some() && !self.identity_stale
+    }
+
+    /// Hazır beklemede boşta mı (dinleme + yoklama koşulu).
+    fn standby_waiting(&self) -> bool {
+        self.standby_active() && self.idle_like() && self.active.is_none() && self.legs.is_empty()
+    }
+
+    /// Gönderilen yoklama datagramı sayısı (T016-B; tanılama/test).
+    pub const fn probes_sent(&self) -> u64 {
+        self.probes_sent
+    }
+
+    /// Duvar saati (Unix s), sahte saatle tutarlı.
+    fn wall_now(&self, now: Instant) -> u64 {
+        let (at, unix) = self.wall_base;
+        unix.saturating_add(now.saturating_duration_since(at).as_secs())
+    }
+
+    /// Adresin kanıt zamanı (Unix s; `0` kanıtsız).
+    fn proof_of(&self, a: &PeerAddr) -> u64 {
+        let a = normalized(a);
+        self.proven
+            .iter()
+            .find_map(|(p, t)| (*p == a).then_some(*t))
+            .unwrap_or(0)
+    }
+
+    /// Adres el sıkışmasıyla kanıtlandı (sabitlenmiş anahtar). Kanıt zamanı yalnız
+    /// [`PROOF_REFRESH`]'ten eskiyse yenilenir (her bağlantıda yazım olmasın). `true`: değişti.
+    fn mark_proven(&mut self, a: &PeerAddr, now: Instant) -> bool {
+        let a = normalized(a);
+        let wall = self.wall_now(now);
+        match self.proven.iter_mut().find(|(p, _)| *p == a) {
+            Some((_, t)) if wall.saturating_sub(*t) < PROOF_REFRESH.as_secs() => false,
+            Some((_, t)) => {
+                *t = wall;
+                true
+            }
+            None => {
+                self.proven.push((a, wall));
+                true
+            }
+        }
+    }
+
+    /// Yoklanabilir mi: son [`PROBE_MAX_AGE`] içinde kanıtlanmış, genel IPv4/IPv6 (testlerde
+    /// hata ayıklama derlemesinde geri döngü de), politika süzgecinden geçen ve bu süreçte
+    /// başka anahtarla yanıt vermemiş adres. Eşin yalnız duyurduğu adres hiç yoklanmaz.
+    fn probe_eligible(&self, a: &PeerAddr, now: Instant) -> bool {
+        use sv_net::discovery::candidates::{AddrClass, classify_ip};
+        let t = self.proof_of(a);
+        if t == 0 || self.wall_now(now).saturating_sub(t) > PROBE_MAX_AGE.as_secs() {
+            return false;
+        }
+        let class_ok = match classify_ip(a.expose().ip()) {
+            AddrClass::PublicV4 | AddrClass::PublicV6 => true,
+            AddrClass::Loopback => {
+                test_ranges_allowed(&self.cfg) && self.cfg.allow_loopback_candidates
+            }
+            _ => false,
+        };
+        class_ok && storable_addr(&self.cfg, a) && !self.bad_addrs.contains(&normalized(a))
+    }
+
+    /// Hazır bekleme bakımı (her `tick`): etkinleşince tek STUN yenilemesi (sürücü yalnız
+    /// onay açıksa sorar), boştayken yoklama turları. Koşullar bozulunca yoklama durur.
+    fn run_standby(&mut self, now: Instant) {
+        if !self.standby_active() {
+            self.standby_started = false;
+        } else if !self.standby_started {
+            self.standby_started = true;
+            self.actions.push_back(NetAction::RefreshExternal);
+        }
+        if !self.standby_waiting() {
+            self.probe_at = None;
+            return;
+        }
+        if self.probe_at.is_some_and(|t| now < t) {
+            return;
+        }
+        self.probe_at = Some(now + self.cfg.probe_interval);
+        let addrs: Vec<PeerAddr> = self
+            .stored_addrs
+            .iter()
+            .filter(|a| self.probe_eligible(a, now))
+            .map(normalized)
+            .take(MAX_PEER_ADDRS)
+            .collect();
+        if addrs.is_empty() {
+            return;
+        }
+        self.probes_sent = self
+            .probes_sent
+            .saturating_add(u64::try_from(addrs.len()).unwrap_or(u64::MAX));
+        self.actions.push_back(NetAction::Probe { addrs });
+    }
+
+    /// Gelen sabitlenmiş bağlantı hazır beklemede çalabilir mi (bağlantı çalıyor, yeniden
+    /// çalma sınırı geçti).
+    fn standby_accepts(&self, rings: bool, now: Instant) -> bool {
+        self.standby_active() && rings && self.ring_block_until.is_none_or(|t| now >= t)
+    }
+
     /// Ağ sürücüsüne sıradaki eylem.
     pub fn next_action(&mut self) -> Option<NetAction> {
         self.actions.pop_front()
@@ -1142,7 +1385,8 @@ impl<L: PeerLink> Session<L> {
         self.publish_listening();
     }
 
-    /// Dinleme yalnız oda açıkken ya da görüşme/eşleşmiş arama sırasında.
+    /// Dinleme yalnız oda açıkken ya da görüşme/eşleşmiş arama sırasında; T016-B: ayrıca
+    /// hazır bekleme etkinken boşta (yalnız sabitlenmiş anahtar; TLS) ve çalarken.
     fn publish_listening(&mut self) {
         let on = matches!(
             self.state,
@@ -1151,8 +1395,10 @@ impl<L: PeerLink> Session<L> {
                 | SessionState::Reconnecting
                 | SessionState::Authenticating
                 | SessionState::ConnectedProvisional
+                | SessionState::Ringing { .. }
         ) || (self.state == SessionState::Connecting
-            && (self.call.is_some() || self.joining));
+            && (self.call.is_some() || self.joining))
+            || (self.idle_like() && self.standby_active());
         self.actions.push_back(NetAction::SetListening(on));
     }
 
@@ -1190,7 +1436,15 @@ impl<L: PeerLink> Session<L> {
                     self.run_timers(now);
                 }
             }
-            SessionCommand::HangUp => self.hang_up(now, ByeReason::Hangup),
+            SessionCommand::HangUp => {
+                if self.state == (SessionState::Ringing { incoming: true }) {
+                    self.reject_call(now);
+                } else {
+                    self.hang_up(now, ByeReason::Hangup);
+                }
+            }
+            SessionCommand::AcceptCall => self.accept_call(now),
+            SessionCommand::RejectCall => self.reject_call(now),
             SessionCommand::ForgetPeer => self.forget_peer(now),
             SessionCommand::RenewIdentity => self.renew_identity(now),
             SessionCommand::AcceptInviteResponse(text_in) => self.accept_response(&text_in),
@@ -1641,6 +1895,14 @@ impl<L: PeerLink> Session<L> {
             // Başka anahtarla yanıt verdiği için elenen adresler eski eşe göreydi; yeni eş
             // (ör. kimliğini yenilemiş aynı kişi) tam o adreste olabilir (T010-B ORTA-1).
             self.bad_addrs.clear();
+            // Eski eşin adres kanıtları yeni eş için geçersiz (T016-B).
+            self.proven.clear();
+        }
+        // T016-B: eşleşme bağlantısının uzak adresi bu anahtarla el sıkışmasını tamamladı.
+        if let Some(r) = remote
+            && storable_addr(&self.cfg, &r)
+        {
+            let _ = self.mark_proven(&r, now);
         }
         let invite: &[PeerAddr] = &self.invite_addrs;
         let base: &[PeerAddr] = if same_peer { &self.stored_addrs } else { &[] };
@@ -1650,10 +1912,12 @@ impl<L: PeerLink> Session<L> {
             (None, remote)
         };
         let addrs = self.merged_addrs(front.iter().chain(invite).chain(base).chain(back.iter()));
+        let addrs = self.proven_first(addrs);
+        let with = self.with_proofs(&addrs);
         let saved = self.store.load().and_then(|rec| {
             let mut rec = rec.ok_or(SecretsError::Corrupt)?;
             rec.pin_peer(key, unix_now(), policy)?;
-            let _ = rec.set_peer_addrs(&addrs)?;
+            let _ = rec.set_peer_addrs_proven(&with)?;
             self.store.save(&rec)
         });
         if let Err(e) = saved {
@@ -1665,6 +1929,9 @@ impl<L: PeerLink> Session<L> {
         }
         self.pinned = Some(key);
         self.stored_addrs = addrs;
+        self.proven_dirty = false;
+        let kept = &self.stored_addrs;
+        self.proven.retain(|(a, _)| kept.contains(a));
         self.invite_addrs.clear();
         if let Some(a) = self.active.as_mut() {
             a.pairing = None;
@@ -1684,8 +1951,107 @@ impl<L: PeerLink> Session<L> {
         self.emit(SessionEvent::Paired);
     }
 
+    // --- T016-B çalma ---------------------------------------------------------
+
+    /// Kullanıcı çalan gelen aramayı kabul etti: eşe `CallAccepted`; eşin kabulü (arayan
+    /// aramayı başlatırken gönderir) geldiyse ses başlar.
+    fn accept_call(&mut self, now: Instant) {
+        if self.state != (SessionState::Ringing { incoming: true }) {
+            return;
+        }
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some(gate) = active.ring.as_mut() else {
+            return;
+        };
+        if gate.local {
+            return;
+        }
+        if active
+            .link
+            .send_control(&ControlMessage::CallAccepted)
+            .is_err()
+        {
+            // Bağlantı gitti: cevapsız arama gibi biter.
+            self.ring_ended_locally(None, now);
+            return;
+        }
+        gate.local = true;
+        self.maybe_ring_complete(now);
+    }
+
+    /// Kullanıcı çalan gelen aramayı reddetti: `Bye { CallRejected }`, hiç ses akmadı.
+    fn reject_call(&mut self, now: Instant) {
+        if self.state != (SessionState::Ringing { incoming: true }) {
+            return;
+        }
+        self.ring_ended_locally(Some(ByeReason::CallRejected), now);
+        self.emit(SessionEvent::Notice(text::YOU_REJECTED));
+    }
+
+    /// Çalan gelen arama kabulsüz bitti (ret, süre, arayanın vazgeçmesi, bağlantı kopması):
+    /// bağlantı kapanır, hazır beklemeye dönülür, aynı eş [`RERING_BLOCK`] boyunca yeniden
+    /// çalamaz. `reason`: eşe gönderilecek `Bye` (yoksa yalnız kapanış).
+    fn ring_ended_locally(&mut self, reason: Option<ByeReason>, now: Instant) {
+        self.ring_block_until = Some(now + RERING_BLOCK);
+        if reason.is_some() {
+            self.end_active(reason, now);
+        } else {
+            self.drop_active(CloseCode::Normal);
+        }
+        self.cancel_all();
+        self.go(SessionState::Idle);
+    }
+
+    /// İki kabul de geldiyse çalma biter: `Bağlı` ve ses (ancak şimdi pipeline başlar).
+    fn maybe_ring_complete(&mut self, now: Instant) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some(gate) = active.ring else {
+            return;
+        };
+        if !(gate.local && gate.peer) {
+            return;
+        }
+        active.ring = None;
+        self.go(SessionState::Connected);
+        self.start_media();
+        let _ = now;
+    }
+
+    /// Eşin `CallAccepted`'ı (yalnız çalan bağlantıda anlamlı; tekrarı ve kapısız bağlantıda
+    /// gelişi zararsızdır, yok sayılır).
+    fn peer_accepted(&mut self, now: Instant) {
+        if let Some(gate) = self.active.as_mut().and_then(|a| a.ring.as_mut()) {
+            gate.peer = true;
+            self.maybe_ring_complete(now);
+        }
+    }
+
+    /// Çalan bağlantının süresi doldu mu (her `tick`).
+    fn run_ring_timer(&mut self, now: Instant) {
+        let Some(gate) = self.active.as_ref().and_then(|a| a.ring) else {
+            return;
+        };
+        if now < gate.deadline {
+            return;
+        }
+        if gate.incoming {
+            self.ring_ended_locally(Some(ByeReason::NoAnswer), now);
+            self.emit(SessionEvent::Notice(text::MISSED_CALL));
+        } else {
+            self.end_active(Some(ByeReason::Hangup), now);
+            self.cancel_all();
+            self.go(SessionState::Idle);
+            self.emit(SessionEvent::Ended(text::NO_ANSWER));
+        }
+    }
+
     fn hang_up(&mut self, now: Instant, reason: ByeReason) {
         let was_call = self.active.is_some();
+        let cancelled = self.state == (SessionState::Ringing { incoming: false });
         self.cancel_all();
         if was_call {
             self.end_active(Some(reason), now);
@@ -1693,7 +2059,11 @@ impl<L: PeerLink> Session<L> {
         if self.state != SessionState::Idle {
             self.go(SessionState::Idle);
             if was_call {
-                self.emit(SessionEvent::Ended(text::HUNG_UP));
+                self.emit(SessionEvent::Ended(if cancelled {
+                    text::CALL_CANCELLED
+                } else {
+                    text::HUNG_UP
+                }));
             }
         }
     }
@@ -1754,6 +2124,7 @@ impl<L: PeerLink> Session<L> {
         self.pinned = None;
         self.clear_addrs();
         self.actions.push_back(NetAction::SetPinnedPeer(None));
+        self.publish_listening();
         self.emit(SessionEvent::Notice(text::PEER_FORGOTTEN));
     }
 
@@ -1781,6 +2152,7 @@ impl<L: PeerLink> Session<L> {
         self.clear_addrs();
         self.identity_stale = true;
         self.actions.push_back(NetAction::SetPinnedPeer(None));
+        self.publish_listening();
         self.emit(SessionEvent::Notice(text::IDENTITY_RENEWED));
     }
 
@@ -1964,7 +2336,7 @@ impl<L: PeerLink> Session<L> {
     }
 
     /// Yeni bacağın kabul denetimi (tekilleştirmeden önce; etkin görüşme yokken).
-    fn admit(&mut self, link: &L, peer: &PublicKey) -> Result<(), CloseCode> {
+    fn admit(&mut self, link: &L, peer: &PublicKey, now: Instant) -> Result<(), CloseCode> {
         match link.link_kind() {
             LinkKind::Invited => {
                 let expected = if link.is_invite_host() {
@@ -1988,6 +2360,10 @@ impl<L: PeerLink> Session<L> {
                     SessionState::Connecting => self.call.is_some(),
                     SessionState::Reconnecting | SessionState::Connected => true,
                     SessionState::Listening => true,
+                    // T016-B: hazır beklemede yalnız çalabilen (RING) eşin bağlantısı.
+                    SessionState::Idle | SessionState::NewInviteRequired => {
+                        self.standby_accepts(link.rings(), now)
+                    }
                     _ => false,
                 };
                 if accept { Ok(()) } else { Err(CloseCode::Busy) }
@@ -2003,7 +2379,8 @@ impl<L: PeerLink> Session<L> {
                 link.close(CloseCode::Busy);
                 return;
             }
-            if link.link_kind() != LinkKind::Pinned || !pinned_active {
+            // T016-B: çalan bağlantı yenilenmez (kabul o bağlantıya bağlıdır).
+            if link.link_kind() != LinkKind::Pinned || !pinned_active || active.ring.is_some() {
                 link.close(CloseCode::DuplicateLeg);
                 return;
             }
@@ -2032,7 +2409,7 @@ impl<L: PeerLink> Session<L> {
             }
             return;
         }
-        if let Err(code) = self.admit(&link, &peer) {
+        if let Err(code) = self.admit(&link, &peer, now) {
             link.close(code);
             return;
         }
@@ -2169,8 +2546,10 @@ impl<L: PeerLink> Session<L> {
             }
             i += 1;
         }
+        let ringing = self.active.as_ref().is_some_and(|a| a.ring.is_some());
         if let Some(k) = keep
             && k < self.legs.len()
+            && !ringing
         {
             let multi = self.legs.len() > 1;
             let chosen = self.legs.remove(k);
@@ -2260,6 +2639,7 @@ impl<L: PeerLink> Session<L> {
                 replaces_pinned,
                 words,
             }),
+            ring: None,
         });
         self.provisional_deadline = Some(now + self.cfg.provisional_timeout);
         self.go(SessionState::ConnectedProvisional);
@@ -2284,6 +2664,7 @@ impl<L: PeerLink> Session<L> {
         if let Some(active) = self.active.as_ref() {
             // Çapraz bağlantı: iki taraf da aynı bacağı tutar (küçük anahtarın başlattığı).
             let keep_new = active.pairing.is_none()
+                && active.ring.is_none()
                 && self.is_preferred_leg(&link, &peer)
                 && !self.is_preferred_leg(&active.link, &active.peer);
             if keep_new {
@@ -2293,16 +2674,35 @@ impl<L: PeerLink> Session<L> {
                 return;
             }
         }
-        let accept = match self.state {
+        let prev = self.state;
+        let rings = link.rings();
+        let accept = match prev {
             SessionState::Connecting => self.call.is_some(),
             SessionState::Reconnecting | SessionState::Connected => true,
-            // Oda açıkken eşleşmiş kişi ararsa: görüşme olarak kabul edilir, oda kapanır.
+            // Oda açıkken eşleşmiş kişi ararsa: görüşme olarak kabul edilir, oda kapanır
+            // (T016-B: çalabilen eşte arama çalar, kabul edilmeden ses yok).
             SessionState::Listening => true,
+            // T016-B: hazır beklemede yalnız çalabilen eş (eski eş bugünkü gibi reddedilir).
+            SessionState::Idle | SessionState::NewInviteRequired => {
+                self.standby_accepts(rings, now)
+            }
             _ => false,
         };
         if !accept {
             // `Normal` değil: karşı tarafa "kapattı" dedirtmez; arayan yeniden dener.
             link.close(CloseCode::Busy);
+            return;
+        }
+        // T016-B çalma kapısı: çalabilen bağlantıda, bu görüşmeye henüz iki taraf da onay
+        // vermediyse (görüşme sürerken yenilenen bacak hariç). Yerel onay: aramayı biz
+        // başlattıysak var; boşta/açık odada gelen arama için kullanıcı kararı beklenir.
+        let gate = rings && !matches!(prev, SessionState::Reconnecting | SessionState::Connected);
+        let consent = !matches!(
+            prev,
+            SessionState::Idle | SessionState::NewInviteRequired | SessionState::Listening
+        );
+        if rings && consent && link.send_control(&ControlMessage::CallAccepted).is_err() {
+            link.close(CloseCode::Normal);
             return;
         }
         if self.room_expires.is_some() {
@@ -2338,19 +2738,37 @@ impl<L: PeerLink> Session<L> {
             link,
             peer,
             pairing: None,
+            ring: gate.then_some(RingGate {
+                incoming: !consent,
+                local: consent,
+                peer: false,
+                deadline: now + self.cfg.ring_timeout,
+            }),
         });
         self.cand_pending = true;
         self.reconnect_backoff = Duration::ZERO;
+        // Sabitlenmiş anahtarla el sıkışma bu adreste tamamlandı: adres kanıtlı (T016-B) ve
+        // depoya (değiştiyse) yazılır. Kabul beklenmez (ret de adresi kanıtlar).
+        if let Some(r) = remote {
+            self.remember_peer_addr(r, peer, dialed, now);
+        }
+        if gate {
+            // Ses yok, mikrofon açılmaz: yalnız iki kabulden sonra (`maybe_ring_complete`).
+            if consent {
+                if self.state != SessionState::Authenticating {
+                    self.go(SessionState::Authenticating);
+                }
+                self.go(SessionState::Ringing { incoming: false });
+            } else {
+                self.go(SessionState::Ringing { incoming: true });
+            }
+            return;
+        }
         if self.state != SessionState::Reconnecting && self.state != SessionState::Connected {
             self.go(SessionState::Authenticating);
         }
         self.go(SessionState::Connected);
-        // Yalnız sabitlenmiş eşle `Bağlı`: gerçekten bağlanılan adres depoya (değiştiyse).
-        if let Some(r) = remote {
-            self.remember_peer_addr(r, peer, dialed);
-        }
         self.start_media();
-        let _ = now;
     }
 
     /// Adres listesi: verilen sırayla, politika süzgecinden geçen, yinelenmeyen, en çok
@@ -2377,9 +2795,14 @@ impl<L: PeerLink> Session<L> {
     /// başına, gelen bağlantının kaynak adresi listenin sonuna (yer varsa; kararlı adresler
     /// yerinden çıkmaz). Liste değişmediyse depoya dokunulmaz (her bağlantıda DPAPI
     /// okuma/yazma yok). Yazım hatası görüşmeyi bozmaz.
-    fn remember_peer_addr(&mut self, addr: PeerAddr, peer: PublicKey, dialed: bool) {
+    fn remember_peer_addr(&mut self, addr: PeerAddr, peer: PublicKey, dialed: bool, now: Instant) {
         if !self.pinned.is_some_and(|k| keys_equal(&k, &peer)) {
             return;
+        }
+        // T016-B: el sıkışması bu adreste tamamlandı (kanıt; kaba, saatte en çok bir yenileme).
+        let proof_changed = storable_addr(&self.cfg, &addr) && self.mark_proven(&addr, now);
+        if proof_changed {
+            self.proven_dirty = true;
         }
         let list = if dialed {
             self.merged_addrs(core::iter::once(&addr).chain(self.stored_addrs.iter()))
@@ -2392,24 +2815,54 @@ impl<L: PeerLink> Session<L> {
     /// Adres listesini (değiştiyse) sabitlenmiş eşin kaydına yazar; yazım hatası görüşmeyi
     /// bozmaz, adres loglanmaz.
     fn store_peer_addrs(&mut self, list: Vec<PeerAddr>, peer: PublicKey) {
-        if list == self.stored_addrs {
+        let list = self.proven_first(list);
+        if list == self.stored_addrs && !self.proven_dirty {
             return;
         }
+        let with = self.with_proofs(&list);
         let r = self.store.load().and_then(|rec| {
             let mut rec = rec.ok_or(SecretsError::Corrupt)?;
             if !rec.peer().is_some_and(|p| keys_equal(&p.public_key, &peer)) {
                 return Err(SecretsError::NoPinnedPeer);
             }
-            if rec.set_peer_addrs(&list)? {
+            if rec.set_peer_addrs_proven(&with)? {
                 self.store.save(&rec)?;
             }
             Ok(())
         });
         match r {
-            Ok(()) => self.stored_addrs = list,
+            Ok(()) => {
+                self.stored_addrs = list;
+                self.proven_dirty = false;
+                // Kayıtta olmayan adresin kanıtı bellekte de tutulmaz.
+                let kept = &self.stored_addrs;
+                self.proven.retain(|(a, _)| kept.contains(a));
+            }
             // Adres yazılmaz; yalnız hata türü.
             Err(e) => tracing::warn!(error = %e, "session: peer address not stored"),
         }
+    }
+
+    /// T016-B (T016-D3 kalanı): kayıt listesinin başında yalnız el sıkışmasıyla kanıtlanmış
+    /// adres durabilir. Baştaki kanıtsızsa ilk kanıtlı (ve bu süreçte elenmemiş) adres başa
+    /// alınır; kalan sıra korunur. Kanıtlı adres yoksa liste değişmez.
+    fn proven_first(&self, mut list: Vec<PeerAddr>) -> Vec<PeerAddr> {
+        if list.first().is_none_or(|a| self.proof_of(a) > 0) {
+            return list;
+        }
+        if let Some(i) = list
+            .iter()
+            .position(|a| self.proof_of(a) > 0 && !self.bad_addrs.contains(&normalized(a)))
+        {
+            let a = list.remove(i);
+            list.insert(0, a);
+        }
+        list
+    }
+
+    /// Listeyi kayıt biçimine (adres, kanıt zamanı) çevirir.
+    fn with_proofs(&self, list: &[PeerAddr]) -> Vec<(PeerAddr, u64)> {
+        list.iter().map(|a| (*a, self.proof_of(a))).collect()
     }
 
     /// Adres halkası: depodaki adresler, sonra eşin bu görüşmede bildirdiği adresler (T010).
@@ -2526,6 +2979,8 @@ impl<L: PeerLink> Session<L> {
         self.learned_dirty = false;
         self.learned_base = None;
         self.bad_addrs.clear();
+        self.proven.clear();
+        self.proven_dirty = false;
     }
 
     fn is_preferred_leg(&self, link: &L, peer: &PublicKey) -> bool {
@@ -2600,6 +3055,15 @@ impl<L: PeerLink> Session<L> {
             EngineEvent::ResumedFromSleep | EngineEvent::NetworkChanged => {
                 // Yerel adaylar sürücüde yenilenir; değişmediyse de bir kez bildirilir.
                 self.cand_pending = true;
+                if ev == EngineEvent::ResumedFromSleep {
+                    // Uykuda `Instant` durabilir: duvar saati tabanı yeniden alınır.
+                    self.wall_base = (now, unix_now());
+                }
+                if self.standby_active() {
+                    // T016-B: yeni ağda dış adres (onay varsa tek sorgu) ve hemen yoklama.
+                    self.actions.push_back(NetAction::RefreshExternal);
+                    self.probe_at = None;
+                }
                 if self.state == SessionState::Connected {
                     self.enter_reconnecting(now);
                     self.reconnect_probe_at = Some(now + self.cfg.reconnect_probe);
@@ -2729,9 +3193,14 @@ impl<L: PeerLink> Session<L> {
         if !self.learned_dirty {
             return;
         }
+        let interval = if cfg!(debug_assertions) {
+            self.cfg.learned_persist_interval
+        } else {
+            LEARNED_PERSIST_MIN_INTERVAL
+        };
         if self
             .learned_saved_at
-            .is_some_and(|t| now.saturating_duration_since(t) < LEARNED_PERSIST_MIN_INTERVAL)
+            .is_some_and(|t| now.saturating_duration_since(t) < interval)
         {
             return;
         }
@@ -2771,7 +3240,10 @@ impl<L: PeerLink> Session<L> {
         if !self.pinned.is_some_and(|k| keys_equal(&k, &peer)) {
             return;
         }
-        // Bağlı olunan adres (saklanabilirse) her zaman başta.
+        // Bağlı olunan adres (saklanabilirse). T016-D8: yalnız **bizim aradığımız** adres başa
+        // geçer; gelen bağlantının kaynağı (NAT'ın her aramada değişebilen eşlemesi)
+        // `remember_peer_addr`'ın verdiği yerde kalır, kararlı adresleri itmez.
+        let dialed = active.link.locally_initiated();
         let current: Option<PeerAddr> = active
             .link
             .remote_addr()
@@ -2797,13 +3269,24 @@ impl<L: PeerLink> Session<L> {
             .learned_base
             .get_or_insert_with(|| self.stored_addrs.clone())
             .clone();
-        let list = self.merged_addrs(
-            current
-                .iter()
-                .chain(ext.iter())
-                .chain(base.iter())
-                .chain(lan.iter()),
-        );
+        let list = if dialed {
+            self.merged_addrs(
+                current
+                    .iter()
+                    .chain(ext.iter())
+                    .chain(base.iter())
+                    .chain(lan.iter()),
+            )
+        } else {
+            // Gelen bağlantı: kayıttakiler (çalışan kaynak dahil, yeri korunur) önce; eşin
+            // duyurdukları yalnız boş yuvalara.
+            self.merged_addrs(
+                base.iter()
+                    .chain(current.iter())
+                    .chain(ext.iter())
+                    .chain(lan.iter()),
+            )
+        };
         self.store_peer_addrs(list, peer);
     }
 
@@ -2835,6 +3318,7 @@ impl<L: PeerLink> Session<L> {
             self.emit(SessionEvent::Engine(ev));
         }
         self.run_timers(now);
+        self.run_standby(now);
         self.maybe_send_candidates(now);
         self.maybe_persist_learned(now);
         let mut i = 0;
@@ -2869,6 +3353,7 @@ impl<L: PeerLink> Session<L> {
                 TransportEvent::Control(ControlMessage::CandidateUpdate { candidates }) => {
                     self.peer_candidates(&candidates, now);
                 }
+                TransportEvent::Control(ControlMessage::CallAccepted) => self.peer_accepted(now),
                 TransportEvent::Control(_) => {
                     // BitrateHint (T009); karar sonrası KeepLeg yinelemesi zararsız.
                 }
@@ -2904,6 +3389,22 @@ impl<L: PeerLink> Session<L> {
 
     fn peer_bye(&mut self, reason: ByeReason, now: Instant) {
         let provisional = self.active.as_ref().is_some_and(|a| a.pairing.is_some());
+        let ringing = self.active.as_ref().and_then(|a| a.ring);
+        if ringing.is_some_and(|g| g.incoming) {
+            // T016-B: arayan vazgeçti (ya da süre doldu): cevapsız arama, hazır beklemeye dön.
+            self.ring_ended_locally(None, now);
+            self.emit(
+                if matches!(
+                    reason,
+                    ByeReason::PeerForgotten | ByeReason::IdentityRenewed
+                ) {
+                    SessionEvent::Ended(text::PEER_UNPAIRED)
+                } else {
+                    SessionEvent::Notice(text::MISSED_CALL)
+                },
+            );
+            return;
+        }
         self.end_active(None, now);
         self.cancel_all();
         self.go(SessionState::Idle);
@@ -2911,12 +3412,25 @@ impl<L: PeerLink> Session<L> {
             ByeReason::SasRejected => text::PEER_REJECTED_SAS,
             _ if provisional => text::PROVISIONAL_CLOSED,
             ByeReason::PeerForgotten | ByeReason::IdentityRenewed => text::PEER_UNPAIRED,
+            ByeReason::CallRejected => text::PEER_REJECTED_CALL,
+            ByeReason::NoAnswer => text::NO_ANSWER,
             _ => text::PEER_HUNG_UP,
         }));
     }
 
     fn link_closed(&mut self, code: Option<CloseCode>, by_peer: bool, now: Instant) {
         let provisional = self.active.as_ref().is_some_and(|a| a.pairing.is_some());
+        if self
+            .active
+            .as_ref()
+            .and_then(|a| a.ring)
+            .is_some_and(|g| g.incoming)
+        {
+            // T016-B: çalarken bağlantı koptu: cevapsız arama (yeniden bağlanma yok).
+            self.ring_ended_locally(None, now);
+            self.emit(SessionEvent::Notice(text::MISSED_CALL));
+            return;
+        }
         self.drop_active(CloseCode::Normal);
         if provisional {
             // Geçici eş: yeniden bağlanma ve kayıt yok (iz bırakmaz).
@@ -2963,6 +3477,7 @@ impl<L: PeerLink> Session<L> {
     }
 
     fn run_timers(&mut self, now: Instant) {
+        self.run_ring_timer(now);
         if let Some(t) = self.provisional_deadline
             && now >= t
         {
@@ -3203,6 +3718,9 @@ pub struct SharedStatus {
     /// sorgusu sayısı (onay kapalıyken 0 kalmalı; testler ve tanılama).
     raw_datagrams_sent: AtomicU64,
     stun_queries: AtomicU64,
+    /// T016-B: hazır bekleme etkin (ayar açık + eşleşilmiş kişi) ve gönderilen yoklama sayısı.
+    standby: AtomicBool,
+    probes_sent: AtomicU64,
 }
 
 /// Encoder uyarlamasının anlık görüntüsü (T009, tanılama/test; UI'da gösterilmez).
@@ -3253,6 +3771,8 @@ pub struct StatusView {
     pub own_code_warning: Option<OwnCodeWarning>,
     /// T016-A: STUN'un gördüğü dış port yerel porttan farklı (yalnız tanılama bilgisi).
     pub stun_port_changed: bool,
+    /// T016-B: hazır bekleme etkin (ayar açık ve eşleşilmiş kişi var).
+    pub standby: bool,
 }
 
 const ALL_MODES: [ConnectionMode; 6] = [
@@ -3264,7 +3784,7 @@ const ALL_MODES: [ConnectionMode; 6] = [
     ConnectionMode::Overlay,
 ];
 
-const ALL_STATES: [SessionState; 8] = [
+const ALL_STATES: [SessionState; 10] = [
     SessionState::Idle,
     SessionState::Listening,
     SessionState::Connecting,
@@ -3273,6 +3793,8 @@ const ALL_STATES: [SessionState; 8] = [
     SessionState::Connected,
     SessionState::Reconnecting,
     SessionState::NewInviteRequired,
+    SessionState::Ringing { incoming: true },
+    SessionState::Ringing { incoming: false },
 ];
 
 fn state_code(s: SessionState) -> u8 {
@@ -3313,7 +3835,13 @@ impl SharedStatus {
                 _ => None,
             },
             stun_port_changed: r(&self.stun_port_changed),
+            standby: r(&self.standby),
         }
+    }
+
+    /// Gönderilen hazır bekleme yoklaması sayısı (T016-B; [`Session::probes_sent`]).
+    pub fn probes_sent(&self) -> u64 {
+        self.probes_sent.load(Ordering::Acquire)
     }
 
     /// Uç noktanın gönderdiği ham (QUIC dışı) datagram sayısı (T016-A).
@@ -3357,6 +3885,8 @@ impl SharedStatus {
             Ordering::Release,
         );
         w(&self.stun_port_changed, s.stun_port_changed());
+        w(&self.standby, s.standby_active());
+        self.probes_sent.store(s.probes_sent(), Ordering::Release);
         let (ks, kr) = s.keep_leg_counts();
         self.keep_legs_sent.store(ks, Ordering::Release);
         self.keep_legs_received.store(kr, Ordering::Release);
@@ -3858,6 +4388,8 @@ enum Ctl {
     PttGate(bool),
     /// PTT yapılandırması (T011).
     PttConfig(PttConfig),
+    /// T016-B "Hazır bekle" ayarı (uygulama kalıcı saklar; oturum kapalı başlar).
+    Standby(bool),
     /// Ağ kuyruğunda yeni girdi var (yalnız uyandırma; dolu kuyrukta atlanabilir).
     Wake,
 }
@@ -4139,6 +4671,9 @@ async fn dial_staggered<F, Fut>(
 struct StunHit {
     /// Sorgu başlarken onay çağı; çağ değiştiyse (onay geri alındı) sonuç atılır.
     epoch: u64,
+    /// T016-D7: sorgu başlarken ağ kuşağı; arada ağ değiştiyse (eski ağın dış adresi) sonuç
+    /// atılır. Onay çağından ayrıdır: ağ değişimi süren davet/yanıt üretimini iptal etmez.
+    net_gen: u64,
     addr: SocketAddr,
     /// Eşlenen dış port yerel porttan farklı (yalnız tanılama).
     port_changed: bool,
@@ -4149,6 +4684,8 @@ struct StunEpoch {
     /// Görevin başlatıldığı andaki çağ (ilk yoklamadaki değil).
     at_spawn: u64,
     rx: tokio::sync::watch::Receiver<u64>,
+    /// T016-D7: görevin başlatıldığı andaki ağ kuşağı.
+    net_gen: u64,
 }
 
 /// Tek STUN sorgusu (T016-A). Onay kapalıysa hiçbir şey yapılmaz (DNS/paket yok). Çağ görev
@@ -4166,6 +4703,7 @@ async fn query_stun(
     let StunEpoch {
         at_spawn: epoch,
         mut rx,
+        net_gen,
     } = epoch;
     if *rx.borrow_and_update() != epoch {
         return (StunOutcome::Cancelled, None);
@@ -4182,6 +4720,7 @@ async fn query_stun(
             let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
             let hit = StunHit {
                 epoch,
+                net_gen,
                 addr,
                 port_changed: addr.port() != port,
             };
@@ -4211,6 +4750,9 @@ struct Driver {
     stun_epoch: tokio::sync::watch::Sender<u64>,
     /// T016-A: başlatılan STUN sorgusu sayısı (tanılama/test; onay kapalıyken 0).
     stun_queries: u64,
+    /// T016-D7: ağ kuşağı; her ağ değişimi/uyku dönüşünde artar. Önceki kuşakta başlayan
+    /// STUN sorgusunun sonucu atılır.
+    net_gen: u64,
     /// Arama görevleri (`CancelDials` yalnız bunları iptal eder).
     dials: Vec<tokio::task::JoinHandle<()>>,
     /// Davet/yanıt kodu üretimi (STUN sorgusu dahil): aramalar iptal edilince sürer
@@ -4328,6 +4870,8 @@ impl Driver {
     /// aday listesini döndürür.
     fn network_changed(&mut self) -> Vec<SocketAddr> {
         self.stun_addr = None;
+        // T016-D7: yolda olan sorgunun (eski ağın) sonucu artık kabul edilmez.
+        self.net_gen = self.net_gen.wrapping_add(1);
         self.local_candidates()
     }
 
@@ -4341,7 +4885,11 @@ impl Driver {
     fn stun_epoch_at_spawn(&self) -> StunEpoch {
         let rx = self.stun_epoch.subscribe();
         let at_spawn = *rx.borrow();
-        StunEpoch { at_spawn, rx }
+        StunEpoch {
+            at_spawn,
+            rx,
+            net_gen: self.net_gen,
+        }
     }
 
     /// STUN onayını uygular (T016-A). Her değişiklik çağı artırır (süren sorgu iptal); kapatma
@@ -4363,7 +4911,10 @@ impl Driver {
     /// `Some(port_changed)` döner (çağıran aday listesini yeniler); aksi halde atılır.
     fn take_stun_hit(&mut self, hit: Option<StunHit>) -> Option<bool> {
         let hit = hit?;
-        if hit.epoch != self.stun_epoch_now() || !self.stun.is_enabled() {
+        if hit.epoch != self.stun_epoch_now()
+            || hit.net_gen != self.net_gen
+            || !self.stun.is_enabled()
+        {
             return None;
         }
         self.stun_addr = Some(hit.addr);
@@ -4509,6 +5060,15 @@ impl Driver {
                     d.abort();
                 }
             }
+            NetAction::Probe { addrs } => {
+                // T016-B: hazır bekleme yoklaması (yanıt beklenmez); adres loglanmaz.
+                let ep = self.ep.clone();
+                self.aux.push(self.rt.spawn(async move {
+                    for a in addrs {
+                        let _ = ep.probe(a.expose()).await;
+                    }
+                }));
+            }
         }
         self.dials.retain(|d| !d.is_finished());
         self.aux.retain(|d| !d.is_finished());
@@ -4622,6 +5182,7 @@ impl SessionHandle {
                     stun_addr: None,
                     stun_epoch: tokio::sync::watch::Sender::new(0),
                     stun_queries: 0,
+                    net_gen: 0,
                     dials: Vec::new(),
                     aux: Vec::new(),
                 };
@@ -4740,6 +5301,21 @@ impl SessionHandle {
             Some(s) => StunConfig::enabled(s)?,
         };
         Ok(self.tx.try_send(Ctl::Stun(cfg)).is_ok())
+    }
+
+    /// T016-B "Hazır bekle" ayarı. Oturum her açılışta kapalı başlar; kalıcı ayarı uygulama
+    /// saklar ve açılışta bildirir. Açıkken (eşleşilmiş kişi varken) boşta yalnız sabitlenmiş
+    /// anahtarı kabul eden dinleme açık kalır, [`PROBE_INTERVAL`]'da bir kanıtlı adreslere
+    /// yoklama gider ve (STUN onayı da açıksa) başlangıçta ve ağ değişiminde dış adres sorulur.
+    /// `false`: kuyruk dolu (çağıran yeniden göndermeli).
+    #[must_use = "dolu kuyrukta ayar reddedilir"]
+    pub fn set_standby(&self, on: bool) -> bool {
+        self.tx.try_send(Ctl::Standby(on)).is_ok()
+    }
+
+    /// Gönderilen hazır bekleme yoklaması sayısı (T016-B; tanılama/test).
+    pub fn probes_sent(&self) -> u64 {
+        self.status.probes_sent()
     }
 
     /// Platform olayı (T011 yayıcıları). `false`: reddedildi (bkz. [`Self::command`]).
@@ -4962,6 +5538,7 @@ fn run_loop(
                     }
                 }
                 Ctl::PttGate(p) => session.set_ptt_gate(p),
+                Ctl::Standby(on) => session.set_standby(on, now),
                 Ctl::PttConfig(c) => session.set_ptt_config(c),
                 Ctl::Wake => {}
             }
@@ -5098,6 +5675,7 @@ mod tests {
             stun_addr: None,
             stun_epoch: tokio::sync::watch::Sender::new(0),
             stun_queries: 0,
+            net_gen: 0,
             dials: Vec::new(),
             aux: Vec::new(),
         };
@@ -5167,6 +5745,7 @@ mod tests {
             stun_addr: None,
             stun_epoch: tokio::sync::watch::Sender::new(0),
             stun_queries: 0,
+            net_gen: 0,
             dials: Vec::new(),
             aux: Vec::new(),
         };
@@ -5277,6 +5856,7 @@ mod tests {
         // Eski çağın sonucu atılır (onay yeniden açılsa bile).
         let stale = StunHit {
             epoch: 0,
+            net_gen: 0,
             addr: "203.0.113.9:4000".parse().unwrap(),
             port_changed: true,
         };
@@ -5419,6 +5999,43 @@ mod tests {
         assert!(d.stun_addr.is_none());
         // Onay açık kalır (yalnız adres unutulur).
         assert!(d.stun.is_enabled());
+    }
+
+    /// T016-D7: ağ değişimi sırasında yolda olan STUN sonucu (eski ağın dış adresi) atılır;
+    /// onay çağı değişmez (süren davet/yanıt üretimi iptal edilmez), yeni ağdaki sorgunun
+    /// sonucu kabul edilir.
+    #[test]
+    fn stun_result_in_flight_across_network_change_is_discarded() {
+        let mapped: SocketAddr = "203.0.113.9:4000".parse().unwrap();
+        let (mut d, mut rx, _w) = t016_driver(StunConfig::disabled());
+        let (server, _seen) = fake_stun(&d.rt, mapped);
+        assert!(!d.set_stun(StunConfig::enabled(&server.to_string()).unwrap()));
+        d.exec(NetAction::RefreshExternal);
+        let got =
+            d.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await });
+        let Ok(Some(Net::Stun(hit))) = got else {
+            panic!("STUN sonucu gelmedi");
+        };
+        // Sonuç kontrol thread'ine ulaşmadan ağ değişti.
+        let epoch = d.stun_epoch_now();
+        let _ = d.network_changed();
+        assert_eq!(d.stun_epoch_now(), epoch, "onay çağı değişmemeli");
+        assert_eq!(
+            d.take_stun_hit(Some(hit)),
+            None,
+            "eski ağın sonucu kabul edildi"
+        );
+        assert!(d.stun_addr.is_none());
+        assert!(!d.local_candidates().contains(&mapped));
+        // Yeni ağda başlayan sorgunun sonucu kabul edilir.
+        d.exec(NetAction::RefreshExternal);
+        let got =
+            d.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await });
+        let Ok(Some(Net::Stun(hit))) = got else {
+            panic!("STUN sonucu gelmedi");
+        };
+        assert!(d.take_stun_hit(Some(hit)).is_some());
+        assert!(d.local_candidates().contains(&mapped));
     }
 
     /// T016-A: kod notu ve uyarı seçimi.

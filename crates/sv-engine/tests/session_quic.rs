@@ -972,10 +972,13 @@ fn pinned_dial_skips_wrong_key_address_and_connects_to_real_peer() {
         sa.save(&rec).unwrap();
     }
     let a = start(71, &sa);
-    // B oda açar: dinler, eşleşmiş eşin aramasını kabul eder (kendisi aramaz).
+    // B oda açar: dinler (kendisi aramaz). T016-B: eşleşmiş eşin araması çalar; otomatik
+    // kabul yoktur, B elle kabul eder.
     assert!(b.command(SessionCommand::CreateRoom));
     wait_state(&b, SessionState::Listening);
     assert!(a.command(SessionCommand::CallPairedPeer));
+    wait_state(&b, SessionState::Ringing { incoming: true });
+    assert!(b.command(SessionCommand::AcceptCall));
     wait_state(&a, SessionState::Connected);
     wait_state(&b, SessionState::Connected);
     assert!(
@@ -1010,6 +1013,12 @@ fn pinned_dial_skips_wrong_key_address_and_connects_to_real_peer() {
     std::thread::sleep(Duration::from_millis(2000));
     assert_eq!(impostor_handshakes(), first, "elenen adres yeniden arandı");
     assert!(b.command(SessionCommand::CreateRoom));
+    assert!(wait_state_for(
+        &b,
+        SessionState::Ringing { incoming: true },
+        Duration::from_secs(20)
+    ));
+    assert!(b.command(SessionCommand::AcceptCall));
     assert!(wait_state_for(
         &a,
         SessionState::Connected,
@@ -1700,7 +1709,15 @@ fn paired_call_with_consent_queries_stun_once_and_peer_stores_found_address() {
     let sa = Arc::new(MemoryStore::new());
     let sb = Arc::new(MemoryStore::new());
     let a = start(11, &sa);
-    let b = start(12, &sb);
+    // T016-D9: karşı tarafın görüşme içi kalıcı yazım aralığı yalnız bu testte kısa (test
+    // anahtarı; sürüm derlemesinde etkisiz, ürün 60 s'dir). Böylece görüşme **sürerken**
+    // yazım kanıtlanır ve sabit bekleme gerekmez.
+    let b = {
+        let mut cfg = runtime_cfg(12);
+        cfg.session.learned_persist_interval = Duration::from_millis(200);
+        let s: Arc<dyn SecretStore> = sb.clone();
+        SessionHandle::start(cfg, s, None, None).unwrap()
+    };
     let (_wa, _wb, _) = invite_to_prompts(&a, &b);
     assert!(a.command(SessionCommand::ConfirmSas(true)));
     assert!(b.command(SessionCommand::ConfirmSas(true)));
@@ -1730,19 +1747,25 @@ fn paired_call_with_consent_queries_stun_once_and_peer_stores_found_address() {
         stun.seen()
     );
     assert!(wait_until(T10, || a.status().stun_port_changed));
-    // Bulunan adres aday güncellemesiyle (hız sınırı 5 s) karşıya gider. Karşının kalıcı
-    // yazımı görüşme sırasında en çok 60 s'de bir (T016-A DÜŞÜK-2; bağlanınca gelen ilk
-    // güncelleme zaten yazıldı), görüşme bitince bekleyen değişiklik bir kez yazılır.
-    std::thread::sleep(Duration::from_secs(8));
+    // Bulunan adres aday güncellemesiyle (gönderim hız sınırı 5 s) karşıya gider ve karşı
+    // taraf onu **görüşme sürerken** kalıcı kayda yazar (T016-D9: koşul beklenir, sabit süre
+    // değil; yazım aralığı bu testte kısaltıldı).
+    assert!(
+        wait_until(Duration::from_secs(15), || stored_addrs(&sb)
+            .contains(&mapped)),
+        "karşı taraf dış adresi görüşmede kaydetmedi: {:?}",
+        stored_addrs(&sb)
+    );
+    assert_eq!(
+        b.status().state,
+        SessionState::Connected,
+        "yazım görüşme içinde"
+    );
     let a_addr = loopback(11, a.status().local_port);
     assert!(a.command(SessionCommand::HangUp));
     wait_state(&a, SessionState::Idle);
     wait_state(&b, SessionState::Idle);
-    assert!(
-        wait_until(T10, || stored_addrs(&sb).contains(&mapped)),
-        "karşı taraf dış adresi kaydetmedi: {:?}",
-        stored_addrs(&sb)
-    );
+    assert!(stored_addrs(&sb).contains(&mapped));
     // Bağlı olunan adres başta kalır.
     assert_eq!(stored_addrs(&sb).first().copied(), Some(a_addr));
     assert_eq!(a.raw_datagrams_sent(), 1, "tek STUN isteği");

@@ -64,6 +64,8 @@ pub const fn command_starts_call(cmd: &SessionCommand) -> bool {
             | SessionCommand::AcceptInviteResponse(_)
             | SessionCommand::CallPairedPeer
             | SessionCommand::ReconnectNow
+            // T016-B: accepting a ringing call opens the call's devices.
+            | SessionCommand::AcceptCall
     )
 }
 
@@ -113,7 +115,7 @@ pub fn remaining_secs(started: Instant, now: Instant, max: Duration) -> u64 {
 mod tests {
     use super::*;
 
-    const ALL: [SessionState; 8] = [
+    const ALL: [SessionState; 10] = [
         SessionState::Idle,
         SessionState::Listening,
         SessionState::Connecting,
@@ -122,6 +124,8 @@ mod tests {
         SessionState::Connected,
         SessionState::Reconnecting,
         SessionState::NewInviteRequired,
+        SessionState::Ringing { incoming: true },
+        SessionState::Ringing { incoming: false },
     ];
 
     #[test]
@@ -177,6 +181,7 @@ mod tests {
             SessionCommand::AcceptInviteResponse(SecretString::new(String::from("x"))),
             SessionCommand::CallPairedPeer,
             SessionCommand::ReconnectNow,
+            SessionCommand::AcceptCall,
         ] {
             assert!(command_starts_call(&c), "{c:?}");
         }
@@ -190,6 +195,7 @@ mod tests {
             SessionCommand::SetMuted(true),
             SessionCommand::SetDeafened(true),
             SessionCommand::SetNsMode(NsMode::Light),
+            SessionCommand::RejectCall,
         ] {
             assert!(!command_starts_call(&c), "{c:?}");
         }
