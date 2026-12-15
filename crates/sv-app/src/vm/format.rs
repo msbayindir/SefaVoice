@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(v(STAT_RX_LOSS), "1.2%");
         assert_eq!(
             v(STAT_ADAPT),
-            "on — target 24.0 kbit/s, loss protection (FEC) off, 2 changes"
+            "on — target 24.0 kbit/s, loss protection (FEC) off, changes: 2"
         );
         assert_eq!(v(DROPPED_EVENTS), DASH);
         // The same rows in both languages, in the same order.

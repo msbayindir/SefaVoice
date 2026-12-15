@@ -527,7 +527,8 @@ fn stun_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
         app.set_stun_enabled(on);
     }
     if app.stun_enabled {
-        ui.label(l.t(tx::STUN_CONSENT));
+        // Standby's network-change query exists only on Windows (T016B-D7).
+        ui.label(l.t(caps::pick(CURRENT, tx::STUN_CONSENT, tx::STUN_CONSENT_MAC)));
         let r = ui.add(
             egui::TextEdit::singleline(&mut app.stun_server)
                 .hint_text(sv_net::discovery::stun::DEFAULT_STUN_SERVER)

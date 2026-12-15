@@ -451,7 +451,7 @@ pub const STOP_TEST: Text = t("Testi durdur", "Stop test");
 /// Start button.
 pub const START_TEST: Text = t("Mikrofonu test et", "Test microphone");
 /// Countdown (`{secs}`).
-pub const TIME_LEFT: Text = t("Kalan: {secs} sn", "Left: {secs} s");
+pub const TIME_LEFT: Text = t("Kalan: {secs} sn", "Time left: {secs} s");
 /// Shown with the test controls.
 pub const PRIVACY_NOTE: Text = t(
     "Test yalnız bu bilgisayarda çalışır: ses kaydedilmez, diske \
@@ -682,8 +682,8 @@ pub const STANDBY_EXPLAIN: Text = t(
     "When on, the app waits for a call from the person you paired with for as long as it is \
 open, and sends a very small packet every 20 seconds to keep the connection path open. A call \
 rings; no audio starts until you accept. If 'Find my outside address automatically' is also on, \
-the app asks that server for your outside address when it starts standing by and when your \
-network or connection changes (e.g. after waking from sleep). The other side needs the current \
+the app asks the address-finding server (STUN) for your outside address when it starts \
+standing by and when your network or connection changes (e.g. after waking from sleep). The other side needs the current \
 version too. When off, you both have to press 'Call'.",
 );
 /// T016-C (T016B-D7): macOS variant of [`STANDBY_EXPLAIN`] without the network-change/wake
@@ -693,8 +693,8 @@ pub const STANDBY_EXPLAIN_MAC: Text = t(
     "When on, the app waits for a call from the person you paired with for as long as it is \
 open, and sends a very small packet every 20 seconds to keep the connection path open. A call \
 rings; no audio starts until you accept. If 'Find my outside address automatically' is also on, \
-the app asks that server for your outside address when it starts standing by. The other side \
-needs the current version too. When off, you both have to press 'Call'.",
+the app asks the address-finding server (STUN) for your outside address when it starts \
+standing by. The other side needs the current version too. When off, you both have to press 'Call'.",
 );
 
 /// Load note: values corrected.
@@ -788,14 +788,31 @@ izni gerekmez. Kutuyu kaldırınca kayıt silinir.",
     "Applies only to your own Windows account; no administrator rights are needed. Unticking \
 the box removes the entry.",
 );
-/// STUN consent text (T016-A: off by default; saved; withdrawn by unticking).
+/// STUN consent text (T016-A: off by default; saved; withdrawn by unticking). T019 fix 1:
+/// also names the standby queries (Windows: standby start and network change; macOS:
+/// [`STUN_CONSENT_MAC`], standby start only).
 pub const STUN_CONSENT: Text = t(
     "Açarsanız oda açarken, davete katılırken ya da kardeşinizi \
-ararken bu sunucuya tek bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; \
-ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.",
+ararken bu sunucuya tek bir istek gönderilir. 'Hazır bekle' de açıksa, hazır beklemeye \
+başlarken ve ağınız ya da bağlantınız değiştiğinde de birer istek gönderilir. Sunucu yalnız dış \
+IP adresinizi ve zamanı görür; ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak \
+istediğiniz zaman geri alabilirsiniz.",
     "If you turn this on, one request is sent to this server when you create a room, join an \
-invite or call your sibling. The server only sees your outside IP address and the time; no \
-audio goes through it. Your choice is saved; untick the box to take it back at any time.",
+invite or call your sibling. If 'Stay ready for calls' is also on, a request is also sent when \
+standing by starts and when your network or connection changes. The server only sees your \
+outside IP address and the time; no audio goes through it. Your choice is saved; untick the box \
+to take it back at any time.",
+);
+/// macOS variant of [`STUN_CONSENT`]: no network-change query there (T016-C, T016B-D7).
+pub const STUN_CONSENT_MAC: Text = t(
+    "Açarsanız oda açarken, davete katılırken ya da kardeşinizi \
+ararken bu sunucuya tek bir istek gönderilir. 'Hazır bekle' de açıksa, hazır beklemeye \
+başlarken de bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; ses oradan \
+geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.",
+    "If you turn this on, one request is sent to this server when you create a room, join an \
+invite or call your sibling. If 'Stay ready for calls' is also on, a request is also sent when \
+standing by starts. The server only sees your outside IP address and the time; no audio goes \
+through it. Your choice is saved; untick the box to take it back at any time.",
 );
 /// The STUN server text could not be understood.
 pub const STUN_SERVER_INVALID: Text = t(
@@ -1158,8 +1175,8 @@ pub const ELEVATED_PTT: Text = t(
     "Öndeki program yönetici olarak çalışıyor: bas-konuş tuşunuz \
 SefaVoice'a ulaşmayabilir. SefaVoice'u yönetici olarak çalıştırmayın; oyunu yönetici \
 olmadan açmayı deneyin.",
-    "The program in front is running as administrator: your push-to-talk key may not reach \
-SefaVoice. Do not run SefaVoice as administrator; try starting the game without administrator \
+    "The program in the foreground is running as administrator: your push-to-talk key may not \
+reach SefaVoice. Do not run SefaVoice as administrator; try starting the game without administrator \
 rights.",
 );
 /// An audio stream was lost (Windows: reopened automatically).
@@ -1220,7 +1237,7 @@ pub const HELP_FIREWALL: Text = t(
     "Windows Güvenlik Duvarı ilk görüşmede SefaVoice için izin \
 isteyebilir. Ev ağındaysanız \"Özel ağlar\" işaretliyken izin verin. SefaVoice güvenlik \
 duvarı kuralı eklemez ve modem ayarlarına dokunmaz.",
-    "Windows Firewall may ask for permission for SefaVoice on the first call. On a home \
+    "Windows Defender Firewall may ask for permission for SefaVoice on the first call. On a home \
 network, allow it with \"Private networks\" ticked. SefaVoice adds no firewall rule and does \
 not touch your router settings.",
 );
@@ -1239,9 +1256,9 @@ pub const HELP_ELEVATED_GAME: Text = t(
     "Bazı oyunlar yönetici olarak çalışır. O oyun öndeyken \
 Windows, tuş basışlarını yönetici olmayan programlara iletmeyebilir; bas-konuş çalışmazsa \
 açık mikrofon kipine dönün. SefaVoice güvenlik için hiçbir zaman yönetici olarak çalışmaz.",
-    "Some games run as administrator. While such a game is in front, Windows may not pass key \
-presses to programs that are not administrator; if push-to-talk does not work, go back to \
-open-microphone mode. For security, SefaVoice never runs as administrator.",
+    "Some games run as administrator. While such a game is in the foreground, Windows may not \
+pass key presses to programs that are not administrator; if push-to-talk does not work, go \
+back to open-microphone mode. For security, SefaVoice never runs as administrator.",
 );
 
 // ---------------------------------------------------------------------------
@@ -1362,7 +1379,7 @@ pub const OFF: Text = t("kapalı", "off");
 /// Adaptation on (`{rate}`, `{fec}`: [`ON`]/[`OFF`], `{changes}`: a count).
 pub const ADAPT_ON: Text = t(
     "açık — hedef {rate}, kayıp koruması (FEC) {fec}, {changes} değişiklik",
-    "on — target {rate}, loss protection (FEC) {fec}, {changes} changes",
+    "on — target {rate}, loss protection (FEC) {fec}, changes: {changes}",
 );
 /// Statistics row.
 pub const STAT_MODE: Text = t("Bağlantı türü", "Connection type");
@@ -1471,7 +1488,7 @@ pub const DIAG_HOTKEYS: Text = t("Kısayollar", "Shortcuts");
 /// Diagnostics row.
 pub const DIAG_ELEVATED: Text = t(
     "Ön plandaki program yönetici olarak çalışıyor",
-    "Program in front runs as administrator",
+    "Program in the foreground runs as administrator",
 );
 /// Diagnostics row.
 pub const DIAG_PTT_MODE: Text = t("Bas-konuş kipi", "Push-to-talk mode");
@@ -1674,7 +1691,7 @@ effect.",
     ),
     row_mac(
         et::STORE_FAILED,
-        "The record file could not be read or written.",
+        "The saved identity/pairing file could not be read or written.",
         STORE_FAILED_MAC,
     ),
     row(
@@ -1748,8 +1765,8 @@ other side should turn on \"Find my outside address automatically\" and create a
     row_mac(
         et::PEER_INVITE_LAN_ONLY,
         "The other side could not be reached: the invite code only has home-network addresses. \
-If you are in the same home, the Windows firewall may be blocking it. If you live apart, this \
-code cannot connect; the other side should turn on \"Find my outside address automatically\" \
+If you are in the same home, Windows Defender Firewall may be blocking it. If you live apart, \
+this code cannot connect; the other side should turn on \"Find my outside address automatically\" \
 and create a new invite.",
         PEER_INVITE_LAN_ONLY_MAC,
     ),
@@ -1811,8 +1828,8 @@ addresses. Try creating the code again a little later.",
     row_mac(
         et::RESPONSE_LAN_ONLY,
         "The addresses in the reply code could not be reached: the code only has home-network \
-addresses. The room is open. If you are in the same home, the Windows firewall may be blocking \
-it. If you live apart, the other side should turn on \"Find my outside address automatically\", \
+addresses. The room is open. If you are in the same home, Windows Defender Firewall may be \
+blocking it. If you live apart, the other side should turn on \"Find my outside address automatically\", \
 join the invite again and send the new reply code.",
         RESPONSE_LAN_ONLY_MAC,
     ),
@@ -2026,6 +2043,7 @@ pub const ALL: &[Text] = &[
     AUTOSTART_CHANGE_FAILED,
     AUTOSTART_HINT,
     STUN_CONSENT,
+    STUN_CONSENT_MAC,
     STUN_SERVER_INVALID,
     FOLLOW_DEFAULT_WINDOWS,
     FOLLOW_DEFAULT_MAC,
@@ -2232,24 +2250,44 @@ mod tests {
         out
     }
 
-    /// Every `pub const NAME: Text` of this file's non-test part is in [`ALL`] exactly once.
-    #[test]
-    fn all_lists_every_text_of_the_table() {
-        let src = include_str!("i18n.rs");
+    /// The checkout may have CRLF line endings (the Windows CI runner has no
+    /// `.gitattributes`); every source scan below works on `\n` only.
+    fn lf(src: &str) -> String {
+        src.replace("\r\n", "\n")
+    }
+
+    /// The part of a source file before its first column-0 `#[cfg(test)]` line.
+    fn non_test_part(src: &str) -> String {
+        let src = lf(src);
+        match src.find("\n#[cfg(test)]\n") {
+            Some(i) => src[..i].to_owned(),
+            None => src,
+        }
+    }
+
+    /// Names of the `pub const NAME: Text` declarations of the table's source.
+    fn table_names(src: &str) -> Vec<String> {
         // rustfmt may break a long declaration after `=`.
-        let body = src
-            .split("\n#[cfg(test)]\n")
-            .next()
-            .unwrap()
-            .replace(": Text =\n    t(", ": Text = t(");
-        let mut declared: Vec<&str> = body
+        non_test_part(src)
+            .replace(": Text =\n    t(", ": Text = t(")
             .lines()
             .filter_map(|l| l.strip_prefix("pub const "))
             .filter_map(|l| {
                 l.strip_suffix(": Text = t(")
                     .or_else(|| l.split_once(": Text = t(\"").map(|(name, _)| name))
             })
-            .collect();
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn crlf(src: &str) -> String {
+        lf(src).replace('\n', "\r\n")
+    }
+
+    /// Every `pub const NAME: Text` of this file's non-test part is in [`ALL`] exactly once.
+    #[test]
+    fn all_lists_every_text_of_the_table() {
+        let mut declared = table_names(include_str!("i18n.rs"));
         declared.sort_unstable();
         let n = declared.len();
         declared.dedup();
@@ -2328,6 +2366,26 @@ mod tests {
         }
     }
 
+    /// Variant names of `pub enum NetError` in `sv-net`'s source (CRLF-safe).
+    fn net_error_variants(src: &str) -> Vec<String> {
+        let src = lf(src);
+        let body = &src[src.find("pub enum NetError {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        body.lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && !l.starts_with('#') && !l.is_empty())
+            .filter_map(|l| {
+                let name: String = l
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                (!name.is_empty() && name.starts_with(|c: char| c.is_ascii_uppercase()))
+                    .then_some(name)
+            })
+            .collect()
+    }
+
     /// The texts the engine builds from a `NetError` (`net_error_text`, `join_error_text`,
     /// `describe_net_error`) are all rows of the table.
     #[test]
@@ -2337,15 +2395,24 @@ mod tests {
         use sv_engine::controller::describe_net_error;
         use sv_engine::session::{join_error_text, net_error_text};
         use sv_net::error::NetError;
-        let codes = [
-            AuthResultCode::Accepted,
-            AuthResultCode::InviteAlreadyUsed,
-            AuthResultCode::InviteExpired,
-            AuthResultCode::InviteRevoked,
-            AuthResultCode::AuthFailed,
-            AuthResultCode::VersionMismatch,
-            AuthResultCode::Busy,
-        ];
+        // Every `AuthResultCode`, walked through an exhaustive `match`: a new code does not
+        // compile until it is placed in this chain (and so gets checked below).
+        fn next_code(c: Option<AuthResultCode>) -> Option<AuthResultCode> {
+            use AuthResultCode as A;
+            match c {
+                None => Some(A::Accepted),
+                Some(A::Accepted) => Some(A::InviteAlreadyUsed),
+                Some(A::InviteAlreadyUsed) => Some(A::InviteExpired),
+                Some(A::InviteExpired) => Some(A::InviteRevoked),
+                Some(A::InviteRevoked) => Some(A::AuthFailed),
+                Some(A::AuthFailed) => Some(A::VersionMismatch),
+                Some(A::VersionMismatch) => Some(A::Busy),
+                Some(A::Busy) => None,
+            }
+        }
+        let codes: Vec<AuthResultCode> =
+            std::iter::successors(next_code(None), |c| next_code(Some(*c))).collect();
+        assert_eq!(codes.len(), 7);
         let mut all = vec![
             NetError::Crypto,
             NetError::Config,
@@ -2366,7 +2433,21 @@ mod tests {
             NetError::StunDisabled,
             NetError::StunFailed,
         ];
-        all.extend(codes.map(NetError::AuthRejected));
+        all.extend(codes.into_iter().map(NetError::AuthRejected));
+        // `NetError` is `#[non_exhaustive]` in `sv-net`, so this crate cannot match it
+        // exhaustively (stable Rust): instead every variant declared in its source must have
+        // a sample above, so a new variant fails this test rather than falling back to Turkish.
+        let declared = net_error_variants(include_str!("../../../sv-net/src/error.rs"));
+        assert!(declared.len() >= 18, "{declared:?}");
+        for v in &declared {
+            assert!(
+                all.iter().any(|e| {
+                    let d = format!("{e:?}");
+                    d == *v || d.starts_with(&format!("{v}("))
+                }),
+                "NetError::{v} has no sample in this test"
+            );
+        }
         for e in all {
             for m in [
                 net_error_text(&e),
@@ -2422,7 +2503,10 @@ mod tests {
                 m.tr
             );
             let we = engine_text(Lang::En, WINDOWS, w);
-            assert_eq!(we.replace("the Windows firewall", "the firewall"), m.en);
+            assert_eq!(
+                we.replace("Windows Defender Firewall", "the firewall"),
+                m.en
+            );
         }
         // Unknown text: shown as given.
         assert_eq!(engine_text(Lang::En, WINDOWS, "x"), "x");
@@ -2661,11 +2745,9 @@ mod tests {
         assert_eq!(l, ["ı", "ö", "ü", "x\\\"ş", "z", "y", "\\"]);
     }
 
-    /// The scan the task asks for: no string literal with a Turkish letter is left in `ui.rs`,
-    /// `app.rs` or the non-test part of the `vm` modules (comments do not count).
-    #[test]
-    fn no_turkish_string_literals_left_in_ui_app_and_vm() {
-        let files: [(&str, &str); 17] = [
+    /// The files the "no literal left" scans read.
+    fn scanned_sources() -> [(&'static str, &'static str); 17] {
+        [
             ("ui.rs", include_str!("../ui.rs")),
             ("app.rs", include_str!("../app.rs")),
             ("vm/mod.rs", include_str!("mod.rs")),
@@ -2683,18 +2765,126 @@ mod tests {
             ("vm/sas.rs", include_str!("sas.rs")),
             ("vm/settings.rs", include_str!("settings.rs")),
             ("vm/warnings.rs", include_str!("warnings.rs")),
-        ];
+        ]
+    }
+
+    /// String literals with a Turkish letter in the non-test part of `src`.
+    fn turkish_literals(src: &str) -> Vec<String> {
+        string_literals(&non_test_part(src))
+            .into_iter()
+            .filter(|s| has_turkish_letter(s))
+            .collect()
+    }
+
+    /// The scan the task asks for: no string literal with a Turkish letter is left in `ui.rs`,
+    /// `app.rs` or the non-test part of the `vm` modules (comments do not count).
+    #[test]
+    fn no_turkish_string_literals_left_in_ui_app_and_vm() {
         let mut found = Vec::new();
-        for (name, src) in files {
-            let body = src.split("\n#[cfg(test)]\n").next().unwrap();
-            for s in string_literals(body) {
-                if has_turkish_letter(&s) {
-                    found.push(format!("{name}: {s}"));
-                }
+        for (name, src) in scanned_sources() {
+            for s in turkish_literals(src) {
+                found.push(format!("{name}: {s}"));
             }
         }
         assert!(found.is_empty(), "{found:#?}");
         // The scan does see literals (guards against a lexer that finds nothing).
         assert!(!string_literals(include_str!("../ui.rs")).is_empty());
+    }
+
+    /// Language-neutral literals allowed in the non-test part of `ui.rs`/`app.rs`: egui ids,
+    /// the product name, key/format strings and file names. Everything else with a letter
+    /// must come from this table.
+    const NEUTRAL_LITERALS: &[&str] = &[
+        // Product name (window heading).
+        "SefaVoice",
+        // `fill` placeholder names.
+        "state",
+        "mode",
+        "ip",
+        "port",
+        "secs",
+        // egui ids.
+        "ns_mode_hint",
+        "sv_ring_accept",
+        "sv_ring_reject",
+        "sv-dev-in",
+        "sv-dev-out",
+        "sv-keys",
+        "sv-fp",
+        "sv-stats",
+        "sv-diag",
+        // Code-prefix hints in the paste boxes.
+        "SV1…",
+        "SVA1…",
+        "SVR1…",
+        // Thread name; `cfg(target_os = ...)` value.
+        "sv-devices",
+        "macos",
+        // Log lines (English only, never shown in the window).
+        "app: dsp chain build failed",
+        "app: session start failed",
+        "app: mic test chain build failed",
+        "app: mic test start failed",
+        "app: last settings change not saved on exit (writer busy)",
+    ];
+
+    /// Literals with a letter (any script) in the non-test part of `src` that are not in
+    /// [`NEUTRAL_LITERALS`].
+    fn wordy_literals(src: &str) -> Vec<String> {
+        string_literals(&non_test_part(src))
+            .into_iter()
+            .filter(|s| s.chars().any(char::is_alphabetic))
+            .filter(|s| !NEUTRAL_LITERALS.contains(&s.as_str()))
+            .collect()
+    }
+
+    /// Stronger than the Turkish-letter scan: `ui.rs` and `app.rs` show no literal with a
+    /// letter except the explicit neutral list (catches `ui.label("Kapat")`).
+    #[test]
+    fn ui_and_app_show_no_literal_words() {
+        let mut found = Vec::new();
+        for (name, src) in [
+            ("ui.rs", include_str!("../ui.rs")),
+            ("app.rs", include_str!("../app.rs")),
+        ] {
+            for s in wordy_literals(src) {
+                found.push(format!("{name}: {s}"));
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        // The detector itself.
+        assert_eq!(
+            wordy_literals("fn f(ui: &mut Ui) { ui.label(\"Kapat\"); ui.label(\"{}\"); }"),
+            ["Kapat"]
+        );
+        // Every allow-list entry is still used (keeps the list short).
+        let used: Vec<String> = [include_str!("../ui.rs"), include_str!("../app.rs")]
+            .iter()
+            .flat_map(|s| string_literals(&non_test_part(s)))
+            .collect();
+        for n in NEUTRAL_LITERALS {
+            assert!(used.iter().any(|u| u == n), "unused allow-list entry {n:?}");
+        }
+    }
+
+    /// The source scans give the same answer on a CRLF checkout (Windows CI runner).
+    #[test]
+    fn source_scans_work_on_crlf_checkouts() {
+        let tbl = include_str!("i18n.rs");
+        assert!(crlf(tbl).contains("\r\n"));
+        assert_eq!(table_names(&crlf(tbl)), table_names(tbl));
+        assert_eq!(table_names(&crlf(tbl)).len(), ALL.len());
+        for (name, src) in scanned_sources() {
+            let c = crlf(src);
+            assert_eq!(non_test_part(&c), non_test_part(src), "{name}");
+            assert_eq!(turkish_literals(&c), turkish_literals(src), "{name}");
+            assert_eq!(wordy_literals(&c), wordy_literals(src), "{name}");
+        }
+        // The test part really is cut off on CRLF input too.
+        assert!(!non_test_part(&crlf(tbl)).contains("mod tests {"));
+        // And a Turkish literal planted in CRLF source is still found.
+        let planted =
+            "fn f() {\r\n    let x = \"Çık\";\r\n}\r\n#[cfg(test)]\r\nmod t { \"ş\" }\r\n";
+        assert_eq!(turkish_literals(planted), ["Çık"]);
     }
 }

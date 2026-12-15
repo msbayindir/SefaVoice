@@ -14,6 +14,7 @@ Bu sürüm bir ÖN SÜRÜMDÜR (deneme aşaması). Sorun çıkabilir.
   licenses\       Programın içinde kullanılan açık kaynak parçaların lisans metinleri.
   SHA256SUMS      Dosyaların "parmak izleri" (aşağıda 5. bölüm).
   BENİOKU.txt     Bu dosya.
+  README.txt      Bu dosyanın İngilizcesi.
 
 Programın ayarları ve şifreli anahtarı bu klasöre değil, Windows kullanıcınızın
 kendi klasörüne (%APPDATA%\SefaVoice) kaydedilir. Program kayıt (log) dosyalarını da

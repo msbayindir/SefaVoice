@@ -13,7 +13,7 @@
 #   3. codesign --force --sign - (ad-hoc), codesign -v --strict, plutil -lint.
 #   4. Ikilide HOME / depo / CARGO_HOME / RUSTUP_HOME / runner calisma alani / kullanici adi
 #      yolu YOK denetimi (bulunursa KIRMIZI; check-pe.ps1'in karsiligi).
-#   5. <out>/SefaVoice-macos-arm64/{SefaVoice.app, BENIOKU.txt, SHA256SUMS} ve
+#   5. <out>/SefaVoice-macos-arm64/{SefaVoice.app, BENIOKU.txt, README.txt, SHA256SUMS} ve
 #      <out>/SefaVoice-macos-arm64.tar.gz (tar yurutme bitini korur).
 #
 # Ag erisimi YOK (cargo --offline; once `cargo fetch --locked` gerekir), sudo YOK, sistem
@@ -390,6 +390,8 @@ done
 step "BENIOKU, SHA256SUMS, arsiv"
 README_NAME="BEN$(printf '\xc4\xb0')OKU.txt"
 cp "$SCRIPT_DIR/BENIOKU.txt" "$STAGE/$README_NAME"
+# T019: Ingilizce README, BENIOKU'nun yaninda (SHA256SUMS asagida tum dosyalari kapsar).
+cp "$SCRIPT_DIR/README.txt" "$STAGE/README.txt"
 (
     cd "$STAGE"
     LC_ALL=C find . -type f ! -name SHA256SUMS | LC_ALL=C sort | sed 's#^\./##' | while IFS= read -r f; do

@@ -10,7 +10,8 @@
 #      (varsayilan target\dist); C bayraklari degisirse C crate'leri temizlenir (cmake-rs eski
 #      CMake onbellegini yeniden yapilandirmaz).
 #   2. <OutDir>\SefaVoice\ klasorunu kurar:
-#        SefaVoice.exe, BENIOKU (Turkce, BEN-I-OKU.txt), licenses\, SHA256SUMS
+#        SefaVoice.exe, BENIOKU (Turkce, BEN-I-OKU.txt), README.txt (Ingilizce), licenses\,
+#        SHA256SUMS
 #      licenses\: cargo-about ciktisi (about.toml + packaging\about.hbs), egui'nin gomulu yazi
 #      tiplerinin telif dosyalari (cargo kaynak onbelleginden, `cargo metadata --offline`),
 #      SefaVoice MIT lisansi, Rust standart kutuphanesi telif dosyasi (arac zincirinden),
@@ -555,6 +556,8 @@ if (Test-Path -LiteralPath $stdCopyright) {
 
 $readmeName = 'BEN' + [char]0x0130 + 'OKU.txt'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'BENIOKU.txt') -Destination (Join-Path $dist $readmeName)
+# T019: English README next to BENIOKU (byte copy, like BENIOKU: UTF-8 BOM + CRLF kept).
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.txt') -Destination (Join-Path $dist 'README.txt')
 
 if (Test-Path -LiteralPath (Join-Path $dist 'models')) { throw "dagitimda models\ olmamali" }
 

@@ -6096,28 +6096,37 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// T019: `text::ALL` names exactly the `pub const …: &str` items of the `text` module
-    /// (read from this file's source), each once, and holds no duplicate or empty text.
-    #[test]
-    fn text_all_is_complete() {
-        let src = include_str!("session.rs");
+    /// The `pub const` names of the `text` module and the names listed in its `ALL`, read
+    /// from source. The checkout may use CRLF (Windows CI runner, no `.gitattributes`), so
+    /// line endings are normalised first.
+    fn text_module_names(src: &str) -> (Vec<String>, Vec<String>) {
+        let src = src.replace("\r\n", "\n");
         let start = src.find("\npub mod text {\n").unwrap();
         let body = &src[start..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        let consts: Vec<&str> = body
+        let consts = body
             .lines()
             .filter_map(|l| l.trim_start().strip_prefix("pub const "))
             .filter_map(|l| l.split_once(": &str"))
-            .map(|(name, _)| name.trim())
+            .map(|(name, _)| name.trim().to_owned())
             .collect();
         let list = &body[body.find("pub const ALL: &[&str] = &[").unwrap()..];
         let list = &list[list.find('[').unwrap() + 1..];
         let list = &list[list.find('[').unwrap() + 1..list.find("];").unwrap()];
-        let listed: Vec<&str> = list
+        let listed = list
             .split(',')
             .map(str::trim)
             .filter(|n| !n.is_empty())
+            .map(str::to_owned)
             .collect();
+        (consts, listed)
+    }
+
+    /// T019: `text::ALL` names exactly the `pub const …: &str` items of the `text` module
+    /// (read from this file's source), each once, and holds no duplicate or empty text.
+    #[test]
+    fn text_all_is_complete() {
+        let (consts, listed) = text_module_names(include_str!("session.rs"));
         assert!(consts.len() > 50, "{consts:?}");
         assert_eq!(consts.len(), text::ALL.len(), "text::ALL is not complete");
         let mut a = consts.clone();
@@ -6128,6 +6137,15 @@ mod tests {
         let distinct: HashSet<&str> = text::ALL.iter().copied().collect();
         assert_eq!(distinct.len(), text::ALL.len(), "duplicate text");
         assert!(text::ALL.iter().all(|t| !t.trim().is_empty()));
+    }
+
+    /// The source scan above gives the same answer on a CRLF checkout.
+    #[test]
+    fn text_module_scan_works_on_crlf_checkouts() {
+        let src = include_str!("session.rs").replace("\r\n", "\n");
+        let crlf = src.replace('\n', "\r\n");
+        assert_eq!(text_module_names(&crlf), text_module_names(&src));
+        assert_eq!(text_module_names(&crlf).0.len(), text::ALL.len());
     }
 
     /// T010-B DÜŞÜK-E (DÜŞÜK-7 kanıtı): `CancelDials` yalnız arama görevlerini iptal eder;
