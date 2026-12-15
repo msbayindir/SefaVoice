@@ -923,6 +923,16 @@ Güvenlik denetimi (kod okuma + mutasyon): adres kodu ve içindeki adresler hiç
 | T016C-D3 | DÜŞÜK | Sistem saati açılışta 300 sn'den fazla gerideyse doğru tarihli kanıtlar kalıcı olarak "kanıtsız" yazılır; hazır bekleme bir sonraki başarılı görüşmeye kadar yoklamaz. | Bilinçli (güvenli yön); SECURITY.md'ye yazıldı. |
 | T016C-D4 | DÜŞÜK (süreç) | T016-C için yetkili dosya listesi ve sv-core onayları depoda yazılı değildi. | Yukarıdaki "Entegratör notları" + görev dosyası eki. |
 
-### Düzeltme turu 1 (2026-12-15) — `da77f09` (birleştirme `4b03fb7`) — inceleme 2 bekliyor
+### Düzeltme turu 1 (2026-12-15) — `da77f09` (birleştirme `4b03fb7`)
 
 T016C-Y1: `BeepTimer::ringing()` kaldırıldı; testler `BeepTimer::new()` eşitliği ve `wake_after` ile denetliyor. T016C-D1: `own_address_in_mixed_code_is_never_dialed` testi eklendi (incelemecinin hayatta kalan mutasyonu artık yakalanıyor — yazarın bildirimi). Yazar, farktaki her yeni öğenin çağrı yerlerini okuyarak aynı türden başka ölü kod bulmadığını bildirdi. Yazarın bildirdiği (Linux): `fmt` 0; `clippy -D warnings` 0; testler 670 + 353 = 1023 geçti / 0 kaldı (iki parça hâlinde); release derleme 0. `sv-app`'in Windows/macOS `clippy`'si yerelde ÇALIŞTIRILMADI (C araç zinciri yok) — hatanın düzeldiğini yalnız CI gösterecek.
+
+### İnceleme 2 (2026-12-15, yazardan ayrı `sv-reviewer`): ACCEPT
+
+Kritik/yüksek/orta açık bulgu yok. Fark yalnız iddia edilen iki dosya. Bip testleri zayıflamadı (3 mutasyon yakalandı); kendi-adres süzgeci mutasyonu artık yakalanıyor. İncelemecinin bildirdiği (Linux bulut VM): `fmt` 0; `clippy -D warnings` 0; `cargo test --workspace --locked` 1025 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0.
+
+**CI 49482434839 (`4b03fb7`): üç iş de yeşil.** Windows: `clippy` geçti; 1043 geçti / 0 kaldı / 12 yok sayıldı; çağrı adımları varsayılan/hafif/güçlü/uyarlamalı 2/2 CLEAN. macOS arm64: `clippy` geçti; 1090 geçti / 0 kaldı / 14 yok sayıldı; çağrı adımları varsayılan/hafif/güçlü 2/2 CLEAN; yineleme döngüleri 20/20. Supply-chain yeşil.
+
+ÇALIŞTIRILMADI: gerçek Windows/M1 cihazı (bipin duyulması, simge durumunda/tepside yinelenmesi), iki evde adres kodu (T016-GC), cargo-fuzz (incelemeci ortamında; yazar 66 sn koşmuştu), `cargo deny`/`audit` bu turda ayrıca (Cargo değişmedi; CI geçti). `app.rs`/`ui.rs` yalnız CI'da derlendi.
+
+**Karar: T016-C ACCEPTED (kısmi)** — elle testler T016-GC'de. Ertelenenler: T016C-D2 (elle test), `fuzz/Cargo.lock` yenilemesi ve `fuzz/README.md` satırı (T019 turuna eklendi), iki yapıştırma düğmesinin teke inmesi (T017).
