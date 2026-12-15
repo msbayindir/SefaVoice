@@ -816,11 +816,32 @@ Kapananlar: T008B-Y1 (kapsamı içinde: ünlü başlangıçları her hizalamada,
 
 **Not (süreç):** bu, T008-B1'in ikinci başarısız incelemesi. Üçüncüsü olursa kör döngü yerine engel + çözüm planı yazılacak (olası plan: geçici açmayı kaldırıp salt ileri bakışlı kipi "deneysel" etiketiyle kullanıcının gerçek dinlemesine sunmak).
 
-### Düzeltme turu 2 (2026-12-15) — `64da97c` (birleştirme `64d25f0`) — inceleme 3 sürüyor
+### Düzeltme turu 2 (2026-12-15) — `64da97c` (birleştirme `64d25f0`)
 
 Yazarın bildirdiği (Linux, bulut VM, yapay sinyal; tohum 7/11/13/17): `fmt` 0, `clippy` 0, `cargo test --workspace --locked` iki kez 944 geçti / 0 kaldı, release derleme 0, `call --ns strong` 2/2 ve `--ns light` CLEAN. `deny`/`audit` ÇALIŞTIRILMADI (Cargo değişmedi). Seçim kuralı uygulandı; kazanan: +480 örnek ileri bakış, geçici açma yalnız **−6 dB**'e kadar, tam açma yalnız konuşma algılayıcı onayıyla, tabandan bağımsız süreklilik denetimi.
 
 Ölçülen (Hafif'e göre): sessiz aradaki tek/çift/çınlayan tıklar her tabanda (−50/−60/−70 dBFS) ≥ 24 dB kısık — bir istisna: tohum 17'de −70 dBFS'te bir çift tık konuşma algılayıcının kendisini tetikledi ve **bütün** seçeneklerde (ileri bakışsız A ve geçici açmasız D dahil) 2.3–3.3 dB ile geçti. Kalan sınırlar: yazma patlaması −70 dBFS'te 64 olayda 1 kez yalnız ≈ 12–14 dB; 20–50 ms'lik patlamalar ve 30 ms'lik çınlamalar yalnız ≈ 6–7 dB kısılıyor; ötümlü başlangıç ≈ 0 dB; ötümsüz başlangıç −20 dBFS'te ≈ 6 dB, −35 dBFS'te ≈ 15–18 dB; soluklu "h" ≈ 12 dB; 50 ms'de yükselen kısık başlangıcın ilk 10 ms'si ≈ 24 dB.
 
 Entegratör kararı: tık ölçütü, **konuşma algılayıcının kendisinin tetiklendiği olaylar ayrı sayılarak** uygulanır (bu olay geçici açmadan değil algılayıcıdan kaynaklanıyor ve hiçbir seçenekte düzelmiyor; sınır olarak belgelenir). `call` özeti artık en uzun çerçevenin ~100 ms'lik penceresini ve yavaş çerçeve sayılarını yazıyor (kesin çerçeve sırası `sv-core` değişikliği gerektirir — ertelendi); macOS CI'a `--ns light` adımı eklendi (T008B-O3 için).
+
+### İnceleme 3 (2026-12-15) — `3009e85..64da97c` — ACCEPT → **T008-B1 ACCEPTED (kısmi)**
+
+Bağımsız inceleyici (yazardan ve önceki iki inceleyiciden ayrı ajan); entegratörün yazılı ölçütleri C1–C5'e göre değerlendirdi. KRİTİK/YÜKSEK yok. Linux (bulut VM, Xeon 2.3 GHz, 4 vCPU): `fmt`/`check`/`clippy` 0; `cargo test --workspace --locked` iki kez 944 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `call --ns strong` 2/2 ve `--ns light` CLEAN; 14 mutasyon (13 yakalandı; R3/R8/R11 yakalandı). `deny`/`audit` yerelde ÇALIŞTIRILMADI (Cargo değişmedi; CI supply-chain başarılı).
+
+CI 49451437089 (`64d25f0`), üç iş de başarılı. **Windows:** 996 geçti / 0 kaldı / 11 yok sayıldı; çağrı: varsayılan 2/2, `--ns light` 2/3 CLEAN (ilk deneme DIRTY: deadline_miss 0, açılışta 1 render underrun + 1 canlılık zaman aşımı), `--ns strong` 2/2, `--adapt` 2/2. **macOS arm64:** 1042 geçti / 0 kaldı / 14 yok sayıldı; varsayılan 2/2, light 2/2, strong 2/2 CLEAN. Hiçbir denemede ≥ 4096 µs çerçeve yok. (T016-B'nin önceki koşuda Windows'ta kalan STUN sayım testi bu koşuda iki platformda da geçti → oynak.)
+
+İnceleyicinin kendi ölçümü (kendi üreteçleri + inceleme 2'de sızan biçimler; 7 yeni tohum; koşul başına 240–320 olay; yapay sinyal): **C1** tek/çift tık −50/−60/−70 dBFS'te olayların %100'ünde ≥ 24 dB kısık, konuşma algılayıcının tetiklediği tık 0; çınlayan tık ≥ 24 dB (tur 1 motoru aynı ölçümde sızıyor → ölçüm kör değil). **C2** ötümlü başlangıç ilk 10 ms ortanca 0.00–0.95 dB. **C4** yeni kodda ayırma/kilit/log/sistem çağrısı yok; gecikme 334/334/814. **C5** karşılandı.
+
+**T008B-O3 kanıtı (macOS maliyeti):** macOS koşucusunda a.tx p50 varsayılan (zincirsiz) ≤ 512 µs → Hafif ≤ 2048 µs → Güçlü ≤ 2048 µs (aynı kova; yalnız en çok değer 1.5–2 kat). Yani maliyet Güçlü'ye özgü değil, herkesin kullandığı DSP zincirinin arm64 koşucusundaki maliyeti. Windows koşucusunda Hafif/Güçlü ≤ 512 µs. Gerçek M1'de ÖLÇÜLMEDİ (T008-GC). T008B-O3 "Güçlü'ye özgü takılma yok" olarak kapandı; arm64'te zincir maliyetinin nedeni açık soru olarak kaldı (T008B-D9).
+
+"Kısmi" gerekçesi: gerçek konuşma, gerçek klavye/fare, dinleme, gerçek M1 ve oyun açıkken Windows ölçümü yapılmadı (T008-GC). Ertelenen bulgular:
+
+| No | Önem | Bulgu | Gerekçe / ne zaman |
+|---|---|---|---|
+| T008B-O4 | ORTA | Modül belgesindeki sınırlar kuyrukları eksik söylüyor: patlamalı başlangıçların −60/−70 tabanda %22–23'ü > 12 dB kaybediyor; tıktan ≤ 10 ms sonra gelen **ötümsüz** başlangıcın %23–58'i > 12 dB kaybediyor ("tıktan sonra gelen kelime etkilenmez" yalnız ötümlüde doğru); yazma patlamasında en kötü 11.2 dB. | Yalnız belge/metin; davranış ölçütleri karşılıyor. T016-B düzeltmesi birleşince küçük "T008-B1 metin" işi (modül belgesi + arayüz ipucu + T008B-D4 uyarısı). ADR'ye bu commit'te yazıldı. |
+| T008B-O5 | ORTA | Dalgalanan gürültü (±6…±15 dB) geçici açmayı dakikada 27–232 kez tetikliyor; duraklamalarda artık gürültü ~−58 dBFS'e çıkabiliyor (geçici açmasız −75). ±3 dB'de etki yok. Tur 1'den iyi; belgelenmemiş. | Sınır olarak belgelenecek (aynı metin işi); dinleme listesine "duraklamalarda gürültü soluması" eklendi. İsteğe bağlı çare (açma sıklığı sınırı) dinlemeye göre. |
+| T008B-D7 | DÜŞÜK | Yavaş yükselen ünlülerin %28'inde −6 → 0 dB basamağı ünlünün içine düşüyor (1 ms'lik rampa). Duyulur mu — ÖLÇÜLMEDİ. | Dinleme testi. |
+| T008B-D8 | DÜŞÜK | `call` yardımı "~100 ms pencere" diyor; ilk pencere 1 sn'lik ısınmanın tamamı. Bir mutasyon yakalanmıyor (ikinci başlangıç geçici pencereyi uzatır); sessiz oda testi 30 ms'lik çift tıkı atlıyor. | Aynı metin/test işi. |
+| T008B-D9 | DÜŞÜK | arm64 koşucusunda DSP zinciri Windows koşucusuna göre ~4 kat pahalı görünüyor; neden bilinmiyor. | Gerçek M1 ölçümünden sonra; gerekirse ayrı araştırma. |
+| T008B-D3/D4/D6 | DÜŞÜK | (önceki turlardan) klavye/fare iddiası gerçek cihazda doğrulanmadı; bilinmeyen kip uyarı metni; arayüz ipucu. | T008-GC / metin işi. |
 
