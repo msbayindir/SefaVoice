@@ -21,6 +21,22 @@ Kullanıcı geri bildirimi (ilk gerçek görüşme, 2026-12-14): "arayüz çok k
 ## T019 — İngilizce arayüz (kullanıcı kararı 2026-12-14; bu görevle birlikte yürür)
 Dünyaya açık kaynak tanıtım hedefi için arayüz iki dilli olur: **Türkçe** ve **English**. Tüm kullanıcı metinleri (arayüz, uyarılar, motorun kullanıcıya gösterilen hata/bilgi metinleri, tepsi) tek bir metin tablosundan gelir; koda dağılmış sabit metin kalmaz. Ayar: `ui.language` = otomatik (işletim sistemi dili Türkçe ise Türkçe, değilse İngilizce) / Türkçe / English; Ayarlar → Genel'den değiştirilir, yeniden başlatma gerektirmemesi tercih edilir. Yeni çeviri kasası yok (iki dil için basit tablo yeter). Test: her anahtarın iki dilde de dolu olduğu, yer tutucuların (`{…}`) iki dilde eşleştiği. İngilizce metinler sade ve kısa; güvenlik uyarıları anlam kaybı olmadan çevrilir. `BENIOKU` dosyalarının İngilizce karşılığı (`README.txt`) pakete eklenir. Motor kasasındaki metin sabitleri için gereken değişiklik yazar tarafından raporlanır, entegratör sırasından geçer.
 
+## Ek (2026-12-15) — T016-B/C sonrası kapsam ve entegratör kararları
+Görev yazıldıktan sonra eklenen ekranlar da aynı ilkelere girer:
+- *Eşleşmiş, boşta:* "Hazır bekle" anahtarı ana ekranda tek satır (açıklaması açılır); "Adres kodu" bölümü kapalı açılan bir **"Arama ulaşmıyor mu?"** yardımının altına iner (iki yapıştırma düğmesi teke iner).
+- *Gelen arama:* tek iş: kim arıyor + **Kabul et** / **Reddet**. Kabul yalnız fare tıklamasıyla ve 600 ms gecikmeyle etkinleşir (`ACCEPT_ARM_DELAY`) — korunur. Arayan tarafta "Çalıyor…" + "Vazgeç".
+- Otomatik kabul yoktur, seçenek olarak da eklenmez (kullanıcı kararı 2026-12-14).
+
+**T019 metin tablosu (entegratör kararı):**
+1. Motor (`sv-engine::session::text`) Türkçe sabitlerini **kararlı anahtar** olarak tutmayı sürdürür; motor dil bilmez, olay türleri değişmez. Motorda izinli tek değişiklik: `text::ALL: &[&str]` listesi + listenin eksiksiz olduğunu kaynak dosyadan sayan bir test. Başka motor/çekirdek değişikliği gerekiyorsa yazar durur ve raporlar.
+2. Çeviri `sv-app` içinde yeni `vm/i18n.rs` modülünde: `Lang { Tr, En }`, her uygulama metni için anahtar → (tr, en) tablosu ve motor metinleri için `engine_text(lang, caps, m)` (bugünkü `caps::engine_text` bunun içine alınır; macOS çeşitlemeleri iki dilde de bulunur). Yer tutuculu metinler iki dilde aynı yer tutucuları taşıyan işlevlerdir.
+3. Testler: `text::ALL`'daki her metnin İngilizcesi var ve Türkçesinden farklı; hiçbir İngilizce metinde Türkçe'ye özgü harf yok; hiçbir tablo girdisi boş değil; `ui.rs`/`app.rs` içinde Türkçe harf içeren dize sabiti kalmadığını kaynak dosyadan denetleyen test; günlük (log) metinleri kapsam dışı, Türkçe kalabilir.
+4. Ayar: `sv-core` `UiSettings.language` (`Auto` varsayılan / `Tr` / `En`), eski ayar dosyası `Auto` olarak okunur, bilinmeyen değer `Auto` + mevcut "düzeltildi" notu (önceden onaylı çekirdek değişikliği; `sv-platform/src/settings_store.rs` dahil). İşletim sistemi dili: Windows `GetUserDefaultLocaleName`, macOS `NSLocale` — yalnız mevcut bağımlılıkların özellik bayraklarıyla; yeni paket gerekirse durup rapor.
+5. Dil değişimi yeniden başlatma istemez; görüşme sürerken değiştirilebilir, ses yoluna dokunmaz.
+6. T008B-O6, D10, D12, D13 (ertelenen metin düzeltmeleri, [REVIEW](../REVIEW.md)) bu görevle kapatılır; bunlar için `crates/sv-dsp/src/strong.rs` (yalnız `//!` belge satırları) ve `crates/sv-tools/src/bin/call.rs` (yalnız özet satırı adı/yardım metni) yetkilidir.
+
+**Sıra:** T016-C kabul edilmeden başlamaz (aynı dosyalar). İki adımda yürür: önce T019 tablosu (görünüm değişmeden, metinler taşınır — küçük ve denetlenebilir fark), sonra T017 görünümü.
+
 ## Korunacaklar (inceleme reddi nedeni)
 - Güvenlik adımları görünür kalır: davet/yanıt kodunun ağ adresi içerdiği ve yalnız kardeşle paylaşılacağı; dört kelimenin **sesli** karşılaştırılması; eşleşme değiştirme/silme onayları; pano gizliliği.
 - Arayüz ses yolunda değildir; gizliyken çizmez; yeniden çizim hızları (odakta 66 ms seviye çubuğu, odak dışında yavaş) kötüleşmez.
@@ -31,7 +47,7 @@ Dünyaya açık kaynak tanıtım hedefi için arayüz iki dilli olur: **Türkçe
 Bulutta arayüz görülemiyor. İstenen: CI'da ana durumların (eşleşme yok, sihirbaz adımları, boşta, görüşmede, ayarlar) PNG görüntülerini üreten bir test/araç ve bunların CI çıktısı olarak yüklenmesi (ön onaylı: egui sürümüyle uyumlu `egui_kittest` **geliştirme bağımlılığı**, `cargo deny` geçerse). Yapılamıyorsa neden yapılamadığı raporlanır.
 
 ## Yetkili dosyalar
-`crates/sv-app/src/{ui.rs, app.rs, main.rs (yalnız pencere boyutu/stil), vm/*}`, `crates/sv-app/Cargo.toml` (yalnız ön onaylı geliştirme bağımlılığı), `crates/sv-app/tests/*`, `.github/workflows/ci.yml` (yalnız ekran görüntüsü adımı/çıktısı), `packaging/BENIOKU.txt` ve `packaging/macos/BENIOKU.txt` (adımlar değiştiyse). Motor, ağ, ses kasalarına dokunulmaz.
+`crates/sv-app/src/{ui.rs, app.rs, main.rs (yalnız pencere boyutu/stil), vm/*}`, `crates/sv-app/Cargo.toml` (yalnız ön onaylı geliştirme bağımlılığı), `crates/sv-app/tests/*`, `.github/workflows/ci.yml` (yalnız ekran görüntüsü adımı/çıktısı), `packaging/BENIOKU.txt` ve `packaging/macos/BENIOKU.txt` (adımlar değiştiyse). Motor, ağ, ses kasalarına dokunulmaz (istisnalar: yukarıdaki "Ek" bölümünde sayılanlar).
 
 ## Kabul kriterleri
 - Yukarıdaki beş ilke uygulanmış; hiçbir işlev kaybolmamış (eski her kontrolün yeni yeri raporda tabloyla).
