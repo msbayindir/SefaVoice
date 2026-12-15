@@ -707,11 +707,28 @@ Bağımsız inceleyici (yazardan ayrı ajan). KRİTİK/YÜKSEK yok; 4 ORTA, 6 D�
 | T016-D5 | DÜŞÜK | Metinler: "bağlanılamaz" fazla kesin; modemin dış IP'sini elle girme önerisi kullanıcının "modeme dokunmayalım" kararıyla uyumsuz; "çoğu zaman yine kurulur" ölçülmemiş. | Düzeltme turu 1 |
 | T016-D6 | DÜŞÜK | Ürün kodunda yalnız debug derlemede var olan test kancası. | Kabul edildi (release'te yok; hiçbir ayar tetiklemiyor) |
 
-### Düzeltme turu 1 (2026-12-15) — `902aaa4` (birleştirme `b64e295`) — inceleme 2 sürüyor
+### Düzeltme turu 1 (2026-12-15) — `902aaa4` (birleştirme `b64e295`)
 
 Yazarın bildirdiği (Linux): `fmt` 0, `clippy` 0, `cargo test --workspace --locked` iki kez 921 geçti / 0 kaldı, release derleme 0, 9 mutasyon yakalandı. Windows/macOS hedefli clippy ÇALIŞTIRILMADI (çapraz C derleyicisi yok); `deny`/`audit` ÇALIŞTIRILMADI (Cargo dosyaları değişmedi). O1–O4 ve D1–D5 için düzeltme ve test eklendi; D6 olduğu gibi. Sapmalar: D2 (60 sn'de en çok bir yazma) yüzünden bir QUIC testi görüşme bitince denetleyecek biçimde değiştirildi; O2'ye bağlantı başına `learned_base` anlık görüntüsü eklendi.
 
 Yazarın açık notları: (1) D3 süzgeci yalnız öğrenilen/saklanan/yeniden aranan adreslerde; davet/yanıt kodundaki adaylar `sv-net` içinde süzülmüyor (entegratör kuyruğu, ertelendi). (2) Ağ değişirken yolda olan bir STUN yanıtı eski ağın adresini geri ekleyebilir. (3) Metinlerdeki "Windows güvenlik duvarı" macOS deneme sürümünde de görünüyor → T017/T019 metin tablosunda platforma göre ayrılacak.
+
+### İnceleme 2 (2026-12-15) — `c48a54c..902aaa4` — ACCEPT → **T016-A ACCEPTED (kısmi)**
+
+Bağımsız inceleyici (yazardan ve ilk inceleyiciden ayrı ajan). KRİTİK/YÜKSEK/ORTA yok. O1–O4, D1–D5 kapandı (D3'ün "yalnız el sıkışması kanıtlı adres" kısmı T016-B'de). Linux: `fmt` 0, `clippy` 0, `cargo test --workspace --locked` iki kez 921 geçti / 0 kaldı (ikincisi CPU yükü altında), yeni testler 10×, release derleme 0, 14 mutasyon (12 yakalandı, 2 eşdeğer). Release kipinde `session_fsm` 16 test bilerek kalıyor (test anahtarı release'te etkisiz — D3 süzgecinin kapatılamadığının kanıtı). Arayüz yalnız okundu; gerçek cihaz/iki PC/gerçek STUN ÇALIŞTIRILMADI.
+
+CI 49425315692 (`b64e295`): supply-chain başarılı. **Windows başarılı:** 932 geçti / 0 kaldı; çağrı testleri (varsayılan, `--ns light`, `--ns strong`, `--adapt`) hepsi 2/2 CLEAN. **macOS arm64 BAŞARISIZ:** testler 931 geçti / 0 kaldı, varsayılan çağrı 2/2 CLEAN, tekrar döngüleri 20/20 ve 20/20; ama `call --ns strong --expect-clean` 3 denemede 1 CLEAN (deadline_miss 1 ve 2). Bu adım T008-B1 yoludur, T016-A farkı ona dokunmuyor → T008-B1'e bulgu olarak yazıldı (T008B-O2), T016-A kabulünü engellemez.
+
+"Kısmi" gerekçesi: iki evde elle deneme ve gerçek STUN sunucusuyla deneme yapılmadı.
+
+Ertelenen DÜŞÜK bulgular (hepsi T016-B'de aynı koda dokunulurken ele alınacak):
+
+| No | Bulgu | Gerekçe |
+|---|---|---|
+| T016-D7 | Ağ değişirken yolda olan STUN yanıtı eski ağın dış adresini geri ekleyebilir. | Zararsız bayat aday; gizlilik etkisi yok. |
+| T016-D8 | Gelen bağlantının (her seferinde değişen) kaynak adresi listenin başına yazılıyor; 3 aramada kararlı adresi itebilir (T010 O3 kuralıyla çelişir). Önceki durumdan daha iyi. | T016-B'de "yalnız kanıtlı adres" işiyle birlikte: yalnız bizim aradığımız adres başa. |
+| T016-D9 | QUIC testi sabit 8 sn bekliyor (yüklü CI'da oynak olabilir), görüşme içi yazmayı artık kanıtlamıyor. | T016-B'de koşul bekleyen biçime çevrilecek. |
+| T016-D10 | "Windows güvenlik duvarı" metni macOS'ta da görünüyor. | T017/T019 metin tablosunda platforma göre. |
 
 ## T008-B1 — `Güçlü` gürültü engelleme kipi — `main-ns-ui`
 
@@ -736,4 +753,12 @@ Gerçek zaman kuralları, sıfır ek gecikme, bit-birebir uç noktalar, tıkırt
 | T008B-D3 | DÜŞÜK | "Klavye ve fare sesini kısar" iddiası yalnız yapay tıkırtıya dayanıyor. | T008-GC'de gerçek klavye/fare ile dinlenene kadar DOĞRULANMADI |
 
 İşlemci yükü kararı (entegratör, inceleyici görüşüyle): iki motor sıcak tutulacak — yalnız seçilince kurmak, geçişten sonraki ilk kelimeleri keser ve mikrofon testindeki karşılaştırmayı haksız kılar (doğal ses 1. öncelik). Maliyet ≈ bir çekirdeğin %0,5'i; oyun FPS'ine etkisi ÖLÇÜLMEDİ. Koşul: T008-GC'de gerçek Windows PC'de oyun açıkken p99/en çok kaydedilecek; maliyet görülürse yeniden değerlendirilecek.
+
+### Düzeltme turu 1 (2026-12-15) — `f3e83b4` (birleştirme `22153a5`) — inceleme 2 sürüyor
+
+Yazarın bildirdiği (Linux, bulut VM, yapay sinyal): `fmt` 0, `clippy` 0, `cargo test --workspace --locked` iki kez 934 geçti / 0 kaldı, release derleme 0, `call --ns strong|light|raw --expect-clean` CLEAN, 13 mutasyon yakalandı; `deny`/`audit` ÇALIŞTIRILMADI (Cargo değişmedi). Y1: +480 örnek ileri bakış + süreklilik denetimli geçici açma (ADR-005 Ek D düzeltme); ölçülen kelime başı kaybı ≈ 0 dB (−35 dBFS'te en kötü 9.8 dB), tıkırtı ≈ 25 dB, sızan 0/21. O1: Güçlü `ns_mode = "Light"` + `ns_strong = true` olarak saklanıyor. D1: bilinmeyen kip → `Sanitized`. D2: testler eklendi. Gecikme kipe göre bildiriliyor (334/334/814); sessizden çıkış beklemesi buna uyuyor.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T008B-O2 | ORTA (ön değerlendirme) | CI 49425315692'de (eski Güçlü motoru, `b64e295`) macOS arm64 `call --ns strong --expect-clean` 3 denemede 1 CLEAN (deadline_miss 1–2); bir önceki koşu (`c48a54c`, aynı motor) yeşildi, Windows 2/2 CLEAN. Koşucu zamanlaması mı, Güçlü yolunun macOS'taki gerçek maliyeti mi — DOĞRULANMADI. | İnceleme 2'den kanıta dayalı görüş istendi; `22153a5` CI sonucu beklenecek. |
 
