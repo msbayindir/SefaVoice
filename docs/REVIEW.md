@@ -1065,3 +1065,22 @@ Kritik/yüksek bulgu yok. Denetçi koşuları: Linux 1082 geçti ×2, fmt/check/
 | T018-D9 | DÜŞÜK | Ünsüzle biten çoğul emirler ("indirin", "kurun") hâlâ sabit listeyle yakalanıyor | Ertelendi — mevcut metinlerde örnek yok; yeni metin eklenince liste büyütülür |
 
 ÇALIŞTIRILMADI: gerçek macOS'ta hiçbir şey (izin, dinleme, tuş kodları, parola alanı, tam ekran oyun, App Nap); `platform.rs`/`hub` mutantları (Linux'ta derlenmiyor, testi yok). Elle test listesine dört madde eklendi (T018-GC).
+
+### Ek tur (2026-12-19) — `cee555d` (T018-O1, D1…D8) ve T020 adım 1–3 (`e6995c1`, `f65b265`, `f576e95`)
+Yazar raporları: Linux 1088 test geçti; Windows ve macOS çapraz clippy temiz; macOS'ta hiçbir şey ÇALIŞTIRILMADI. T020: ekran görüntüsü iş akışı, Windows'ta `SEFAVOICE_RENDERER=wgpu` (varsayılan `glow` değişmedi), kısa sayfalarda pencerenin kalanının boyanmaması düzeltmesi (`ui.rs`, `CentralPanel`). Entegratör onayları: `VM_NEUTRAL_LITERALS` içine `"wgpu"`, Windows `run()` içine çizici log satırı, adım 2'de `capture.ps1` (base64 günlük çıktısı — entegratör ortamı Actions çıktılarını indiremiyor), `build-app.sh` içinde yerel ağ izin metni ("kardeşinin").
+
+### Ek tur incelemesi (2026-12-19, yazardan ayrı `sv-reviewer`): A (T018 ek tur) ACCEPT · B (T020) ACCEPT
+Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Windows ve macOS (`sv-platform`) çapraz clippy temiz, deny/audit çevrimdışı tamam; 22 mutanttan 21'i yakalandı. O1 ve D1…D8 kapandı (O1 ve D1 kalıntılarıyla, aşağıda). CI: 50525818706 (`f65b265`) **Windows kırmızı** — `sv-engine` `pipeline_quic::quic_loopback_both_directions_with_impairment` ve `pipeline_threads::controller_drives_pipeline` (koşucuda RX süre aşımı; bu aralıkta motor/ağ/çekirdek/ses kasalarında değişiklik yok) — denetçi kararı: koşucu zamanlaması, gerileme değil. 50530293108 (`0f8ee04`, aynı kod + README/PNG) **yeşil**: Windows 1105/0, dört çağrı adımı 2/2 CLEAN; macOS yeşil, çağrı adımları 2/2 CLEAN (bilgi amaçlı döngüde `adaptation_reacts…` 19/20).
+
+| # | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T018-O2 | ORTA | Geri çağrı, dinleyici devre dışı kalınca kendisi yeniden etkinleştiriyor ve bu `SliceGuard` sayacına girmiyor: macOS her seferinde hemen yeniden devre dışı bırakırsa (DOĞRULANMADI) sınırsız döngü → tam işlemci. Gizlilik etkilenmez, PTT bırakılır | Ertelendi — davranış ancak gerçek Mac'te görülebilir (T018-GC "izni geri alma" maddesi); Mac denemesinden sonraki turda düzeltilecek. O zamana kadar kullanıcıya deneme sırasında izni geri almaması söylendi |
+| T018-D10 | DÜŞÜK | Yan biti olmayan klavyede **tek yana** atanmış değiştirici tuş, öteki yan da basılıysa basılı kalıyor (bekçi ~0,5–0,75 sn sonra bırakır) | Ertelendi — olağan dışı klavye; aynı turda |
+| T018-D11 | DÜŞÜK | Dinleyici çalışırken izin yeniden denetlenmiyor; izin sessizce geri alınırsa arayüz "izin var" demeye devam edebilir (DOĞRULANMADI) | Ertelendi — aynı turda |
+| T018-D12 | DÜŞÜK | `SliceGuard` süreyi değil dilim sayısını sayıyor; birkaç ms içinde üç "devre dışı" dilim erken vazgeçirebilir | Ertelendi — aynı turda |
+| T018-D13 | DÜŞÜK | `Debug` sabitlemesi `KeyboardRelease`'in tek biçimini kapsıyor (1 mutant sağ kaldı; gerçek sızıntı yakalanıyor) | Ertelendi |
+| T020-D1 | DÜŞÜK (süreç) | Adım 2'de `capture.ps1` yetkili dosyalarda yazmıyordu | Kapandı — entegratör onayı yukarıda kayıtlı |
+| T020-D2 | DÜŞÜK (bilgi) | Depo açık olduğu için görüntüler ve günlükler entegratör bakmadan herkese açık iş günlüğüne düşüyor. Atılacak profil, kapalı hazır bekleme, yalnız iki sihirbaz düğmesi + sekme tıklaması; "zaten eşleştik" bağlantısına ~20 px pay var | Kabul edildi — kalan risk küçük; betik değişirse yeniden bakılır |
+| CI-1 | DÜŞÜK (not) | İki `sv-engine` zamanlama testi Windows koşucusunda bir kez kırıldı, aynı kodla sonraki koşuda geçti | İzlenecek; tekrarlarsa eşikler ayrı görevde ele alınır |
+
+ÇALIŞTIRILMADI: gerçek macOS'ta hiçbir şey; `platform.rs` `drop_lost_tap` mutantları (yalnız macOS'ta derlenir); `glow` ile ve macOS'ta arka plan düzeltmesinin görüntüsü (yalnız Windows + wgpu görüntüsü var).
