@@ -295,6 +295,29 @@ pub const fn permission_view(c: Caps, i: Option<PermissionInput>) -> Option<Perm
     })
 }
 
+/// T018-O1: what the macOS bridge does once its event tap stopped working on its own (the tap
+/// thread already released everything and reported "shortcuts failed"), decided from the
+/// permission check made right then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct TapLostPlan {
+    /// Keep the "shortcuts could not be started" status and do not retry on its own (the
+    /// permission is there, so something else broke: like a failed start).
+    pub keep_failed_status: bool,
+    /// Check the permission every few seconds and start the tap again once it is back (it was
+    /// taken back); the permission banner replaces the "failed" one.
+    pub retry_when_permitted: bool,
+}
+
+/// [`TapLostPlan`] for the permission state found after the loss.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const fn tap_lost_plan(granted: bool) -> TapLostPlan {
+    TapLostPlan {
+        keep_failed_status: granted,
+        retry_when_permitted: !granted,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -406,6 +429,50 @@ mod tests {
                 .contains("System Settings → Privacy & Security → Input Monitoring")
         );
         assert!(PERM_NEEDED.tr.contains("mikrofonun açık kalır"));
+    }
+
+    /// T018-O1: after the tap stopped working on its own, what the user sees is true: never
+    /// "permission on, shortcuts work"; the microphone is open and the banner says why.
+    #[test]
+    fn lost_tap_falls_back_truthfully() {
+        use super::super::warnings::{WarnInput, active};
+        use crate::vm::i18n::{PTT_NEEDS_PERMISSION, PTT_UNAVAILABLE};
+        use sv_engine::events::HotkeyStatus;
+        for granted in [true, false] {
+            let plan = tap_lost_plan(granted);
+            assert_eq!(plan.keep_failed_status, granted);
+            assert_eq!(plan.retry_when_permitted, !granted);
+            // The bridge's state after the loss: no tap; the fresh permission check.
+            let perm = PermissionInput {
+                needed: true,
+                granted,
+                requested: false,
+                running: false,
+            };
+            let view = permission_view(MAC_TRIAL, Some(perm)).unwrap();
+            assert!(!view.ok, "never 'permission on' after a loss");
+            assert_ne!(view.status, PERM_OK);
+            let warn = WarnInput {
+                ptt_configured: true,
+                hotkeys_running: false,
+                any_hotkey: true,
+                ptt_needs_permission: !granted,
+                hotkey: HotkeyStatus {
+                    registration_failed: plan.keep_failed_status,
+                    elevated_foreground: false,
+                },
+                ..WarnInput::default()
+            };
+            let shown = active(&warn);
+            if granted {
+                assert_eq!(view.status, PERM_NOT_RUNNING);
+                assert_eq!(shown, [PTT_UNAVAILABLE, hotkeys_failed_text(CURRENT)]);
+            } else {
+                assert_eq!(view.status, PERM_NEEDED);
+                assert!(view.ask_button);
+                assert_eq!(shown, [PTT_NEEDS_PERMISSION], "no 'restart' banner on top");
+            }
+        }
     }
 
     #[test]

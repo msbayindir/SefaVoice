@@ -320,16 +320,17 @@ mod mac {
 
     use super::hub::{self, HubSink, PendingHubBindings};
     use super::{PERMISSION_CHECK, UiActions};
-    use crate::vm::caps::PermissionInput;
+    use crate::vm::caps::{PermissionInput, tap_lost_plan};
 
     /// UI-thread side. Dropping it stops the tap thread (held keys are released first).
     pub struct PlatformBridge {
+        // Field order = drop order (T018-D7): the tap thread first — it owns the sink while it
+        // runs and posts its last releases into the mailbox while the reader still exists.
+        tap: Option<TapHandle>,
         reader: MailboxReader,
         retry: EngineEventRetry,
         pending: PendingHubBindings,
         counters: Arc<ReleaseCounters>,
-        // Field order = drop order: the tap thread (which owns the sink while it runs) first.
-        tap: Option<TapHandle>,
         /// The sink while no tap runs.
         sink: Option<Box<dyn PlatformSink>>,
         bindings: KeyBindings,
@@ -361,11 +362,11 @@ mod mac {
             let pending: PendingHubBindings = Arc::new(AtomicU8::new(0));
             let sink = HubSink::new(voice, writer, pending.clone());
             let mut b = Self {
+                tap: None,
                 reader,
                 retry: EngineEventRetry::new(),
                 pending,
                 counters: Arc::new(ReleaseCounters::default()),
-                tap: None,
                 sink: Some(Box::new(sink)),
                 bindings: KeyBindings::from_settings(voice),
                 granted: false,
@@ -493,10 +494,48 @@ mod mac {
             self.try_start(Instant::now());
         }
 
-        /// Called every UI pass: while a usable key is bound and no tap runs, checks the
+        /// T018-O1: the tap thread gave up on its own (it already released everything and
+        /// posted "shortcuts failed", which woke the UI). The tap is dropped and the sink taken
+        /// back; push-to-talk falls back to the open microphone. The permission is checked
+        /// again so the banner tells the truth: still granted → "shortcuts could not be
+        /// started" stays (no automatic retry, like a failed start); missing (e.g. taken back
+        /// while running) → the permission banner instead, and the tap starts again once the
+        /// permission is back. `true`: the tap was dropped.
+        fn drop_lost_tap(&mut self, now: Instant) -> bool {
+            if !self.tap.as_ref().is_some_and(TapHandle::lost) {
+                return false;
+            }
+            self.stop_tap(false);
+            self.last_check = Some(now);
+            self.granted = listen_access();
+            let plan = tap_lost_plan(self.granted);
+            self.failed = !plan.retry_when_permitted;
+            tracing::warn!(
+                permission = self.granted,
+                "platform: macOS event tap stopped working; shortcuts off"
+            );
+            if !plan.keep_failed_status
+                && let Some(sink) = self.sink.as_mut()
+            {
+                // The cause is the missing permission, which has its own banner; the
+                // "could not be started, quit and open again" status would mislead.
+                sink.event(PlatformEvent::HotkeyRegistration { ok: true }, now);
+            }
+            true
+        }
+
+        /// Called every UI pass: drops a tap that stopped working on its own
+        /// ([`Self::drop_lost_tap`]); while a usable key is bound and no tap runs, checks the
         /// permission every [`PERMISSION_CHECK`] and starts the tap once it is granted.
-        /// `true`: the tap started (push-to-talk may now apply). `next`: when to call again.
+        /// `true`: the tap started or was dropped (push-to-talk must follow). `next`: when to
+        /// call again.
         pub fn maintain(&mut self, now: Instant) -> (bool, Option<Instant>) {
+            if self.drop_lost_tap(now) {
+                let next = (!self.failed && self.needed())
+                    .then(|| self.last_check.map(|t| t + PERMISSION_CHECK))
+                    .flatten();
+                return (true, next);
+            }
             if self.tap.is_some() || !self.needed() || self.sink.is_none() || self.failed {
                 return (false, None);
             }

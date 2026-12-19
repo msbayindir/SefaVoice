@@ -72,10 +72,10 @@ değiştirmez; karar senindir.
     Ayarlar → "Bas-konuş ve kısayollar" bölümündeki "İzin iste" düğmesine bas.
     macOS bir pencere açarsa SefaVoice'a izin ver; açmazsa Sistem Ayarları →
     Gizlilik ve Güvenlik → Girdi İzleme'de SefaVoice'u aç. Sonra SefaVoice'u
-    kapatıp yeniden aç. SefaVoice yalnız atadığın tuşlara bakar; yazdıklarını
-    okumaz ve hiçbir tuşu kaydetmez. İzin verilene kadar bas-konuş çalışmaz ve
-    mikrofonun sürekli açık kalır; konuşmadığında "Mikrofonu kapat" düğmesini
-    kullan.
+    kapatıp yeniden aç. SefaVoice her tuş basışına yalnız senin tuşlarından biri
+    mi diye bakar; hiçbir şey saklamaz ve yazdıklarını okumaz. İzin verilene
+    kadar bas-konuş çalışmaz ve mikrofonun sürekli açık kalır; konuşmadığında
+    "Mikrofonu kapat" düğmesini kullan.
 
 Bu deneme sürümü imzasız olduğu için bu sorular HER YENİ SÜRÜMDE yeniden
 gelebilir. Bu beklenen bir durumdur.

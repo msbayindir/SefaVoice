@@ -221,6 +221,16 @@ pub const fn stored_key_note(c: Caps, k: Hotkey) -> Option<Text> {
     }
 }
 
+/// T018-D5: push-to-talk's stored key cannot be used by this build (macOS trial: a key from
+/// a Windows settings file the Mac does not have or that locks). Always `false` on Windows and
+/// without a key.
+pub const fn ptt_key_unusable(c: Caps, ptt_key: Option<Hotkey>) -> bool {
+    match ptt_key {
+        Some(k) => stored_key_note(c, k).is_some(),
+        None => false,
+    }
+}
+
 /// Writes an assignment into the settings. A key used by another slot is removed there
 /// (`Some(note)`). Mirrors `settings_store::sanitize_hotkeys` (one key, one slot).
 pub fn apply(v: &mut VoiceSettings, slot: KeySlot, key: Hotkey) -> Option<Text> {
@@ -630,6 +640,23 @@ mod tests {
         );
         assert_eq!(stored_key_note(MAC_TRIAL, Hotkey::Keyboard(0x41)), None);
         assert_eq!(stored_key_note(WINDOWS, Hotkey::Keyboard(0x14)), None);
+        // T018-D5: the PTT banner input follows the same rule (Windows never).
+        for k in [
+            Hotkey::Keyboard(0x14),
+            Hotkey::Keyboard(0x2D),
+            Hotkey::Mouse(9),
+        ] {
+            assert!(ptt_key_unusable(MAC_TRIAL, Some(k)), "{k:?}");
+            assert!(!ptt_key_unusable(WINDOWS, Some(k)), "{k:?}");
+        }
+        for k in [
+            Hotkey::Keyboard(0x41),
+            Hotkey::Keyboard(0x12),
+            Hotkey::Mouse(4),
+        ] {
+            assert!(!ptt_key_unusable(MAC_TRIAL, Some(k)), "{k:?}");
+        }
+        assert!(!ptt_key_unusable(MAC_TRIAL, None));
         // Mac key names.
         assert_eq!(
             hotkey_label(Hotkey::Keyboard(0xA5), Lang::Tr, MAC_TRIAL),

@@ -6,8 +6,8 @@ use sv_engine::session::{AddressInputError, OwnCodeWarning};
 
 use super::i18n::{
     ADDRESS_FIX_INVALID, ADDRESS_FIX_UNUSABLE, BLUETOOTH, ELEVATED_PTT, NS_FALLBACK,
-    OWN_CODE_LAN_ONLY, PORT_FALLBACK, PTT_NEEDS_PERMISSION, PTT_UNAVAILABLE, SAVE_FAILED,
-    STUN_FAILED, Text,
+    OWN_CODE_LAN_ONLY, PORT_FALLBACK, PTT_KEY_UNUSABLE_MAC, PTT_NEEDS_PERMISSION, PTT_UNAVAILABLE,
+    SAVE_FAILED, STUN_FAILED, Text,
 };
 
 /// T017 follow-up LOW-2: the banner text for an internet address from Settings → Advanced
@@ -61,6 +61,10 @@ pub struct WarnInput {
     /// T018: push-to-talk waits for the macOS "Input Monitoring" permission (macOS trial only;
     /// always `false` on Windows).
     pub ptt_needs_permission: bool,
+    /// T018-D5: push-to-talk is set but its stored key cannot be used by this build (macOS
+    /// trial: e.g. Caps Lock or Insert from a Windows settings file; always `false` on
+    /// Windows). Neither the permission nor a restart helps: another key must be set.
+    pub ptt_key_unusable: bool,
     /// T016-A: warning about my current invite/response code (engine, while the code is in use).
     pub own_code: Option<OwnCodeWarning>,
     /// T016-A: the fixed port could not be used this run.
@@ -77,7 +81,9 @@ pub fn active(i: &WarnInput) -> Vec<Text> {
     // The microphone is open although the user chose push-to-talk: as important as a lost
     // device (privacy), so right after it.
     if i.ptt_configured && !i.hotkeys_running {
-        out.push(if i.ptt_needs_permission {
+        out.push(if i.ptt_key_unusable {
+            PTT_KEY_UNUSABLE_MAC
+        } else if i.ptt_needs_permission {
             PTT_NEEDS_PERMISSION
         } else {
             PTT_UNAVAILABLE
@@ -241,6 +247,56 @@ mod tests {
         // The Mac shortcut-failure text names no Windows reason.
         assert!(!HOTKEYS_FAILED_MAC.tr.contains("Windows"));
         assert!(HOTKEYS_FAILED_MAC.tr.contains("kapatıp yeniden aç"));
+    }
+
+    /// T018-D5: push-to-talk is set but its stored key cannot be used on the Mac. Whether no
+    /// other key is bound (no tap, no permission needed) or another key needs the missing
+    /// permission, or even runs, the banner says to set another key — never "restart" or
+    /// "needs permission", which would not help.
+    #[test]
+    fn unusable_mac_ptt_key_asks_for_another_key() {
+        // Case 1: only the unusable PTT key is bound: no tap is needed, nothing runs.
+        let alone = WarnInput {
+            ptt_configured: true,
+            hotkeys_running: false,
+            ptt_needs_permission: false,
+            ptt_key_unusable: true,
+            ..WarnInput::default()
+        };
+        assert_eq!(active(&alone), [PTT_KEY_UNUSABLE_MAC]);
+        // Case 2: another (usable) shortcut is bound and the permission is missing.
+        let other_needs_permission = WarnInput {
+            ptt_needs_permission: true,
+            any_hotkey: true,
+            ..alone
+        };
+        assert_eq!(active(&other_needs_permission), [PTT_KEY_UNUSABLE_MAC]);
+        // The other shortcut runs (permission given): PTT still cannot work.
+        let other_runs = WarnInput {
+            ptt_needs_permission: false,
+            any_hotkey: true,
+            ..alone
+        };
+        assert_eq!(active(&other_runs), [PTT_KEY_UNUSABLE_MAC]);
+        // Open-mic mode chosen: nothing to say about the key here.
+        assert!(
+            active(&WarnInput {
+                ptt_configured: false,
+                ..alone
+            })
+            .is_empty()
+        );
+        let t = PTT_KEY_UNUSABLE_MAC;
+        assert!(t.tr.contains("sürekli açık") && t.en.contains("always on"));
+        assert!(t.tr.contains("başka bir tuş ata") && t.en.contains("Set another key"));
+        assert!(t.tr.contains("Ayarlar → Bas-konuş ve kısayollar"));
+        assert!(t.en.contains("Settings → Push-to-talk and shortcuts"));
+        for w in ["yeniden başlat", "kapatıp yeniden aç", "izin", "Windows"] {
+            assert!(!t.tr.contains(w), "{w}");
+        }
+        for w in ["restart", "open it again", "permission", "Windows"] {
+            assert!(!t.en.contains(w), "{w}");
+        }
     }
 
     /// T012-E: the noise-reduction fallback is a visible warning while it applies (this

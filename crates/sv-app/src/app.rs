@@ -566,12 +566,13 @@ impl SefaApp {
             return;
         };
         // T018 (macOS): the permission is checked (never requested) while it is needed; once
-        // the tap runs, push-to-talk applies. Windows: nothing to do.
-        let (started, next_check) = p.maintain(Instant::now());
+        // the tap runs, push-to-talk applies; a tap that stopped working on its own is dropped
+        // and push-to-talk falls back to the open microphone (T018-O1). Windows: nothing to do.
+        let (changed, next_check) = p.maintain(Instant::now());
         if let Some(t) = next_check {
             ctx.request_repaint_after(t.saturating_duration_since(Instant::now()));
         }
-        if started {
+        if changed {
             self.sync_ptt_possible();
         }
         let Some(p) = self.platform.as_mut() else {
@@ -1082,8 +1083,8 @@ impl SefaApp {
         }
     }
 
-    /// T018 (macOS): the event tap started or stopped on its own (permission given): PTT
-    /// follows. Nothing changes when PTT stays as it is.
+    /// T018 (macOS): the event tap started (permission given) or stopped working on its own:
+    /// PTT follows. Nothing changes when PTT stays as it is.
     fn sync_ptt_possible(&mut self) {
         let want = crate::platform::effective_ptt(&self.settings);
         let possible = self

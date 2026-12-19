@@ -1330,12 +1330,13 @@ app.",
 pub const HELP_MAC_INPUT_MONITORING: Text = t(
     "Bas-konuş ya da kısayollar çalışmıyorsa: Sistem Ayarları → Gizlilik ve Güvenlik → Girdi \
 İzleme'de SefaVoice'un açık olduğunu kontrol et, sonra uygulamayı kapatıp yeniden aç. Yeni bir \
-sürüm kurunca izni yeniden vermen gerekebilir. SefaVoice yalnız atadığın tuşlara bakar; \
-yazdıklarını okumaz ve hiçbir tuşu kaydetmez.",
+sürüm kurunca izni yeniden vermen gerekebilir. SefaVoice her tuş basışına yalnız senin \
+tuşlarından biri mi diye bakar; hiçbir şey saklamaz ve yazdıklarını okumaz.",
     "If push-to-talk or the shortcuts do not work: check that SefaVoice is turned on under \
 System Settings → Privacy & Security → Input Monitoring, then quit the app and open it again. \
-After installing a new version you may need to give the permission again. SefaVoice only looks \
-at the keys you set; it does not read what you type and records no key.",
+After installing a new version you may need to give the permission again. SefaVoice checks each \
+key press only to see whether it is one of your keys; it keeps nothing and does not read what \
+you type.",
 );
 /// macOS (T018), Settings → Shortcuts: permission granted and the shortcuts run.
 pub const PERM_OK: Text = t(
@@ -1347,10 +1348,12 @@ in front.",
 pub const PERM_NEEDED: Text = t(
     "İzin gerekli: kısayolların başka bir uygulama öndeyken de çalışması için macOS'un \
 \"Girdi İzleme\" iznini vermen gerekiyor. İzin verilene kadar kısayollar çalışmaz ve \
-mikrofonun açık kalır. SefaVoice yalnız atadığın tuşlara bakar; yazdıklarını okumaz.",
+mikrofonun açık kalır. SefaVoice her tuş basışına yalnız senin tuşlarından biri mi diye bakar; \
+hiçbir şey saklamaz ve yazdıklarını okumaz.",
     "Permission needed: for the shortcuts to work while another app is in front, macOS needs \
 your \"Input Monitoring\" permission. Until then the shortcuts do not work and your microphone \
-stays on. SefaVoice only looks at the keys you set; it does not read what you type.",
+stays on. SefaVoice checks each key press only to see whether it is one of your keys; it keeps \
+nothing and does not read what you type.",
 );
 /// macOS (T018): the button that asks macOS for the permission.
 pub const PERM_ASK: Text = t("İzin iste", "Ask for permission");
@@ -1427,6 +1430,17 @@ Ayarlar → Bas-konuş ve kısayollar bölümünden ver; o zamana kadar konuşma
     "Push-to-talk needs a macOS permission; until it is given, your microphone is always on. \
 Give it in Settings → Push-to-talk and shortcuts; until then, use the \"Mute microphone\" button when you are not \
 talking.",
+);
+/// macOS (T018-D5): push-to-talk is set, but its stored key cannot be used on the Mac (e.g.
+/// Caps Lock or Insert from a settings file written on Windows): neither the permission nor a
+/// restart helps, only another key.
+pub const PTT_KEY_UNUSABLE_MAC: Text = t(
+    "Bas-konuş tuşun bu Mac'te çalışmıyor; mikrofonun sürekli açık. Ayarlar → Bas-konuş ve \
+kısayollar bölümünden başka bir tuş ata; o zamana kadar konuşmadığında \"Mikrofonu kapat\" \
+düğmesini kullan.",
+    "Your push-to-talk key does not work on this Mac; your microphone is always on. Set another \
+key in Settings → Push-to-talk and shortcuts; until then, use the \"Mute microphone\" button \
+when you are not talking.",
 );
 /// macOS (T018): the event tap could not be created (no "Windows" in the text).
 pub const HOTKEYS_FAILED_MAC: Text = t(
@@ -2444,6 +2458,7 @@ pub const ALL: &[Text] = &[
     HOTKEYS_FAILED,
     PTT_UNAVAILABLE,
     PTT_NEEDS_PERMISSION,
+    PTT_KEY_UNUSABLE_MAC,
     HOTKEYS_FAILED_MAC,
     ELEVATED_PTT,
     AUDIO_STREAM_LOST,
@@ -3667,6 +3682,68 @@ mod tests {
         assert_eq!(folded, readmes[0].1);
         // T017-D10: the plural "kaydırın" is gone from the macOS read-me.
         assert!(readmes[1].1.contains("Aşağı kaydır;"));
+    }
+
+    /// The `<string>` value that follows `<key>{key}</key>` in the Info.plist the macOS
+    /// packaging script writes (line endings normalised first: Windows checks out CRLF).
+    fn plist_string(script: &str, key: &str) -> Option<String> {
+        let script = lf(script);
+        let after = script.split_once(&format!("<key>{key}</key>"))?.1;
+        let value = after.split_once("<string>")?.1.split_once("</string>")?.0;
+        Some(value.to_owned())
+    }
+
+    /// The names of every `<key>…UsageDescription</key>` in the Info.plist of the script.
+    fn usage_description_keys(script: &str) -> Vec<String> {
+        let script = lf(script);
+        script
+            .split("<key>")
+            .skip(1)
+            .filter_map(|p| p.split_once("</key>").map(|(k, _)| k))
+            .filter(|k| k.ends_with("UsageDescription"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// T018-D8: every permission text macOS shows from the packaging script (each
+    /// `*UsageDescription` of the Info.plist) says "sen" too.
+    #[test]
+    fn mac_permission_texts_say_sen() {
+        let raw = include_str!("../../../../packaging/macos/build-app.sh");
+        for script in [raw.to_owned(), crlf(raw)] {
+            let keys = usage_description_keys(&script);
+            assert_eq!(
+                keys,
+                [
+                    "NSMicrophoneUsageDescription",
+                    "NSLocalNetworkUsageDescription"
+                ],
+                "every usage description is found"
+            );
+            for k in &keys {
+                let text = plist_string(&script, k).unwrap();
+                assert!(text.len() > 40, "{k}: {text}");
+                assert!(
+                    siz_markers(&text).is_empty(),
+                    "{k}: {:?}: {text}",
+                    siz_markers(&text)
+                );
+            }
+            let mic = plist_string(&script, "NSMicrophoneUsageDescription").unwrap();
+            assert!(mic.contains("sesini karşı tarafa"), "{mic}");
+            let lan = plist_string(&script, "NSLocalNetworkUsageDescription").unwrap();
+            assert!(lan.contains("kardeşinin bilgisayarıyla"), "{lan}");
+        }
+        // The detector catches the old wording.
+        assert_eq!(
+            siz_markers("SefaVoice, görüşmede sesinizi karşı tarafa iletmek"),
+            ["sesinizi"]
+        );
+        assert_eq!(
+            siz_markers("aynı evdeki ağda kardeşinizin bilgisayarıyla"),
+            ["kardeşinizin"]
+        );
+        assert_eq!(plist_string("<key>X</key>", "X"), None);
     }
 
     /// A technical word (network jargon) in `s`.
