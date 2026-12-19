@@ -1020,8 +1020,25 @@ Kritik/yüksek açık bulgu yok; 1 orta + 9 düşük. Fark iddia edilen on dosya
 | T017-D8 | DÜŞÜK | Karşı tarafın mikrofon durumu 3/3 adımında görünmüyor; bas-konuş satırı yalnız iki ekranda. | Mikrofon durumu ek turda; gerisi elle testte izlenecek. |
 | T017-D9 | DÜŞÜK | Yeniden bağlanırken son kalite kelimesi görünmeye devam ediyor. | Ek tur. |
 
-### Ek tur (2026-12-19) — `c0b1534` (birleştirme `eaf6800`) — inceleme bekliyor
+### Ek tur (2026-12-19) — `c0b1534` (birleştirme `eaf6800`)
 
 Kullanıcı kararı "hepsi sen": uygulama tablosundaki, motorun kullanıcıya gösterilen metinlerindeki (`session.rs` `text` sabitleri, `controller.rs` `describe_net_error`) ve iki `BENIOKU.txt`'deki bütün Türkçe hitap "sen" oldu; iki kardeşe birden seslenen çoğullar ve işletim sistemi pencerelerinden alıntılar olduğu gibi kaldı; yeni test kalan "siz" biçimlerini yakalıyor (izin listeli). T017-O1, D1, D2, D3, D5, D6, D7, D8 (mikrofon durumu), D9 düzeltildi (yazarın bildirimi). "Oda" sözü kullanıcı metinlerinden çıkarıldı ("davet" kullanılıyor); bu nedenle bazı İngilizce satırlar da değişti. Motorda yalnız metin değişti (yazarın bildirimi; inceleme doğrulayacak).
 
 Yazarın bildirdiği (yalnız Linux bulut VM): `fmt` 0; `clippy -D warnings` 0 (Linux; Windows hedefi `sv-app`+`sv-platform`; macOS hedefi `sv-platform`); `cargo test --workspace --locked`: ilk iki koşu **kaldı** (684 geçti / 1 kaldı — `session_quic.rs` eski metni karşılaştırıyordu), düzeltmeden sonra iki koşu 1069 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0. ÇALIŞTIRILMADI: `cargo deny`/`audit` (bağımlılık değişmedi), macOS `sv-app` `clippy`'si, gerçek cihaz, ekran görüntüsü.
+
+### Ek tur incelemesi (2026-12-19, yazardan ayrı `sv-reviewer`): ACCEPT
+
+Kritik/yüksek/orta açık bulgu yok; 4 düşük. Motorda yalnız metin değişti (dize ve yorumlar çıkarılarak belirteç karşılaştırması: `session.rs` aynı; `controller.rs`'te yalnız biçim). Değişen 104 Türkçe metnin hepsi okundu: anlam ve güvenlik içeriği korunmuş. İncelemecinin bildirdiği (Linux bulut VM): `fmt` 0; `clippy -D warnings` 0; `cargo test --workspace --locked` iki kez 1069 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny --offline check` ve `cargo audit --no-fetch` temiz (çevrimdışı). 14 mutasyon: 9 yakalandı, 5 hayatta (D11–D13).
+
+**CI 50479186223 (`eaf6800`): üç iş de yeşil.** Windows: 1086 geçti / 0 kaldı / 12 yok sayıldı; dört çağrı adımı 2/2 CLEAN; paket kuruldu. macOS arm64: 1133 geçti / 0 kaldı / 14 yok sayıldı; üç çağrı adımı 2/2 CLEAN; paket kuruldu, `BENİOKU.txt` ve `README.txt` özetleri kaynakla aynı. Supply-chain yeşil.
+
+ÇALIŞTIRILMADI: arayüzün gerçek Windows/Mac ekranında görülmesi; yerelde çapraz hedef `clippy` (CI kapsıyor); güncel danışma veritabanıyla `cargo audit`.
+
+**Karar: T017 ek turu ACCEPTED (kısmi).** Ertelenenler (T018 turuna eklendi):
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T017-D10 | DÜŞÜK | `packaging/macos/BENIOKU.txt:40` "Aşağı kaydırın" — kalan tek "siz" biçimi. | T018 turunda. |
+| T017-D11 | DÜŞÜK | "sen" denetleyicisi boşluklu: emir kipleri sabit 33 kelimelik liste (olumsuz "-mayın/-meyin" yok), izinli kelimeler her metinde geçerli, öz-sınamada kalın ünlülü örnek yok, `BENIOKU` dosyaları taranmıyor. Koddaki metinlerde kalan "siz" yok (incelemecinin taraması). | T018 turunda. |
+| T017-D12 | DÜŞÜK | `address_input_text` testinde `Unusable` eşlemesi sabitlenmemiş; bir belge yorumu yanlış testin üstünde kaldı. | T018 turunda. |
+| T017-D13 | DÜŞÜK | "Yalnız Gelişmiş'te" kaynak denetimi dört motor metninden yalnız birini arıyor; arayüz etiketlerini anan motor metinleri ile etiketler arasında bağ testi yok. | T018 turunda. |
