@@ -1,0 +1,739 @@
+<#
+.SYNOPSIS
+  Takes real screenshots of the SefaVoice window for the README (Turkish and English).
+
+.DESCRIPTION
+  Runs on a GitHub-hosted Windows runner (.github/workflows/screenshots.yml) under the default
+  `pwsh`. No modules; Win32 through Add-Type only. For each language:
+
+    1. A throwaway profile: APPDATA of the child process points to a new temp folder, so the
+       settings file, logs and the identity (secrets.bin) are new and are deleted with the
+       runner. The settings file is written before the start with only the UI language:
+         version = 1
+         [ui]
+         language = "Tr" | "En"
+       (schema: sv-core/src/settings.rs UiSettings.language, stored names "Auto"/"Tr"/"En";
+       location: sv-platform/src/settings_store.rs, %APPDATA%\SefaVoice\settings.toml.)
+    2. Starts the exe, waits for its window, moves it to the top-left corner (topmost), and
+       captures ONLY that window: PrintWindow(PW_RENDERFULLCONTENT) first, the screen
+       rectangle of the window (BitBlt) if that image is blank.
+    3. Screens: 01 Call tab as first opened (not paired: "Pair with your sibling"),
+       02 the "same home or apart?" question after one of the two big buttons,
+       03 the Settings tab, 04/05 Settings scrolled (shortcuts / push-to-talk, window,
+       network). Navigation uses OS-level mouse input at positions from $Layout below.
+    4. Stops the process (single-instance app: the next pass must be a new process).
+
+  PRIVACY: no button that creates an invite, joins, dials or lists audio devices is ever
+  pressed; the Advanced section (addresses) is never opened; no text is typed. The only
+  full-screen image is a diagnostic one, taken only when the window never appeared (runner
+  desktop). The app log of the throwaway profile is copied for diagnosis (the app never logs
+  codes, keys or addresses; the identity is the runner's throwaway one).
+
+  Exit code: 1 if the window never appeared in a pass (or nothing was captured), else 0.
+  Navigation that did not reach a screen is a warning, not a failure.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)] [string] $Exe,
+    [Parameter(Mandatory = $true)] [string] $OutDir,
+    [string[]] $Languages = @('Tr', 'En'),
+    # Passed to the child as SEFAVOICE_RENDERER when not empty. NOTE: the Windows build
+    # ignores it today (sv-app/src/vm/caps.rs `renderer`: Windows is always glow).
+    [string] $RendererEnv = '',
+    [int] $WindowTimeoutSec = 90
+)
+
+Set-StrictMode -Version 3
+$ErrorActionPreference = 'Stop'
+
+# =====================================================================================
+# Coordinate / timing table. All positions are LOGICAL points (= pixels at 100 % scaling)
+# relative to the top-left corner of the window's client area (inside the title bar).
+# The script multiplies them by the window DPI / 96. Window inner size: 600 x 680
+# (sv-app/src/vm/look.rs WINDOW_SIZE). Adjust here after looking at the pictures.
+# =====================================================================================
+$Layout = [ordered]@{
+    # Seconds to wait for the first non-blank paint after the window appears.
+    FirstPaintWaitSec = 20
+    # Wait after each input before capturing (egui animations, repaint).
+    SettleMs          = 1200
+    # A capture whose most common colour (4-bit quantised) covers more than this share of
+    # the pixels is "mostly one colour" (blank / black / white).
+    BlankDominant     = 0.985
+    # A navigation step counts as done when more than this share of pixels changed.
+    ChangedShare      = 0.01
+
+    # Screen 02: Call tab, not paired ("Pair with your sibling", two big buttons 240x44, then
+    # a link "Already paired, call my sibling"). Clicks go DOWN the button column and stop at
+    # the first click that changes the page. Either big button only opens the "same home or
+    # apart?" question (vm/wizard.rs Wizard::choose: UI state only, no network, no code).
+    # ChooseYTo MUST stay above the link (it would start the call flow). Estimated layout:
+    # header 8..40, separator ~52, title ~62..90, hint 1-2 lines, first button ~150..194,
+    # second ~204..248, link ~268+.
+    ChooseX           = 128
+    ChooseYFrom       = 140
+    ChooseYTo         = 236
+    ChooseYStep       = 12
+
+    # Screen 03: header row: "SefaVoice" heading (24 pt), then tabs "Call"/"Gorusme" and
+    # "Settings"/"Ayarlar" (20 pt). Clicks go right along the row until the page changes
+    # (clicking the heading, empty space or the already selected Call tab changes nothing).
+    TabY              = 24
+    TabXFrom          = 170
+    TabXTo            = 460
+    TabXStep          = 18
+
+    # Screens 04, 05, ...: mouse-wheel notches (down) on the Settings page at this point,
+    # one capture after each entry. Settings order (ui.rs settings_page): Sound (devices,
+    # noise suppression modes, microphone test) -> Shortcuts (push-to-talk) -> Window
+    # (language, tray, autostart) -> Network -> Advanced (collapsed, never opened).
+    ScrollX           = 300
+    ScrollY           = 420
+    ScrollSteps       = @(4, 4)
+}
+
+# ------------------------------------------------------------------------------------
+# Output and logging
+# ------------------------------------------------------------------------------------
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
+$script:LogPath = Join-Path $OutDir 'capture-log.txt'
+Set-Content -LiteralPath $script:LogPath -Value '' -Encoding utf8
+
+function Log([string] $Message) {
+    $line = '{0:HH:mm:ss.fff} {1}' -f (Get-Date), $Message
+    Write-Host $line
+    Add-Content -LiteralPath $script:LogPath -Value $line -Encoding utf8
+}
+function Warn([string] $Message) {
+    Log "WARNING: $Message"
+    Write-Host "::warning title=screenshots::$Message"
+}
+function Fail([string] $Message) {
+    Log "ERROR: $Message"
+    Write-Host "::error title=screenshots::$Message"
+}
+
+Log "capture.ps1 start | pwsh $($PSVersionTable.PSVersion) | $([System.Runtime.InteropServices.RuntimeInformation]::OSDescription)"
+Log "interactive=$([Environment]::UserInteractive) session=$((Get-Process -Id $PID).SessionId)"
+Log ("layout: " + (($Layout.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value -join ',')" }) -join ' '))
+
+# ------------------------------------------------------------------------------------
+# Win32 helper (capture, PNG writer, input, window geometry)
+# ------------------------------------------------------------------------------------
+$helper = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class SvImage {
+    public int W;
+    public int H;
+    public byte[] Px; // BGRA, top-down, stride W*4
+}
+
+public sealed class SvGeo {
+    public int WinL, WinT, WinR, WinB;
+    public int FrameL, FrameT, FrameR, FrameB;
+    public int ClientX, ClientY, ClientW, ClientH;
+    public uint Dpi;
+    public double Scale;
+    public int ScreenW, ScreenH;
+    public override string ToString() {
+        return string.Format(
+            "windowRect=({0},{1})-({2},{3}) frame=({4},{5})-({6},{7}) {8}x{9} client=({10},{11}) {12}x{13} dpi={14} scale={15:0.00} screen={16}x{17}",
+            WinL, WinT, WinR, WinB, FrameL, FrameT, FrameR, FrameB, FrameR - FrameL, FrameB - FrameT,
+            ClientX, ClientY, ClientW, ClientH, Dpi, Scale, ScreenW, ScreenH);
+    }
+}
+
+public static class SvShot {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct BITMAPINFOHEADER {
+        public uint biSize; public int biWidth; public int biHeight; public ushort biPlanes; public ushort biBitCount;
+        public uint biCompression; public uint biSizeImage; public int biXPelsPerMeter; public int biYPelsPerMeter;
+        public uint biClrUsed; public uint biClrImportant;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION u; }
+    delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool GdiFlush();
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER bi, uint usage, out IntPtr bits, IntPtr sec, uint off);
+    [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+
+    static readonly int InputSize = Marshal.SizeOf(typeof(INPUT));
+
+    // ---- DPI ----
+    public static string DpiSetup() {
+        string r;
+        try {
+            bool ok = SetProcessDpiAwarenessContext(new IntPtr(-4)); // PER_MONITOR_AWARE_V2
+            r = "SetProcessDpiAwarenessContext(PerMonitorV2)=" + ok + (ok ? "" : " lastError=" + Marshal.GetLastWin32Error());
+        } catch (Exception e) { r = "SetProcessDpiAwarenessContext failed: " + e.Message; }
+        try { r += " threadAwareness=" + GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) + " (0=unaware 1=system 2=per-monitor)"; } catch { }
+        return r;
+    }
+
+    // ---- windows ----
+    public static string Title(IntPtr h) { var s = new StringBuilder(256); GetWindowTextW(h, s, 256); return s.ToString(); }
+    public static string ClassOf(IntPtr h) { var s = new StringBuilder(256); GetClassNameW(h, s, 256); return s.ToString(); }
+
+    public static List<IntPtr> TopWindowsOf(uint pid) {
+        var list = new List<IntPtr>();
+        EnumWindows(delegate (IntPtr h, IntPtr l) {
+            uint p; GetWindowThreadProcessId(h, out p);
+            if (p == pid) list.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    public static string Describe(IntPtr h) {
+        RECT r; GetWindowRect(h, out r);
+        return string.Format("hwnd=0x{0:X} class='{1}' title='{2}' visible={3} iconic={4} rect=({5},{6})-({7},{8})",
+            h.ToInt64(), ClassOf(h), Title(h), IsWindowVisible(h), IsIconic(h), r.Left, r.Top, r.Right, r.Bottom);
+    }
+
+    // The visible top-level window titled `title`; otherwise the largest visible one (>= 200x200).
+    public static IntPtr FindAppWindow(uint pid, string title) {
+        IntPtr best = IntPtr.Zero; long bestArea = 0;
+        foreach (var h in TopWindowsOf(pid)) {
+            if (!IsWindowVisible(h)) continue;
+            RECT r; if (!GetWindowRect(h, out r)) continue;
+            long w = r.Right - r.Left, hh = r.Bottom - r.Top;
+            if (w < 200 || hh < 200) continue;
+            if (Title(h) == title) return h;
+            if (w * hh > bestArea) { bestArea = w * hh; best = h; }
+        }
+        return best;
+    }
+
+    public static SvGeo Geo(IntPtr h) {
+        var g = new SvGeo();
+        RECT w; GetWindowRect(h, out w);
+        g.WinL = w.Left; g.WinT = w.Top; g.WinR = w.Right; g.WinB = w.Bottom;
+        RECT f;
+        if (DwmGetWindowAttribute(h, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out f, Marshal.SizeOf(typeof(RECT))) != 0) f = w;
+        g.FrameL = f.Left; g.FrameT = f.Top; g.FrameR = f.Right; g.FrameB = f.Bottom;
+        RECT c; GetClientRect(h, out c);
+        var p = new POINT(); ClientToScreen(h, ref p);
+        g.ClientX = p.X; g.ClientY = p.Y; g.ClientW = c.Right - c.Left; g.ClientH = c.Bottom - c.Top;
+        g.Dpi = GetDpiForWindow(h);
+        g.Scale = g.Dpi == 0 ? 1.0 : g.Dpi / 96.0;
+        g.ScreenW = GetSystemMetrics(0); g.ScreenH = GetSystemMetrics(1);
+        return g;
+    }
+
+    // Topmost, visible frame at the screen's top-left corner (taskbar stays below it).
+    public static void PlaceTopLeft(IntPtr h) {
+        const uint NOSIZE = 0x1, SHOWWINDOW = 0x40;
+        IntPtr TOPMOST = new IntPtr(-1);
+        ShowWindow(h, 9 /* SW_RESTORE */);
+        SetWindowPos(h, TOPMOST, 0, 0, 0, 0, NOSIZE | SHOWWINDOW);
+        Thread.Sleep(200);
+        var g = Geo(h);
+        SetWindowPos(h, TOPMOST, g.WinL - g.FrameL, g.WinT - g.FrameT, 0, 0, NOSIZE | SHOWWINDOW);
+        Thread.Sleep(200);
+    }
+
+    public static bool ForceForeground(IntPtr h) {
+        if (GetForegroundWindow() == h) return true;
+        ShowWindow(h, 9);
+        IntPtr fg = GetForegroundWindow();
+        uint dummy;
+        uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out dummy);
+        uint me = GetCurrentThreadId();
+        bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
+        SetForegroundWindow(h); BringWindowToTop(h);
+        if (attached) AttachThreadInput(me, fgThread, false);
+        Thread.Sleep(150);
+        if (GetForegroundWindow() == h) return true;
+        // Fallback: an ALT tap (goes to the current foreground window, not ours) unlocks
+        // SetForegroundWindow for this process.
+        var a = new INPUT[2];
+        a[0].type = 1; a[0].u.ki.wVk = 0x12;
+        a[1].type = 1; a[1].u.ki.wVk = 0x12; a[1].u.ki.dwFlags = 2;
+        SendInput(2, a, InputSize);
+        SetForegroundWindow(h); BringWindowToTop(h);
+        Thread.Sleep(150);
+        return GetForegroundWindow() == h;
+    }
+
+    // ---- input ----
+    public static void Park(int x, int y) { SetCursorPos(x, y); }
+
+    public static string Click(int x, int y) {
+        SetCursorPos(x, y); Thread.Sleep(100);
+        var down = new INPUT[1]; down[0].type = 0; down[0].u.mi.dwFlags = 0x0002;
+        var up = new INPUT[1]; up[0].type = 0; up[0].u.mi.dwFlags = 0x0004;
+        uint n = SendInput(1, down, InputSize); int e1 = Marshal.GetLastWin32Error();
+        Thread.Sleep(70);
+        n += SendInput(1, up, InputSize); int e2 = Marshal.GetLastWin32Error();
+        return "sent=" + n + "/2" + (n == 2 ? "" : " lastError=" + e1 + "," + e2);
+    }
+
+    public static string WheelDown(int x, int y, int notches) {
+        SetCursorPos(x, y); Thread.Sleep(100);
+        uint n = 0;
+        for (int i = 0; i < notches; i++) {
+            var w = new INPUT[1]; w[0].type = 0; w[0].u.mi.dwFlags = 0x0800; w[0].u.mi.mouseData = unchecked((uint)(-120));
+            n += SendInput(1, w, InputSize);
+            Thread.Sleep(150);
+        }
+        return "sent=" + n + "/" + notches + (n == notches ? "" : " lastError=" + Marshal.GetLastWin32Error());
+    }
+
+    // ---- capture ----
+    static SvImage Grab(int w, int h, Func<IntPtr, IntPtr, bool> draw, out bool drew) {
+        drew = false;
+        if (w <= 0 || h <= 0) return null;
+        IntPtr screen = GetDC(IntPtr.Zero);
+        IntPtr mem = CreateCompatibleDC(screen);
+        var bi = new BITMAPINFOHEADER();
+        bi.biSize = 40; bi.biWidth = w; bi.biHeight = -h; bi.biPlanes = 1; bi.biBitCount = 32; bi.biCompression = 0;
+        IntPtr bits;
+        IntPtr dib = CreateDIBSection(screen, ref bi, 0, out bits, IntPtr.Zero, 0);
+        if (dib == IntPtr.Zero) { DeleteDC(mem); ReleaseDC(IntPtr.Zero, screen); return null; }
+        IntPtr old = SelectObject(mem, dib);
+        try {
+            drew = draw(mem, screen);
+            GdiFlush();
+            var img = new SvImage(); img.W = w; img.H = h; img.Px = new byte[w * h * 4];
+            Marshal.Copy(bits, img.Px, 0, img.Px.Length);
+            return img;
+        } finally {
+            SelectObject(mem, old); DeleteObject(dib); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screen);
+        }
+    }
+
+    // PrintWindow(PW_RENDERFULLCONTENT) of the whole window rectangle, cropped to the visible
+    // frame (DWM extended frame bounds; drops the invisible resize borders).
+    public static SvImage PrintWindowFrame(IntPtr h, out bool ok) {
+        var g = Geo(h);
+        var full = Grab(g.WinR - g.WinL, g.WinB - g.WinT, (mem, scr) => PrintWindow(h, mem, 2), out ok);
+        return Crop(full, g.FrameL - g.WinL, g.FrameT - g.WinT, g.FrameR - g.FrameL, g.FrameB - g.FrameT);
+    }
+
+    // Screen pixels of a rectangle (BitBlt SRCCOPY | CAPTUREBLT).
+    public static SvImage ScreenRect(int x, int y, int w, int h, out bool ok) {
+        return Grab(w, h, (mem, scr) => BitBlt(mem, 0, 0, w, h, scr, x, y, 0x00CC0020 | 0x40000000), out ok);
+    }
+
+    public static SvImage FullScreen(out bool ok) {
+        return ScreenRect(0, 0, GetSystemMetrics(0), GetSystemMetrics(1), out ok);
+    }
+
+    public static SvImage Crop(SvImage s, int x, int y, int w, int h) {
+        if (s == null) return null;
+        if (x < 0) { w += x; x = 0; }
+        if (y < 0) { h += y; y = 0; }
+        if (x + w > s.W) w = s.W - x;
+        if (y + h > s.H) h = s.H - y;
+        if (w <= 0 || h <= 0) return null;
+        var o = new SvImage(); o.W = w; o.H = h; o.Px = new byte[w * h * 4];
+        for (int r = 0; r < h; r++) Buffer.BlockCopy(s.Px, ((y + r) * s.W + x) * 4, o.Px, r * w * 4, w * 4);
+        return o;
+    }
+
+    // [dominant colour share, distinct colours (of 4096), mean luma 0..255]
+    public static double[] Stats(SvImage s) {
+        if (s == null || s.Px.Length == 0) return new double[] { 1.0, 0, 0 };
+        var bins = new int[4096];
+        long luma = 0; int n = s.W * s.H;
+        for (int i = 0; i < s.Px.Length; i += 4) {
+            int b = s.Px[i], g = s.Px[i + 1], r = s.Px[i + 2];
+            bins[((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)]++;
+            luma += (299 * r + 587 * g + 114 * b) / 1000;
+        }
+        int max = 0, distinct = 0;
+        foreach (var c in bins) { if (c > max) max = c; if (c > 0) distinct++; }
+        return new double[] { (double)max / n, distinct, (double)luma / n };
+    }
+
+    // Share of pixels that differ (any channel by more than 24); 1.0 if sizes differ.
+    public static double Diff(SvImage a, SvImage b) {
+        if (a == null || b == null || a.W != b.W || a.H != b.H) return 1.0;
+        int changed = 0, n = a.W * a.H;
+        for (int i = 0; i < a.Px.Length; i += 4) {
+            if (Math.Abs(a.Px[i] - b.Px[i]) > 24 || Math.Abs(a.Px[i + 1] - b.Px[i + 1]) > 24 || Math.Abs(a.Px[i + 2] - b.Px[i + 2]) > 24) changed++;
+        }
+        return (double)changed / n;
+    }
+
+    // ---- PNG (RGB, 8 bit, zlib via DeflateStream; no System.Drawing needed) ----
+    static uint[] crcTable;
+    static uint Crc(byte[] type, byte[] data) {
+        if (crcTable == null) {
+            crcTable = new uint[256];
+            for (uint n = 0; n < 256; n++) { uint c = n; for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1; crcTable[n] = c; }
+        }
+        uint crc = 0xFFFFFFFFu;
+        foreach (var b in type) crc = crcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
+        foreach (var b in data) crc = crcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
+        return crc ^ 0xFFFFFFFFu;
+    }
+    static void Be(Stream s, uint v) { s.WriteByte((byte)(v >> 24)); s.WriteByte((byte)(v >> 16)); s.WriteByte((byte)(v >> 8)); s.WriteByte((byte)v); }
+    static void Chunk(Stream s, string type, byte[] data) {
+        var t = Encoding.ASCII.GetBytes(type);
+        Be(s, (uint)data.Length); s.Write(t, 0, 4); s.Write(data, 0, data.Length); Be(s, Crc(t, data));
+    }
+    public static void SavePng(SvImage img, string path) {
+        int rowLen = img.W * 3 + 1;
+        var raw = new byte[rowLen * img.H];
+        int o = 0;
+        for (int y = 0; y < img.H; y++) {
+            raw[o++] = 0;
+            int i = y * img.W * 4;
+            for (int x = 0; x < img.W; x++, i += 4) { raw[o++] = img.Px[i + 2]; raw[o++] = img.Px[i + 1]; raw[o++] = img.Px[i]; }
+        }
+        byte[] deflated;
+        using (var ms = new MemoryStream()) {
+            using (var ds = new DeflateStream(ms, CompressionLevel.Optimal, true)) ds.Write(raw, 0, raw.Length);
+            deflated = ms.ToArray();
+        }
+        uint a = 1, b = 0;
+        foreach (var x in raw) { a = (a + x) % 65521; b = (b + a) % 65521; }
+        uint adler = (b << 16) | a;
+        var z = new byte[deflated.Length + 6];
+        z[0] = 0x78; z[1] = 0x9C;
+        Buffer.BlockCopy(deflated, 0, z, 2, deflated.Length);
+        z[z.Length - 4] = (byte)(adler >> 24); z[z.Length - 3] = (byte)(adler >> 16); z[z.Length - 2] = (byte)(adler >> 8); z[z.Length - 1] = (byte)adler;
+        var ihdr = new byte[13];
+        ihdr[0] = (byte)(img.W >> 24); ihdr[1] = (byte)(img.W >> 16); ihdr[2] = (byte)(img.W >> 8); ihdr[3] = (byte)img.W;
+        ihdr[4] = (byte)(img.H >> 24); ihdr[5] = (byte)(img.H >> 16); ihdr[6] = (byte)(img.H >> 8); ihdr[7] = (byte)img.H;
+        ihdr[8] = 8; ihdr[9] = 2; // 8-bit RGB
+        using (var fs = File.Create(path)) {
+            fs.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }, 0, 8);
+            Chunk(fs, "IHDR", ihdr);
+            Chunk(fs, "IDAT", z);
+            Chunk(fs, "IEND", new byte[0]);
+        }
+    }
+}
+'@
+
+try {
+    Add-Type -TypeDefinition $helper -Language CSharp
+} catch {
+    Fail "Add-Type of the Win32 helper failed: $($_.Exception.Message)"
+    exit 1
+}
+Log ([SvShot]::DpiSetup())
+
+# ------------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------------
+$ExePath = (Resolve-Path -LiteralPath $Exe).Path
+$ExeItem = Get-Item -LiteralPath $ExePath
+Log "exe: $($ExeItem.Name) $($ExeItem.Length) bytes, sha256 $((Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash)"
+if (Test-Path -LiteralPath (Join-Path $ExeItem.DirectoryName 'SefaVoice.portable')) {
+    Warn "portable marker next to the exe: settings would be read from SefaVoice-data, not the throwaway APPDATA"
+}
+$WorkRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("sv-shots-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
+
+function ToScreen($geo, [double] $x, [double] $y) {
+    return @([int][math]::Round($geo.ClientX + $x * $geo.Scale), [int][math]::Round($geo.ClientY + $y * $geo.Scale))
+}
+
+# Cursor to a place that cannot hover a widget: the title bar (non-client area).
+function Park-Cursor($hwnd) {
+    $g = [SvShot]::Geo($hwnd)
+    $titleH = $g.ClientY - $g.FrameT
+    if ($titleH -ge 10) {
+        [SvShot]::Park([int](($g.FrameL + $g.FrameR) / 2), [int]($g.FrameT + $titleH / 2))
+    } elseif ($g.FrameR + 40 -lt $g.ScreenW) {
+        [SvShot]::Park($g.FrameR + 30, $g.FrameT + 30)
+    } else {
+        [SvShot]::Park($g.ScreenW - 2, $g.ScreenH - 2)
+    }
+}
+
+# Best image of the window only: PrintWindow first, the screen rectangle if that is blank.
+function Capture-Window($hwnd, [string] $label) {
+    $g = [SvShot]::Geo($hwnd)
+    $ok = $false
+    $a = [SvShot]::PrintWindowFrame($hwnd, [ref] $ok)
+    $sa = [SvShot]::Stats($a)
+    $aDesc = if ($null -eq $a) { 'none' } else { "$($a.W)x$($a.H)" }
+    Log ("  [{0}] PrintWindow ok={1} size={2} dominant={3:P1} colours={4} luma={5:0}" -f $label, $ok, $aDesc, $sa[0], $sa[1], $sa[2])
+    if ($null -ne $a -and $sa[0] -le $Layout.BlankDominant) {
+        return [pscustomobject]@{ Img = $a; Method = 'PrintWindow'; Stats = $sa }
+    }
+    [SvShot]::ForceForeground($hwnd) | Out-Null
+    $ok2 = $false
+    $b = [SvShot]::ScreenRect($g.FrameL, $g.FrameT, $g.FrameR - $g.FrameL, $g.FrameB - $g.FrameT, [ref] $ok2)
+    $sb = [SvShot]::Stats($b)
+    $bDesc = if ($null -eq $b) { 'none' } else { "$($b.W)x$($b.H)" }
+    Log ("  [{0}] ScreenRect ok={1} size={2} dominant={3:P1} colours={4} luma={5:0}" -f $label, $ok2, $bDesc, $sb[0], $sb[1], $sb[2])
+    if ($null -eq $b) { return [pscustomobject]@{ Img = $a; Method = 'PrintWindow'; Stats = $sa } }
+    if ($null -eq $a -or $sb[1] -ge $sa[1]) { return [pscustomobject]@{ Img = $b; Method = 'ScreenRect'; Stats = $sb } }
+    return [pscustomobject]@{ Img = $a; Method = 'PrintWindow'; Stats = $sa }
+}
+
+$script:Saved = New-Object System.Collections.Generic.List[string]
+function Save-Capture($cap, [string] $name) {
+    if ($null -eq $cap -or $null -eq $cap.Img) { Warn "$name : nothing to save"; return }
+    $path = Join-Path $OutDir "$name.png"
+    [SvShot]::SavePng($cap.Img, $path)
+    $len = (Get-Item -LiteralPath $path).Length
+    Log ("  saved {0}.png {1}x{2} via {3}, {4} bytes, dominant colour {5:P1}, {6} colours" -f $name, $cap.Img.W, $cap.Img.H, $cap.Method, $len, $cap.Stats[0], $cap.Stats[1])
+    if ($cap.Stats[0] -gt $Layout.BlankDominant) { Warn "$name.png is mostly one colour ($('{0:P1}' -f $cap.Stats[0])): probably blank" }
+    $script:Saved.Add("$name.png")
+}
+
+# Runs each attempt until the window image changes. An attempt is data:
+#   @{ Kind = 'click'; X = <pt>; Y = <pt> }  or  @{ Kind = 'wheel'; X = <pt>; Y = <pt>; N = <notches> }
+function Invoke-Attempt($hwnd, $a) {
+    $g = [SvShot]::Geo($hwnd)
+    $p = ToScreen $g $a.X $a.Y
+    switch ($a.Kind) {
+        'click' { return "click ($($a.X),$($a.Y)) -> screen $($p[0]),$($p[1]) " + [SvShot]::Click($p[0], $p[1]) }
+        'wheel' { return "wheel down $($a.N) at ($($a.X),$($a.Y)) -> screen $($p[0]),$($p[1]) " + [SvShot]::WheelDown($p[0], $p[1], $a.N) }
+        default { throw "unknown attempt kind $($a.Kind)" }
+    }
+}
+
+function Navigate($hwnd, $before, [object[]] $attempts, [string] $label) {
+    $i = 0
+    foreach ($attempt in $attempts) {
+        $i++
+        if (-not [SvShot]::IsWindow($hwnd)) { Warn "$label : window is gone"; return $null }
+        $fg = [SvShot]::ForceForeground($hwnd)
+        $what = Invoke-Attempt $hwnd $attempt
+        Log "  [$label] attempt $i/$($attempts.Count): $what foreground=$fg"
+        Park-Cursor $hwnd
+        Start-Sleep -Milliseconds $Layout.SettleMs
+        $cap = Capture-Window $hwnd "$label#$i"
+        $d = [SvShot]::Diff($before.Img, $cap.Img)
+        Log ("  [{0}] changed pixels vs previous screen: {1:P2}" -f $label, $d)
+        if ($d -gt $Layout.ChangedShare) { return $cap }
+    }
+    Warn "$label : no attempt changed the window (screen not reached; adjust `$Layout)"
+    return $null
+}
+
+function Stop-OurApp([System.Diagnostics.Process] $proc) {
+    if ($null -ne $proc) {
+        try {
+            if (-not $proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(15000) }
+            Log "  process $($proc.Id) stopped (exited=$($proc.HasExited) code=$(if ($proc.HasExited) { $proc.ExitCode } else { '?' }))"
+        } catch { Warn "stopping process $($proc.Id) failed: $($_.Exception.Message)" }
+    }
+    # Any other instance started from the same exe (single instance: the next pass must start
+    # a new primary process).
+    Get-Process -Name $ExeItem.BaseName -ErrorAction SilentlyContinue | ForEach-Object {
+        $p = $_
+        $path = $null
+        try { $path = $p.Path } catch { $path = $null }
+        if ($path -and ((Resolve-Path -LiteralPath $path).Path -eq $ExePath)) {
+            Log "  leftover instance $($p.Id) of the same exe: stopping"
+            try { $p.Kill(); [void]$p.WaitForExit(15000) } catch { Warn "leftover $($p.Id): $($_.Exception.Message)" }
+        }
+    }
+}
+
+function Copy-AppLog([string] $dataDir, [string] $lang) {
+    $logs = Join-Path $dataDir 'logs'
+    if (-not (Test-Path -LiteralPath $logs)) { Log "  no app log folder in the throwaway profile"; return }
+    $dest = Join-Path $OutDir "applog-$lang"
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    Get-ChildItem -LiteralPath $logs -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $dest
+        Log "  app log copied: applog-$lang/$($_.Name) ($($_.Length) bytes)"
+        Get-Content -LiteralPath $_.FullName -ErrorAction SilentlyContinue |
+            Where-Object { $_ -match '(?i)ui failed|opengl|renderer|already running|single instance|panic|error' } |
+            Select-Object -First 20 | ForEach-Object {
+                Log "  app log: $_"
+                if ($_ -match '(?i)ui failed|opengl') { Write-Host "::error title=app window::$_" }
+            }
+    }
+}
+
+# ------------------------------------------------------------------------------------
+# One pass per language
+# ------------------------------------------------------------------------------------
+$windowMissing = 0
+$prevPid = 0
+$callShots = @{}
+
+Stop-OurApp $null
+
+foreach ($lang in $Languages) {
+    $tag = $lang.ToLowerInvariant()
+    Log "===== pass $lang ====="
+    if ([SvShot]::GetForegroundWindow() -eq [IntPtr]::Zero) { Log "  no foreground window before start" }
+
+    # Throwaway profile with the language preset.
+    $profileRoot = Join-Path $WorkRoot "profile-$tag"
+    $roaming = Join-Path $profileRoot 'Roaming'
+    $dataDir = Join-Path $roaming 'SefaVoice'
+    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+    $settingsText = "version = 1`n`n[ui]`nlanguage = `"$lang`"`n"
+    [System.IO.File]::WriteAllText((Join-Path $dataDir 'settings.toml'), $settingsText, (New-Object System.Text.UTF8Encoding($false)))
+    Log "  settings.toml written (version = 1, [ui] language = `"$lang`"); no firewall-note marker (=> not paired)"
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.WorkingDirectory = $profileRoot
+    $psi.UseShellExecute = $false
+    $psi.Environment['APPDATA'] = $roaming
+    if ($RendererEnv) { $psi.Environment['SEFAVOICE_RENDERER'] = $RendererEnv; Log "  SEFAVOICE_RENDERER=$RendererEnv (ignored by the Windows build today)" }
+    $proc = $null
+    $hwnd = [IntPtr]::Zero
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        Log "  started pid $($proc.Id) (previous pass pid $prevPid)"
+        if ($proc.Id -eq $prevPid) { Warn "same pid as the previous pass" }
+        $prevPid = $proc.Id
+
+        $deadline = (Get-Date).AddSeconds($WindowTimeoutSec)
+        $lastSeen = ''
+        while ((Get-Date) -lt $deadline) {
+            if ($proc.HasExited) { Fail "pass $lang : the app exited before a window appeared (exit code $($proc.ExitCode))"; break }
+            $hwnd = [SvShot]::FindAppWindow([uint32]$proc.Id, 'SefaVoice')
+            if ($hwnd -ne [IntPtr]::Zero) { break }
+            $seen = ([SvShot]::TopWindowsOf([uint32]$proc.Id) | ForEach-Object { [SvShot]::Describe($_) }) -join ' | '
+            if ($seen -ne $lastSeen) { Log "  windows of pid so far: $(if ($seen) { $seen } else { '(none)' })"; $lastSeen = $seen }
+            Start-Sleep -Milliseconds 500
+        }
+
+        if ($hwnd -eq [IntPtr]::Zero) {
+            $windowMissing++
+            if (-not $proc.HasExited) { Fail "pass $lang : no window within $WindowTimeoutSec s" }
+            $ok = $false
+            $full = [SvShot]::FullScreen([ref] $ok)
+            if ($null -ne $full) {
+                $st = [SvShot]::Stats($full)
+                Save-Capture ([pscustomobject]@{ Img = $full; Method = 'FullScreen(diagnostic)'; Stats = $st }) "diag-fullscreen-$tag"
+            }
+            continue
+        }
+
+        Log "  window: $([SvShot]::Describe($hwnd))"
+        Log "  geometry before move: $([SvShot]::Geo($hwnd))"
+        [SvShot]::PlaceTopLeft($hwnd)
+        $fg = [SvShot]::ForceForeground($hwnd)
+        $g = [SvShot]::Geo($hwnd)
+        Log "  geometry after move: $g foreground=$fg"
+        $expW = [math]::Round(600 * $g.Scale); $expH = [math]::Round(680 * $g.Scale)
+        if ([math]::Abs($g.ClientW - $expW) -gt 2 -or [math]::Abs($g.ClientH - $expH) -gt 2) {
+            Warn "client area $($g.ClientW)x$($g.ClientH) differs from the expected ${expW}x${expH} (600x680 at scale $($g.Scale)); coordinates may be off"
+        }
+        if ($g.FrameB -gt $g.ScreenH) { Warn "window bottom $($g.FrameB) is below the screen height $($g.ScreenH): ScreenRect fallback would be cut" }
+        Park-Cursor $hwnd
+
+        # Wait for the first real paint.
+        $paintDeadline = (Get-Date).AddSeconds($Layout.FirstPaintWaitSec)
+        Start-Sleep -Milliseconds 1500
+        $cap = Capture-Window $hwnd 'first-paint'
+        while ($cap.Stats[0] -gt $Layout.BlankDominant -and (Get-Date) -lt $paintDeadline) {
+            Start-Sleep -Milliseconds 1000
+            $cap = Capture-Window $hwnd 'first-paint'
+        }
+        Start-Sleep -Milliseconds $Layout.SettleMs
+        $cap = Capture-Window $hwnd '01-call'
+
+        # 01: Call tab as first opened.
+        Save-Capture $cap "$tag-01-call"
+        $callShots[$tag] = $cap
+
+        # 02: one of the two big buttons -> "same home or apart?".
+        $attempts = @()
+        for ($y = $Layout.ChooseYFrom; $y -le $Layout.ChooseYTo; $y += $Layout.ChooseYStep) {
+            $attempts += @{ Kind = 'click'; X = $Layout.ChooseX; Y = $y }
+        }
+        $next = Navigate $hwnd $cap $attempts "$tag-02"
+        if ($null -ne $next) { Save-Capture $next "$tag-02-wizard-place"; $cap = $next }
+
+        # 03: Settings tab.
+        $attempts = @()
+        for ($x = $Layout.TabXFrom; $x -le $Layout.TabXTo; $x += $Layout.TabXStep) {
+            $attempts += @{ Kind = 'click'; X = $x; Y = $Layout.TabY }
+        }
+        $next = Navigate $hwnd $cap $attempts "$tag-03"
+        if ($null -ne $next) {
+            Save-Capture $next "$tag-03-settings"
+            $cap = $next
+            # 04, 05, ...: scroll down the Settings page.
+            $n = 4
+            foreach ($notches in $Layout.ScrollSteps) {
+                $scroll = @{ Kind = 'wheel'; X = $Layout.ScrollX; Y = $Layout.ScrollY; N = $notches }
+                $next = Navigate $hwnd $cap @($scroll) ("{0}-{1:00}" -f $tag, $n)
+                if ($null -eq $next) { break }
+                Save-Capture $next ("{0}-{1:00}-settings-scrolled" -f $tag, $n)
+                $cap = $next
+                $n++
+            }
+        } else {
+            Warn "pass $lang : Settings tab not reached; scrolled Settings screens skipped"
+        }
+    } catch {
+        Fail "pass $lang : $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+    } finally {
+        Stop-OurApp $proc
+        Start-Sleep -Milliseconds 1500
+        Copy-AppLog $dataDir $tag
+    }
+}
+
+# Evidence that the language preset took effect: the two Call screens must differ.
+if ($callShots.ContainsKey('tr') -and $callShots.ContainsKey('en')) {
+    $d = [SvShot]::Diff($callShots['tr'].Img, $callShots['en'].Img)
+    Log ("tr vs en Call screen: {0:P2} of pixels differ (0 % would mean the language preset did not apply)" -f $d)
+    if ($d -le 0.001) { Warn "Turkish and English Call screens are identical" }
+}
+
+try { Remove-Item -Recurse -Force -LiteralPath $WorkRoot -ErrorAction Stop } catch { Log "  temp profile not removed: $($_.Exception.Message)" }
+
+Log "saved: $($script:Saved.Count) file(s): $($script:Saved -join ', ')"
+if ($env:GITHUB_STEP_SUMMARY) {
+    $summary = @('## SefaVoice screenshots', '', ('Artifact sefavoice-screenshots: {0} PNG file(s).' -f $script:Saved.Count), '')
+    $summary += $script:Saved | ForEach-Object { "- $_" }
+    if ($windowMissing -gt 0) { $summary += '', "**The window did not appear in $windowMissing pass(es)**; see capture-log.txt and applog-*/." }
+    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summary -join "`n") -Encoding utf8
+}
+
+if ($windowMissing -gt 0) { Fail "window never appeared in $windowMissing of $($Languages.Count) pass(es)"; exit 1 }
+if (@($script:Saved | Where-Object { $_ -notlike 'diag-*' }).Count -eq 0) { Fail "no window screenshot was saved"; exit 1 }
+exit 0
