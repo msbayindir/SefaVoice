@@ -170,7 +170,8 @@ pub fn autostart_initial(c: Caps, read: impl FnOnce() -> Option<AutostartState>)
     AutostartUi::loaded(if c.autostart { read() } else { None })
 }
 
-/// Environment variable that selects the fallback renderer on macOS (`glow`).
+/// Environment variable that selects the non-default renderer: `glow` on macOS (fallback),
+/// `wgpu` on Windows (T020: screenshot runner without OpenGL 2.0). Not a user setting.
 pub const RENDERER_ENV: &str = "SEFAVOICE_RENDERER";
 
 /// eframe renderer (mapped to `eframe::Renderer` in `main.rs`).
@@ -180,16 +181,26 @@ pub enum Renderer {
     Wgpu,
 }
 
-/// Renderer for this run. Windows: glow, always (unchanged; the variable is ignored). macOS:
-/// wgpu (Metal) unless [`RENDERER_ENV`] is `glow` (any case, surrounding spaces ignored) —
-/// the fallback if a Mac cannot start wgpu. Any other value keeps the default.
+/// Renderer for this run; [`RENDERER_ENV`] is compared with surrounding spaces ignored and in
+/// any case. Windows: glow (unchanged) unless the variable is `wgpu` (T020: the screenshot
+/// workflow's hosted runner has no OpenGL 2.0); absent or any other value → glow. macOS:
+/// wgpu (Metal) unless the variable is `glow` — the fallback if a Mac cannot start wgpu; any
+/// other value keeps the default.
 pub fn renderer(c: Caps, env: Option<&std::ffi::OsStr>) -> Renderer {
-    if !c.wgpu_default {
-        return Renderer::Glow;
-    }
-    match env.and_then(std::ffi::OsStr::to_str) {
-        Some(v) if v.trim().eq_ignore_ascii_case("glow") => Renderer::Glow,
-        _ => Renderer::Wgpu,
+    let is = |name: &str| {
+        env.and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(name))
+    };
+    if c.wgpu_default {
+        if is("glow") {
+            Renderer::Glow
+        } else {
+            Renderer::Wgpu
+        }
+    } else if is("wgpu") {
+        Renderer::Wgpu
+    } else {
+        Renderer::Glow
     }
 }
 
@@ -602,13 +613,25 @@ mod tests {
     #[test]
     fn renderer_choice() {
         use std::ffi::OsStr;
-        for v in [None, Some("glow"), Some("wgpu")] {
+        // Windows: glow unless the variable says `wgpu` (T020).
+        assert_eq!(renderer(WINDOWS, None), Renderer::Glow);
+        for v in [
+            "", "glow", "GLOW", "opengl", "gl", "dx12", "wgpu2", "w gpu", "garbage",
+        ] {
             assert_eq!(
-                renderer(WINDOWS, v.map(OsStr::new)),
+                renderer(WINDOWS, Some(OsStr::new(v))),
                 Renderer::Glow,
                 "{v:?}"
             );
         }
+        for v in ["wgpu", "WGPU", " WGPU ", "\tWgpu\n"] {
+            assert_eq!(
+                renderer(WINDOWS, Some(OsStr::new(v))),
+                Renderer::Wgpu,
+                "{v:?}"
+            );
+        }
+        // macOS: unchanged (wgpu unless `glow`).
         assert_eq!(renderer(MAC_TRIAL, None), Renderer::Wgpu);
         for v in ["glow", "GLOW", " Glow "] {
             assert_eq!(
