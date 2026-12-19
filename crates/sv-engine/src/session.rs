@@ -408,25 +408,24 @@ impl core::fmt::Debug for SessionEvent {
 /// Kullanıcı metinleri (UI ve testler aynı sabitleri kullanır).
 pub mod text {
     /// Davet zaten kullanılmış.
-    pub const INVITE_USED: &str = "Bu davet kodu zaten kullanılmış. Yeni bir davet isteyin.";
+    pub const INVITE_USED: &str = "Bu davet kodu zaten kullanılmış. Yeni bir davet iste.";
     /// Davet süresi dolmuş.
-    pub const INVITE_EXPIRED: &str = "Davet kodunun süresi dolmuş. Yeni bir davet isteyin.";
+    pub const INVITE_EXPIRED: &str = "Davet kodunun süresi dolmuş. Yeni bir davet iste.";
     /// Davet host'ta artık açık değil. Süre yerelde denetlenip geçtiği için kalan nedenler
     /// kullanım ya da iptaldir (host yeniden başlaması da iptal sayılır); ayırt edilemez.
-    pub const INVITE_NOT_OPEN: &str = "Bu davet zaten kullanılmış ya da iptal edilmiş. Siz kullanmadıysanız başkası kullanmış olabilir; davet sahibine haber verin.";
+    pub const INVITE_NOT_OPEN: &str = "Bu davet zaten kullanılmış ya da iptal edilmiş. Sen kullanmadıysan başkası kullanmış olabilir; davet sahibine haber ver.";
     /// Anahtar uyuşmuyor.
     pub const KEY_MISMATCH: &str = "Karşı tarafın kimliği beklenenden farklı (anahtar uyuşmuyor). Güvenlik için bağlantı kurulmadı.";
     /// Güvenlik duvarı.
-    pub const FIREWALL: &str = "Karşı tarafa ulaşılamadı. Güvenlik duvarı engelliyor olabilir; iki tarafta da uygulamanın açık olduğundan emin olun.";
+    pub const FIREWALL: &str = "Karşı tarafa ulaşılamadı. Güvenlik duvarı engelliyor olabilir; iki tarafta da uygulamanın açık olduğundan emin ol.";
     /// Kendi davetini yapıştırdı.
-    pub const OWN_INVITE: &str = "Bu sizin kendi davetiniz. Kodu karşı tarafa gönderin.";
+    pub const OWN_INVITE: &str = "Bu senin kendi davetin. Kodu karşı tarafa gönder.";
     /// Davette denenebilir adres yok.
-    pub const NO_CANDIDATES: &str =
-        "Davet kodunda kullanılabilir adres yok. Yeni bir davet isteyin.";
+    pub const NO_CANDIDATES: &str = "Davet kodunda kullanılabilir adres yok. Yeni bir davet iste.";
     /// Eşleşmiş kimse yok.
-    pub const NOT_PAIRED: &str = "Henüz eşleşmiş kimse yok. Önce davetle eşleşin.";
+    pub const NOT_PAIRED: &str = "Henüz eşleşmiş kimse yok. Önce davetle eşleş.";
     /// Meşgul (başka işlem sürerken).
-    pub const BUSY_LOCAL: &str = "Önce süren görüşmeyi ya da odayı kapatın.";
+    pub const BUSY_LOCAL: &str = "Önce süren görüşmeyi bitir ya da daveti iptal et.";
     /// Eş SAS'ı reddetti.
     pub const PEER_REJECTED_SAS: &str =
         "Karşı taraf güvenlik kelimelerini onaylamadı. Eşleşme yapılmadı, hiçbir şey kaydedilmedi.";
@@ -439,60 +438,59 @@ pub mod text {
     pub const PROVISIONAL_CLOSED: &str =
         "Bağlantı eşleşme tamamlanmadan kapandı. Hiçbir şey kaydedilmedi.";
     /// Eşleşme kaydedilemedi.
-    pub const PIN_FAILED: &str = "Eşleşme kaydedilemedi. Bağlantı kapatıldı; yeniden deneyin.";
+    pub const PIN_FAILED: &str = "Eşleşme kaydedilemedi. Bağlantı kapatıldı; yeniden dene.";
     /// Görüşme olağan bitti.
     pub const HUNG_UP: &str = "Görüşme sona erdi.";
     /// Karşı taraf kapattı.
     pub const PEER_HUNG_UP: &str = "Karşı taraf görüşmeyi kapattı.";
     /// Karşı taraf eşleşmeyi sildi ya da kimliğini yeniledi.
-    pub const PEER_UNPAIRED: &str = "Karşı taraf eşleşmeyi sildi ya da kimliğini yeniledi. Yeniden konuşmak için yeni davetle eşleşin.";
+    pub const PEER_UNPAIRED: &str = "Karşı taraf eşleşmeyi sildi ya da kimliğini yeniledi. Yeniden konuşmak için yeni davetle eşleş.";
     /// Bağlantı koptu.
     pub const LINK_LOST: &str = "Bağlantı koptu.";
     /// Davet süresi doldu (host).
-    pub const ROOM_EXPIRED: &str = "Davetin süresi doldu; oda kapatıldı.";
+    pub const ROOM_EXPIRED: &str = "Davetin süresi doldu; davet kapatıldı.";
     /// Yeniden bağlanma penceresi doldu.
     pub const NEW_INVITE_REQUIRED: &str =
-        "Yeniden bağlanılamadı. Eşleşmiş kişiyi yeniden arayın ya da yeni davet oluşturun.";
+        "Yeniden bağlanılamadı. Eşleşmiş kişiyi yeniden ara ya da yeni davet oluştur.";
     /// Eş unutuldu.
     pub const PEER_FORGOTTEN: &str = "Eşleşme silindi.";
     /// Kimlik yenilendi.
     pub const IDENTITY_RENEWED: &str =
-        "Kimlik yenilendi ve eşleşme silindi. Geçerli olması için uygulamayı yeniden başlatın.";
+        "Kimlik yenilendi ve eşleşme silindi. Geçerli olması için uygulamayı yeniden başlat.";
     /// Kimlik yenileme bekliyor.
-    pub const RESTART_REQUIRED: &str = "Kimlik yenilendi; önce uygulamayı yeniden başlatın.";
+    pub const RESTART_REQUIRED: &str = "Kimlik yenilendi; önce uygulamayı yeniden başlat.";
     /// Kayıt okunamadı/yazılamadı.
     pub const STORE_FAILED: &str = "Kayıt dosyası okunamadı ya da yazılamadı.";
     /// İşlem bu durumda yapılamaz.
     pub const UNSUPPORTED: &str = "Bu işlem bu sürümde desteklenmiyor.";
     /// Yanıt kodu çözülemedi ya da bu davete ait değil.
-    pub const RESPONSE_INVALID: &str = "Yanıt kodu bu davete ait değil ya da hatalı kopyalanmış. Karşı taraftan yanıt kodunu yeniden isteyin.";
+    pub const RESPONSE_INVALID: &str = "Yanıt kodu bu davete ait değil ya da hatalı kopyalanmış. Karşı taraftan yanıt kodunu yeniden iste.";
     /// Yanıt kodu yalnız oda açıkken girilir.
-    pub const RESPONSE_NO_ROOM: &str =
-        "Yanıt kodu yalnız açık bir oda varken girilebilir. Önce oda açın ve davet gönderin.";
+    pub const RESPONSE_NO_ROOM: &str = "Yanıt kodu yalnız açık bir davet varken girilebilir. Önce davet kodu oluştur ve kardeşine gönder.";
     /// Yanıt kodu kabul edildi; katılımcı aranıyor.
     pub const RESPONSE_ACCEPTED: &str = "Yanıt kodu alındı; karşı taraf aranıyor.";
     /// Yanıt kodundaki adreslere ulaşılamadı; host beklemeye devam eder.
-    pub const RESPONSE_UNREACHABLE: &str = "Yanıt kodundaki adreslere ulaşılamadı. Oda açık; karşı tarafın bağlanmasını bekliyorsunuz.";
+    pub const RESPONSE_UNREACHABLE: &str = "Yanıt kodundaki adreslere ulaşılamadı. Davetin açık; karşı tarafın bağlanmasını bekliyorsun.";
     /// Katılımcı: doğrudan ulaşılamadı, yanıt kodu bekleniyor.
-    pub const WAITING_FOR_HOST: &str = "Karşı tarafa doğrudan ulaşılamadı. Yanıt kodunu karşı tarafa gönderin; o yapıştırınca bağlantı iki yönden denenir.";
+    pub const WAITING_FOR_HOST: &str = "Karşı tarafa doğrudan ulaşılamadı. Yanıt kodunu karşı tarafa gönder; o yapıştırınca bağlantı iki yönden denenir.";
     /// Ses aygıtı açılamadı.
-    pub const AUDIO_FAILED: &str = "Ses aygıtı açılamadı. Mikrofon/hoparlör bağlantısını ve Windows gizlilik ayarlarını kontrol edin.";
+    pub const AUDIO_FAILED: &str = "Ses aygıtı açılamadı. Mikrofon/hoparlör bağlantısını ve Windows gizlilik ayarlarını kontrol et.";
     /// Eş adresi bilinmiyor.
-    pub const WAITING_FOR_PEER: &str = "Karşı tarafın aramasını bekliyorsunuz. Karşı tarafın adresini biliyorsanız girip aramayı başlatabilirsiniz.";
+    pub const WAITING_FOR_PEER: &str = "Karşı tarafın aramasını bekliyorsun. Karşı tarafın adresini biliyorsan girip aramayı başlatabilirsin.";
     /// Yalnız eşleşmiş eş kabul edilir.
     pub const PROTOCOL: &str = "Karşı taraftan beklenmeyen mesaj geldi; bağlantı kapatıldı.";
     /// Elle girilen internet adresi iç ağ aralığında (uyarı; reddedilmez).
-    pub const INTERNAL_ADDRESS_WARNING: &str = "Bu bir iç ağ adresi gibi görünüyor; internet üzerinden çalışmaz. Modeminizin dış IP adresini girin.";
+    pub const INTERNAL_ADDRESS_WARNING: &str = "Bu bir iç ağ adresi gibi görünüyor; internet üzerinden çalışmaz. Modeminin dış IP adresini gir.";
     /// Adres çözümlenemedi.
-    pub const ADDRESS_INVALID: &str = "İnternet adresi anlaşılamadı. Yalnız IP adresi girin, ör. 203.0.113.7 ya da 203.0.113.7:47820 (IPv6: [2001:db8::7]:47820). Alan adı kullanılamaz.";
+    pub const ADDRESS_INVALID: &str = "İnternet adresi anlaşılamadı. Yalnız IP adresi gir, ör. 203.0.113.7 ya da 203.0.113.7:47820 (IPv6: [2001:db8::7]:47820). Alan adı kullanılamaz.";
     /// Kullanılamayan adres türü.
-    pub const ADDRESS_UNUSABLE: &str = "Bu adres kullanılamaz (yerel döngü, 0.0.0.0, yayın ya da çok noktaya yayın adresi). Modeminizin dış IP adresini girin.";
+    pub const ADDRESS_UNUSABLE: &str = "Bu adres kullanılamaz (yerel döngü, 0.0.0.0, yayın ya da çok noktaya yayın adresi). Modeminin dış IP adresini gir.";
     /// Port 0.
     pub const ADDRESS_PORT_ZERO: &str =
-        "Port 0 olamaz. Portu boş bırakın ya da 1–65535 arasında bir değer girin.";
+        "Port 0 olamaz. Portu boş bırak ya da 1–65535 arasında bir değer gir.";
     /// T016-A, katılımcı: davette yalnız ev içi (özel/bağlantı-yerel) adres var ve ilk arama
     /// ulaşamadı ([`WAITING_FOR_HOST`] yerine; bekleme sürer).
-    pub const PEER_INVITE_LAN_ONLY_WAIT: &str = "Karşı tarafın davet kodunda yalnız ev içi adres var; ayrı evlerdeyseniz doğrudan ulaşılamaz. Yanıt kodunu karşı tarafa gönderin. Olmazsa karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.";
+    pub const PEER_INVITE_LAN_ONLY_WAIT: &str = "Karşı tarafın davet kodunda yalnız ev içi adres var; ayrı evlerdeyseniz doğrudan ulaşılamaz. Yanıt kodunu karşı tarafa gönder. Olmazsa karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.";
     /// T016-A, katılımcı: aynı durumda bekleme bitti ([`FIREWALL`] yerine).
     pub const PEER_INVITE_LAN_ONLY: &str = "Karşı tarafa ulaşılamadı: davet kodunda yalnız ev içi adres var. Aynı evdeyseniz Windows güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz bu kodla bağlanılamaz; karşı taraf \"Dış adresimi otomatik bul\"u açıp yeni bir davet oluştursun.";
     /// T016-B: arayan tarafa — aranan taraf reddetti.
@@ -502,35 +500,34 @@ pub mod text {
     /// T016-B: aranan tarafa — arayan vazgeçti ya da süre doldu; hazır beklemeye dönüldü.
     pub const MISSED_CALL: &str = "Cevapsız arama";
     /// T016-B: aranan taraf "Reddet"e bastı.
-    pub const YOU_REJECTED: &str = "Aramayı reddettiniz.";
+    pub const YOU_REJECTED: &str = "Aramayı reddettin.";
     /// T016-B: arayan taraf "Vazgeç"e bastı.
     pub const CALL_CANCELLED: &str = "Arama iptal edildi.";
     /// T016-C: adres kodu çözülemedi (biçim/sağlama/uzunluk).
-    pub const ADDRESS_CODE_INVALID: &str = "Adres kodu anlaşılamadı ya da hatalı kopyalanmış. Karşı taraftan yeni bir adres kodu isteyin.";
+    pub const ADDRESS_CODE_INVALID: &str = "Adres kodu anlaşılamadı ya da hatalı kopyalanmış. Karşı taraftan yeni bir adres kodu iste.";
     /// T016-C: adres kodu alanına davet kodu yapıştırıldı.
-    pub const ADDRESS_CODE_IS_INVITE: &str = "Bu bir davet kodu, adres kodu değil. Davet kodunu \"Davet koduyla katıl\" alanına yapıştırın.";
+    pub const ADDRESS_CODE_IS_INVITE: &str = "Bu bir davet kodu, adres kodu değil. Davet kodunu \"Bana davet geldi\" adımındaki kutuya yapıştır.";
     /// T016-C: adres kodu alanına yanıt kodu yapıştırıldı.
-    pub const ADDRESS_CODE_IS_RESPONSE: &str = "Bu bir yanıt kodu, adres kodu değil. Yanıt kodu, oda açıkken \"Yanıt kodunu gir\" alanına yapıştırılır.";
+    pub const ADDRESS_CODE_IS_RESPONSE: &str = "Bu bir yanıt kodu, adres kodu değil. Yanıt kodu, davetin açıkken \"Yanıt kodunu yapıştır\" düğmesiyle girilir.";
     /// T016-C: davet ya da yanıt kodu alanına adres kodu yapıştırıldı.
-    pub const ADDRESS_CODE_WRONG_FIELD: &str = "Bu bir adres kodu, davet ya da yanıt kodu değil. Adres kodunu \"Eşleşmiş kardeşini davetsiz ara\" bölümündeki adres kodu alanına yapıştırın.";
+    pub const ADDRESS_CODE_WRONG_FIELD: &str = "Bu bir adres kodu, davet ya da yanıt kodu değil. Adres kodunu \"Arama ulaşmıyor mu?\" bölümündeki adres kodu kutusuna yapıştır.";
     /// T016-C: kullanıcı kendi adres kodunu yapıştırdı.
-    pub const ADDRESS_CODE_OWN: &str =
-        "Bu sizin kendi adres kodunuz. Kodu eşleştiğiniz kişiye gönderin.";
+    pub const ADDRESS_CODE_OWN: &str = "Bu senin kendi adres kodun. Kodu eşleştiğin kişiye gönder.";
     /// T016-C: koddaki adreslerin hiçbiri kullanılamaz (süzgeçten geçen yok).
     pub const ADDRESS_CODE_NO_USABLE: &str =
-        "Adres kodunda kullanılabilir adres yok. Karşı taraftan yeni bir adres kodu isteyin.";
+        "Adres kodunda kullanılabilir adres yok. Karşı taraftan yeni bir adres kodu iste.";
     /// T016-C: adres kodu kabul edildi (sonraki aramada denenecek).
-    pub const ADDRESS_CODE_ACCEPTED: &str = "Adres kodu alındı. Şimdi \"Ara\"ya basın: koddaki adresler yalnız bu aramada (10 dakika içinde) denenir.";
+    pub const ADDRESS_CODE_ACCEPTED: &str = "Adres kodu alındı. Şimdi \"Ara\"ya bas: koddaki adresler yalnız bu aramada (10 dakika içinde) denenir.";
     /// T016-C: kendi adres kodumuzda yalnız ev içi adres var ve STUN kullanılmadı.
-    pub const ADDRESS_CODE_LAN_ONLY: &str = "Adres kodunuzda yalnız ev içi adres var; ayrı evlerdeyseniz işe yaramaz. \"Dış adresimi otomatik bul\"u açıp kodu yeniden oluşturun.";
+    pub const ADDRESS_CODE_LAN_ONLY: &str = "Adres kodunda yalnız ev içi adres var; ayrı evlerdeyseniz işe yaramaz. Ayarlar → Bağlantı'da \"Dış adresimi otomatik bul\"u açıp kodu yeniden oluştur.";
     /// T016-C: STUN açık ama dış adres bulunamadı.
-    pub const ADDRESS_CODE_STUN_FAILED: &str = "Dış adresiniz bulunamadı; adres kodunda yalnız bu bilgisayarın yerel adresleri var. Biraz sonra kodu yeniden oluşturmayı deneyin.";
+    pub const ADDRESS_CODE_STUN_FAILED: &str = "Dış adresin bulunamadı; adres kodunda yalnız bu bilgisayarın yerel adresleri var. Biraz sonra kodu yeniden oluşturmayı dene.";
     /// T016-C: adres kodu üretilemedi.
     pub const ADDRESS_CODE_FAILED: &str =
         "Adres kodu oluşturulamadı: bu bilgisayarın ağ adresi bulunamadı.";
     /// T016-A, host: yanıt kodunda yalnız ev içi adres var ve ulaşılamadı
     /// ([`RESPONSE_UNREACHABLE`] yerine; oda açık kalır).
-    pub const RESPONSE_LAN_ONLY: &str = "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Oda açık. Aynı evdeyseniz Windows güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.";
+    pub const RESPONSE_LAN_ONLY: &str = "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Davetin açık. Aynı evdeyseniz Windows güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.";
 
     /// T019: every text above, so the app's translation table can be checked against it
     /// (the texts stay the stable keys; the engine knows no language). Completeness is checked

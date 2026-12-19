@@ -281,7 +281,7 @@ mod tests {
     fn address_code_texts() {
         assert_eq!(
             ADDRESS_CODE_HINT.tr,
-            "Eşleştiğiniz kişiye ulaşılamıyorsa (ör. modemin dış adresi değiştiyse) bir taraf \
+            "Eşleştiğin kişiye ulaşılamıyorsa (ör. modemin dış adresi değiştiyse) bir taraf \
              adres kodu oluşturup diğerine gönderir. Kod yalnız adres içerir; kimliği yine \
              kayıtlı anahtar doğrular."
         );

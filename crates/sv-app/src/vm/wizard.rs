@@ -86,8 +86,13 @@ impl Wizard {
         };
     }
 
-    /// The consent question was answered (either way; the app applies a "yes").
-    pub const fn consent_answered(&mut self) {
+    /// The consent question was answered; the app applied a "yes" first. `enabled`: the
+    /// address lookup is on now. A "yes" that could not be applied (e.g. the server in
+    /// Settings → Advanced is not valid) keeps the question on screen (T017 follow-up LOW-1).
+    pub const fn consent_answered(&mut self, yes: bool, enabled: bool) {
+        if yes && !enabled {
+            return;
+        }
         if let Stage::Consent(r) = self.stage {
             self.stage = Stage::Steps(r);
         }
@@ -396,7 +401,13 @@ mod tests {
         assert_eq!(x.stage(), Stage::Steps(Role::Invite));
         w.place(Place::Apart, false);
         assert_eq!(w.stage(), Stage::Consent(Role::Invite));
-        w.consent_answered();
+        // A "yes" that did not turn the lookup on stays on the question.
+        w.consent_answered(true, false);
+        assert_eq!(w.stage(), Stage::Consent(Role::Invite));
+        let mut no = w;
+        no.consent_answered(false, false);
+        assert_eq!(no.stage(), Stage::Steps(Role::Invite));
+        w.consent_answered(true, true);
         assert_eq!(w.stage(), Stage::Steps(Role::Invite));
         // Back: steps → question → role choice → closed.
         w.back();
@@ -418,11 +429,11 @@ mod tests {
         let mut c = Wizard::default();
         c.place(Place::Apart, false);
         assert_eq!(c.stage(), Stage::Closed);
-        c.consent_answered();
+        c.consent_answered(true, true);
         assert_eq!(c.stage(), Stage::Closed);
         c.open();
         assert_eq!(c.stage(), Stage::ChooseRole);
-        c.consent_answered();
+        c.consent_answered(false, false);
         assert_eq!(c.stage(), Stage::ChooseRole);
         c.close();
         assert_eq!(c.stage(), Stage::Closed);
@@ -613,6 +624,27 @@ mod tests {
                 screen(&input(s, Pairing::Yes, Stage::Steps(Role::Join))),
                 Screen::Step(Role::Join, StepView::JoinPaste)
             );
+        }
+        // T017 follow-up LOW-7: a question stage (Place / Consent) is not a role; the engine
+        // state still decides (the inviting side for an open room, otherwise no wizard step).
+        for stage in [
+            Stage::ChooseRole,
+            Stage::Place(Role::Join),
+            Stage::Place(Role::Invite),
+            Stage::Consent(Role::Join),
+            Stage::Consent(Role::Invite),
+        ] {
+            for p in [Pairing::Yes, Pairing::No, Pairing::Unknown] {
+                let i = |s| screen(&input(s, p, stage));
+                assert_eq!(
+                    i(S::Listening),
+                    Screen::Step(Role::Invite, StepView::InvitePreparing),
+                    "{stage:?}"
+                );
+                assert_eq!(i(S::Connecting), Screen::Connecting, "{stage:?}");
+                assert_eq!(i(S::Authenticating), Screen::Connecting, "{stage:?}");
+                assert_eq!(i(S::ConnectedProvisional), Screen::Words, "{stage:?}");
+            }
         }
         // Connecting: the wizard's step 2, or (no wizard) a paired call.
         for s in [S::Connecting, S::Authenticating] {

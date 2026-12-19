@@ -204,6 +204,20 @@ pub fn stun_server_text(net: &sv_core::settings::NetworkSettings) -> String {
         .unwrap_or_else(|| String::from(sv_net::discovery::stun::DEFAULT_STUN_SERVER))
 }
 
+/// The server named in the consent texts (`{server}`, T017 follow-up MEDIUM-1): with the
+/// consent on, the server really asked (the saved one); otherwise the one ticking the box
+/// would save — the server field, or the default when it is empty.
+pub fn consent_server(net: &sv_core::settings::NetworkSettings, field: &str) -> String {
+    stun_consent(net).unwrap_or_else(|| {
+        let f = field.trim();
+        if f.is_empty() {
+            String::from(sv_net::discovery::stun::DEFAULT_STUN_SERVER)
+        } else {
+            f.to_owned()
+        }
+    })
+}
+
 /// Records the user's STUN choice in the settings (T016-A). Ticking validates the server text
 /// (empty = the suggested default) and stores the consent with the normalised server; an invalid
 /// server stores nothing and returns [`STUN_SERVER_INVALID`]. Unticking withdraws the consent
@@ -410,7 +424,7 @@ mod tests {
             load_warning(LoadNote::NsModeReset).map(|t| t.tr),
             Some(
                 "Kayıtlı gürültü azaltma ayarı tanınmadı; Hafif kullanılıyor. Ayarlar'dan \
-                 yeniden seçebilirsiniz."
+                 yeniden seçebilirsin."
             )
         );
         assert_ne!(
@@ -430,7 +444,7 @@ mod tests {
             LoadNote::Unreadable,
         ] {
             let w = load_warning(n).unwrap();
-            assert!(w.tr.contains("mikrofonunuz sürekli açık"), "{n:?}");
+            assert!(w.tr.contains("mikrofonun sürekli açık"), "{n:?}");
             assert!(w.en.contains("your microphone is always on"), "{n:?}");
         }
         assert!(save_blocked(true).is_some());
@@ -461,7 +475,7 @@ mod tests {
         assert!(f.settings.network.stun_server.is_none());
         assert_eq!(stun_consent(&f.settings.network), None);
         assert!(STUN_CONSENT.tr.contains("kaydedilir"));
-        assert!(STUN_CONSENT.tr.contains("geri alabilirsiniz"));
+        assert!(STUN_CONSENT.tr.contains("geri alabilirsin"));
         assert!(!STUN_CONSENT.tr.contains("kaydedilmez"));
     }
 
@@ -485,7 +499,7 @@ mod tests {
             "kabul etmeden ses başlamaz",
             "ikinizin de",
             "Dış adresimi otomatik bul",
-            "bağlantınız değiştiğinde",
+            "bağlantın değiştiğinde",
         ] {
             assert!(STANDBY_EXPLAIN.tr.contains(needle), "{needle}");
         }
@@ -508,7 +522,7 @@ mod tests {
         ] {
             assert!(STANDBY_EXPLAIN_MAC.tr.contains(needle), "{needle}");
         }
-        for gone in ["bağlantınız değiştiğinde", "uykudan", "Windows"] {
+        for gone in ["bağlantın değiştiğinde", "uykudan", "Windows"] {
             assert!(!STANDBY_EXPLAIN_MAC.tr.contains(gone), "{gone}");
         }
         for gone in ["network or connection changes", "sleep", "Windows"] {
@@ -531,10 +545,12 @@ mod tests {
     fn stun_consent_names_standby_queries_per_platform() {
         use super::super::caps::{MAC_TRIAL, WINDOWS, pick};
         use super::super::i18n::{CONSENT_BODY, CONSENT_BODY_MAC, STUN_CONSENT_MAC};
-        const OLD_TR: &str = "Açarsanız oda açarken, davete katılırken, kardeşinizi ararken \
-ya da adres kodu oluştururken bu sunucuya tek bir istek gönderilir. Sunucu yalnız dış IP \
-adresinizi ve zamanı görür; ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak \
-istediğiniz zaman geri alabilirsiniz.";
+        // T017 follow-up: informal address ("sen"), the invite-code wording and the server
+        // named by `{server}` (the Settings line shows the server the box would use).
+        const OLD_TR: &str = "Açarsan davet kodu oluştururken, davete katılırken, kardeşini \
+ararken ya da adres kodu oluştururken {server} sunucusuna tek bir istek gönderilir. Sunucu \
+yalnız dış IP adresini ve zamanı görür; ses oradan geçmez. Seçimin kaydedilir; kutuyu \
+kaldırarak istediğin zaman geri alabilirsin.";
         // T019-D5: every consent text, both languages, both platforms, names the address code.
         for x in [
             STUN_CONSENT,
@@ -551,19 +567,25 @@ istediğiniz zaman geri alabilirsiniz.";
                 x.en
             );
         }
-        for x in [CONSENT_BODY, CONSENT_BODY_MAC] {
+        // MEDIUM-1: the Settings consent names the server too.
+        for x in [
+            CONSENT_BODY,
+            CONSENT_BODY_MAC,
+            STUN_CONSENT,
+            STUN_CONSENT_MAC,
+        ] {
             assert!(x.tr.contains("{server}") && x.en.contains("{server}"));
         }
         assert!(CONSENT_BODY.en.contains("network or connection changes"));
         assert!(!CONSENT_BODY_MAC.en.contains("network"));
-        assert!(!CONSENT_BODY_MAC.tr.contains("ağınız"));
+        assert!(!CONSENT_BODY_MAC.tr.contains("ağın"));
         assert_eq!(pick(WINDOWS, CONSENT_BODY, CONSENT_BODY_MAC), CONSENT_BODY);
         assert_eq!(
             pick(MAC_TRIAL, CONSENT_BODY, CONSENT_BODY_MAC),
             CONSENT_BODY_MAC
         );
-        let win_added = " 'Hazır bekle' de açıksa, hazır beklemeye başlarken ve ağınız ya da \
-bağlantınız değiştiğinde de birer istek gönderilir.";
+        let win_added = " 'Hazır bekle' de açıksa, hazır beklemeye başlarken ve ağın ya da \
+bağlantın değiştiğinde de birer istek gönderilir.";
         let mac_added = " 'Hazır bekle' de açıksa, hazır beklemeye başlarken de bir istek \
 gönderilir.";
         assert_eq!(STUN_CONSENT.tr.replace(win_added, ""), OLD_TR);
@@ -572,7 +594,7 @@ gönderilir.";
         assert!(STUN_CONSENT_MAC.en.contains("'Stay ready for calls'"));
         assert!(STUN_CONSENT.en.contains("network or connection changes"));
         assert!(!STUN_CONSENT_MAC.en.contains("network"));
-        assert!(!STUN_CONSENT_MAC.tr.contains("ağınız"));
+        assert!(!STUN_CONSENT_MAC.tr.contains("ağın"));
         assert_eq!(pick(WINDOWS, STUN_CONSENT, STUN_CONSENT_MAC), STUN_CONSENT);
         assert_eq!(
             pick(MAC_TRIAL, STUN_CONSENT, STUN_CONSENT_MAC),
@@ -582,6 +604,24 @@ gönderilir.";
             assert!(x.en.contains("address-finding server (STUN)"), "{}", x.en);
             assert!(!x.en.contains("that server"), "{}", x.en);
         }
+    }
+
+    #[test]
+    fn consent_names_the_server_the_box_would_use() {
+        use sv_net::discovery::stun::DEFAULT_STUN_SERVER;
+        let mut net = SettingsFile::default().settings.network;
+        assert_eq!(consent_server(&net, ""), DEFAULT_STUN_SERVER);
+        assert_eq!(consent_server(&net, "   "), DEFAULT_STUN_SERVER);
+        assert_eq!(
+            consent_server(&net, " stun.example.org:3478 "),
+            "stun.example.org:3478"
+        );
+        // Consent on: the saved server, not a half-typed field.
+        assert_eq!(
+            record_stun_choice(&mut net, true, "stun.example.org:3478"),
+            Ok(true)
+        );
+        assert_eq!(consent_server(&net, "stun.oth"), "stun.example.org:3478");
     }
 
     #[test]
@@ -804,7 +844,7 @@ gönderilir.";
         assert!(
             AUTOSTART_CHANGE_FAILED
                 .tr
-                .contains("yeniden deneyebilirsiniz")
+                .contains("yeniden deneyebilirsin")
         );
     }
 }

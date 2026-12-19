@@ -905,11 +905,11 @@ pub fn build_receiver_report(
 pub fn describe_net_error(e: &NetError) -> &'static str {
     match e {
         NetError::Crypto | NetError::Config => {
-            "Bağlantı ayarlarında bir sorun var. Uygulamayı yeniden başlatmayı deneyin."
+            "Bağlantı ayarlarında bir sorun var. Uygulamayı yeniden başlatmayı dene."
         }
-        NetError::Io(_) => "Ağ bağlantısı kullanılamıyor. İnternet bağlantınızı kontrol edin.",
+        NetError::Io(_) => "Ağ bağlantısı kullanılamıyor. İnternet bağlantını kontrol et.",
         NetError::ConnectFailed | NetError::Timeout => {
-            "Karşı tarafa ulaşılamadı. Uygulamanın açık olduğundan ve internetin çalıştığından emin olun; güvenlik duvarı engelliyor olabilir."
+            "Karşı tarafa ulaşılamadı. Uygulamanın açık olduğundan ve internetin çalıştığından emin ol; güvenlik duvarı engelliyor olabilir."
         }
         NetError::Closed(_) | NetError::EndpointClosed => "Bağlantı kapandı.",
         NetError::Wire(_) | NetError::ProtocolViolation => {
@@ -919,24 +919,22 @@ pub fn describe_net_error(e: &NetError) -> &'static str {
             "İki uygulamanın sürümü uyumsuz. İkiniz de güncel sürümü kullanın."
         }
         NetError::AuthRejected(AuthResultCode::InviteAlreadyUsed) => {
-            "Bu davet kodu zaten kullanılmış. Yeni bir davet isteyin."
+            "Bu davet kodu zaten kullanılmış. Yeni bir davet iste."
         }
         NetError::AuthRejected(AuthResultCode::InviteExpired) | NetError::InviteExpired => {
-            "Davet kodunun süresi dolmuş. Yeni bir davet isteyin."
+            "Davet kodunun süresi dolmuş. Yeni bir davet iste."
         }
         NetError::AuthRejected(AuthResultCode::InviteRevoked) => {
-            "Bu davet artık geçerli değil. Yeni bir davet isteyin."
+            "Bu davet artık geçerli değil. Yeni bir davet iste."
         }
         NetError::AuthRejected(AuthResultCode::Busy) => {
-            "Karşı taraf şu anda başka bir görüşmede. Biraz sonra yeniden deneyin."
+            "Karşı taraf şu anda başka bir görüşmede. Biraz sonra yeniden dene."
         }
         NetError::AuthRejected(AuthResultCode::AuthFailed | AuthResultCode::Accepted)
         | NetError::RejectedByPeer => {
-            "Karşı taraf bağlantıyı kabul etmedi. Davet kodunu kontrol edin."
+            "Karşı taraf bağlantıyı kabul etmedi. Davet kodunu kontrol et."
         }
-        NetError::InvalidInvite => {
-            "Davet kodu geçersiz. Kodu eksiksiz kopyaladığınızdan emin olun."
-        }
+        NetError::InvalidInvite => "Davet kodu geçersiz. Kodu eksiksiz kopyaladığından emin ol.",
         NetError::PeerKeyMismatch => {
             "Karşı tarafın kimliği beklenenden farklı. Güvenlik için bağlantı kurulmadı."
         }

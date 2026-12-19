@@ -224,7 +224,7 @@ mod tests {
         assert!(PRIVACY_NOTE.tr.contains("diske"));
         assert!(PRIVACY_NOTE.en.contains("nothing is recorded"));
         assert!(LOOPBACK_HINT.tr.contains("kulaklık"));
-        assert!(AB_HINT.tr.contains("ayarınız değişmez"));
+        assert!(AB_HINT.tr.contains("ayarın değişmez"));
         for p in [
             MicTestPhase::Starting,
             MicTestPhase::Running,
@@ -249,7 +249,7 @@ mod tests {
         assert!(!CAPTURE_FAILED_MAC.en.contains("Windows"));
         assert!(CAPTURE_FAILED_MAC.tr.contains("Sistem Ayarları"));
         assert!(CAPTURE_FAILED_MAC.tr.contains("İzin Ver"));
-        assert!(CAPTURE_FAILED_MAC.tr.contains("yeniden deneyin"));
+        assert!(CAPTURE_FAILED_MAC.tr.contains("yeniden dene"));
         assert!(CAPTURE_FAILED_MAC.en.contains("System Settings"));
     }
 
