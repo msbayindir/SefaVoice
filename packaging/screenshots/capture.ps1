@@ -37,8 +37,8 @@ param(
     [Parameter(Mandatory = $true)] [string] $Exe,
     [Parameter(Mandatory = $true)] [string] $OutDir,
     [string[]] $Languages = @('Tr', 'En'),
-    # Passed to the child as SEFAVOICE_RENDERER when not empty. NOTE: the Windows build
-    # ignores it today (sv-app/src/vm/caps.rs `renderer`: Windows is always glow).
+    # Passed to the child as SEFAVOICE_RENDERER when not empty. The Windows build uses wgpu
+    # only for `wgpu`; any other value keeps glow (sv-app/src/vm/caps.rs `renderer`, T020).
     [string] $RendererEnv = '',
     [int] $WindowTimeoutSec = 90
 )
@@ -573,12 +573,13 @@ function Stop-OurApp([System.Diagnostics.Process] $proc) {
     }
 }
 
-function Copy-AppLog([string] $dataDir, [string] $lang) {
+function Copy-AppLog([string] $dataDir, [string] $lang, [bool] $windowSeen = $true) {
     $logs = Join-Path $dataDir 'logs'
     if (-not (Test-Path -LiteralPath $logs)) { Log "  no app log folder in the throwaway profile"; return }
     $dest = Join-Path $OutDir "applog-$lang"
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     Get-ChildItem -LiteralPath $logs -File | ForEach-Object {
+        $file = $_
         Copy-Item -LiteralPath $_.FullName -Destination $dest
         Log "  app log copied: applog-$lang/$($_.Name) ($($_.Length) bytes)"
         Get-Content -LiteralPath $_.FullName -ErrorAction SilentlyContinue |
@@ -587,6 +588,19 @@ function Copy-AppLog([string] $dataDir, [string] $lang) {
                 Log "  app log: $_"
                 if ($_ -match '(?i)ui failed|opengl') { Write-Host "::error title=app window::$_" }
             }
+        # The integrator can read job logs but not artifacts: when the window never appeared,
+        # echo a short app log whole (the app's own logs redact secrets and addresses).
+        if (-not $windowSeen) {
+            $f = $file
+            $lines = @(Get-Content -LiteralPath $f.FullName -ErrorAction SilentlyContinue)
+            if ($lines.Count -lt 200) {
+                Write-Host "=====BEGIN-APPLOG applog-$lang/$($f.Name) $($lines.Count) lines====="
+                $lines | ForEach-Object { Write-Host $_ }
+                Write-Host "=====END-APPLOG applog-$lang/$($f.Name)====="
+            } else {
+                Log "  app log applog-$lang/$($f.Name) has $($lines.Count) lines (>= 200): not echoed"
+            }
+        }
     }
 }
 
@@ -618,7 +632,7 @@ foreach ($lang in $Languages) {
     $psi.WorkingDirectory = $profileRoot
     $psi.UseShellExecute = $false
     $psi.Environment['APPDATA'] = $roaming
-    if ($RendererEnv) { $psi.Environment['SEFAVOICE_RENDERER'] = $RendererEnv; Log "  SEFAVOICE_RENDERER=$RendererEnv (ignored by the Windows build today)" }
+    if ($RendererEnv) { $psi.Environment['SEFAVOICE_RENDERER'] = $RendererEnv; Log "  SEFAVOICE_RENDERER=$RendererEnv (Windows: wgpu only for 'wgpu', else glow)" }
     $proc = $null
     $hwnd = [IntPtr]::Zero
     try {
@@ -713,7 +727,7 @@ foreach ($lang in $Languages) {
     } finally {
         Stop-OurApp $proc
         Start-Sleep -Milliseconds 1500
-        Copy-AppLog $dataDir $tag
+        Copy-AppLog $dataDir $tag ($hwnd -ne [IntPtr]::Zero)
     }
 }
 
@@ -732,6 +746,24 @@ if ($env:GITHUB_STEP_SUMMARY) {
     $summary += $script:Saved | ForEach-Object { "- $_" }
     if ($windowMissing -gt 0) { $summary += '', "**The window did not appear in $windowMissing pass(es)**; see capture-log.txt and applog-*/." }
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summary -join "`n") -Encoding utf8
+}
+
+# The integrator can read job logs but not artifacts: print the window PNGs into the log as
+# base64 (the diagnostic full-screen ones only when no window PNG exists). capture-log.txt is
+# already in the job log line by line (Log writes every line with Write-Host).
+$dump = @($script:Saved | Where-Object { $_ -notlike 'diag-*' })
+if ($dump.Count -eq 0) { $dump = @($script:Saved) }
+foreach ($name in $dump) {
+    $path = Join-Path $OutDir $name
+    if (-not (Test-Path -LiteralPath $path)) { Warn "$name : not found for the log dump"; continue }
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $b64 = [Convert]::ToBase64String($bytes)
+    Write-Host "=====BEGIN-PNG $name $($bytes.Length) $sha====="
+    for ($i = 0; $i -lt $b64.Length; $i += 4000) {
+        Write-Host $b64.Substring($i, [math]::Min(4000, $b64.Length - $i))
+    }
+    Write-Host "=====END-PNG $name====="
 }
 
 if ($windowMissing -gt 0) { Fail "window never appeared in $windowMissing of $($Languages.Count) pass(es)"; exit 1 }

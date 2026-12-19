@@ -3248,6 +3248,7 @@ mod tests {
         "macos",
         "SEFAVOICE_RENDERER",
         "glow",
+        "wgpu",
         // `fill` placeholder names.
         "name",
         "rate",

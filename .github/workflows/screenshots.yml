@@ -73,10 +73,13 @@ jobs:
       - name: cargo build --release --locked -p sv-app (--offline)
         run: cargo build --release --locked --offline -p sv-app
 
+      # T020 step 2: the hosted runner has no OpenGL 2.0, so the default glow renderer opens no
+      # window (spikes/s3-gui-tray/RESULT.md). The script sets SEFAVOICE_RENDERER=wgpu for the
+      # app only (not a user setting; without it the Windows build stays on glow).
       - name: Capture screenshots (packaging/screenshots/capture.ps1)
         shell: pwsh
         run: |
-          ./packaging/screenshots/capture.ps1 -Exe target/release/sefavoice.exe -OutDir $env:SHOTS_DIR
+          ./packaging/screenshots/capture.ps1 -Exe target/release/sefavoice.exe -OutDir $env:SHOTS_DIR -RendererEnv wgpu
 
       - name: Upload screenshots and log
         if: always()

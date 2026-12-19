@@ -221,9 +221,9 @@ mod desktop {
         cfg
     }
 
-    /// Çizici: Windows'ta her zaman glow (T013'teki gibi; `SEFAVOICE_RENDERER` okunur ama
-    /// yok sayılır), macOS'ta wgpu (Metal), `SEFAVOICE_RENDERER=glow` ise glow
-    /// ([`crate::vm::caps::renderer`]).
+    /// Çizici: Windows'ta glow (T013'teki gibi), yalnız `SEFAVOICE_RENDERER=wgpu` ise wgpu
+    /// (T020: OpenGL 2.0'sız ekran görüntüsü koşucusu); macOS'ta wgpu (Metal),
+    /// `SEFAVOICE_RENDERER=glow` ise glow ([`crate::vm::caps::renderer`]).
     fn renderer() -> eframe::Renderer {
         use crate::vm::caps;
         let env = std::env::var_os(caps::RENDERER_ENV);
@@ -302,8 +302,10 @@ mod desktop {
         if !settings.platform.adaptive_network {
             tracing::info!("app: adaptive network behaviour off (settings file)");
         }
+        let renderer = renderer();
+        tracing::info!(?renderer, "app: renderer");
         let options = eframe::NativeOptions {
-            renderer: renderer(),
+            renderer,
             viewport: egui::ViewportBuilder::default()
                 .with_title("SefaVoice")
                 .with_inner_size(crate::vm::look::WINDOW_SIZE)
