@@ -38,7 +38,10 @@ Dinleyen bir tap, sistemdeki **bütün** tuş basışlarını görür. Kod şunl
 - Mutasyon örnekleri; gizlilik garantileri için kod okuma kanıtı.
 
 ## Elle test (kullanıcı, M1 — T018-GC; otomatik doğrulanamaz)
-İlk izin istemi ve "izin ver, kapat-aç" akışı; yeni sürüm kurunca iznin durumu; tuşla, değiştirici tuşla (ör. sağ Option) ve fare yan tuşuyla bas-konuş — başka uygulama ve tam ekran oyun öndeyken; oyun tuşu hâlâ görüyor mu; ekran kilidi/kullanıcı değişiminde bırakıyor mu; pencere arkadayken gecikme hissediliyor mu (App Nap — DOĞRULANMADI; gerekirse ayrı düzeltme).
+İlk izin istemi ve "izin ver, kapat-aç" akışı; yeni sürüm kurunca iznin durumu; tuşla, değiştirici tuşla (ör. sağ Option) ve fare yan tuşuyla bas-konuş — başka uygulama ve tam ekran oyun öndeyken; oyun tuşu hâlâ görüyor mu; ekran kilidi/kullanıcı değişiminde bırakıyor mu; pencere arkadayken gecikme hissediliyor mu (App Nap — DOĞRULANMADI; gerekirse ayrı düzeltme). **İnceleme 1 ekleri:** başka uygulamada parola alanı açıkken bas-konuş; uygulama açıkken izni Sistem Ayarları'ndan geri alma (işlemci kullanımı ve uyarı); genel Shift/Control/Option atamasında "bir yanı bırak, sonra ötekini" sırası; Command, Caps Lock ve Insert atanmak istenince doğru ret metni.
+
+## Ek tur (2026-12-19, inceleme 1 sonrası)
+T018-O1 ve T018-D1…D8 ([REVIEW](../REVIEW.md)). Yetkili dosyalar yukarıdakilerle aynı; ek olarak `packaging/macos/build-app.sh` içinde **yalnız** mikrofon izni metni ("sesinizi" → "sesini") — entegratör onayı.
 
 ## DOĞRULANMADI (araştırmada yerelde doğrulanamayanlar)
 Hangi yöntemin hangi macOS iznini istediği; izin isteminin tam davranışı ve yeniden başlatma gereği; imzasız derleme değişince iznin durumu; parola alanlarında (Secure Event Input) ve tam ekran oyunlarda olay teslimi; Mac tuş kodu değerleri ve fare düğme numaraları (tablo gerçek cihazda sınanacak); `key_state` okumasının izin isteyip istemediği; arka planda arayüz iş parçacığının yavaşlatılması.

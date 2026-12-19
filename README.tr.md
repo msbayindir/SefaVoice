@@ -80,7 +80,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 
 İki kişi de aynı derlemeyi kullanmalı.
 
-**macOS deneme sürümü (Apple Silicon):** CI koşuları ayrıca `sefavoice-macos-arm64-trial` çıktısını üretir: macOS 14.2 ve sonrası için imzasız (ad-hoc imzalı) bir `SefaVoice.app` ve Gatekeeper adımlarını anlatan `BENIOKU.txt`. Bas-konuş, genel kısayollar, tepsi simgesi ve bilgisayarla başlatma yoktur. Gerçek bir M1 Mac'te şimdilik yalnızca mikrofon testi ve ilk gerçek görüşme için kullanıldı; elle test listesinin kalanı açık. Mac–Windows görüşmesi için iki çıktıyı da aynı koşudan alın. Ayrıntı: [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
+**macOS deneme sürümü (Apple Silicon):** CI koşuları ayrıca `sefavoice-macos-arm64-trial` çıktısını üretir: macOS 14.2 ve sonrası için imzasız (ad-hoc imzalı) bir `SefaVoice.app` ve Gatekeeper adımlarını anlatan `BENIOKU.txt`. Bas-konuş ve kısayol tuşları yalnız dinleyen bir olay dinleyicisiyle vardır (macOS "Girdi İzleme" izni gerekir, yalnız düğmeye basınca istenir; yazıldı ve CI'da derlendi ama **henüz gerçek bir Mac'te denenmedi**); tepsi simgesi ve bilgisayarla başlatma yoktur. Gerçek bir M1 Mac'te şimdilik yalnızca mikrofon testi ve ilk gerçek görüşme için kullanıldı; elle test listesinin kalanı açık. Mac–Windows görüşmesi için iki çıktıyı da aynı koşudan alın. Ayrıntı: [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
 
 ## 🛠️ Kaynaktan derleme
 

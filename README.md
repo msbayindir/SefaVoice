@@ -80,7 +80,7 @@ Pre-release builds are produced by CI: open the latest green **ci** run under [A
 
 Both people must use the same build.
 
-**macOS trial (Apple Silicon):** CI runs also produce `sefavoice-macos-arm64-trial`, an unsigned (ad-hoc signed) `SefaVoice.app` for macOS 14.2 or later, with a Turkish read-me covering the Gatekeeper steps. It has no push-to-talk, global hotkeys, tray icon or start-at-login. On a real M1 Mac it has so far been used for the microphone test and the first real call only; the rest of its manual checklist is open. For a Mac–Windows call, take both artifacts from the same run. See [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
+**macOS trial (Apple Silicon):** CI runs also produce `sefavoice-macos-arm64-trial`, an unsigned (ad-hoc signed) `SefaVoice.app` for macOS 14.2 or later, with a Turkish read-me covering the Gatekeeper steps. It has push-to-talk and shortcut keys through a listen-only event tap (needs the macOS "Input Monitoring" permission, asked only when you press the button; written and CI-compiled but **not yet tried on a real Mac**), and no tray icon or start-at-login. On a real M1 Mac it has so far been used for the microphone test and the first real call only; the rest of its manual checklist is open. For a Mac–Windows call, take both artifacts from the same run. See [ADR-011](docs/adr/ADR-011-macos-deneme-surumu.md).
 
 ## 🛠️ Build from source
 

@@ -1042,3 +1042,26 @@ Kritik/yüksek/orta açık bulgu yok; 4 düşük. Motorda yalnız metin değişt
 | T017-D11 | DÜŞÜK | "sen" denetleyicisi boşluklu: emir kipleri sabit 33 kelimelik liste (olumsuz "-mayın/-meyin" yok), izinli kelimeler her metinde geçerli, öz-sınamada kalın ünlülü örnek yok, `BENIOKU` dosyaları taranmıyor. Koddaki metinlerde kalan "siz" yok (incelemecinin taraması). | T018 turunda. |
 | T017-D12 | DÜŞÜK | `address_input_text` testinde `Unusable` eşlemesi sabitlenmemiş; bir belge yorumu yanlış testin üstünde kaldı. | T018 turunda. |
 | T017-D13 | DÜŞÜK | "Yalnız Gelişmiş'te" kaynak denetimi dört motor metninden yalnız birini arıyor; arayüz etiketlerini anan motor metinleri ile etiketler arasında bağ testi yok. | T018 turunda. |
+
+## T018 — macOS bas-konuş (yalnız dinleyen `CGEventTap`)
+
+### Uygulama (2026-12-19) — `0267816` (birleştirme `679bc9f`)
+Yazar raporu: Linux'ta fmt/check/clippy temiz, 1082 test geçti (2 koşu), Windows ve macOS hedeflerine çapraz clippy temiz, deny/audit çevrimdışı tamam. **macOS'ta hiçbir şey ÇALIŞTIRILMADI**; tuş kodları, izin akışı ve olay teslimi DOĞRULANMADI. `Cargo.lock`: yeni paket yok, yalnız `sv-platform` üzerinde iki kenar. T017-D10…D13 bu turda kapatıldı.
+
+### İnceleme 1 (2026-12-19, yazardan ayrı `sv-reviewer`): ACCEPT
+Kritik/yüksek bulgu yok. Denetçi koşuları: Linux 1082 geçti ×2, fmt/check/clippy/release temiz, Windows ve macOS (`sv-platform`) çapraz clippy temiz, deny/audit çevrimdışı tamam. 32 mutanttan 29'u yakalandı (sağ kalan 3: T018-D2 ve D3). CI 50513963181 (`679bc9f`): supply-chain yeşil; Windows 1099/0, dört çağrı adımı 2/2 CLEAN, paket üretildi; macOS 1091/0 — **Mac `sv-app` kodu ilk kez gerçekten derlendi, clippy temiz** — çağrı adımları: varsayılan 3 denemede 2 CLEAN (bir denemede deadline_miss=1; koşucu zamanlaması, T008B-D9 ile aynı soru), hafif ve güçlü 2/2 CLEAN, `.app` üretildi. Windows gerilemesi: taşınan `hub` kodu tabanla satır satır aynı, `rebind()` Windows'ta aynı davranış (okuyarak + Windows CI; `platform.rs` için birim testi yok).
+
+| # | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T018-O1 | ORTA | `mac_tap.rs:893` `run_in_mode` sonucu atılıyor: çalışma döngüsünde kaynak kalmazsa (ör. izin çalışırken geri alınırsa — DOĞRULANMADI) iş parçacığı tam işlemciyle döner, arayüz "izin var" demeye devam eder. PTT yine kapalıya düşer ama oyun FPS'ini etkiler | Ek turda düzeltilecek |
+| T018-D1 | DÜŞÜK | Yan biti göndermeyen klavyede genel Shift/Ctrl/Option ataması, iki yan sırayla bırakılınca basılı kalıyor (PTT ~0,5–0,75 sn sonra bekçiyle bırakılır; sustur/sağırlaştır bir basışı kaçırır); yorum yanlış | Ek tur |
+| T018-D2 | DÜŞÜK | `Debug` gizlilik testi tuş kodu sızıntısını yakalamıyor (2 mutant sağ kaldı) | Ek tur |
+| T018-D3 | DÜŞÜK | "Gereğinden fazlasını okumaz" sırası yalnız tuş basışında test ediliyor (2 mutant sağ kaldı) | Ek tur |
+| T018-D4 | DÜŞÜK | `unsafe` düzeni: `with_state` güvenli fn olarak ham işaretçi açıyor; bir SAFETY yorumu yanlış gerekçe veriyor (kod sağlam); geri çağrıda `catch_unwind` yok | Ek tur |
+| T018-D5 | DÜŞÜK | Kayıtlı PTT tuşu Mac'te kullanılamıyorsa uyarı yanıltıcı ("yeniden başlat" / "izin gerekli") | Ek tur |
+| T018-D6 | DÜŞÜK | "Yalnız atadığın tuşlara bakar" ifadesi abartılı: her tuş olayı atanmış mı diye karşılaştırılıp atılıyor (okunmuyor, saklanmıyor) | Ek tur — metin düzeltilecek |
+| T018-D7 | DÜŞÜK | `platform.rs:331` bırakma sırası yorumu yanlış (zararsız) | Ek tur |
+| T018-D8 | DÜŞÜK (kapsam dışı bulundu) | `packaging/macos/build-app.sh` mikrofon izni metni "sesinizi" (siz) diyor; "sen" taraması bu betiği kapsamıyor | Ek tur (entegratör onayı: yalnız bu metin + tarama) |
+| T018-D9 | DÜŞÜK | Ünsüzle biten çoğul emirler ("indirin", "kurun") hâlâ sabit listeyle yakalanıyor | Ertelendi — mevcut metinlerde örnek yok; yeni metin eklenince liste büyütülür |
+
+ÇALIŞTIRILMADI: gerçek macOS'ta hiçbir şey (izin, dinleme, tuş kodları, parola alanı, tam ekran oyun, App Nap); `platform.rs`/`hub` mutantları (Linux'ta derlenmiyor, testi yok). Elle test listesine dört madde eklendi (T018-GC).
