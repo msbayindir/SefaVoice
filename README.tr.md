@@ -53,7 +53,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 | Denetimler | Sustur ve sesi kapat; susturulmuşken yakalanan hiçbir ses gönderilmez |
 | Kötü ağlar | Uyarlamalı jitter buffer, bit hızı basamakları (64 → 24 kbit/s) ve Opus FEC; yalnız benzetimde ayarlandı, ayar dosyasından kapatılabilir |
 | Bas-konuş ve Windows kabuğu | Klavye tuşu ya da fare yan tuşuyla bas-konuş (odak yükseltilmiş pencereye ya da kilit ekranına geçince mikrofonu kapatır), sistem tepsisi, tek örnek, isteğe bağlı Windows ile başlama (varsayılan kapalı) |
-| Tam arayüz | Görüşme, ayarlar, güven, istatistik ve tanılama sayfaları olan yerel pencere (egui); cihaz seçimi, mikrofon seviye çubuğu, internetsiz mikrofon testi; ölçülmeyen değerler "—" olarak gösterilir |
+| Tam arayüz | Türkçe ya da İngilizce yerel pencere (egui), iki sekme — Görüşme (eşleşme sihirbazı, her görüşme durumu için tek ekran) ve Ayarlar (güven, istatistik ve tanılama "Gelişmiş" altında); cihaz seçimi, mikrofon seviye çubuğu, internetsiz mikrofon testi; ölçülmeyen değerler "—" olarak gösterilir |
 | Paketleme | CI'ın ürettiği taşınabilir klasör: statik bağlı exe, gömülü manifest (yükseltme istemez), sertleştirilmiş DLL araması, üçüncü taraf lisans bildirimleri, SHA-256 listesi; ikilide yerel derleme yolu yok |
 
 Şimdiye kadarki gerçek cihaz kanıtı tek bir makine: 30 dakikalık yerel döngü koşusu; kesinti, taşma ve kaçan süre sayısı sıfır. Ayrıntı ve yöntem: [docs/HANDOFF.md](docs/HANDOFF.md).

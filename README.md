@@ -53,7 +53,7 @@ Each item below is implemented, independently reviewed, and green on Windows CI.
 | Controls | Mute and deafen, with the rule that nothing captured while muted is ever sent |
 | Bad networks | Adaptive jitter buffer, bitrate steps (64 → 24 kbit/s) and Opus FEC; tuned in simulation only, can be switched off in the settings file |
 | Push-to-talk & Windows shell | Push-to-talk on a keyboard key or mouse side button (closes the microphone when focus moves to an elevated window or the lock screen), system tray, single instance, optional start with Windows (off by default) |
-| Full UI | Native window (egui) with call, settings, trust, statistics and diagnostics pages; device selection, microphone level meter, offline microphone test; unmeasured values are shown as "—" |
+| Full UI | Native window (egui) in Turkish or English with two tabs — Call (pairing wizard, one screen per call state) and Settings (trust, statistics and diagnostics under Advanced); device selection, microphone level meter, offline microphone test; unmeasured values are shown as "—" |
 | Packaging | Portable folder built by CI: statically linked exe, embedded manifest (no elevation), hardened DLL search, third-party license notices, SHA-256 list; no local build paths in the binary |
 
 Real-device evidence so far is a single machine: a 30-minute local loopback run with zero underruns, overruns, or missed deadlines. Details and method: [docs/HANDOFF.md](docs/HANDOFF.md).

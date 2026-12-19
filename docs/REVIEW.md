@@ -989,10 +989,33 @@ Kritik/yüksek/orta açık bulgu yok. Fark iddia edilen 9 dosya; `ui.rs`'te tek 
 
 ## T017 — arayüzü sadeleştirme
 
-### Uygulama (2026-12-19) — `2854e8a` (birleştirme `908c529`) — inceleme bekliyor
+### Uygulama (2026-12-19) — `2854e8a` (birleştirme `908c529`)
 
 İki sekme (Görüşme / Ayarlar); ana ekran duruma göre tek iş (eşleşme sihirbazı, boşta büyük "Ara", bağlanıyor, gelen arama, görüşme); Güven/İstatistik/Tanılama Ayarlar → Gelişmiş altında kapalı; ayarlar gruplandı (Ses, Kısayollar, Genel, Bağlantı, Gelişmiş); bağlantı kalitesi tek kelime (İyi/Orta/Zayıf — eşikler plan değeri, DOĞRULANMADI); yeni `vm/{wizard, quality, look}.rs`. T019-D4…D7 bu turda kapatıldı (yazarın bildirimi). Motor/ağ/ses kasaları, Cargo, CI, paketleme değişmedi. Yazar bir kez kullanım sınırı yüzünden yarıda kesilip kaldığı yerden sürdürüldü.
 
 Yazarın bildirdiği (yalnız Linux bulut VM): `fmt` 0; `check` 0; `clippy -D warnings` 0 (Linux; Windows hedefi `sv-app`+`sv-platform`; macOS hedefi yalnız `sv-platform`); `cargo test --workspace --locked` iki kez 1064 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny --offline check` ve `cargo audit --no-fetch` temiz (çevrimdışı); 14 elle mutasyon yakalandı. ÇALIŞTIRILMADI: arayüz hiç çizilmedi (gerçek cihaz yok); ekran görüntüleri yapılmadı (`egui_kittest` çevrimdışı önbellekte yok — ağ gerekir); macOS `sv-app` `clippy`'si.
 
 Entegratör notları: ekran görüntüsü üretimi ertelendi (ağ izni ister; ayrı karar). Motorun kendi uyarı metinleri ana ekranda hâlâ "IP/adres" diyebilir (motor kapsam dışıydı). Yeni sihirbaz metinleri "sen", eski metinler "siz" diyor — incelemeden sonra karar.
+
+### İnceleme 1 (2026-12-19, yazardan ayrı `sv-reviewer`): ACCEPT
+
+Kritik/yüksek açık bulgu yok; 1 orta + 9 düşük. Fark iddia edilen on dosya; `sv-app` dışında değişiklik yok. İncelemecinin bildirdiği (Linux bulut VM): `fmt` 0; `check` 0; `clippy -D warnings` 0; `cargo test --workspace --locked` iki kez 1064 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny --offline check` ve `cargo audit --no-fetch` temiz (çevrimdışı). 20 mutasyon: 19 yakalandı, 1 hayatta (D7). Eski her denetimin yeni yeri temel `ui.rs` ile tek tek karşılaştırıldı: işlev kaybı yok, etkinlik kuralları ve onay pencereleri aynı. Güvenlik adımları korunmuş (kod uyarıları, sesli dört kelime, parola kutuları, pano yalnız düğmeyle, "Kabul et" yalnız fare + 600 ms, STUN yalnız "Evet"/kutu ile).
+
+**CI 50472042784 (`908c529`): üç iş de yeşil.** Windows: `clippy` geçti; 1081 geçti / 0 kaldı / 12 yok sayıldı; çağrı adımları varsayılan/hafif/güçlü/uyarlamalı 2/2 CLEAN; paketleme koştu. macOS arm64: `clippy` geçti (macOS `sv-app` dahil); 1128 geçti / 0 kaldı / 14 yok sayıldı; çağrı adımları varsayılan/hafif/güçlü 2/2 CLEAN; paketleme koştu. Supply-chain yeşil.
+
+ÇALIŞTIRILMADI: arayüz hiçbir gerçek ekranda çizilmedi/görülmedi (ekran görüntüsü yok); `app.rs`/`ui.rs` bağlantı kodunun mutasyonu (Linux'ta derlenmez); yeni metinlerin ana dili konuşan biri tarafından okunması. Yazarın tam metin listesi incelemeciye verilmedi (kabul kriteri "doğrulanamadı"; metinler betikle karşılaştırıldı).
+
+**Karar: T017 ACCEPTED (kısmi)** — gerçek cihazda görme/deneme kullanıcıda (T017-GC). Aşağıdakiler aynı gün başlatılan ek turda ("sen" hitabı + bulgular) düzeltiliyor:
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T017-O1 | ORTA | Ayarlar → Bağlantı'daki STUN onay metni "bu sunucuya" diyor ama sunucu artık orada görünmüyor (Gelişmiş'e taşındı). | Ek tur: metne sunucu adı doldurulacak. |
+| T017-D1 | DÜŞÜK | Sihirbazda "Evet" + geçersiz sunucu: sessizce STUN kapalı devam ediyor. | Ek tur. |
+| T017-D2 | DÜŞÜK | Motorun adres hataları ana ekranda "IP" diyor ve alanın Gelişmiş'te olduğunu söylemiyor; teknik kelime testi `banners`/`firewall_note`'u kapsamıyor. | Ek tur. |
+| T017-D3 | DÜŞÜK | Dört kelime ekranında "Aynı" vurgulu yeşil düğme — güvenlik kararında yönlendirme. | Ek tur: iki düğme eşit. |
+| T017-D4 | DÜŞÜK | "sen"/"siz" karışık. | Kullanıcı kararı 2026-12-19: hepsi "sen" — ek tur. |
+| T017-D5 | DÜŞÜK | "oda açarken"/"Odayı kapat" eski; `OWN_CODE_LAN_ONLY` anahtarın yerini söylemiyor. | Ek tur. |
+| T017-D6 | DÜŞÜK | macOS `BENIOKU`/`README` eski düğme adlarını ve "gri" görünümü anlatıyor; kök README'ler beş sayfa diyordu. | Paket dosyaları ek turda; kök README'ler entegratörce düzeltildi. |
+| T017-D7 | DÜŞÜK | `screen()` `Place`/`Consent` aşamalarında testsiz (hayatta kalan mutasyon). | Ek tur. |
+| T017-D8 | DÜŞÜK | Karşı tarafın mikrofon durumu 3/3 adımında görünmüyor; bas-konuş satırı yalnız iki ekranda. | Mikrofon durumu ek turda; gerisi elle testte izlenecek. |
+| T017-D9 | DÜŞÜK | Yeniden bağlanırken son kalite kelimesi görünmeye devam ediyor. | Ek tur. |
