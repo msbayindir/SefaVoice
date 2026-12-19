@@ -307,8 +307,8 @@ mod desktop {
             renderer: renderer(),
             viewport: egui::ViewportBuilder::default()
                 .with_title("SefaVoice")
-                .with_inner_size([620.0, 560.0])
-                .with_min_inner_size([460.0, 360.0]),
+                .with_inner_size(crate::vm::look::WINDOW_SIZE)
+                .with_min_inner_size(crate::vm::look::MIN_WINDOW_SIZE),
             ..eframe::NativeOptions::default()
         };
         let r = eframe::run_native(
@@ -364,8 +364,8 @@ mod desktop {
             renderer,
             viewport: egui::ViewportBuilder::default()
                 .with_title("SefaVoice")
-                .with_inner_size([620.0, 560.0])
-                .with_min_inner_size([460.0, 360.0]),
+                .with_inner_size(crate::vm::look::WINDOW_SIZE)
+                .with_min_inner_size(crate::vm::look::MIN_WINDOW_SIZE),
             ..eframe::NativeOptions::default()
         };
         let r = eframe::run_native(
