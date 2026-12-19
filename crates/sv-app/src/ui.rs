@@ -64,7 +64,9 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
         capture_key(app, ui);
     }
     app.live_section_open = false;
-    egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+    // T020: `CentralPanel` (same frame: `Frame::central_panel`) grows to the whole window, so
+    // the space below short pages gets the panel colour, not eframe's dark clear colour.
+    egui::CentralPanel::default().show(ui, |ui| {
         let l = app.lang;
         let page_before = app.page;
         ui.horizontal(|ui| {

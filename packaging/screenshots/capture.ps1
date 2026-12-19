@@ -19,8 +19,10 @@
        rectangle of the window (BitBlt) if that image is blank.
     3. Screens: 01 Call tab as first opened (not paired: "Pair with your sibling"),
        02 the "same home or apart?" question after one of the two big buttons,
-       03 the Settings tab, 04/05 Settings scrolled (shortcuts / push-to-talk, window,
-       network). Navigation uses OS-level mouse input at positions from $Layout below.
+       03 the Settings tab, 04..11 Settings scrolled one page-sized step at a time
+       (shortcuts / push-to-talk, general / language, connection / stay ready, the collapsed
+       Advanced header) until the page stops changing or ScrollMaxShots is reached.
+       Navigation uses OS-level mouse input at positions from $Layout below.
     4. Stops the process (single-instance app: the next pass must be a new process).
 
   PRIVACY: no button that creates an invite, joins, dials or lists audio devices is ever
@@ -83,13 +85,25 @@ $Layout = [ordered]@{
     TabXTo            = 460
     TabXStep          = 18
 
-    # Screens 04, 05, ...: mouse-wheel notches (down) on the Settings page at this point,
-    # one capture after each entry. Settings order (ui.rs settings_page): Sound (devices,
-    # noise suppression modes, microphone test) -> Shortcuts (push-to-talk) -> Window
-    # (language, tray, autostart) -> Network -> Advanced (collapsed, never opened).
+    # Screens 04, 05, ...: Settings scrolled down one page-sized step at a time. Settings
+    # order (ui.rs settings_page): Sound (devices, noise suppression modes, microphone test)
+    # -> Shortcuts (push-to-talk) -> Window (language, tray, autostart) -> Network (stay
+    # ready) -> Advanced (collapsing header, default_open(false); never clicked).
+    # egui turns one wheel notch into 40 points and spreads it over the next frames (~0.1 s);
+    # a frame in which the pointer is NOT over the scroll area drops that frame's share. So
+    # the cursor is moved into the page with a real mouse move, the notches are sent one by
+    # one with a pause, and the cursor stays there ScrollHoldMs before it is parked.
+    # Visible page ~ 680 - 60 (header) = ~600 pt; 12 notches = 480 pt keeps some overlap.
     ScrollX           = 300
     ScrollY           = 420
-    ScrollSteps       = @(4, 4)
+    # Second point, tried when a step changed nothing (right edge, over the scroll bar).
+    ScrollAltX        = 588
+    ScrollAltY        = 400
+    ScrollPageNotches = 12
+    ScrollNotchMs     = 250
+    ScrollHoldMs      = 900
+    # At most this many scrolled Settings pictures per language (04 .. 11).
+    ScrollMaxShots    = 8
 }
 
 # ------------------------------------------------------------------------------------
@@ -312,15 +326,32 @@ public static class SvShot {
         return "sent=" + n + "/2" + (n == 2 ? "" : " lastError=" + e1 + "," + e2);
     }
 
-    public static string WheelDown(int x, int y, int notches) {
-        SetCursorPos(x, y); Thread.Sleep(100);
+    // Cursor to (x, y), then two small real relative moves (MOUSEEVENTF_MOVE), so the window
+    // gets WM_MOUSEMOVE and egui has a hover position before the wheel arrives.
+    public static uint Hover(int x, int y) {
+        SetCursorPos(x, y); Thread.Sleep(60);
         uint n = 0;
-        for (int i = 0; i < notches; i++) {
-            var w = new INPUT[1]; w[0].type = 0; w[0].u.mi.dwFlags = 0x0800; w[0].u.mi.mouseData = unchecked((uint)(-120));
-            n += SendInput(1, w, InputSize);
-            Thread.Sleep(150);
+        foreach (int d in new int[] { 1, -1 }) {
+            var m = new INPUT[1]; m[0].type = 0; m[0].u.mi.dwFlags = 0x0001; m[0].u.mi.dx = d; m[0].u.mi.dy = 0;
+            n += SendInput(1, m, InputSize);
+            Thread.Sleep(60);
         }
-        return "sent=" + n + "/" + notches + (n == notches ? "" : " lastError=" + Marshal.GetLastWin32Error());
+        SetCursorPos(x, y); Thread.Sleep(100);
+        return n;
+    }
+
+    // `notches` > 0 scrolls down, < 0 up; one notch per SendInput, `pauseMs` after each.
+    public static string Wheel(int x, int y, int notches, int pauseMs) {
+        uint moved = Hover(x, y);
+        int count = Math.Abs(notches);
+        int data = notches > 0 ? -120 : 120;
+        uint n = 0;
+        for (int i = 0; i < count; i++) {
+            var w = new INPUT[1]; w[0].type = 0; w[0].u.mi.dwFlags = 0x0800; w[0].u.mi.mouseData = unchecked((uint)data);
+            n += SendInput(1, w, InputSize);
+            Thread.Sleep(pauseMs);
+        }
+        return "hoverMoves=" + moved + "/2 sent=" + n + "/" + count + (n == count ? "" : " lastError=" + Marshal.GetLastWin32Error());
     }
 
     // ---- capture ----
@@ -523,18 +554,25 @@ function Save-Capture($cap, [string] $name) {
 }
 
 # Runs each attempt until the window image changes. An attempt is data:
-#   @{ Kind = 'click'; X = <pt>; Y = <pt> }  or  @{ Kind = 'wheel'; X = <pt>; Y = <pt>; N = <notches> }
+#   @{ Kind = 'click'; X = <pt>; Y = <pt> }  or
+#   @{ Kind = 'wheel'; X = <pt>; Y = <pt>; N = <notches, negative = up>; HoldMs = <ms> }
 function Invoke-Attempt($hwnd, $a) {
     $g = [SvShot]::Geo($hwnd)
     $p = ToScreen $g $a.X $a.Y
     switch ($a.Kind) {
         'click' { return "click ($($a.X),$($a.Y)) -> screen $($p[0]),$($p[1]) " + [SvShot]::Click($p[0], $p[1]) }
-        'wheel' { return "wheel down $($a.N) at ($($a.X),$($a.Y)) -> screen $($p[0]),$($p[1]) " + [SvShot]::WheelDown($p[0], $p[1], $a.N) }
+        'wheel' {
+            $r = [SvShot]::Wheel($p[0], $p[1], $a.N, $Layout.ScrollNotchMs)
+            # Keep the pointer over the page while egui spreads the last notches over frames.
+            Start-Sleep -Milliseconds $a.HoldMs
+            $dir = if ($a.N -gt 0) { 'down' } else { 'up' }
+            return "wheel $dir $([math]::Abs($a.N)) at ($($a.X),$($a.Y)) -> screen $($p[0]),$($p[1]) $r held $($a.HoldMs) ms"
+        }
         default { throw "unknown attempt kind $($a.Kind)" }
     }
 }
 
-function Navigate($hwnd, $before, [object[]] $attempts, [string] $label) {
+function Navigate($hwnd, $before, [object[]] $attempts, [string] $label, [bool] $warnIfNone = $true) {
     $i = 0
     foreach ($attempt in $attempts) {
         $i++
@@ -549,7 +587,8 @@ function Navigate($hwnd, $before, [object[]] $attempts, [string] $label) {
         Log ("  [{0}] changed pixels vs previous screen: {1:P2}" -f $label, $d)
         if ($d -gt $Layout.ChangedShare) { return $cap }
     }
-    Warn "$label : no attempt changed the window (screen not reached; adjust `$Layout)"
+    if ($warnIfNone) { Warn "$label : no attempt changed the window (screen not reached; adjust `$Layout)" }
+    else { Log "  [$label] no attempt changed the window" }
     return $null
 }
 
@@ -709,16 +748,36 @@ foreach ($lang in $Languages) {
         if ($null -ne $next) {
             Save-Capture $next "$tag-03-settings"
             $cap = $next
-            # 04, 05, ...: scroll down the Settings page.
+            # 04, 05, ...: scroll down the Settings page one page-sized step at a time until
+            # it stops changing. Each picture is compared with the previous one.
             $n = 4
-            foreach ($notches in $Layout.ScrollSteps) {
-                $scroll = @{ Kind = 'wheel'; X = $Layout.ScrollX; Y = $Layout.ScrollY; N = $notches }
-                $next = Navigate $hwnd $cap @($scroll) ("{0}-{1:00}" -f $tag, $n)
-                if ($null -eq $next) { break }
+            $shots = 0
+            while ($shots -lt $Layout.ScrollMaxShots) {
+                $label = "{0}-{1:00}" -f $tag, $n
+                $steps = @(
+                    @{ Kind = 'wheel'; X = $Layout.ScrollX; Y = $Layout.ScrollY; N = $Layout.ScrollPageNotches; HoldMs = $Layout.ScrollHoldMs },
+                    @{ Kind = 'wheel'; X = $Layout.ScrollAltX; Y = $Layout.ScrollAltY; N = $Layout.ScrollPageNotches; HoldMs = 2 * $Layout.ScrollHoldMs }
+                )
+                $next = Navigate $hwnd $cap $steps $label $false
+                if ($null -eq $next) {
+                    # End of the page, or the wheel is not reaching the page? One notch UP
+                    # tells them apart: if that changes the picture, scrolling works and the
+                    # bottom was reached.
+                    $up = @{ Kind = 'wheel'; X = $Layout.ScrollX; Y = $Layout.ScrollY; N = -1; HoldMs = $Layout.ScrollHoldMs }
+                    $probe = Navigate $hwnd $cap @($up) "$label-probe-up" $false
+                    if ($null -ne $probe) {
+                        Log "  [$label] bottom of the Settings page reached after $shots scrolled picture(s) (one notch up does scroll)"
+                    } else {
+                        Warn "$label : the Settings page did not scroll (neither down nor one notch up); $shots scrolled picture(s)"
+                    }
+                    break
+                }
                 Save-Capture $next ("{0}-{1:00}-settings-scrolled" -f $tag, $n)
                 $cap = $next
                 $n++
+                $shots++
             }
+            if ($shots -ge $Layout.ScrollMaxShots) { Log "  [$tag] ScrollMaxShots ($($Layout.ScrollMaxShots)) reached; the page may continue below" }
         } else {
             Warn "pass $lang : Settings tab not reached; scrolled Settings screens skipped"
         }
@@ -753,6 +812,10 @@ if ($env:GITHUB_STEP_SUMMARY) {
 # already in the job log line by line (Log writes every line with Write-Host).
 $dump = @($script:Saved | Where-Object { $_ -notlike 'diag-*' })
 if ($dump.Count -eq 0) { $dump = @($script:Saved) }
+# Size of the dump up front (up to 2 x 11 window PNGs; each one is base64 in 4000-char lines).
+$dumpBytes = 0
+foreach ($name in $dump) { $f = Join-Path $OutDir $name; if (Test-Path -LiteralPath $f) { $dumpBytes += (Get-Item -LiteralPath $f).Length } }
+Log ("log dump: {0} PNG file(s), {1:N0} bytes before base64 (~{2:N0} KB in the log)" -f $dump.Count, $dumpBytes, ($dumpBytes * 4 / 3 / 1024))
 foreach ($name in $dump) {
     $path = Join-Path $OutDir $name
     if (-not (Test-Path -LiteralPath $path)) { Warn "$name : not found for the log dump"; continue }
