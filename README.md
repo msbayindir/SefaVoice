@@ -9,6 +9,7 @@
 <p align="center">
   <a href="../../actions/workflows/ci.yml"><img src="https://github.com/msbayindir/SefaVoice/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6" alt="Windows 10/11 x64">
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20trial-lightgrey?logo=apple" alt="macOS Apple Silicon trial">
   <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust" alt="Rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
   <img src="https://img.shields.io/badge/status-pre--release-yellow" alt="pre-release">
@@ -25,6 +26,17 @@ Encrypted, low-latency, **serverless** (peer-to-peer) voice chat for two people 
 No accounts. No telemetry. No audio recording. By default the app makes no request to any outside server.
 
 > **Status: early development (pre-release).** The core works in automated tests and on one real PC in local loopback. On 2026-12-14 the first real call was made: an Apple Silicon Mac and a Windows PC in two different homes, connected directly (NAT hole punching, no router changes) and talked for about 10 minutes without problems, as reported by the two users. Nothing was measured in that call, and it is a single pair of networks. Not ready for everyday use. Live status: [docs/STATUS.md](docs/STATUS.md) (Turkish).
+
+## 👀 What you will see
+
+No sign-up screen, no server list, no friends list. A small window with two tabs, **Call** and **Settings**, in English or Turkish.
+
+1. **First start: pair once.** The Call tab asks one question: *"I will invite"* or *"I got an invite"*. Then it asks whether you are in the same home or live apart, and walks you through the steps one screen at a time. You send each other a code over any chat app, and both of you compare four words on screen before the other side is trusted. You only do this once.
+2. **Every day after that: one button.** Press **Call**. If the other person has *"Stay ready for calls"* switched on, their app beeps and they accept; no code is exchanged again. Audio never starts before the call is accepted.
+3. **In a call.** A status line with the call time, a one-word connection quality (*Good / Fair / Poor*), your microphone level, and two buttons: mute and deafen.
+4. **Settings.** Microphone and headphone choice, a microphone test that works without the other person, noise reduction (light or strong), push-to-talk and shortcut keys, language. Addresses, statistics and diagnostics are folded away under *Advanced*; most people never open it.
+
+<!-- screenshots: added once they have been captured from the real app -->
 
 ## 🎯 Why
 
@@ -48,8 +60,9 @@ Each item below is implemented, independently reviewed, and green on Windows CI.
 | Pairing | One-time invite code, four-word verification on both sides, encrypted local key store (DPAPI) |
 | Calling again | Call your paired peer without a new code; last known addresses are stored encrypted |
 | Getting through NAT | Two-way invite/response codes with simultaneous dialing (UDP hole punching); automatic reconnect for up to 60 s |
+| Easier calling | Optional "Stay ready for calls" (off by default): the paired peer can ring you with a system beep, and nothing is sent until you accept — there is no auto-accept. A short, unauthenticated "address code" as a fallback when the stored address is stale. Not yet tried between two homes |
 | External address lookup | Optional single STUN query (off by default; once you opt in the choice is remembered until you untick it; default server `stun.cloudflare.com:3478`, editable) |
-| Noise reduction | Classical DSP chain (high-pass → noise suppression → gain control → limiter), on by default, switchable during a call; measured on synthetic signals only so far |
+| Noise reduction | Classical DSP chain (high-pass → noise suppression → gain control → limiter), on by default, switchable during a call. Two strengths: light, and a strong mode aimed at keyboard and mouse noise. Measured on synthetic signals only; the strong mode has not been listened to in a real call yet |
 | Controls | Mute and deafen, with the rule that nothing captured while muted is ever sent |
 | Bad networks | Adaptive jitter buffer, bitrate steps (64 → 24 kbit/s) and Opus FEC; tuned in simulation only, can be switched off in the settings file |
 | Push-to-talk & Windows shell | Push-to-talk on a keyboard key or mouse side button (closes the microphone when focus moves to an elevated window or the lock screen), system tray, single instance, optional start with Windows (off by default) |
@@ -61,14 +74,15 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 ## 🚧 Not done yet
 
 - **More real-world calls.** One two-home call has worked (see status above); other networks, long calls, bad connections, headset changes and the rest of the manual checklists are still open.
-- **AI-assisted noise suppression and echo cancellation** — next. In the first real call the light classical chain sounded clean, but keyboard and mouse clicks came through.
+- **AI-assisted noise suppression and echo cancellation.** In the first real call the light classical chain sounded clean, but keyboard and mouse clicks came through; a strong classical mode was added for that and is waiting for a real-call listening test.
+- **Seeing the new UI on real screens.** The two-tab UI, the English texts, "Stay ready", the address code and macOS push-to-talk are implemented, reviewed and green in CI, but have not been used on real devices yet.
 - **Systematic checks on a real Windows PC.** The portable folder and the UI were used for the first real call, but push-to-talk, tray, start-with-Windows and the manual checklists have not been gone through.
 - Game impact (ping/FPS) measurement, and tuning of the adaptive network logic on a real connection.
 - Code signing and an installer.
 
 ## ⚠️ Known limits
 
-- Windows 10/11 x64 only.
+- Windows 10/11 x64 is the main target. macOS (Apple Silicon, 14.2+) is an unsigned trial build.
 - Exactly two people. No group calls.
 - Hole punching does not work between some NAT types (for example when both sides are behind carrier-grade NAT). There is **no relay server**; that is a deliberate choice, not an oversight. See [ADR-002](docs/adr/ADR-002-baglanti-ve-davet.md), Appendix B.
 - Binaries are not code-signed. Windows Smart App Control may block them.
