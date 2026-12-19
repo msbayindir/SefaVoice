@@ -37,6 +37,9 @@ Görev yazıldıktan sonra eklenen ekranlar da aynı ilkelere girer:
 
 **Sıra:** T016-C kabul edilmeden başlamaz (aynı dosyalar). İki adımda yürür: önce T019 tablosu (görünüm değişmeden, metinler taşınır — küçük ve denetlenebilir fark), sonra T017 görünümü.
 
+## Kullanıcı kararı (2026-12-19) — hitap
+Arayüzdeki **bütün Türkçe metinler "sen" diye hitap eder** (kullanıcı: "hepsi sen olsun"). Eski "siz" metinleri (uygulama tablosu ve motorun kullanıcıya gösterilen metinleri) "sen"e çevrilir; anlam, güvenlik uyarıları ve İngilizce metinler değişmez. T017 incelemesinden sonraki turda uygulanır (motor metinleri için `sv-engine::session::text` sabitlerinin yalnız metni değişir — entegratör onaylı). `BENIOKU` dosyaları da aynı hitaba çevrilir.
+
 ## Korunacaklar (inceleme reddi nedeni)
 - Güvenlik adımları görünür kalır: davet/yanıt kodunun ağ adresi içerdiği ve yalnız kardeşle paylaşılacağı; dört kelimenin **sesli** karşılaştırılması; eşleşme değiştirme/silme onayları; pano gizliliği.
 - Arayüz ses yolunda değildir; gizliyken çizmez; yeniden çizim hızları (odakta 66 ms seviye çubuğu, odak dışında yavaş) kötüleşmez.
