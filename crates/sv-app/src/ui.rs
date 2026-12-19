@@ -251,6 +251,10 @@ fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
             .is_some_and(|p| p.ptt_possible_for(&app.settings.settings.voice)),
         ns_fallback: app.ns_fallback,
         ptt_needs_permission: needs_permission(app),
+        ptt_key_unusable: vm::hotkey::ptt_key_unusable(
+            CURRENT,
+            app.settings.settings.voice.ptt_key,
+        ),
         own_code: app.status.own_code_warning,
         port_fallback: app.port_fallback,
     };

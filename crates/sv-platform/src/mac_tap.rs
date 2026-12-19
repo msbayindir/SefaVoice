@@ -26,6 +26,12 @@
 //!   `CGEventSourceKeyState`/`CGEventSourceButtonState` and releases after
 //!   [`crate::message_window::WATCHDOG_MISSES`] "not down" reads (≈500 ms), exactly as on
 //!   Windows.
+//! - T018-O1: the thread never ignores how a run-loop slice ended ([`SliceGuard`]). If the run
+//!   loop has no source left, the port or source became invalid, the tap stays disabled after
+//!   being enabled again, early returns repeat, or the callback caught a panic, the thread
+//!   does not spin: it releases everything, tears the tap down, leaves its loop, marks the
+//!   handle lost and posts `HotkeyRegistration { ok: false }` (which wakes the UI); the bridge
+//!   then drops the tap and falls back to the open microphone with a truthful banner.
 //! - Threading: the thread `sv-hotkey-tap` (normal priority) creates the tap, owns its run loop
 //!   source and spins its **own** `CFRunLoop` in slices of at most [`POLL`]
 //!   (`CFRunLoopRunInMode`, return after a handled source), checking an atomic stop flag in
@@ -264,20 +270,33 @@ const DEV_RCTL: u64 = 0x0000_2000;
 const DEV_ALL: u64 =
     DEV_LCTL | DEV_LSHIFT | DEV_RSHIFT | DEV_LCMD | DEV_RCMD | DEV_LALT | DEV_RALT | DEV_RCTL;
 
-/// Modifier decoder for a "flags changed" event of a bound modifier key: is **that** key down
-/// now? The side-specific device bit decides; if the event carries no device bit at all (some
-/// keyboards, injected events) the generic mask decides — then releasing one side while the
-/// other is held reads as "still down" and the release comes with the second key (or from the
-/// watchdog). `None`: not a modifier key this decoder knows.
-pub const fn modifier_down(mac_code: u16, flags: u64) -> Option<bool> {
-    let (dev, generic) = match mac_code {
-        MAC_LSHIFT => (DEV_LSHIFT, FLAG_SHIFT),
-        MAC_RSHIFT => (DEV_RSHIFT, FLAG_SHIFT),
-        MAC_LCTRL => (DEV_LCTL, FLAG_CONTROL),
-        MAC_RCTRL => (DEV_RCTL, FLAG_CONTROL),
-        MAC_LOPTION => (DEV_LALT, FLAG_ALTERNATE),
-        MAC_ROPTION => (DEV_RALT, FLAG_ALTERNATE),
+/// The modifier group of a macOS key code: its device bit, the generic flag of the group and
+/// the group's two key codes (left, right). `None`: not a modifier this decoder knows.
+const fn modifier_group(mac_code: u16) -> Option<(u64, u64, [u16; 2])> {
+    const SHIFT: [u16; 2] = [MAC_LSHIFT, MAC_RSHIFT];
+    const CTRL: [u16; 2] = [MAC_LCTRL, MAC_RCTRL];
+    const OPTION: [u16; 2] = [MAC_LOPTION, MAC_ROPTION];
+    Some(match mac_code {
+        MAC_LSHIFT => (DEV_LSHIFT, FLAG_SHIFT, SHIFT),
+        MAC_RSHIFT => (DEV_RSHIFT, FLAG_SHIFT, SHIFT),
+        MAC_LCTRL => (DEV_LCTL, FLAG_CONTROL, CTRL),
+        MAC_RCTRL => (DEV_RCTL, FLAG_CONTROL, CTRL),
+        MAC_LOPTION => (DEV_LALT, FLAG_ALTERNATE, OPTION),
+        MAC_ROPTION => (DEV_RALT, FLAG_ALTERNATE, OPTION),
         _ => return None,
+    })
+}
+
+/// Modifier decoder for a "flags changed" event of a bound modifier key: is **that** key down
+/// now? The side-specific device bit decides. If the event carries no device bit at all (some
+/// keyboards, injected events) only the generic mask is known: the key then reads "down" for
+/// as long as **either** side of its modifier is held, so the release of one side while the
+/// other is held is not seen here. [`decode`] closes that gap: once the generic flag clears,
+/// it releases **every** bound key of the modifier ([`TapInput::KeyboardRelease`]) instead of
+/// only the key of the event. `None`: not a modifier key this decoder knows.
+pub const fn modifier_down(mac_code: u16, flags: u64) -> Option<bool> {
+    let Some((dev, generic, _)) = modifier_group(mac_code) else {
+        return None;
     };
     Some(if flags & DEV_ALL == 0 {
         flags & generic != 0
@@ -442,6 +461,13 @@ pub enum TapInput {
         /// `RI_KEY_BREAK` for a release, 0 for a press.
         flags: u16,
     },
+    /// A modifier is fully up (its generic flag cleared): feed
+    /// `InputGuard::keyboard(vk, 0, RI_KEY_BREAK)` for each bound key of it (left and right).
+    /// A release of a key the filter does not hold makes no edge.
+    KeyboardRelease {
+        /// Side-specific Windows virtual keys of the bound keys of the modifier.
+        vks: [Option<u16>; 2],
+    },
     /// Feed `InputGuard::mouse(button_flags)`.
     Mouse {
         /// Raw Input button flags.
@@ -457,6 +483,7 @@ impl core::fmt::Debug for TapInput {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Keyboard { .. } => "Keyboard(..)",
+            Self::KeyboardRelease { .. } => "KeyboardRelease(..)",
             Self::Mouse { .. } => "Mouse(..)",
             Self::Disabled => "Disabled",
             Self::Ignore => "Ignore",
@@ -505,7 +532,19 @@ pub fn decode(
             let Some(vk) = map.vk_for(code) else {
                 return TapInput::Ignore;
             };
-            match modifier_down(code, flags()) {
+            let Some((_, generic, sides)) = modifier_group(code) else {
+                return TapInput::Ignore;
+            };
+            let f = flags();
+            if f & generic == 0 {
+                // The whole modifier is up: release every bound key of it, so a generic
+                // binding on a keyboard without device bits (left down, right down, left up,
+                // right up) is not left held.
+                return TapInput::KeyboardRelease {
+                    vks: [map.vk_for(sides[0]), map.vk_for(sides[1])],
+                };
+            }
+            match modifier_down(code, f) {
                 Some(down) => TapInput::Keyboard {
                     vk,
                     flags: if down { 0 } else { BREAK },
@@ -578,6 +617,97 @@ impl EdgeBuf {
     }
 }
 
+// `CFRunLoopRunResult` values (from the generated bindings).
+/// `kCFRunLoopRunFinished`: the mode has no source or timer left (returns at once, every time).
+pub const RUN_FINISHED: i32 = 1;
+/// `kCFRunLoopRunStopped`: `CFRunLoopStop` was called.
+pub const RUN_STOPPED: i32 = 2;
+/// `kCFRunLoopRunTimedOut`: the slice ran its full time.
+pub const RUN_TIMED_OUT: i32 = 3;
+/// `kCFRunLoopRunHandledSource`: a source (the tap) was handled.
+pub const RUN_HANDLED_SOURCE: i32 = 4;
+
+/// Back-to-back slices that return early without handling the tap (stopped / unknown
+/// result) before the loop gives up: a run loop that keeps returning at once must not spin a
+/// core (T018-O1). A real `CFRunLoopStop` from elsewhere happens once, not 20 times in a row.
+pub const MAX_EARLY_SLICES: u32 = 20;
+
+/// Slices in a row the tap may be found disabled (each time it is enabled again) before the
+/// loop gives up: the system refuses to enable it (e.g. the permission was taken back while
+/// running — UNVERIFIED).
+pub const MAX_DISABLED_SLICES: u32 = 2;
+
+/// What the tap thread does after one run-loop slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceAction {
+    /// Healthy: go on.
+    Continue,
+    /// The tap is disabled: enable it again and release everything held (events may have
+    /// been missed).
+    ReEnable,
+    /// The tap cannot work any more: release everything, tear down, leave the loop and report
+    /// it (fail closed; the bridge falls back to the open microphone and says why).
+    FailClosed,
+}
+
+/// Facts about the tap after one run-loop slice (all read on the tap thread).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SliceFacts {
+    /// `CFRunLoopRunInMode` result ([`RUN_FINISHED`] …).
+    pub result: i32,
+    /// `CFMachPortIsValid` of the tap's port.
+    pub port_valid: bool,
+    /// `CFRunLoopSourceIsValid` of its run-loop source.
+    pub source_valid: bool,
+    /// `CGEventTapIsEnabled`.
+    pub tap_enabled: bool,
+    /// The callback caught a panic (its state may be half updated).
+    pub panicked: bool,
+}
+
+/// Pure decision after each run-loop slice (T018-O1): the loop never ignores the run-loop
+/// result. Holds only two counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SliceGuard {
+    early: u32,
+    disabled: u32,
+}
+
+impl SliceGuard {
+    /// Decides after one slice.
+    ///
+    /// - invalid port or source, "finished" (no source left: every later slice would return at
+    ///   once) or a caught panic → [`SliceAction::FailClosed`];
+    /// - stopped / unknown result → counted; [`MAX_EARLY_SLICES`] in a row → fail closed;
+    /// - tap disabled → [`SliceAction::ReEnable`], at most [`MAX_DISABLED_SLICES`] slices in a
+    ///   row; disabled once more → fail closed;
+    /// - otherwise (handled a source / timed out, tap enabled) → continue.
+    pub fn after_slice(&mut self, f: SliceFacts) -> SliceAction {
+        if !f.port_valid || !f.source_valid || f.panicked || f.result == RUN_FINISHED {
+            return SliceAction::FailClosed;
+        }
+        if f.result == RUN_HANDLED_SOURCE || f.result == RUN_TIMED_OUT {
+            self.early = 0;
+        } else {
+            self.early = self.early.saturating_add(1);
+            if self.early >= MAX_EARLY_SLICES {
+                return SliceAction::FailClosed;
+            }
+        }
+        if f.tap_enabled {
+            self.disabled = 0;
+            return SliceAction::Continue;
+        }
+        self.disabled = self.disabled.saturating_add(1);
+        if self.disabled > MAX_DISABLED_SLICES {
+            SliceAction::FailClosed
+        } else {
+            SliceAction::ReEnable
+        }
+    }
+}
+
 /// Why the tap did not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TapError {
@@ -602,6 +732,7 @@ pub use self::mac::{TapHandle, listen_access, request_listen_access};
 mod mac {
     use core::ffi::c_void;
     use core::ptr::NonNull;
+    use std::panic::AssertUnwindSafe;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
@@ -614,11 +745,14 @@ mod mac {
         CGPreflightListenEventAccess, CGRequestListenEventAccess,
     };
 
-    use super::{EdgeBuf, MacMap, POLL, Probe, TapError, TapInput, decode, tap_mask};
+    use super::{
+        EdgeBuf, MacMap, POLL, Probe, SliceAction, SliceFacts, SliceGuard, TapError, TapInput,
+        decode, tap_mask,
+    };
     use crate::message_window::{
         GuardConfig, InputGuard, PlatformEvent, PlatformSink, ReleaseCounters,
     };
-    use crate::raw_input::KeyBindings;
+    use crate::raw_input::{KeyBindings, RI_KEY_BREAK};
 
     /// The Input Monitoring permission is granted (`CGPreflightListenEventAccess`; a check
     /// only, never shows a dialog — UNVERIFIED on the user's macOS).
@@ -642,22 +776,65 @@ mod mac {
         buf: EdgeBuf,
         /// The tap's port, for re-enabling it from the callback.
         port: Option<CFRetained<CFMachPort>>,
+        /// The callback caught a panic: the loop fails closed after the slice.
+        panicked: bool,
     }
 
     /// Runs `f` on the state behind `p`.
-    fn with_state<R>(p: *mut TapState, f: impl FnOnce(&mut TapState) -> R) -> R {
-        // SAFETY: `p` comes from `Box::into_raw` on this thread and is freed only after the
-        // tap is invalidated and removed from the run loop (no callback can follow). The
-        // callback and the loop run on the same thread and never at the same time (the loop
-        // calls this only outside `CFRunLoopRunInMode`), so this `&mut` is the only live
-        // reference for the duration of `f`.
+    ///
+    /// # Safety
+    /// `p` must come from `Box::into_raw` in [`run`] and not be freed yet, and no other
+    /// reference to the state may be live while `f` runs. [`run`] guarantees both: it frees
+    /// the state only after the tap can no longer call back (port invalidated, source removed
+    /// or never added), and the callback and the loop run on the same thread, never at the
+    /// same time (the loop calls this only outside `CFRunLoopRunInMode`; the callback only
+    /// inside it, and `f` never enters the run loop).
+    unsafe fn with_state<R>(p: *mut TapState, f: impl FnOnce(&mut TapState) -> R) -> R {
+        // SAFETY: the caller guarantees the preconditions above, so `p` points to a live
+        // `TapState` and this `&mut` is the only reference for the duration of `f`.
         f(unsafe { &mut *p })
     }
 
-    /// The tap callback. Reads only the event type, key code, auto-repeat field, modifier
-    /// flags and mouse button number; compares them at once ([`decode`]); feeds a match into
-    /// the guard; stores the resulting events in the fixed [`EdgeBuf`]. No allocation, lock,
-    /// log or character read. The event is returned unchanged (listen-only: never consumed).
+    /// Body of the callback (inside `catch_unwind`). Reads only the event type, key code,
+    /// auto-repeat field, modifier flags and mouse button number ([`decode`] reads each only
+    /// for the event types that use it).
+    fn handle(s: &mut TapState, event_type: u32, ev: &CGEvent) {
+        let input = decode(
+            &s.map,
+            event_type,
+            || CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode),
+            || CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventAutorepeat) != 0,
+            || CGEvent::flags(Some(ev)).0,
+            || CGEvent::integer_value_field(Some(ev), CGEventField::MouseEventButtonNumber),
+        );
+        let now = Instant::now();
+        let TapState {
+            guard, buf, port, ..
+        } = s;
+        let mut out = |e: PlatformEvent| buf.push(e);
+        match input {
+            TapInput::Keyboard { vk, flags } => guard.keyboard(vk, 0, flags, now, &mut out),
+            TapInput::KeyboardRelease { vks } => {
+                for vk in vks.into_iter().flatten() {
+                    guard.keyboard(vk, 0, RI_KEY_BREAK, now, &mut out);
+                }
+            }
+            TapInput::Mouse { button_flags } => guard.mouse(button_flags, now, &mut out),
+            TapInput::Disabled => {
+                if let Some(p) = port.as_deref() {
+                    CGEvent::tap_enable(p, true);
+                }
+                guard.input_lost(&mut out);
+            }
+            TapInput::Ignore => {}
+        }
+    }
+
+    /// The tap callback: [`handle`] behind `catch_unwind`, so a panic never unwinds into
+    /// CoreGraphics (the normal path allocates nothing for it: `catch_unwind` costs no call
+    /// unless a panic happens). A caught panic marks the state; the loop then fails closed.
+    /// No allocation, lock, log or character read on the normal path. The event is returned
+    /// unchanged (listen-only: never consumed).
     unsafe extern "C-unwind" fn tap_callback(
         _proxy: CGEventTapProxy,
         event_type: CGEventType,
@@ -667,38 +844,20 @@ mod mac {
         if user_info.is_null() {
             return event.as_ptr();
         }
-        // SAFETY: CoreGraphics passes an event that is valid for the duration of this call.
-        let ev: &CGEvent = unsafe { event.as_ref() };
         let st = user_info.cast::<TapState>();
-        with_state(st, |s| {
-            let input = decode(
-                &s.map,
-                event_type.0,
-                || CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode),
-                || {
-                    CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventAutorepeat)
-                        != 0
-                },
-                || CGEvent::flags(Some(ev)).0,
-                || CGEvent::integer_value_field(Some(ev), CGEventField::MouseEventButtonNumber),
-            );
-            let now = Instant::now();
-            let TapState {
-                guard, buf, port, ..
-            } = s;
-            let mut out = |e: PlatformEvent| buf.push(e);
-            match input {
-                TapInput::Keyboard { vk, flags } => guard.keyboard(vk, 0, flags, now, &mut out),
-                TapInput::Mouse { button_flags } => guard.mouse(button_flags, now, &mut out),
-                TapInput::Disabled => {
-                    if let Some(p) = port.as_deref() {
-                        CGEvent::tap_enable(p, true);
-                    }
-                    guard.input_lost(&mut out);
-                }
-                TapInput::Ignore => {}
-            }
-        });
+        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: CoreGraphics passes an event that is valid for the duration of this
+            // call.
+            let ev: &CGEvent = unsafe { event.as_ref() };
+            // SAFETY: `user_info` is the state pointer `run` gave `CGEventTapCreate`; the
+            // callback runs only inside `CFRunLoopRunInMode` on the tap thread, while the
+            // state is alive and the loop holds no reference to it (`with_state` contract).
+            unsafe { with_state(st, |s| handle(s, event_type.0, ev)) };
+        }));
+        if caught.is_err() {
+            // SAFETY: as above; the reference of the panicking call ended with the unwind.
+            unsafe { with_state(st, |s| s.panicked = true) };
+        }
         event.as_ptr()
     }
 
@@ -718,19 +877,27 @@ mod mac {
     }
 
     /// Hands buffered events to the sink; an overflow releases everything.
-    fn deliver(st: *mut TapState, sink: &mut dyn PlatformSink, now: Instant) {
-        with_state(st, |s| {
-            s.buf.drain(&mut |e| sink.event(e, now));
-            if s.buf.take_overflow() {
-                s.guard.input_lost(&mut |e| sink.event(e, now));
-            }
-        });
+    ///
+    /// # Safety
+    /// As [`with_state`]: called by [`run`] outside `CFRunLoopRunInMode` only.
+    unsafe fn deliver(st: *mut TapState, sink: &mut dyn PlatformSink, now: Instant) {
+        // SAFETY: the caller upholds the `with_state` contract.
+        unsafe {
+            with_state(st, |s| {
+                s.buf.drain(&mut |e| sink.event(e, now));
+                if s.buf.take_overflow() {
+                    s.guard.input_lost(&mut |e| sink.event(e, now));
+                }
+            });
+        }
     }
 
     /// Running tap thread. Dropping it stops the thread (held keys are released first).
     pub struct TapHandle {
         stop: Arc<AtomicBool>,
         rebind: Arc<AtomicBool>,
+        /// Set by the thread when it gave up on its own (T018-O1): the tap no longer works.
+        lost: Arc<AtomicBool>,
         thread: Option<JoinHandle<Box<dyn PlatformSink>>>,
     }
 
@@ -757,10 +924,15 @@ mod mac {
             }
             let stop = Arc::new(AtomicBool::new(false));
             let rebind = Arc::new(AtomicBool::new(false));
+            let lost = Arc::new(AtomicBool::new(false));
             let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
             // The sink is handed over only once the thread exists, so a failed spawn keeps it.
             let (sink_tx, sink_rx) = std::sync::mpsc::sync_channel::<Box<dyn PlatformSink>>(1);
-            let (stop_t, rebind_t) = (stop.clone(), rebind.clone());
+            let flags = Flags {
+                stop: stop.clone(),
+                rebind: rebind.clone(),
+                lost: lost.clone(),
+            };
             let spawned = std::thread::Builder::new()
                 .name("sv-hotkey-tap".to_owned())
                 .spawn(move || {
@@ -768,7 +940,7 @@ mod mac {
                         Ok(s) => s,
                         Err(_) => Box::new(NullSink),
                     };
-                    run(bindings, mask, sink, counters, &stop_t, &rebind_t, &tx)
+                    run(bindings, mask, sink, counters, &flags, &tx)
                 });
             let thread = match spawned {
                 Ok(t) => t,
@@ -783,6 +955,7 @@ mod mac {
                 Ok(true) => Ok(Self {
                     stop,
                     rebind,
+                    lost,
                     thread: Some(thread),
                 }),
                 Ok(false) => match thread.join() {
@@ -797,6 +970,14 @@ mod mac {
                     }
                 }
             }
+        }
+
+        /// The thread gave up on its own (run loop without source, invalid port, tap that
+        /// cannot be enabled again, caught panic): everything held was released and
+        /// `HotkeyRegistration { ok: false }` was posted (which wakes the UI). The owner
+        /// should [`Self::stop`] it to get the sink back.
+        pub fn lost(&self) -> bool {
+            self.lost.load(Ordering::Acquire)
         }
 
         /// Stops the thread (at most [`POLL`] later) and returns the sink. `rebind`: the stop
@@ -817,6 +998,13 @@ mod mac {
         }
     }
 
+    /// The thread's view of the handle's flags.
+    struct Flags {
+        stop: Arc<AtomicBool>,
+        rebind: Arc<AtomicBool>,
+        lost: Arc<AtomicBool>,
+    }
+
     /// Stand-in sink, only if the real one was lost with a panicking thread (no code path of
     /// the thread panics; library code has no `unwrap`/`expect`).
     struct NullSink;
@@ -830,13 +1018,13 @@ mod mac {
     }
 
     /// Body of `sv-hotkey-tap`. Returns the sink.
+    #[allow(clippy::too_many_lines)]
     fn run(
         bindings: KeyBindings,
         mask: u64,
         mut sink: Box<dyn PlatformSink>,
         counters: Arc<ReleaseCounters>,
-        stop: &AtomicBool,
-        rebind: &AtomicBool,
+        flags: &Flags,
         started: &std::sync::mpsc::SyncSender<bool>,
     ) -> Box<dyn PlatformSink> {
         let state = Box::into_raw(Box::new(TapState {
@@ -844,6 +1032,7 @@ mod mac {
             map: MacMap::new(&bindings),
             buf: EdgeBuf::default(),
             port: None,
+            panicked: false,
         }));
         // SAFETY: `tap_callback` matches `CGEventTapCallBack` and only touches the state behind
         // `user_info` (see `with_state`); `state` stays valid until after the port is
@@ -864,13 +1053,27 @@ mod mac {
         let run_loop = CFRunLoop::current();
         // SAFETY: reading an immutable CoreFoundation constant (`kCFRunLoopDefaultMode`).
         let mode = unsafe { kCFRunLoopDefaultMode };
-        let (Some(port), Some(source), Some(run_loop)) = (port, source, run_loop) else {
-            let _ = started.send(false);
-            // SAFETY: from `Box::into_raw` above; no tap exists, so no callback can use it.
-            drop(unsafe { Box::from_raw(state) });
-            return sink;
+        let (port, source, run_loop) = match (port, source, run_loop) {
+            (Some(p), Some(s), Some(r)) => (p, s, r),
+            (port, _, _) => {
+                let _ = started.send(false);
+                // The tap may exist although its run-loop source could not be made: disable
+                // and invalidate it before its state is freed.
+                if let Some(p) = port {
+                    CGEvent::tap_enable(&p, false);
+                    p.invalidate();
+                }
+                // SAFETY: from `Box::into_raw` above. Its source was never added to a run loop
+                // (and the tap, if any, is now invalidated), so the callback — which runs only
+                // from this thread's run loop — never ran and cannot run any more.
+                drop(unsafe { Box::from_raw(state) });
+                return sink;
+            }
         };
-        with_state(state, |s| s.port = Some(port.clone()));
+        // SAFETY: (this and every later `with_state`/`deliver` call of this function) `state`
+        // is live until the end of this function and is only touched here between run-loop
+        // slices, never inside one (the callback is the only other user).
+        unsafe { with_state(state, |s| s.port = Some(port.clone())) };
         run_loop.add_source(Some(&source), mode);
         CGEvent::tap_enable(&port, true);
         sink.event(
@@ -879,30 +1082,67 @@ mod mac {
         );
         let _ = started.send(true);
 
-        while !stop.load(Ordering::Acquire) {
+        let mut slices = SliceGuard::default();
+        let mut gave_up = false;
+        while !flags.stop.load(Ordering::Acquire) {
             let now = Instant::now();
             let mut until = POLL;
+            // SAFETY: see above (outside a run-loop slice).
             let next = [
-                with_state(state, |s| s.guard.next_probe()),
+                unsafe { with_state(state, |s| s.guard.next_probe()) },
                 sink.next_deadline(),
             ];
             for t in next.into_iter().flatten() {
                 until = until.min(t.saturating_duration_since(now));
             }
             let secs = until.max(Duration::from_millis(1)).as_secs_f64();
-            let _ = CFRunLoop::run_in_mode(mode, secs, true);
+            let result = CFRunLoop::run_in_mode(mode, secs, true);
             let now = Instant::now();
-            deliver(state, sink.as_mut(), now);
+            // SAFETY: see above.
+            unsafe { deliver(state, sink.as_mut(), now) };
+            // T018-O1: never ignore how the slice ended.
+            let facts = SliceFacts {
+                result: result.0,
+                port_valid: port.is_valid(),
+                source_valid: source.is_valid(),
+                tap_enabled: CGEvent::tap_is_enabled(&port),
+                // SAFETY: see above.
+                panicked: unsafe { with_state(state, |s| s.panicked) },
+            };
+            match slices.after_slice(facts) {
+                SliceAction::Continue => {}
+                SliceAction::ReEnable => {
+                    CGEvent::tap_enable(&port, true);
+                    // SAFETY: see above.
+                    unsafe {
+                        with_state(state, |s| {
+                            let TapState { guard, buf, .. } = s;
+                            guard.input_lost(&mut |e| buf.push(e));
+                        });
+                        deliver(state, sink.as_mut(), now);
+                    }
+                }
+                SliceAction::FailClosed => {
+                    gave_up = true;
+                    break;
+                }
+            }
             // PTT watchdog.
-            let due = with_state(state, |s| s.guard.next_probe().is_some_and(|t| now >= t));
+            // SAFETY: see above.
+            let due =
+                unsafe { with_state(state, |s| s.guard.next_probe().is_some_and(|t| now >= t)) };
             if due {
-                let probe = with_state(state, |s| s.map.ptt_probe());
+                // SAFETY: see above.
+                let probe = unsafe { with_state(state, |s| s.map.ptt_probe()) };
                 let down = probe_down(probe);
-                with_state(state, |s| {
-                    let TapState { guard, buf, .. } = s;
-                    guard.probe(now, down, &mut |e| buf.push(e));
-                });
-                deliver(state, sink.as_mut(), now);
+                // SAFETY: see above.
+                unsafe {
+                    with_state(state, |s| {
+                        let TapState { guard, buf, .. } = s;
+                        guard.probe(now, down, &mut |e| buf.push(e));
+                    });
+                    deliver(state, sink.as_mut(), now);
+                }
             }
             if sink.next_deadline().is_some_and(|t| now >= t) {
                 sink.timer(now);
@@ -914,16 +1154,25 @@ mod mac {
         run_loop.remove_source(Some(&source), mode);
         port.invalidate();
         let now = Instant::now();
-        deliver(state, sink.as_mut(), now);
-        with_state(state, |s| {
-            s.port = None;
-            if rebind.load(Ordering::Acquire) {
-                s.guard
-                    .set_bindings(KeyBindings::default(), &mut |e| sink.event(e, now));
-            } else {
-                s.guard.input_lost(&mut |e| sink.event(e, now));
-            }
-        });
+        // SAFETY: see above; the tap can no longer call back.
+        unsafe {
+            deliver(state, sink.as_mut(), now);
+            with_state(state, |s| {
+                s.port = None;
+                if !gave_up && flags.rebind.load(Ordering::Acquire) {
+                    s.guard
+                        .set_bindings(KeyBindings::default(), &mut |e| sink.event(e, now));
+                } else {
+                    s.guard.input_lost(&mut |e| sink.event(e, now));
+                }
+            });
+        }
+        if gave_up {
+            // Fail closed and say so: the flag first (the bridge reads it once woken), then
+            // the status, which releases everything in the hub too and wakes the UI.
+            flags.lost.store(true, Ordering::Release);
+            sink.event(PlatformEvent::HotkeyRegistration { ok: false }, now);
+        }
         // SAFETY: from `Box::into_raw` above; the tap is disabled, invalidated and removed from
         // the run loop, so the callback can no longer run.
         drop(unsafe { Box::from_raw(state) });
@@ -1048,6 +1297,11 @@ mod tests {
         let now = Instant::now();
         match i {
             TapInput::Keyboard { vk, flags } => g.keyboard(vk, 0, flags, now, &mut out),
+            TapInput::KeyboardRelease { vks } => {
+                for vk in vks.into_iter().flatten() {
+                    g.keyboard(vk, 0, RI_KEY_BREAK, now, &mut out);
+                }
+            }
             TapInput::Mouse { button_flags } => g.mouse(button_flags, now, &mut out),
             TapInput::Disabled => g.input_lost(&mut out),
             TapInput::Ignore => {}
@@ -1318,30 +1572,313 @@ mod tests {
         assert!(!b.take_overflow());
     }
 
-    /// No `Debug` output of the Mac types holds a key code or button number.
+    /// No `Debug` output of the Mac types holds a key code or button number (T018-D2): every
+    /// output is pinned exactly, and none contains any of the real codes behind it in decimal
+    /// or hexadecimal (either case, with or without `0x`).
     #[test]
     fn debug_has_no_key_codes() {
         let b = KeyBindings {
-            ptt: Some(Hotkey::Keyboard(0x7C)),
-            mute: Some(Hotkey::Keyboard(0x10)),
+            ptt: Some(Hotkey::Keyboard(0x7C)),  // F13
+            mute: Some(Hotkey::Keyboard(0x10)), // generic Shift: two Mac keys
             deafen: Some(Hotkey::Mouse(4)),
         };
         let map = MacMap::new(&b);
-        let s = format!(
-            "{map:?} {:?} {:?} {:?} {:?} {:?}",
-            mac_key(0x7C).unwrap(),
-            mac_key(0x10).unwrap().codes[1],
-            map.ptt_probe(),
-            MacMap::new(&KeyBindings {
-                ptt: Some(Hotkey::Mouse(4)),
-                ..KeyBindings::default()
-            })
-            .ptt_probe(),
-            TapInput::Keyboard { vk: 0x7C, flags: 0 },
-        );
-        for needle in ["105", "69", "124", "7C", "56", "38", "0x"] {
-            assert!(!s.contains(needle), "{needle} in {s}");
+        let f13 = mac_key(0x7C).unwrap();
+        let shift = mac_key(0x10).unwrap();
+        let mouse_map = MacMap::new(&KeyBindings {
+            ptt: Some(Hotkey::Mouse(4)),
+            ..KeyBindings::default()
+        });
+        let outputs: Vec<(String, &str)> = vec![
+            (format!("{map:?}"), "MacMap { keys: 3, .. }"),
+            (format!("{f13:?}"), "MacKey(..)"),
+            (format!("{shift:?}"), "MacKey(..)"),
+            (format!("{:?}", shift.codes[0].unwrap()), "MacCode(..)"),
+            (format!("{:?}", shift.codes[1]), "Some(MacCode(..))"),
+            (format!("{:?}", map.ptt_probe()), "Keys(..)"),
+            (format!("{:?}", mouse_map.ptt_probe()), "Button(..)"),
+            (
+                format!("{:?}", TapInput::Keyboard { vk: 0x7C, flags: 0 }),
+                "Keyboard(..)",
+            ),
+            (
+                format!(
+                    "{:?}",
+                    TapInput::KeyboardRelease {
+                        vks: [Some(0xA0), Some(0xA1)]
+                    }
+                ),
+                "KeyboardRelease(..)",
+            ),
+            (
+                format!(
+                    "{:?}",
+                    TapInput::Mouse {
+                        button_flags: 0x0040
+                    }
+                ),
+                "Mouse(..)",
+            ),
+        ];
+        for (got, want) in &outputs {
+            assert_eq!(got, want);
         }
-        assert!(s.contains("keys: 3"), "{s}");
+        // The real codes behind those values (Mac and Windows), in every spelling.
+        let mut codes: Vec<u64> = Vec::new();
+        for k in [f13, shift] {
+            for c in k.codes.into_iter().flatten() {
+                codes.extend([u64::from(c.mac), u64::from(c.vk)]);
+            }
+        }
+        codes.extend([0x7C, 0x10, 0x40]);
+        let all: String = outputs
+            .iter()
+            .map(|(g, _)| g.replace("keys: 3", ""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for c in codes {
+            for needle in [
+                format!("{c}"),
+                format!("{c:x}"),
+                format!("{c:X}"),
+                format!("{c:#x}"),
+                format!("{c:#X}"),
+            ] {
+                // Single characters (e.g. "8" of 0x08) would also match the type names.
+                if needle.len() > 1 {
+                    assert!(!all.contains(&needle), "{needle} in {all}");
+                }
+            }
+        }
+        // The mouse button number of the probe (3) and of the binding (4) appear nowhere but
+        // in the pinned key count.
+        assert!(!all.contains('3') && !all.contains('4'), "{all}");
+    }
+
+    /// T018-D1: a generic modifier on a keyboard that sends no left/right device bits — left
+    /// down, right down, left up, right up with only the generic flag — is released when the
+    /// flag clears (not held until the watchdog).
+    #[test]
+    fn generic_modifier_without_device_bits_releases_when_flag_clears() {
+        for (vk, generic, l, r) in [
+            (0x10, FLAG_SHIFT, MAC_LSHIFT, MAC_RSHIFT),
+            (0x11, FLAG_CONTROL, MAC_LCTRL, MAC_RCTRL),
+            (0x12, FLAG_ALTERNATE, MAC_LOPTION, MAC_ROPTION),
+        ] {
+            for slot in [Slot::Ptt, Slot::Mute] {
+                let mut b = KeyBindings::default();
+                match slot {
+                    Slot::Ptt => b.ptt = Some(Hotkey::Keyboard(vk)),
+                    _ => b.mute = Some(Hotkey::Keyboard(vk)),
+                }
+                let (mut g, map) = guard(b);
+                let fc = EV_FLAGS_CHANGED;
+                let (l, r) = (i64::from(l), i64::from(r));
+                assert_eq!(
+                    feed(&mut g, key(&map, fc, l, false, generic)),
+                    [(slot, true)]
+                );
+                assert_eq!(feed(&mut g, key(&map, fc, r, false, generic)), []);
+                assert_eq!(
+                    feed(&mut g, key(&map, fc, l, false, generic)),
+                    [],
+                    "left up, right still down: generic flag still set"
+                );
+                assert_eq!(
+                    feed(&mut g, key(&map, fc, r, false, 0)),
+                    [(slot, false)],
+                    "{vk:#x}: released when the flag clears"
+                );
+                // Pressed again: a new edge (nothing was left held).
+                assert_eq!(
+                    feed(&mut g, key(&map, fc, r, false, generic)),
+                    [(slot, true)]
+                );
+                assert_eq!(feed(&mut g, key(&map, fc, r, false, 0)), [(slot, false)]);
+            }
+        }
+        // The release names every bound key of the modifier, and only bound ones.
+        let map = MacMap::new(&KeyBindings {
+            ptt: Some(Hotkey::Keyboard(0x12)),
+            ..KeyBindings::default()
+        });
+        assert_eq!(
+            key(&map, EV_FLAGS_CHANGED, i64::from(MAC_LOPTION), false, 0),
+            TapInput::KeyboardRelease {
+                vks: [Some(0xA4), Some(0xA5)]
+            }
+        );
+        let map = MacMap::new(&KeyBindings {
+            ptt: Some(Hotkey::Keyboard(0xA5)),
+            mute: Some(Hotkey::Keyboard(0x10)),
+            ..KeyBindings::default()
+        });
+        assert_eq!(
+            key(
+                &map,
+                EV_FLAGS_CHANGED,
+                i64::from(MAC_ROPTION),
+                false,
+                FLAG_SHIFT
+            ),
+            TapInput::KeyboardRelease {
+                vks: [None, Some(0xA5)]
+            },
+            "Option up (Shift still down): only the bound Option key"
+        );
+        // Side-specific bindings in two slots: both released when the modifier is fully up.
+        let (mut g, map) = guard(KeyBindings {
+            ptt: Some(Hotkey::Keyboard(0xA0)),
+            mute: Some(Hotkey::Keyboard(0xA1)),
+            ..KeyBindings::default()
+        });
+        let fc = EV_FLAGS_CHANGED;
+        let (l, r) = (i64::from(MAC_LSHIFT), i64::from(MAC_RSHIFT));
+        assert_eq!(
+            feed(&mut g, key(&map, fc, l, false, FLAG_SHIFT)),
+            [(Slot::Ptt, true)]
+        );
+        assert_eq!(
+            feed(&mut g, key(&map, fc, r, false, FLAG_SHIFT)),
+            [(Slot::Mute, true)]
+        );
+        let mut both = feed(&mut g, key(&map, fc, l, false, 0));
+        both.sort_by_key(|(s, _)| *s as u8);
+        assert_eq!(both, [(Slot::Ptt, false), (Slot::Mute, false)]);
+    }
+
+    /// T018-D3: an unbound "flags changed" event reads no flags; left/right clicks read
+    /// neither the button field nor the key code (they are decoded from the event type).
+    #[test]
+    fn unbound_modifiers_and_left_right_clicks_read_nothing_more() {
+        let map = MacMap::new(&KeyBindings {
+            ptt: Some(Hotkey::Keyboard(0x12)), // Option
+            mute: Some(Hotkey::Mouse(1)),
+            deafen: Some(Hotkey::Mouse(2)),
+        });
+        for code in [
+            MAC_LSHIFT, MAC_RSHIFT, MAC_LCTRL, 0x37, /* Command */
+            0x00,
+        ] {
+            let i = decode(
+                &map,
+                EV_FLAGS_CHANGED,
+                || i64::from(code),
+                || panic!("repeat read"),
+                || panic!("flags read"),
+                || panic!("button read"),
+            );
+            assert_eq!(i, TapInput::Ignore, "{code:#x}");
+        }
+        for (ty, want) in [
+            (EV_LEFT_DOWN, raw_mouse_flags(0, true)),
+            (EV_LEFT_UP, raw_mouse_flags(0, false)),
+            (EV_RIGHT_DOWN, raw_mouse_flags(1, true)),
+            (EV_RIGHT_UP, raw_mouse_flags(1, false)),
+        ] {
+            let i = decode(
+                &map,
+                ty,
+                || panic!("key code read"),
+                || panic!("repeat read"),
+                || panic!("flags read"),
+                || panic!("button read"),
+            );
+            assert_eq!(i, TapInput::Mouse { button_flags: want }, "{ty}");
+        }
+        let (mut g, _) = guard(KeyBindings {
+            mute: Some(Hotkey::Mouse(1)),
+            deafen: Some(Hotkey::Mouse(2)),
+            ..KeyBindings::default()
+        });
+        let click = |ty| decode(&map, ty, || 0, || false, || 0, || 0);
+        assert_eq!(feed(&mut g, click(EV_RIGHT_DOWN)), [(Slot::Deafen, true)]);
+        assert_eq!(feed(&mut g, click(EV_LEFT_DOWN)), [(Slot::Mute, true)]);
+        assert_eq!(feed(&mut g, click(EV_RIGHT_UP)), [(Slot::Deafen, false)]);
+        assert_eq!(feed(&mut g, click(EV_LEFT_UP)), [(Slot::Mute, false)]);
+    }
+
+    fn facts(result: i32) -> SliceFacts {
+        SliceFacts {
+            result,
+            port_valid: true,
+            source_valid: true,
+            tap_enabled: true,
+            panicked: false,
+        }
+    }
+
+    /// T018-O1: the run-loop result is never ignored. A loop with no source left, an invalid
+    /// port/source or a caught panic gives up at once; early returns give up after a bound;
+    /// a tap that stays disabled is re-enabled a bounded number of times, then given up.
+    #[test]
+    fn slice_guard_fails_closed_instead_of_spinning() {
+        let mut g = SliceGuard::default();
+        for r in [RUN_HANDLED_SOURCE, RUN_TIMED_OUT] {
+            assert_eq!(g.after_slice(facts(r)), SliceAction::Continue, "{r}");
+        }
+        // No source left: every later slice would return at once.
+        assert_eq!(
+            SliceGuard::default().after_slice(facts(RUN_FINISHED)),
+            SliceAction::FailClosed
+        );
+        for f in [
+            SliceFacts {
+                port_valid: false,
+                ..facts(RUN_TIMED_OUT)
+            },
+            SliceFacts {
+                source_valid: false,
+                ..facts(RUN_HANDLED_SOURCE)
+            },
+            SliceFacts {
+                panicked: true,
+                ..facts(RUN_HANDLED_SOURCE)
+            },
+            SliceFacts {
+                port_valid: false,
+                tap_enabled: false,
+                ..facts(RUN_TIMED_OUT)
+            },
+        ] {
+            assert_eq!(
+                SliceGuard::default().after_slice(f),
+                SliceAction::FailClosed,
+                "{f:?}"
+            );
+        }
+        // Stopped / unknown results: tolerated a bounded number of times in a row only.
+        for early in [RUN_STOPPED, 0, 7, -1] {
+            let mut g = SliceGuard::default();
+            for n in 1..MAX_EARLY_SLICES {
+                assert_eq!(g.after_slice(facts(early)), SliceAction::Continue, "{n}");
+            }
+            assert_eq!(g.after_slice(facts(early)), SliceAction::FailClosed);
+        }
+        // A normal slice in between resets the count.
+        let mut g = SliceGuard::default();
+        for _ in 0..3 {
+            for _ in 1..MAX_EARLY_SLICES {
+                assert_eq!(g.after_slice(facts(RUN_STOPPED)), SliceAction::Continue);
+            }
+            assert_eq!(g.after_slice(facts(RUN_TIMED_OUT)), SliceAction::Continue);
+        }
+        // Disabled tap: re-enabled, then given up if it stays disabled.
+        let disabled = SliceFacts {
+            tap_enabled: false,
+            ..facts(RUN_TIMED_OUT)
+        };
+        let mut g = SliceGuard::default();
+        for _ in 0..MAX_DISABLED_SLICES {
+            assert_eq!(g.after_slice(disabled), SliceAction::ReEnable);
+        }
+        assert_eq!(g.after_slice(disabled), SliceAction::FailClosed);
+        // Enabled again in between: the count starts over.
+        let mut g = SliceGuard::default();
+        for _ in 0..5 {
+            assert_eq!(g.after_slice(disabled), SliceAction::ReEnable);
+            assert_eq!(g.after_slice(facts(RUN_TIMED_OUT)), SliceAction::Continue);
+        }
+        const { assert!(MAX_EARLY_SLICES >= 2 && MAX_DISABLED_SLICES >= 1) };
     }
 }

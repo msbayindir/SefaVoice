@@ -77,10 +77,11 @@ change these settings; the decision is yours.
     press the "Ask for permission" button in Settings → "Push-to-talk and
     shortcuts". If macOS opens a window, allow SefaVoice; if it does not, turn
     SefaVoice on in System Settings → Privacy & Security → Input Monitoring.
-    Then quit SefaVoice and open it again. SefaVoice only looks at the keys you
-    set; it does not read what you type and records no key. Until the
-    permission is given, push-to-talk does not work and your microphone stays
-    always on; use the "Mute microphone" button when you are not talking.
+    Then quit SefaVoice and open it again. SefaVoice checks each key press only
+    to see whether it is one of your keys; it keeps nothing and does not read
+    what you type. Until the permission is given, push-to-talk does not work
+    and your microphone stays always on; use the "Mute microphone" button when
+    you are not talking.
 
 Because this trial version is unsigned, these questions may come again WITH
 EVERY NEW VERSION. This is expected.
