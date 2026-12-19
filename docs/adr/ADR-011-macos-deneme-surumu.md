@@ -27,3 +27,6 @@ Kullanıcının uzun süre Windows erişimi yok; kendisi M1 Mac'te, kardeşi Win
 İlk karar "MMCSS karşılığı yok" diyordu. 2. incelemede macOS CI'da ses yolu kirli çıktı (T015-Y1: uyku süreleri 100 ms'yi aşıyor, çalma kesintisi ≈%35). Karar değişti: **yalnız iki işlem hattı iş parçacığı** (gönderim/alım) macOS'ta yüksek QoS ve zaman kısıtlı zamanlama ister; süreç ve arayüz önceliği normal kalır (CLAUDE.md "yalnız ses/işlem hattı iş parçacıkları" kuralıyla aynı). İstek başarısız olursa görüşme sürer, durum ölçümlere yazılır. Gerçek M1'de etkisi **DOĞRULANMADI**.
 
 Aynı gün: en düşük macOS sürümü **14.2** (ikili, 14.2'de gelen bir CoreAudio işlevine zorunlu bağlı; T015-O5).
+
+## Ek (2026-12-19) — bas-konuş Mac denemesine giriyor (T018)
+Kullanıcının yol haritası kararıyla (2026-12-14) bas-konuş ve kısayol tuşları "gelmeyenler" listesinden çıkar; [T018](../tasks/T018-macos-bas-konus.md) ile gelir. Yöntem: yalnız dinleyen `CGEventTap` (Girdi İzleme izni; yeni paket yok). İmzasız sürümde iznin her yeni derlemede yeniden verilmesi gerekebilir (DOĞRULANMADI). Tepsi, oturum açılınca başlatma, tek örnek denetimi ve güç/ağ bildirimleri hâlâ yok. Bu ek, T018 kabul edilene kadar bir plandır; o zamana kadar yukarıdaki liste geçerlidir.
