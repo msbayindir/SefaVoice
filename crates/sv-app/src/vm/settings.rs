@@ -525,14 +525,43 @@ mod tests {
     }
 
     /// T019 fix 1: the consent also names standby's queries; Windows adds the network-change
-    /// query, macOS (no such query) does not. The rest of the Turkish is unchanged.
+    /// query, macOS (no such query) does not. T019-D5 (T017): both name the address code too.
+    /// The rest of the Turkish is unchanged.
     #[test]
     fn stun_consent_names_standby_queries_per_platform() {
         use super::super::caps::{MAC_TRIAL, WINDOWS, pick};
-        use super::super::i18n::STUN_CONSENT_MAC;
-        const OLD_TR: &str = "Açarsanız oda açarken, davete katılırken ya da kardeşinizi \
-ararken bu sunucuya tek bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; \
-ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.";
+        use super::super::i18n::{CONSENT_BODY, CONSENT_BODY_MAC, STUN_CONSENT_MAC};
+        const OLD_TR: &str = "Açarsanız oda açarken, davete katılırken, kardeşinizi ararken \
+ya da adres kodu oluştururken bu sunucuya tek bir istek gönderilir. Sunucu yalnız dış IP \
+adresinizi ve zamanı görür; ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak \
+istediğiniz zaman geri alabilirsiniz.";
+        // T019-D5: every consent text, both languages, both platforms, names the address code.
+        for x in [
+            STUN_CONSENT,
+            STUN_CONSENT_MAC,
+            CONSENT_BODY,
+            CONSENT_BODY_MAC,
+        ] {
+            assert!(x.tr.contains("adres kodu oluştururken"), "{}", x.tr);
+            assert!(x.en.contains("create an address code"), "{}", x.en);
+            assert!(x.tr.contains("'Hazır bekle' de açıksa"), "{}", x.tr);
+            assert!(
+                x.en.contains("'Stay ready for calls' is also on"),
+                "{}",
+                x.en
+            );
+        }
+        for x in [CONSENT_BODY, CONSENT_BODY_MAC] {
+            assert!(x.tr.contains("{server}") && x.en.contains("{server}"));
+        }
+        assert!(CONSENT_BODY.en.contains("network or connection changes"));
+        assert!(!CONSENT_BODY_MAC.en.contains("network"));
+        assert!(!CONSENT_BODY_MAC.tr.contains("ağınız"));
+        assert_eq!(pick(WINDOWS, CONSENT_BODY, CONSENT_BODY_MAC), CONSENT_BODY);
+        assert_eq!(
+            pick(MAC_TRIAL, CONSENT_BODY, CONSENT_BODY_MAC),
+            CONSENT_BODY_MAC
+        );
         let win_added = " 'Hazır bekle' de açıksa, hazır beklemeye başlarken ve ağınız ya da \
 bağlantınız değiştiğinde de birer istek gönderilir.";
         let mac_added = " 'Hazır bekle' de açıksa, hazır beklemeye başlarken de bir istek \

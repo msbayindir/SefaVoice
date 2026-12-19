@@ -170,19 +170,13 @@ pub(crate) fn os_lang() -> Lang {
     tx::lang_from_locale(langs.firstObject().map(|s| s.to_string()).as_deref())
 }
 
-/// Sayfalar.
+/// Pages (T017: two tabs; trust, statistics and diagnostics live under Settings → Advanced).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    /// Bağlantı ve görüşme (T006 akışı).
+    /// The main screen: one job per state (`vm::wizard::screen`).
     Call,
-    /// Ses, bas-konuş, kalite, ağ, pencere.
+    /// Sound, shortcuts, general, connection, advanced.
     Settings,
-    /// Güven: parmak izleri, eşi unut, kimlik yenile.
-    Trust,
-    /// İstatistik.
-    Stats,
-    /// Tanılama ve yardım.
-    Diag,
 }
 
 /// Cihaz listesi (çalışan bir yardımcı thread'den gelir).
@@ -305,6 +299,16 @@ pub struct SefaApp {
     pub lang: Lang,
     /// Operating system's language, read once at start (for `UiLanguage::Auto`).
     pub os_lang: Lang,
+    // --- T017 ---
+    /// Pairing wizard (UI state; the engine state decides the step).
+    pub wizard: vm::wizard::Wizard,
+    /// When the current confirmed call started (duration on the call screen).
+    pub connected_since: Option<Instant>,
+    /// Incoming loss over the last window (connection quality word).
+    pub loss_window: vm::quality::LossWindow,
+    pub rx_loss_permille: Option<u32>,
+    /// Statistics or diagnostics are open on screen (set while drawing; live repaint).
+    pub live_section_open: bool,
 }
 
 impl SefaApp {
@@ -335,9 +339,16 @@ impl SefaApp {
         // T019: the OS language is read once (a few calls, UI thread, not on the audio path).
         let os_lang = os_lang();
         let lang = tx::resolve(settings.settings.ui.language, os_lang);
+        // T017: larger text and spacing (egui style only).
+        ctx.all_styles_mut(ui::apply_style);
         let mut app = Self {
             lang,
             os_lang,
+            wizard: vm::wizard::Wizard::default(),
+            connected_since: None,
+            loss_window: vm::quality::LossWindow::default(),
+            rx_loss_permille: None,
+            live_section_open: false,
             show_firewall_note: false,
             handle: None,
             start_error: None,
@@ -1163,6 +1174,7 @@ impl SefaApp {
             // (bağlantıya bağlı, kuyruk dolsa da kaybolmaz); olaylar yalnız uyandırır.
             SessionEvent::SasPrompt { .. } | SessionEvent::PeerConfirmedSas => {}
             SessionEvent::Paired => {
+                self.wizard.close();
                 self.message = Some((Message::App(tx::PAIRED_DONE), false));
             }
             SessionEvent::Ended(m) | SessionEvent::Notice(m) => self.show_engine_text(m, false),
@@ -1457,6 +1469,80 @@ impl SefaApp {
         })
     }
 
+    // --- T017: main screen ----------------------------------------------
+
+    /// Pairing as far as the window knows (`vm::wizard::pairing`).
+    pub fn pairing(&self) -> vm::wizard::Pairing {
+        vm::wizard::pairing(
+            self.handle.is_some(),
+            self.status.paired,
+            self.startup.as_ref().is_some_and(|s| s.firewall_note_seen),
+        )
+    }
+
+    /// The one job of the call page.
+    pub fn screen(&self) -> vm::wizard::Screen {
+        vm::wizard::screen(&vm::wizard::ScreenInput {
+            state: self.status.state,
+            pairing: self.pairing(),
+            stage: self.wizard.stage(),
+            codes: vm::wizard::Codes {
+                invite_ready: self.invite.is_some(),
+                invite_copied: self.invite_copied,
+                reply_ready: self.response.is_some(),
+            },
+        })
+    }
+
+    /// Connection quality word of the running call (`None`: nothing measured yet).
+    pub fn quality(&self) -> Option<vm::quality::Quality> {
+        vm::quality::quality(&vm::quality::input_from(
+            self.stats.as_ref(),
+            self.rx_loss_permille,
+        ))
+    }
+
+    /// "Ara": call the paired sibling (the optional address from Settings → Advanced first).
+    pub fn call_paired(&mut self) {
+        if self.apply_peer_address() {
+            self.message = None;
+            self.network_command(SessionCommand::CallPairedPeer);
+        }
+    }
+
+    /// Wizard consent answer. "Yes" is the same explicit action as ticking the Settings box
+    /// (saved with the server in the field); "no" leaves it off.
+    pub fn wizard_consent(&mut self, yes: bool) {
+        if yes {
+            self.set_stun_enabled(true);
+        }
+        self.wizard.consent_answered();
+    }
+
+    /// The one join button: the typed code, or the clipboard's.
+    pub fn join_from_box_or_clipboard(&mut self) {
+        if vm::wizard::code_source(&self.invite_input) == vm::wizard::CodeSource::Clipboard {
+            self.paste_invite();
+        }
+        self.join();
+    }
+
+    /// The one reply-code button.
+    pub fn response_from_box_or_clipboard(&mut self) {
+        if vm::wizard::code_source(&self.response_input) == vm::wizard::CodeSource::Clipboard {
+            self.paste_response();
+        }
+        self.accept_response();
+    }
+
+    /// The one address-code button.
+    pub fn address_code_from_box_or_clipboard(&mut self) {
+        if vm::wizard::code_source(&self.address_code_input) == vm::wizard::CodeSource::Clipboard {
+            self.paste_address_code();
+        }
+        self.use_address_code();
+    }
+
     /// `focused`: the native window has keyboard focus (egui `InputState::focused`; a focus
     /// change itself wakes the UI). T012E-D5: unfocused → the meter repaints only slowly.
     fn repaint_input(&self, now: Instant, focused: bool) -> vm::repaint::RepaintInput {
@@ -1464,7 +1550,7 @@ impl SefaApp {
         vm::repaint::RepaintInput {
             hidden: self.hidden,
             focused,
-            live_page: matches!(self.page, Page::Stats | Page::Diag),
+            live_page: self.page == Page::Settings && self.live_section_open,
             in_call: matches!(
                 st.state,
                 SessionState::Connected | SessionState::ConnectedProvisional
@@ -1488,7 +1574,6 @@ impl SefaApp {
                         )
                 }
                 Page::Settings => self.mic.test.is_some(),
-                _ => false,
             },
         }
     }
@@ -1553,6 +1638,15 @@ impl eframe::App for SefaApp {
         if in_call && !was_in_call {
             self.tx_watch.reset();
             self.rx_watch.reset();
+            self.loss_window.reset();
+            self.rx_loss_permille = None;
+        }
+        // T017: wizard closes on a confirmed call; call clock; recent incoming loss.
+        self.wizard.on_state(self.status.state);
+        self.connected_since =
+            vm::wizard::call_clock(self.connected_since, self.status.state, Instant::now());
+        if in_call && let Some(s) = self.stats.filter(|s| s.pipeline_measured) {
+            self.rx_loss_permille = self.loss_window.observe(s.rx_frames, s.rx_lost);
         }
         self.ns_fallback = self.ns_tracker.update(
             in_call,

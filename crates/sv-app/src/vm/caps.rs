@@ -13,7 +13,8 @@ use sv_platform::autostart::AutostartState;
 use super::i18n::{
     AUDIO_STREAM_LOST, AUDIO_STREAM_LOST_MAC, AUTOSTART_HINT, AUTOSTART_LABEL, AUTOSTART_LABEL_MAC,
     HELP_ELEVATED_GAME, HELP_FIREWALL, HELP_MAC_KEYCHAIN, HELP_MAC_PERMISSIONS, HELP_MAC_TRIAL,
-    HELP_SMART_APP_CONTROL, HOTKEYS_NOT_STARTED, NOT_IN_MAC_TRIAL, Text,
+    HELP_SMART_APP_CONTROL, HOTKEYS_NOT_STARTED, MAC_NO_AUTOSTART, MAC_NO_HOTKEYS, MAC_NO_TRAY,
+    NOT_IN_MAC_TRIAL, Text,
 };
 use super::settings::{AutostartUi, AutostartView};
 
@@ -61,6 +62,29 @@ pub const CURRENT: Caps = if cfg!(target_os = "macos") {
 /// Text for this build: the Windows wording or its macOS variant.
 pub const fn pick(c: Caps, windows: Text, mac: Text) -> Text {
     if c.windows_texts { windows } else { mac }
+}
+
+/// A feature group some builds do not offer (T017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    /// Push-to-talk and shortcut keys.
+    Hotkeys,
+    /// Tray icon, close to tray, start hidden.
+    Tray,
+    /// Start with the operating system.
+    Autostart,
+}
+
+/// T017 (design principle 4): a feature this build does not offer is shown as one line of
+/// text instead of greyed-out controls. `Some(line)`: draw only the line; `None`: draw the
+/// controls.
+pub const fn unavailable_note(c: Caps, f: Feature) -> Option<Text> {
+    match f {
+        Feature::Hotkeys if !c.hotkeys => Some(MAC_NO_HOTKEYS),
+        Feature::Tray if !c.tray => Some(MAC_NO_TRAY),
+        Feature::Autostart if !c.autostart => Some(MAC_NO_AUTOSTART),
+        Feature::Hotkeys | Feature::Tray | Feature::Autostart => None,
+    }
 }
 
 /// A group of controls: usable or not, and the note shown under it.
@@ -402,6 +426,30 @@ mod tests {
                 "{v}"
             );
         }
+    }
+
+    /// T017: Windows draws every control; the Mac trial gets one line per missing feature.
+    #[test]
+    fn missing_features_are_one_line_notes() {
+        for f in [Feature::Hotkeys, Feature::Tray, Feature::Autostart] {
+            assert_eq!(unavailable_note(WINDOWS, f), None, "{f:?}");
+            let n = unavailable_note(MAC_TRIAL, f).unwrap();
+            assert!(n.tr.contains("Mac deneme sürümünde"), "{n:?}");
+            assert!(n.en.contains("Mac trial"), "{n:?}");
+            assert!(!n.tr.contains('\n') && !n.en.contains('\n'));
+        }
+        assert_eq!(
+            unavailable_note(MAC_TRIAL, Feature::Hotkeys),
+            Some(MAC_NO_HOTKEYS)
+        );
+        assert_eq!(
+            unavailable_note(MAC_TRIAL, Feature::Tray),
+            Some(MAC_NO_TRAY)
+        );
+        assert_eq!(
+            unavailable_note(MAC_TRIAL, Feature::Autostart),
+            Some(MAC_NO_AUTOSTART)
+        );
     }
 
     /// macOS texts never name Windows (and say what is missing); the Windows help is as

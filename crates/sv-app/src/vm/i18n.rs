@@ -173,11 +173,11 @@ pub const fn language_choices(lang: Lang) -> [(UiLanguage, &'static str); 3] {
 pub const PAGE_CALL: Text = t("Görüşme", "Call");
 /// Page tab.
 pub const PAGE_SETTINGS: Text = t("Ayarlar", "Settings");
-/// Page tab.
+/// T017: heading of the trust part of Settings → Advanced (was a page tab).
 pub const PAGE_TRUST: Text = t("Güven", "Trust");
-/// Page tab.
+/// T017: heading of the statistics part of Settings → Advanced (was a page tab).
 pub const PAGE_STATS: Text = t("İstatistik", "Statistics");
-/// Page tab.
+/// T017: heading of the diagnostics part of Settings → Advanced (was a page tab).
 pub const PAGE_DIAG: Text = t("Tanılama", "Diagnostics");
 
 /// Title of the first-use note.
@@ -229,10 +229,9 @@ SefaVoice adds no firewall rule, asks for no administrator rights and does not t
 router settings.",
 );
 
-/// Status line (`{state}`: a `STATE_*` text).
+/// Status line (`{state}`: a `STATE_*` text). T017: shown under Settings → Advanced →
+/// Diagnostics (the main screen shows one job per state instead).
 pub const STATUS_LINE: Text = t("Durum: {state}", "Status: {state}");
-/// Connection type line (`{mode}`: a `MODE_*` text or the dash; never an address).
-pub const CONNECTION_LINE: Text = t("Bağlantı: {mode}", "Connection: {mode}");
 /// Push-to-talk key held.
 pub const PTT_HELD: Text = t(
     "Bas-konuş: tuş basılı — sesiniz gidiyor",
@@ -280,32 +279,21 @@ pub const SAS_TIMEOUT_HINT: Text = t(
 );
 /// Retry while reconnecting.
 pub const RETRY_NOW: Text = t("Şimdi yeniden dene", "Retry now");
-/// Hang up while connecting.
-pub const HANGUP_CONNECTING: Text = t("İptal", "Cancel");
 /// Hang up while the pairing is not confirmed.
 pub const HANGUP_PROVISIONAL: Text = t("Kapat (eşleşmeden çık)", "Close (leave without pairing)");
-/// Hang up a call.
-pub const HANGUP: Text = t("Görüşmeyi kapat", "End call");
-/// Create a room.
-pub const CREATE_ROOM: Text = t(
-    "Oda oluştur (davet kodu üret)",
-    "Create room (make an invite code)",
-);
-/// Hint of the optional internet address field.
+/// Hang up a call (T017: the big red button of the call screen).
+pub const HANGUP: Text = t("Bitir", "End call");
+/// T017: wizard step 1 of the inviting side (starts the room that makes the invite code).
+pub const CREATE_ROOM: Text = t("Davet kodu oluştur", "Create invite code");
+/// Hint of the optional internet address field (Settings → Advanced).
 pub const INTERNET_ADDR_HINT: Text = t(
     "İnternet adresi (ayrı evlerdeyseniz; modeminizin dış IP'si, isterseniz adres:port)",
     "Internet address (if you live apart: your router's outside IP, optionally address:port)",
 );
-/// Join with an invite.
-pub const JOIN_WITH_INVITE: Text = t("Davet koduyla katıl:", "Join with an invite code:");
-/// Paste from the clipboard.
-pub const PASTE: Text = t("Panodan yapıştır", "Paste");
-/// Join button.
-pub const JOIN: Text = t("Katıl", "Join");
-/// Title of the paired-call section.
-pub const CALL_PAIRED_TITLE: Text = t(
-    "Eşleşmiş kardeşini davetsiz ara:",
-    "Call your paired sibling without an invite:",
+/// T017: the one join button: uses the typed code, or pastes it from the clipboard first.
+pub const JOIN: Text = t(
+    "Davet kodunu yapıştır ve katıl",
+    "Paste the invite code and join",
 );
 /// Hint of the other side's address field.
 pub const PEER_ADDR_HINT: Text = t(
@@ -332,8 +320,9 @@ address shown below.",
 pub const CREATE_ADDRESS_CODE: Text = t("Adres kodu oluştur", "Create address code");
 /// Copy the address code.
 pub const COPY_ADDRESS_CODE: Text = t("Adres kodunu kopyala", "Copy address code");
-/// Use the pasted address code.
-pub const USE_ADDRESS_CODE: Text = t("Adres kodunu yapıştır", "Use address code");
+/// T017 (T019-D4): the one address-code button: uses the typed code, or pastes it from the
+/// clipboard first (the separate "paste" button is gone).
+pub const USE_ADDRESS_CODE: Text = t("Adres kodunu yapıştır", "Paste address code");
 /// Invite ready.
 pub const INVITE_READY: Text = t(
     "Davet kodu hazır. Kodu yalnız kardeşinize gönderin: 5 dakika geçerli ve tek \
@@ -350,8 +339,9 @@ pub const RESPONSE_PROMPT: Text = t(
     "Karşı taraf size bir yanıt kodu gönderdiyse buraya yapıştırın:",
     "If the other side sent you a reply code, paste it here:",
 );
-/// Host: enter the reply code.
-pub const ENTER_RESPONSE: Text = t("Yanıt kodunu gir", "Enter reply code");
+/// Host: the one reply-code button (uses the typed code, or pastes it from the clipboard
+/// first; T017).
+pub const ENTER_RESPONSE: Text = t("Yanıt kodunu yapıştır", "Paste reply code");
 /// Close the room.
 pub const CLOSE_ROOM: Text = t(
     "Odayı kapat (daveti iptal et)",
@@ -372,10 +362,11 @@ pub const RESPONSE_HAS_ADDRESS: Text = t(
     "The reply code contains this computer's network address; send it only to the person who \
 invited you.",
 );
-/// STUN checkbox.
+/// STUN checkbox (Settings → Connection). T017: "(STUN)" moved to the server field under
+/// Advanced; the name stays as other texts quote it.
 pub const STUN_LABEL: Text = t(
-    "Dış adresimi otomatik bul (STUN)",
-    "Find my outside address automatically (STUN)",
+    "Dış adresimi otomatik bul",
+    "Find my outside address automatically",
 );
 /// Safety words not ready yet.
 pub const SAS_PREPARING: Text = t(
@@ -425,15 +416,19 @@ pub const DEAFENED_STATE: Text = t(
 );
 /// Unmute button.
 pub const UNMUTE: Text = t("Mikrofonu aç", "Unmute");
-/// Mute button.
-pub const MUTE: Text = t("Sustur", "Mute");
+/// Mute button (also the tray menu's mute item). T017: says what it does.
+pub const MUTE: Text = t("Mikrofonu kapat", "Mute microphone");
 /// Undeafen button.
 pub const UNDEAFEN: Text = t("Sesi aç", "Sound on");
 /// Deafen button.
-pub const DEAFEN: Text = t("Sesi kapat (sağırlaştır)", "Sound off (deafen)");
-/// The audio pipeline does not run during a call.
-pub const AUDIO_DEVICE_NOT_RUNNING: Text =
-    t("Ses aygıtı çalışmıyor.", "The audio device is not working.");
+pub const DEAFEN: Text = t("Sesi kapat", "Sound off");
+/// The audio pipeline does not run during a call. T017: says what to do.
+pub const AUDIO_DEVICE_NOT_RUNNING: Text = t(
+    "Ses aygıtı çalışmıyor. Mikrofonun ve kulaklığın bağlı olduğunu kontrol edin; düzelmezse \
+görüşmeyi bitirip yeniden arayın.",
+    "The audio device is not working. Check that the microphone and headphones are connected; \
+if it does not recover, end the call and call again.",
+);
 
 // ---------------------------------------------------------------------------
 // Microphone test (`vm::mic_test`)
@@ -495,10 +490,12 @@ pub const PHASE_NO_BACKEND: Text = t(
     "Ses sistemi başlatılamadı. Uygulamayı yeniden açmayı deneyin.",
     "The audio system could not start. Try opening the app again.",
 );
-/// Test phase.
+/// Test phase. T017: says what to do.
 pub const PHASE_FAILED: Text = t(
-    "Test sırasında ses cihazı hata verdi.",
-    "The audio device reported an error during the test.",
+    "Test sırasında ses cihazı hata verdi. Cihazın bağlı olduğunu kontrol edip testi yeniden \
+başlatın.",
+    "The audio device reported an error during the test. Check that the device is connected and \
+start the test again.",
 );
 /// The microphone could not be opened (Windows).
 pub const CAPTURE_FAILED_WINDOWS: Text = t(
@@ -559,16 +556,28 @@ pub const METER_TEST_SILENT: Text = t(
 // Settings page (`vm::settings`, `vm::devices`, `vm::hotkey`)
 // ---------------------------------------------------------------------------
 
-/// Section title.
+/// T017: Settings group "Ses" (devices, noise reduction, microphone test).
+pub const SECTION_SOUND: Text = t("Ses", "Sound");
+/// Sub-title in the sound group.
 pub const SECTION_DEVICES: Text = t("Ses cihazları", "Audio devices");
-/// Section title.
+/// Sub-title in the sound group.
 pub const SECTION_QUALITY: Text = t("Giden ses kalitesi", "Outgoing voice quality");
-/// Section title.
+/// Settings group: push-to-talk and shortcut keys.
 pub const SECTION_KEYS: Text = t("Bas-konuş ve kısayollar", "Push-to-talk and shortcuts");
-/// Section title.
-pub const SECTION_NETWORK: Text = t("Ağ", "Network");
-/// Section title.
-pub const SECTION_WINDOW: Text = t("Pencere", "Window");
+/// T017: Settings group "Bağlantı" (outside-address consent, stay ready). Other texts name it.
+pub const SECTION_NETWORK: Text = t("Bağlantı", "Connection");
+/// T017: Settings group "Genel" (language, tray, start with the system).
+pub const SECTION_WINDOW: Text = t("Genel", "General");
+/// T017: the collapsed Settings group for technical details (addresses, port, server, trust,
+/// statistics, diagnostics).
+pub const SECTION_ADVANCED: Text = t("Gelişmiş", "Advanced");
+/// T017: sub-title under Advanced.
+pub const SECTION_ADDRESSES: Text = t("Adresler ve port", "Addresses and port");
+/// T017: label of the STUN server field (Advanced only).
+pub const STUN_SERVER_LABEL: Text = t(
+    "Adres bulma sunucusu (STUN):",
+    "Address-finding server (STUN):",
+);
 /// Language picker label (both languages, so it can be found in either).
 pub const LANGUAGE_LABEL: Text = t("Dil / Language", "Language / Dil");
 /// Language picker: follow the operating system.
@@ -604,10 +613,10 @@ pub const REFRESH_DEVICES: Text = t("Cihazları yenile", "Refresh devices");
 pub const LIST_DEVICES: Text = t("Cihazları listele", "List devices");
 /// Listing in progress.
 pub const LISTING: Text = t("Listeleniyor…", "Listing…");
-/// Listing failed.
+/// Listing failed. T017: says what to do.
 pub const DEVICES_FAILED: Text = t(
-    "Cihazlar listelenemedi.",
-    "The devices could not be listed.",
+    "Cihazlar listelenemedi. Cihazların bağlı olduğunu kontrol edip yeniden deneyin.",
+    "The devices could not be listed. Check that they are connected and try again.",
 );
 /// Push-to-talk checkbox.
 pub const PTT_LABEL: Text = t(
@@ -683,8 +692,8 @@ pub const STANDBY_EXPLAIN: Text = t(
 open, and sends a very small packet every 20 seconds to keep the connection path open. A call \
 rings; no audio starts until you accept. If 'Find my outside address automatically' is also on, \
 the app asks the address-finding server (STUN) for your outside address when it starts \
-standing by and when your network or connection changes (e.g. after waking from sleep). The other side needs the current \
-version too. When off, you both have to press 'Call'.",
+standing by and when your network or connection changes (e.g. after waking from sleep). The \
+other side needs the current version too. When off, you both have to press 'Call'.",
 );
 /// T016-C (T016B-D7): macOS variant of [`STANDBY_EXPLAIN`] without the network-change/wake
 /// sentence (the macOS trial gets no such notifications, ADR-011).
@@ -694,7 +703,8 @@ pub const STANDBY_EXPLAIN_MAC: Text = t(
 open, and sends a very small packet every 20 seconds to keep the connection path open. A call \
 rings; no audio starts until you accept. If 'Find my outside address automatically' is also on, \
 the app asks the address-finding server (STUN) for your outside address when it starts \
-standing by. The other side needs the current version too. When off, you both have to press 'Call'.",
+standing by. The other side needs the current version too. When off, you both have to press \
+'Call'.",
 );
 
 /// Load note: values corrected.
@@ -792,27 +802,29 @@ the box removes the entry.",
 /// also names the standby queries (Windows: standby start and network change; macOS:
 /// [`STUN_CONSENT_MAC`], standby start only).
 pub const STUN_CONSENT: Text = t(
-    "Açarsanız oda açarken, davete katılırken ya da kardeşinizi \
-ararken bu sunucuya tek bir istek gönderilir. 'Hazır bekle' de açıksa, hazır beklemeye \
-başlarken ve ağınız ya da bağlantınız değiştiğinde de birer istek gönderilir. Sunucu yalnız dış \
-IP adresinizi ve zamanı görür; ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak \
-istediğiniz zaman geri alabilirsiniz.",
+    "Açarsanız oda açarken, davete katılırken, kardeşinizi ararken ya \
+da adres kodu oluştururken bu sunucuya tek bir istek gönderilir. 'Hazır bekle' de açıksa, \
+hazır beklemeye başlarken ve ağınız ya da bağlantınız değiştiğinde de birer istek \
+gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; ses oradan geçmez. Seçiminiz \
+kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.",
     "If you turn this on, one request is sent to this server when you create a room, join an \
-invite or call your sibling. If 'Stay ready for calls' is also on, a request is also sent when \
-standing by starts and when your network or connection changes. The server only sees your \
-outside IP address and the time; no audio goes through it. Your choice is saved; untick the box \
-to take it back at any time.",
+invite, call your sibling or create an address code. If 'Stay ready for calls' is also on, a \
+request is also sent when standing by starts and when your network or connection changes. The \
+server only sees your outside IP address and the time; no audio goes through it. Your choice \
+is saved; untick the box to take it back at any time.",
 );
 /// macOS variant of [`STUN_CONSENT`]: no network-change query there (T016-C, T016B-D7).
 pub const STUN_CONSENT_MAC: Text = t(
-    "Açarsanız oda açarken, davete katılırken ya da kardeşinizi \
-ararken bu sunucuya tek bir istek gönderilir. 'Hazır bekle' de açıksa, hazır beklemeye \
-başlarken de bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; ses oradan \
-geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.",
+    "Açarsanız oda açarken, davete katılırken, kardeşinizi ararken ya \
+da adres kodu oluştururken bu sunucuya tek bir istek gönderilir. 'Hazır bekle' de açıksa, \
+hazır beklemeye başlarken de bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı \
+görür; ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri \
+alabilirsiniz.",
     "If you turn this on, one request is sent to this server when you create a room, join an \
-invite or call your sibling. If 'Stay ready for calls' is also on, a request is also sent when \
-standing by starts. The server only sees your outside IP address and the time; no audio goes \
-through it. Your choice is saved; untick the box to take it back at any time.",
+invite, call your sibling or create an address code. If 'Stay ready for calls' is also on, a \
+request is also sent when standing by starts. The server only sees your outside IP address and \
+the time; no audio goes through it. Your choice is saved; untick the box to take it back at any \
+time.",
 );
 /// The STUN server text could not be understood.
 pub const STUN_SERVER_INVALID: Text = t(
@@ -1006,11 +1018,10 @@ Ses birkaç saniye kesilebilir.",
     "The connection dropped; reconnecting automatically. The sound may cut out for a few \
 seconds.",
 );
-/// Guidance after the reconnect window ran out (paired). The Turkish text names an older
-/// button label ("Kardeşimi ara"; the button is "Ara" today) and is kept byte for byte in
-/// step 1 (reported); the English text names today's button.
+/// Guidance after the reconnect window ran out (paired). T017 (T019-D4): names today's
+/// button ("Ara"/"Call") in both languages.
 pub const NEW_INVITE_GUIDE_PAIRED: Text = t(
-    "Bağlantı yeniden kurulamadı. Önce \"Kardeşimi ara\" \
+    "Bağlantı yeniden kurulamadı. Önce \"Ara\" \
 ile tekrar deneyin (ikiniz de basın). Olmazsa yeni bir davet oluşturup kardeşinize gönderin.",
     "The connection could not be restored. First try again with \"Call\" (both of you press \
 it). If that does not work, create a new invite and send it to your sibling.",
@@ -1043,6 +1054,163 @@ person you paired with.",
 );
 
 // ---------------------------------------------------------------------------
+// Main screens and pairing wizard (T017, `vm::wizard`, `vm::quality`)
+// ---------------------------------------------------------------------------
+
+/// Not paired: title of the main screen.
+pub const PAIR_TITLE: Text = t("Kardeşinle eşleş", "Pair with your sibling");
+/// Not paired: one line under the title.
+pub const PAIR_HINT: Text = t(
+    "Biriniz davet eder, diğeri daveti kullanır. Bunu yalnız bir kez yaparsınız.",
+    "One of you invites, the other uses the invite. You only do this once.",
+);
+/// Choice: I make the invite.
+pub const PAIR_I_INVITE: Text = t("Davet edeceğim", "I will invite");
+/// Choice: I received an invite.
+pub const PAIR_I_WAS_INVITED: Text = t("Bana davet geldi", "I got an invite");
+/// Not paired before any session: a pairing may still exist (the window cannot know yet).
+pub const PAIR_ALREADY: Text = t(
+    "Zaten eşleştik, kardeşimi ara",
+    "We are already paired, call my sibling",
+);
+/// Pairing again while a pairing is saved.
+pub const REPAIR_WARNING: Text = t(
+    "Yeni eşleşmeyi dört kelimeyle onaylarsanız şu an kayıtlı olan eşleşmenin yerini alır.",
+    "If you confirm a new pairing with the four words, it replaces the pairing that is saved now.",
+);
+/// Back one wizard step.
+pub const BACK: Text = t("Geri", "Back");
+/// The wizard's one question.
+pub const PLACE_QUESTION: Text = t(
+    "Aynı evde misiniz, ayrı evlerde mi?",
+    "Are you in the same home, or do you live apart?",
+);
+/// Answer: same home.
+pub const PLACE_SAME: Text = t("Aynı evdeyiz", "Same home");
+/// Answer: apart.
+pub const PLACE_APART: Text = t("Ayrı evlerdeyiz", "We live apart");
+/// Consent question title (outside address).
+pub const CONSENT_TITLE: Text = t("Dış adresini bulalım mı?", "Find your outside address?");
+/// Consent question (Windows): what is sent, to whom, when; audio does not pass; where to turn
+/// it off. `{server}`: the server that will be asked.
+pub const CONSENT_BODY: Text = t(
+    "Ayrı evlerdeyseniz kardeşinizin size ulaşabilmesi için SefaVoice'un internetteki \
+adresinizi bilmesi gerekir. İzin verirseniz davet kodu oluştururken, davete katılırken, \
+kardeşinizi ararken ya da adres kodu oluştururken {server} sunucusuna tek bir istek \
+gönderilir; 'Hazır bekle' de açıksa hazır beklemeye başlarken ve ağınız ya da bağlantınız \
+değiştiğinde de. Sunucu yalnız internet adresinizi ve zamanı görür; ses oradan geçmez. Bu izni \
+sonra Ayarlar → Bağlantı bölümünden kapatabilirsiniz.",
+    "If you live apart, SefaVoice needs to know your address on the internet so your sibling \
+can reach you. If you allow it, one request is sent to the server {server} when you create an \
+invite code, join an invite, call your sibling or create an address code; if 'Stay ready for \
+calls' is also on, also when standing by starts and when your network or connection changes. \
+The server only sees your internet address and the time; no audio goes through it. You can \
+turn this off later in Settings → Connection.",
+);
+/// macOS variant of [`CONSENT_BODY`] (no network-change query on the Mac trial).
+pub const CONSENT_BODY_MAC: Text = t(
+    "Ayrı evlerdeyseniz kardeşinizin size ulaşabilmesi için SefaVoice'un internetteki \
+adresinizi bilmesi gerekir. İzin verirseniz davet kodu oluştururken, davete katılırken, \
+kardeşinizi ararken ya da adres kodu oluştururken {server} sunucusuna tek bir istek \
+gönderilir; 'Hazır bekle' de açıksa hazır beklemeye başlarken de. Sunucu yalnız internet \
+adresinizi ve zamanı görür; ses oradan geçmez. Bu izni sonra Ayarlar → Bağlantı bölümünden \
+kapatabilirsiniz.",
+    "If you live apart, SefaVoice needs to know your address on the internet so your sibling \
+can reach you. If you allow it, one request is sent to the server {server} when you create an \
+invite code, join an invite, call your sibling or create an address code; if 'Stay ready for \
+calls' is also on, also when standing by starts. The server only sees your internet address \
+and the time; no audio goes through it. You can turn this off later in Settings → Connection.",
+);
+/// Consent: yes.
+pub const CONSENT_YES: Text = t("Evet, izin veriyorum", "Yes, I allow it");
+/// Consent: no (the wizard goes on without it).
+pub const CONSENT_NO: Text = t("Hayır, şimdilik değil", "No, not now");
+/// Inviting side, step 1.
+pub const STEP_INVITE_1: Text = t(
+    "Davet kodunu kardeşine gönder",
+    "Send the invite code to your sibling",
+);
+/// Inviting side, step 1 hint.
+pub const STEP_INVITE_1_HINT: Text = t(
+    "Kodu oluştur, kopyala ve kardeşine mesajla gönder.",
+    "Create the code, copy it and send it to your sibling in a message.",
+);
+/// Inviting side, step 2.
+pub const STEP_INVITE_2: Text = t(
+    "Kardeşinin kodu kullanmasını bekle",
+    "Wait for your sibling to use the code",
+);
+/// Inviting side, step 2 hint.
+pub const STEP_INVITE_2_HINT: Text = t(
+    "Kardeşin kodu kullanınca bağlantı çoğu zaman kendiliğinden kurulur.",
+    "Once your sibling uses the code, the connection usually starts by itself.",
+);
+/// Invited side, step 1.
+pub const STEP_JOIN_1: Text = t(
+    "Kardeşinin davet kodunu yapıştır",
+    "Paste your sibling's invite code",
+);
+/// Invited side, step 1 hint.
+pub const STEP_JOIN_1_HINT: Text = t(
+    "Kardeşinin gönderdiği kodu kopyala, sonra aşağıdaki düğmeye bas.",
+    "Copy the code your sibling sent, then press the button below.",
+);
+/// Invited side, step 2.
+pub const STEP_JOIN_2: Text = t("Kardeşine bağlanılıyor", "Connecting to your sibling");
+/// Invited side, step 2 while no reply code is needed (yet).
+pub const STEP_JOIN_2_WAIT: Text = t(
+    "Doğrudan ulaşılamazsa burada bir yanıt kodu belirir; onu kardeşine gönder.",
+    "If your sibling cannot be reached directly, a reply code appears here; send it to them.",
+);
+/// Paired, idle: the short status under "Ara".
+pub const IDLE_PAIRED: Text = t("Kardeşin kayıtlı.", "Your sibling is saved.");
+/// Idle before any session: the window cannot know yet whether a pairing is saved.
+pub const IDLE_UNKNOWN: Text = t(
+    "Daha önce eşleştiysen Ara'ya bas; eşleşmediysen önce kardeşinle eşleş.",
+    "If you paired before, press Call; if not, pair with your sibling first.",
+);
+/// Paired, idle, standby off.
+pub const IDLE_BOTH_PRESS: Text = t(
+    "Hazır bekle kapalıyken ikiniz de Ara'ya basın.",
+    "While 'Stay ready for calls' is off, both of you press Call.",
+);
+/// Paired, idle: start the wizard again.
+pub const REPAIR_LINK: Text = t("Yeniden eşleş", "Pair again");
+/// Paired, idle: delete the pairing (asks first).
+pub const FORGET_LINK: Text = t("Eşleşmeyi sil", "Delete pairing");
+/// Paired, idle: collapsed help with the address code.
+pub const HELP_NOT_REACHING: Text = t("Arama ulaşmıyor mu?", "Call not getting through?");
+/// Collapsed explanation of the standby switch.
+pub const STANDBY_WHAT: Text = t("Bu ne işe yarar?", "What does this do?");
+/// In a call: the big status line (`{time}`: call duration).
+pub const IN_CALL_STATUS: Text = t("Görüşmedesiniz · {time}", "In a call · {time}");
+/// In a call: connection quality line (`{quality}`: one `QUALITY_*` word).
+pub const QUALITY_LINE: Text = t("Bağlantı: {quality}", "Connection: {quality}");
+/// Connection quality word.
+pub const QUALITY_GOOD: Text = t("İyi", "Good");
+/// Connection quality word.
+pub const QUALITY_FAIR: Text = t("Orta", "Fair");
+/// Connection quality word.
+pub const QUALITY_POOR: Text = t("Zayıf", "Poor");
+/// Nothing measured yet.
+pub const QUALITY_MEASURING: Text = t("ölçülüyor…", "measuring…");
+/// macOS trial: one line instead of disabled push-to-talk/shortcut controls.
+pub const MAC_NO_HOTKEYS: Text = t(
+    "Bas-konuş ve kısayol tuşları Mac deneme sürümünde yok.",
+    "The Mac trial has no push-to-talk or shortcut keys.",
+);
+/// macOS trial: one line instead of disabled tray controls.
+pub const MAC_NO_TRAY: Text = t(
+    "Tepsi simgesi Mac deneme sürümünde yok; pencereyi kapatınca uygulama kapanır.",
+    "The Mac trial has no tray icon; closing the window quits the app.",
+);
+/// macOS trial: one line instead of the disabled start-at-login checkbox.
+pub const MAC_NO_AUTOSTART: Text = t(
+    "Oturum açılınca başlatma Mac deneme sürümünde yok.",
+    "The Mac trial cannot start at login.",
+);
+
+// ---------------------------------------------------------------------------
 // App messages (`app.rs`)
 // ---------------------------------------------------------------------------
 
@@ -1061,10 +1229,12 @@ pub const HOTKEYS_NOT_APPLIED: Text = t(
     "Kısayollar uygulanamadı; uygulamayı yeniden başlatın.",
     "The shortcuts could not be applied; restart the app.",
 );
-/// The peer address field is not an address.
+/// The peer address field is not an address. T017: says what happened and what to do.
 pub const ADDRESS_FORMAT: Text = t(
-    "Adres biçimi: 192.168.1.20:47820",
-    "Address format: 192.168.1.20:47820",
+    "Karşı tarafın adresi anlaşılamadı. Ayarlar → Gelişmiş'te düzeltin ya da silin; biçim: \
+192.168.1.20:47820",
+    "The other side's address was not understood. Correct or clear it in Settings → Advanced; \
+format: 192.168.1.20:47820",
 );
 /// Pairing done.
 pub const PAIRED_DONE: Text = t(
@@ -1076,10 +1246,10 @@ pub const CLIPBOARD_UNAVAILABLE: Text = t(
     "Pano kullanılamadı; kodu elle seçip kopyalayın.",
     "The clipboard is not available; select the code and copy it by hand.",
 );
-/// Pasting found no text.
+/// Pasting found no text. T017: says what to do.
 pub const CLIPBOARD_EMPTY: Text = t(
-    "Panoda metin bulunamadı.",
-    "No text found on the clipboard.",
+    "Panoda metin bulunamadı. Kodu yeniden kopyalayın ya da kutuya elle yapıştırın.",
+    "No text found on the clipboard. Copy the code again or paste it into the box by hand.",
 );
 
 // ---------------------------------------------------------------------------
@@ -1159,16 +1329,16 @@ work right now.",
 /// PTT is on in the settings but the hotkey thread did not start (T012 LOW-6).
 pub const PTT_UNAVAILABLE: Text = t(
     "Bas-konuş çalışmıyor; mikrofonunuz sürekli açık. \
-Uygulamayı yeniden başlatmayı deneyin; olmazsa \"Sustur\" düğmesini kullanın.",
+Uygulamayı yeniden başlatmayı deneyin; olmazsa \"Mikrofonu kapat\" düğmesini kullanın.",
     "Push-to-talk is not working; your microphone is always on. Try restarting the app; if \
-that does not help, use the \"Mute\" button.",
+that does not help, use the \"Mute microphone\" button.",
 );
 /// macOS trial (T015-B): the settings ask for push-to-talk, which the trial does not offer.
 pub const PTT_NOT_IN_MAC_TRIAL: Text = t(
     "Bas-konuş Mac deneme sürümünde yok; mikrofonunuz \
-sürekli açık. Konuşmadığınızda \"Sustur\" düğmesini kullanın.",
-    "The Mac trial has no push-to-talk; your microphone is always on. Use the \"Mute\" button \
-when you are not talking.",
+sürekli açık. Konuşmadığınızda \"Mikrofonu kapat\" düğmesini kullanın.",
+    "The Mac trial has no push-to-talk; your microphone is always on. Use the \"Mute \
+microphone\" button when you are not talking.",
 );
 /// PTT with an elevated foreground program.
 pub const ELEVATED_PTT: Text = t(
@@ -1176,8 +1346,8 @@ pub const ELEVATED_PTT: Text = t(
 SefaVoice'a ulaşmayabilir. SefaVoice'u yönetici olarak çalıştırmayın; oyunu yönetici \
 olmadan açmayı deneyin.",
     "The program in the foreground is running as administrator: your push-to-talk key may not \
-reach SefaVoice. Do not run SefaVoice as administrator; try starting the game without administrator \
-rights.",
+reach SefaVoice. Do not run SefaVoice as administrator; try starting the game without \
+administrator rights.",
 );
 /// An audio stream was lost (Windows: reopened automatically).
 pub const AUDIO_STREAM_LOST: Text = t(
@@ -1202,28 +1372,31 @@ pub const SAVE_FAILED: Text = t(
 pub const OWN_CODE_LAN_ONLY: Text = t(
     "Kodunuzda yalnız ev içi adres var; ayrı evlerdeyseniz \
 bu kodla büyük olasılıkla bağlanılamaz. En kolay yol: \"Dış adresimi otomatik bul\"u açıp kodu \
-yeniden oluşturun. (İleri düzey: modeminizin dış IP adresini elle de girebilirsiniz.)",
+yeniden oluşturun. (İleri düzey: internet adresinizi Ayarlar → Gelişmiş'te elle de \
+girebilirsiniz.)",
     "Your code only contains home-network addresses; if you live apart, it will most likely \
 not connect. The easiest fix: turn on \"Find my outside address automatically\" and create the \
-code again. (Advanced: you can also type your router's outside IP address by hand.)",
+code again. (Advanced: you can also type your internet address by hand in Settings → \
+Advanced.)",
 );
 /// T016-A: STUN is on but the server did not answer.
 pub const STUN_FAILED: Text = t(
-    "Dış adres bulunamadı: STUN sunucusu yanıt vermedi. İnternet \
-bağlantınızı ve sunucu adresini kontrol edip kodu yeniden oluşturun; ayrı evlerdeyseniz bu kodla \
-bağlanılamayabilir.",
-    "The outside address was not found: the STUN server did not answer. Check your internet \
-connection and the server address, then create the code again; if you live apart, this code \
-may not connect.",
+    "Dış adres bulunamadı: adres bulma sunucusu yanıt vermedi. \
+İnternet bağlantınızı (ve Ayarlar → Gelişmiş'teki sunucu adresini) kontrol edip kodu yeniden \
+oluşturun; ayrı evlerdeyseniz bu kodla bağlanılamayabilir.",
+    "The outside address was not found: the address-finding server did not answer. Check your \
+internet connection (and the server address in Settings → Advanced), then create the code \
+again; if you live apart, this code may not connect.",
 );
 /// T016-A: the fixed port could not be used; this run listens on a random port.
 pub const PORT_FALLBACK: Text = t(
-    "Ayarlardaki sabit port kullanılamadı (başka bir program \
-kullanıyor olabilir); bu çalıştırmada rastgele bir port kullanılıyor. Modeminizde port \
-yönlendirmesi yaptıysanız şimdilik çalışmaz. Uygulamayı kapatıp yeniden açmayı deneyin.",
-    "The fixed port from the settings could not be used (another program may be using it); \
-this run uses a random port. If you set up port forwarding on your router, it will not work for \
-now. Try closing the app and opening it again.",
+    "SefaVoice ayarlardaki sabit bağlantı noktasını kullanamadı \
+(başka bir program kullanıyor olabilir); bu çalıştırmada başka bir bağlantı noktası \
+kullanılıyor. Modeminizde yönlendirme yaptıysanız şimdilik çalışmaz. Uygulamayı kapatıp \
+yeniden açmayı deneyin.",
+    "SefaVoice could not use its usual network slot from the settings (another program may be \
+using it) and uses another one in this run. If you set up forwarding on your router, it will \
+not work for now. Try closing the app and opening it again.",
 );
 /// T016-A, Diagnostics only: the port STUN saw differs from the local port.
 pub const DIAG_PORT_MAPPED_DIFFERS: Text = t(
@@ -1282,8 +1455,8 @@ pub const PAIRED_SIBLING: Text = t("Eşleşmiş kardeş", "Paired sibling");
 pub const NOT_PAIRED_YET: Text = t("eşleşme yok", "not paired");
 /// Fingerprints before the session starts.
 pub const FINGERPRINTS_LATER: Text = t(
-    "Parmak izleri ilk ağ işleminden (oda oluştur / katıl / ara) sonra görünür.",
-    "Fingerprints appear after the first network action (create room / join / call).",
+    "Parmak izleri ilk ağ işleminden (davet kodu oluştur / katıl / ara) sonra görünür.",
+    "Fingerprints appear after the first network action (create invite code / join / call).",
 );
 /// Trust actions only outside a call.
 pub const TRUST_ONLY_OUTSIDE_CALL: Text = t(
@@ -1913,7 +2086,6 @@ pub const ALL: &[Text] = &[
     FIREWALL_NOTE,
     MAC_FIRST_USE_NOTE,
     STATUS_LINE,
-    CONNECTION_LINE,
     PTT_HELD,
     PTT_RELEASED,
     PEER_DEAFENED,
@@ -1923,15 +2095,11 @@ pub const ALL: &[Text] = &[
     CONNECTING_HINT,
     SAS_TIMEOUT_HINT,
     RETRY_NOW,
-    HANGUP_CONNECTING,
     HANGUP_PROVISIONAL,
     HANGUP,
     CREATE_ROOM,
     INTERNET_ADDR_HINT,
-    JOIN_WITH_INVITE,
-    PASTE,
     JOIN,
-    CALL_PAIRED_TITLE,
     PEER_ADDR_HINT,
     CALL,
     STORED_ADDRESS_YES,
@@ -1992,11 +2160,15 @@ pub const ALL: &[Text] = &[
     METER_PEER_SILENT,
     METER_TEST_SOUND,
     METER_TEST_SILENT,
+    SECTION_SOUND,
     SECTION_DEVICES,
     SECTION_QUALITY,
     SECTION_KEYS,
     SECTION_NETWORK,
     SECTION_WINDOW,
+    SECTION_ADVANCED,
+    SECTION_ADDRESSES,
+    STUN_SERVER_LABEL,
     LANGUAGE_LABEL,
     LANG_AUTO,
     ADAPTIVE_LABEL,
@@ -2103,6 +2275,45 @@ pub const ALL: &[Text] = &[
     INVITE_HAS_ADDRESS,
     ADDRESS_CODE_HINT,
     ADDRESS_CODE_HAS_ADDRESS,
+    PAIR_TITLE,
+    PAIR_HINT,
+    PAIR_I_INVITE,
+    PAIR_I_WAS_INVITED,
+    PAIR_ALREADY,
+    REPAIR_WARNING,
+    BACK,
+    PLACE_QUESTION,
+    PLACE_SAME,
+    PLACE_APART,
+    CONSENT_TITLE,
+    CONSENT_BODY,
+    CONSENT_BODY_MAC,
+    CONSENT_YES,
+    CONSENT_NO,
+    STEP_INVITE_1,
+    STEP_INVITE_1_HINT,
+    STEP_INVITE_2,
+    STEP_INVITE_2_HINT,
+    STEP_JOIN_1,
+    STEP_JOIN_1_HINT,
+    STEP_JOIN_2,
+    STEP_JOIN_2_WAIT,
+    IDLE_PAIRED,
+    IDLE_UNKNOWN,
+    IDLE_BOTH_PRESS,
+    REPAIR_LINK,
+    FORGET_LINK,
+    HELP_NOT_REACHING,
+    STANDBY_WHAT,
+    IN_CALL_STATUS,
+    QUALITY_LINE,
+    QUALITY_GOOD,
+    QUALITY_FAIR,
+    QUALITY_POOR,
+    QUALITY_MEASURING,
+    MAC_NO_HOTKEYS,
+    MAC_NO_TRAY,
+    MAC_NO_AUTOSTART,
     BUSY,
     START_FAILED,
     HOTKEYS_NOT_APPLIED,
@@ -2746,7 +2957,7 @@ mod tests {
     }
 
     /// The files the "no literal left" scans read.
-    fn scanned_sources() -> [(&'static str, &'static str); 17] {
+    fn scanned_sources() -> [(&'static str, &'static str); 20] {
         [
             ("ui.rs", include_str!("../ui.rs")),
             ("app.rs", include_str!("../app.rs")),
@@ -2759,12 +2970,15 @@ mod tests {
             ("vm/diag.rs", include_str!("diag.rs")),
             ("vm/format.rs", include_str!("format.rs")),
             ("vm/hotkey.rs", include_str!("hotkey.rs")),
+            ("vm/look.rs", include_str!("look.rs")),
             ("vm/meter.rs", include_str!("meter.rs")),
             ("vm/mic_test.rs", include_str!("mic_test.rs")),
+            ("vm/quality.rs", include_str!("quality.rs")),
             ("vm/repaint.rs", include_str!("repaint.rs")),
             ("vm/sas.rs", include_str!("sas.rs")),
             ("vm/settings.rs", include_str!("settings.rs")),
             ("vm/warnings.rs", include_str!("warnings.rs")),
+            ("vm/wizard.rs", include_str!("wizard.rs")),
         ]
     }
 
@@ -2799,10 +3013,12 @@ mod tests {
         "SefaVoice",
         // `fill` placeholder names.
         "state",
-        "mode",
         "ip",
         "port",
         "secs",
+        "time",
+        "quality",
+        "server",
         // egui ids.
         "ns_mode_hint",
         "sv_ring_accept",
@@ -2813,6 +3029,13 @@ mod tests {
         "sv-fp",
         "sv-stats",
         "sv-diag",
+        "sv-standby-main",
+        "sv-standby-settings",
+        "sv-not-reaching",
+        "sv-advanced",
+        "sv-adv-trust",
+        "sv-adv-stats",
+        "sv-adv-diag",
         // Code-prefix hints in the paste boxes.
         "SV1…",
         "SVA1…",
@@ -2828,14 +3051,35 @@ mod tests {
         "app: last settings change not saved on exit (writer busy)",
     ];
 
-    /// Literals with a letter (any script) in the non-test part of `src` that are not in
-    /// [`NEUTRAL_LITERALS`].
-    fn wordy_literals(src: &str) -> Vec<String> {
+    /// `s` with its `format!` placeholders (`{}`, `{n}`, `{m:02}`) removed: a placeholder is
+    /// not a shown word.
+    fn without_placeholders(s: &str) -> String {
+        let mut out = String::new();
+        let mut depth = 0u32;
+        for ch in s.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Literals with a letter (any script, outside `format!` placeholders) in the non-test
+    /// part of `src` that are not in `allowed`.
+    fn wordy_literals_except(src: &str, allowed: &[&str]) -> Vec<String> {
         string_literals(&non_test_part(src))
             .into_iter()
-            .filter(|s| s.chars().any(char::is_alphabetic))
-            .filter(|s| !NEUTRAL_LITERALS.contains(&s.as_str()))
+            .filter(|s| without_placeholders(s).chars().any(char::is_alphabetic))
+            .filter(|s| !allowed.contains(&s.as_str()))
             .collect()
+    }
+
+    /// Literals with a letter in `ui.rs`/`app.rs` that are not in [`NEUTRAL_LITERALS`].
+    fn wordy_literals(src: &str) -> Vec<String> {
+        wordy_literals_except(src, NEUTRAL_LITERALS)
     }
 
     /// Stronger than the Turkish-letter scan: `ui.rs` and `app.rs` show no literal with a
@@ -2854,8 +3098,11 @@ mod tests {
         assert!(found.is_empty(), "{found:#?}");
         // The detector itself.
         assert_eq!(
-            wordy_literals("fn f(ui: &mut Ui) { ui.label(\"Kapat\"); ui.label(\"{}\"); }"),
-            ["Kapat"]
+            wordy_literals(
+                "fn f(ui: &mut Ui) { ui.label(\"Kapat\"); ui.label(\"{}\"); \
+                 ui.label(\"{n}/{m:02}\"); ui.label(\"{n} adım\"); }"
+            ),
+            ["Kapat", "{n} adım"]
         );
         // Every allow-list entry is still used (keeps the list short).
         let used: Vec<String> = [include_str!("../ui.rs"), include_str!("../app.rs")]
@@ -2865,6 +3112,176 @@ mod tests {
         for n in NEUTRAL_LITERALS {
             assert!(used.iter().any(|u| u == n), "unused allow-list entry {n:?}");
         }
+    }
+
+    /// Language-neutral literals allowed in the non-test part of the `vm` modules (T019-D6).
+    /// None of them is a sentence; each group says why it is not translated.
+    const VM_NEUTRAL_LITERALS: &[&str] = &[
+        // `cfg` value; the renderer environment variable and its value (never shown).
+        "macos",
+        "SEFAVOICE_RENDERER",
+        "glow",
+        // `fill` placeholder names.
+        "name",
+        "rate",
+        "fec",
+        "changes",
+        "n",
+        "code",
+        // Units, the same in both languages ("12,3 ms" / "12.3 ms").
+        "{} ms",
+        "{v} ms",
+        "{} kbit/s",
+        // `Debug` output (logs/tests only; secrets redacted), never shown in the window.
+        "DeviceChoice([REDACTED])",
+        "Key([REDACTED])",
+        "Mouse([REDACTED])",
+        "[REDACTED]",
+        "Idle",
+        "Assigned",
+        "slot",
+        "Cancelled",
+        "Refused",
+        "TimedOut",
+        "SasScreen",
+        "words",
+        "epoch",
+        "can_decide",
+    ];
+
+    /// egui key names the key assignment reads (input, never shown) and the key-cap labels
+    /// shown for an assigned key; key caps read the same on Turkish and English keyboards.
+    const KEY_NAME_LITERALS: &[&str] = &[
+        "Escape",
+        "SuperLeft",
+        "SuperRight",
+        "A",
+        "Z",
+        "F",
+        "F{}",
+        "Space",
+        "Tab",
+        "Enter",
+        "Backspace",
+        "Insert",
+        "Delete",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+        "Left",
+        "Up",
+        "Right",
+        "Down",
+        "ShiftLeft",
+        "ShiftRight",
+        "ControlLeft",
+        "ControlRight",
+        "AltLeft",
+        "AltRight",
+        "CapsLock",
+        "NumLock",
+        "ScrollLock",
+        "Page Up",
+        "Page Down",
+        "Shift",
+        "Ctrl",
+        "Alt",
+        "Caps Lock",
+        "Num Lock",
+        "Scroll Lock",
+    ];
+
+    /// T019-D6: the `vm` modules (except this table) show no literal word either.
+    #[test]
+    fn vm_modules_show_no_literal_words() {
+        let mut found = Vec::new();
+        for (name, src) in scanned_sources() {
+            if !name.starts_with("vm/") {
+                continue;
+            }
+            let allowed: &[&str] = if name == "vm/hotkey.rs" {
+                &[VM_NEUTRAL_LITERALS, KEY_NAME_LITERALS].concat()
+            } else {
+                VM_NEUTRAL_LITERALS
+            };
+            for s in wordy_literals_except(src, allowed) {
+                found.push(format!("{name}: {s}"));
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        // Every allow-list entry is still used (keeps the lists short).
+        let used: Vec<String> = scanned_sources()
+            .iter()
+            .filter(|(name, _)| name.starts_with("vm/"))
+            .flat_map(|(_, s)| string_literals(&non_test_part(s)))
+            .collect();
+        for n in VM_NEUTRAL_LITERALS.iter().chain(KEY_NAME_LITERALS) {
+            assert!(used.iter().any(|u| u == n), "unused allow-list entry {n:?}");
+        }
+        // Key names are allowed in the key module only.
+        assert_eq!(
+            wordy_literals_except("fn f() { \"Ctrl\" }", VM_NEUTRAL_LITERALS),
+            ["Ctrl"]
+        );
+    }
+
+    /// The source of the `pub const NAME: Text` declaration (both languages).
+    fn declaration(tbl: &str, name: &str) -> Option<String> {
+        let src = non_test_part(tbl).replace(": Text =\n    t(", ": Text = t(");
+        let start = src.find(&format!("pub const {name}: Text = t("))?;
+        let end = src[start..].find(");\n")?;
+        Some(src[start..start + end].to_owned())
+    }
+
+    /// T017: the main screens (the "Görüşme" page: wizard, idle, ringing, in call, words) use
+    /// no technical word. Only the security warnings that say a code carries the network
+    /// address and the collapsed standby explanation (whose STUN naming T019 requires) may.
+    #[test]
+    fn main_screens_use_no_technical_words() {
+        const EXEMPT: &[&str] = &[
+            "INVITE_HAS_ADDRESS",
+            "RESPONSE_HAS_ADDRESS",
+            "ADDRESS_CODE_HAS_ADDRESS",
+            "STANDBY_EXPLAIN",
+            "STANDBY_EXPLAIN_MAC",
+        ];
+        let ui = lf(include_str!("../ui.rs"));
+        let from = ui.find("\nfn main_screen(").unwrap();
+        let to = ui.find("\nfn mic_test(").unwrap();
+        let region = &ui[from..to];
+        let tbl = include_str!("i18n.rs");
+        let mut names: Vec<&str> = region
+            .match_indices("tx::")
+            .map(|(i, _)| {
+                let rest = &region[i + 4..];
+                let n = rest
+                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(rest.len());
+                // `tx::Text` (a type) is not a text name.
+                let whole = !rest[n..].starts_with(|c: char| c.is_ascii_lowercase());
+                if whole { &rest[..n] } else { "" }
+            })
+            .filter(|n| !n.is_empty())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        assert!(names.len() > 40, "{names:?}");
+        let mut found = Vec::new();
+        for n in names.iter().filter(|n| !EXEMPT.contains(n)) {
+            let d = declaration(tbl, n).unwrap_or_else(|| panic!("no declaration for {n}"));
+            for w in d.split(|c: char| !c.is_alphanumeric()) {
+                let technical = ["NAT", "STUN", "IP", "UDP", "IPv4", "IPv6"].contains(&w)
+                    || w.to_lowercase().starts_with("port");
+                if technical {
+                    found.push(format!("{n}: {w}"));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        // The detector sees a technical word.
+        let d = declaration(tbl, "STUN_CONSENT").unwrap();
+        assert!(d.split(|c: char| !c.is_alphanumeric()).any(|w| w == "IP"));
     }
 
     /// The source scans give the same answer on a CRLF checkout (Windows CI runner).
