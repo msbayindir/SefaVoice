@@ -37,8 +37,7 @@ use sv_engine::meter::{LevelMeter, NsWatch, attach_rx_meter, attach_tx_meter, wa
 use sv_engine::mic_test::{MicTest, MicTestConfig, MicTestPhase};
 use sv_engine::session::{
     BackendFactory, CallStatsView, ChainFactories, ChainFactoryMaker, InternetAddress,
-    RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView, address_input_error_text,
-    parse_internet_address,
+    RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView, parse_internet_address,
 };
 use sv_platform::settings_store::{LoadNote, SettingsFile};
 use sv_secrets::store::SecretStore;
@@ -1089,7 +1088,7 @@ impl SefaApp {
         let extra = match parse_internet_address(&self.internet_addr_input) {
             Ok(a) => a.into_iter().collect::<Vec<_>>(),
             Err(e) => {
-                self.message = Some((Message::Engine(address_input_error_text(e)), true));
+                self.message = Some((Message::App(vm::warnings::address_input_text(e)), true));
                 return;
             }
         };
@@ -1496,10 +1495,10 @@ impl SefaApp {
 
     /// Connection quality word of the running call (`None`: nothing measured yet).
     pub fn quality(&self) -> Option<vm::quality::Quality> {
-        vm::quality::quality(&vm::quality::input_from(
-            self.stats.as_ref(),
-            self.rx_loss_permille,
-        ))
+        vm::quality::shown(
+            self.status.state,
+            &vm::quality::input_from(self.stats.as_ref(), self.rx_loss_permille),
+        )
     }
 
     /// "Ara": call the paired sibling (the optional address from Settings → Advanced first).
@@ -1516,7 +1515,7 @@ impl SefaApp {
         if yes {
             self.set_stun_enabled(true);
         }
-        self.wizard.consent_answered();
+        self.wizard.consent_answered(yes, self.stun_enabled);
     }
 
     /// The one join button: the typed code, or the clipboard's.

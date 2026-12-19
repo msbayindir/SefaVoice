@@ -189,13 +189,11 @@ pub const CANCEL: Text = t("Vazgeç", "Cancel");
 
 /// Firewall note before the first network action (Windows; macOS: [`MAC_FIRST_USE_NOTE`]).
 pub const FIREWALL_NOTE: Text = t(
-    "SefaVoice görüşme için bu bilgisayarda bir UDP portu açar. \
-Windows birazdan \"Windows Güvenlik Duvarı bu uygulamanın bazı özelliklerini engelledi\" \
-penceresini gösterebilir.\n\n\
-• Ev ağınızdaysanız \"Özel ağlar\" işaretliyken \"Erişime izin ver\"e basın.\n\
-• \"Ortak ağlar\"ı işaretlemeniz gerekmez.\n\
-• İzin vermezseniz karşı taraf size bağlanamayabilir; siz yine de arayabilirsiniz.\n\n\
-SefaVoice güvenlik duvarı kuralı eklemez, yönetici izni istemez ve modem ayarlarına dokunmaz.",
+    "SefaVoice görüşme için bu bilgisayarda bir UDP portu açar. Windows birazdan \"Windows Güvenlik \
+Duvarı bu uygulamanın bazı özelliklerini engelledi\" penceresini gösterebilir.\n\n• Ev ağındaysan \
+\"Özel ağlar\" işaretliyken \"Erişime izin ver\"e bas.\n• \"Ortak ağlar\"ı işaretlemen gerekmez.\n• \
+İzin vermezsen karşı taraf sana bağlanamayabilir; sen yine de arayabilirsin.\n\nSefaVoice güvenlik \
+duvarı kuralı eklemez, yönetici izni istemez ve modem ayarlarına dokunmaz.",
     "SefaVoice opens a UDP port on this computer for calls. \
 Windows may soon show the window \"Windows Defender Firewall has blocked some features of this \
 app\".\n\n\
@@ -210,14 +208,12 @@ settings.",
 /// macOS asks for the microphone and — for calls on the same network — the Local Network
 /// permission; neither is granted or changed by SefaVoice itself.
 pub const MAC_FIRST_USE_NOTE: Text = t(
-    "SefaVoice görüşme için bu bilgisayarda bir UDP portu \
-açar. macOS birazdan izin sorabilir:\n\n\
-• \"SefaVoice mikrofona erişmek istiyor\": görüşme için \"İzin Ver\"e basın.\n\
-• \"SefaVoice yerel ağınızdaki aygıtları bulmak ve onlara bağlanmak istiyor\": aynı evdeki \
-ağda görüşecekseniz \"İzin Ver\"e basın.\n\
-• Güvenlik duvarı açıksa gelen bağlantılar için izin isteyebilir: \"İzin Ver\".\n\n\
-Bu deneme sürümü imzasız olduğu için bu sorular her yeni sürümde yeniden gelebilir. \
-SefaVoice güvenlik duvarı kuralı eklemez, yönetici izni istemez ve modem ayarlarına dokunmaz.",
+    "SefaVoice görüşme için bu bilgisayarda bir UDP portu açar. macOS birazdan izin sorabilir:\n\n• \
+\"SefaVoice mikrofona erişmek istiyor\": görüşme için \"İzin Ver\"e bas.\n• \"SefaVoice yerel \
+ağınızdaki aygıtları bulmak ve onlara bağlanmak istiyor\": aynı evdeki ağda görüşeceksen \"İzin \
+Ver\"e bas.\n• Güvenlik duvarı açıksa gelen bağlantılar için izin isteyebilir: \"İzin Ver\".\n\nBu \
+deneme sürümü imzasız olduğu için bu sorular her yeni sürümde yeniden gelebilir. SefaVoice güvenlik \
+duvarı kuralı eklemez, yönetici izni istemez ve modem ayarlarına dokunmaz.",
     "SefaVoice opens a UDP port on this computer for \
 calls. macOS may soon ask for permission:\n\n\
 • \"SefaVoice would like to access the microphone\": click \"Allow\" to make calls.\n\
@@ -234,17 +230,17 @@ router settings.",
 pub const STATUS_LINE: Text = t("Durum: {state}", "Status: {state}");
 /// Push-to-talk key held.
 pub const PTT_HELD: Text = t(
-    "Bas-konuş: tuş basılı — sesiniz gidiyor",
+    "Bas-konuş: tuş basılı — sesin gidiyor",
     "Push-to-talk: key held — your voice is being sent",
 );
 /// Push-to-talk key released.
 pub const PTT_RELEASED: Text = t(
-    "Bas-konuş: tuş bırakıldı — sesiniz gitmiyor",
+    "Bas-konuş: tuş bırakıldı — sesin gitmiyor",
     "Push-to-talk: key released — your voice is not being sent",
 );
 /// The other side deafened.
 pub const PEER_DEAFENED: Text = t(
-    "Karşı taraf sesi kapattı (sizi duymuyor).",
+    "Karşı taraf sesi kapattı (seni duymuyor).",
     "The other side turned their sound off (they cannot hear you).",
 );
 /// The other side muted.
@@ -287,7 +283,7 @@ pub const HANGUP: Text = t("Bitir", "End call");
 pub const CREATE_ROOM: Text = t("Davet kodu oluştur", "Create invite code");
 /// Hint of the optional internet address field (Settings → Advanced).
 pub const INTERNET_ADDR_HINT: Text = t(
-    "İnternet adresi (ayrı evlerdeyseniz; modeminizin dış IP'si, isterseniz adres:port)",
+    "İnternet adresi (ayrı evlerdeyseniz; modeminin dış IP'si, istersen adres:port)",
     "Internet address (if you live apart: your router's outside IP, optionally address:port)",
 );
 /// T017: the one join button: uses the typed code, or pastes it from the clipboard first.
@@ -304,8 +300,8 @@ pub const PEER_ADDR_HINT: Text = t(
 pub const CALL: Text = t("Ara", "Call");
 /// Paired call: a stored address exists (never shown itself).
 pub const STORED_ADDRESS_YES: Text = t(
-    "Kayıtlı adres var: ikiniz de adres yazmadan \"Ara\"ya basabilirsiniz. Adres \
-yazarsanız yazdığınız adres kullanılır.",
+    "Kayıtlı adres var: ikiniz de adres yazmadan \"Ara\"ya basabilirsiniz. Adres yazarsan yazdığın \
+adres kullanılır.",
     "A saved address exists: you can both press \"Call\" without typing an address. If you \
 type an address, the typed one is used.",
 );
@@ -325,8 +321,7 @@ pub const COPY_ADDRESS_CODE: Text = t("Adres kodunu kopyala", "Copy address code
 pub const USE_ADDRESS_CODE: Text = t("Adres kodunu yapıştır", "Paste address code");
 /// Invite ready.
 pub const INVITE_READY: Text = t(
-    "Davet kodu hazır. Kodu yalnız kardeşinize gönderin: 5 dakika geçerli ve tek \
-kullanımlık.",
+    "Davet kodu hazır. Kodu yalnız kardeşine gönder: 5 dakika geçerli ve tek kullanımlık.",
     "The invite code is ready. Send it only to your sibling: it is valid for 5 minutes and \
 works once.",
 );
@@ -336,21 +331,18 @@ pub const COPY_INVITE: Text = t("Daveti kopyala", "Copy invite");
 pub const INVITE_PREPARING: Text = t("Davet hazırlanıyor…", "Preparing the invite…");
 /// Host: paste the reply code.
 pub const RESPONSE_PROMPT: Text = t(
-    "Karşı taraf size bir yanıt kodu gönderdiyse buraya yapıştırın:",
+    "Karşı taraf sana bir yanıt kodu gönderdiyse buraya yapıştır:",
     "If the other side sent you a reply code, paste it here:",
 );
 /// Host: the one reply-code button (uses the typed code, or pastes it from the clipboard
 /// first; T017).
 pub const ENTER_RESPONSE: Text = t("Yanıt kodunu yapıştır", "Paste reply code");
 /// Close the room.
-pub const CLOSE_ROOM: Text = t(
-    "Odayı kapat (daveti iptal et)",
-    "Close room (cancel the invite)",
-);
+pub const CLOSE_ROOM: Text = t("Daveti iptal et", "Cancel the invite");
 /// Joiner: send the reply code back.
 pub const RESPONSE_OUT_HINT: Text = t(
-    "Karşı tarafa doğrudan ulaşılamazsa: aşağıdaki yanıt kodunu davet sahibine gönderin; \
-o yapıştırınca bağlantı iki yönden denenir.",
+    "Karşı tarafa doğrudan ulaşılamazsa: aşağıdaki yanıt kodunu davet sahibine gönder; o \
+yapıştırınca bağlantı iki yönden denenir.",
     "If the other side cannot be reached directly: send the reply code below to the person \
 who invited you; once they paste it, the connection is tried from both sides.",
 );
@@ -358,7 +350,7 @@ who invited you; once they paste it, the connection is tried from both sides.",
 pub const COPY_RESPONSE: Text = t("Yanıt kodunu kopyala", "Copy reply code");
 /// Warning next to the reply code.
 pub const RESPONSE_HAS_ADDRESS: Text = t(
-    "Yanıt kodu bu bilgisayarın ağ adresini içerir; yalnız davet sahibine gönderin.",
+    "Yanıt kodu bu bilgisayarın ağ adresini içerir; yalnız davet sahibine gönder.",
     "The reply code contains this computer's network address; send it only to the person who \
 invited you.",
 );
@@ -377,13 +369,13 @@ pub const SAS_PREPARING: Text = t(
 pub const SAS_TITLE: Text = t("Güvenlik kelimeleri", "Safety words");
 /// How to compare the safety words.
 pub const SAS_COMPARE: Text = t(
-    "Kardeşinizle sesli olarak karşılaştırın. Dört kelime de aynı olmalı.",
+    "Kardeşinle sesli olarak karşılaştır. Dört kelime de aynı olmalı.",
     "Compare them with your sibling BY VOICE (read them aloud). All four words must be the \
 same.",
 );
 /// Confirming replaces the saved pairing.
 pub const SAS_REPLACES: Text = t(
-    "Dikkat: onaylarsanız şu an kayıtlı olan eşleşmenin yerini bu kişi alır.",
+    "Dikkat: onaylarsan şu an kayıtlı olan eşleşmenin yerini bu kişi alır.",
     "Careful: if you confirm, this person replaces the pairing that is saved now.",
 );
 /// The other side confirmed.
@@ -406,12 +398,12 @@ pub const MIC_STATE_ON: Text = t("Mikrofon: açık", "Microphone: on");
 pub const MIC_STATE_APPLYING: Text = t("Mikrofon: uygulanıyor…", "Microphone: applying…");
 /// Mute not confirmed.
 pub const MUTE_UNCONFIRMED: Text = t(
-    "Susturma doğrulanamadı! Mikrofonunuz açık olabilir.",
+    "Susturma doğrulanamadı! Mikrofonun açık olabilir.",
     "Mute could not be confirmed! Your microphone may be on.",
 );
 /// Deafened (applied).
 pub const DEAFENED_STATE: Text = t(
-    "Ses: KAPALI (karşı tarafı duymuyorsunuz)",
+    "Ses: KAPALI (karşı tarafı duymuyorsun)",
     "Sound: OFF (you cannot hear the other side)",
 );
 /// Unmute button.
@@ -424,8 +416,8 @@ pub const UNDEAFEN: Text = t("Sesi aç", "Sound on");
 pub const DEAFEN: Text = t("Sesi kapat", "Sound off");
 /// The audio pipeline does not run during a call. T017: says what to do.
 pub const AUDIO_DEVICE_NOT_RUNNING: Text = t(
-    "Ses aygıtı çalışmıyor. Mikrofonun ve kulaklığın bağlı olduğunu kontrol edin; düzelmezse \
-görüşmeyi bitirip yeniden arayın.",
+    "Ses aygıtı çalışmıyor. Mikrofonun ve kulaklığın bağlı olduğunu kontrol et; düzelmezse \
+görüşmeyi bitirip yeniden ara.",
     "The audio device is not working. Check that the microphone and headphones are connected; \
 if it does not recover, end the call and call again.",
 );
@@ -456,14 +448,14 @@ anywhere. It lasts at most 10 seconds.",
 );
 /// Hear-yourself hint (feedback with speakers).
 pub const LOOPBACK_HINT: Text = t(
-    "Kendinizi duymak için kulaklık takın. Hoparlörle denerseniz \
-ses mikrofona geri döner ve çınlama yapabilir.",
+    "Kendini duymak için kulaklık tak. Hoparlörle denersen ses mikrofona geri döner ve çınlama \
+yapabilir.",
     "Wear headphones to hear yourself. With speakers, the sound goes back into the microphone \
 and may ring.",
 );
 /// A/B hint.
 pub const AB_HINT: Text = t(
-    "Karşılaştırma (yalnız bu test için; ayarınız değişmez):",
+    "Karşılaştırma (yalnız bu test için; ayarın değişmez):",
     "Compare (for this test only; your setting does not change):",
 );
 /// The test cannot start because a call is on.
@@ -475,7 +467,7 @@ pub const BLOCKED_IN_CALL: Text = t(
 pub const PHASE_STARTING: Text = t("Mikrofon açılıyor…", "Opening the microphone…");
 /// Test phase.
 pub const PHASE_RUNNING: Text = t(
-    "Test sürüyor. Bir şeyler söyleyin.",
+    "Test sürüyor. Bir şeyler söyle.",
     "The test is running. Say something.",
 );
 /// Test phase.
@@ -487,30 +479,29 @@ pub const PHASE_TIME_UP: Text = t(
 pub const PHASE_STOPPED: Text = t("Test durduruldu.", "The test was stopped.");
 /// Test phase.
 pub const PHASE_NO_BACKEND: Text = t(
-    "Ses sistemi başlatılamadı. Uygulamayı yeniden açmayı deneyin.",
+    "Ses sistemi başlatılamadı. Uygulamayı yeniden açmayı dene.",
     "The audio system could not start. Try opening the app again.",
 );
 /// Test phase. T017: says what to do.
 pub const PHASE_FAILED: Text = t(
     "Test sırasında ses cihazı hata verdi. Cihazın bağlı olduğunu kontrol edip testi yeniden \
-başlatın.",
+başlat.",
     "The audio device reported an error during the test. Check that the device is connected and \
 start the test again.",
 );
 /// The microphone could not be opened (Windows).
 pub const CAPTURE_FAILED_WINDOWS: Text = t(
-    "Mikrofon açılamadı. Seçili mikrofonun takılı \
-olduğunu ve Windows gizlilik ayarlarında mikrofon iznini kontrol edin.",
+    "Mikrofon açılamadı. Seçili mikrofonun takılı olduğunu ve Windows gizlilik ayarlarında mikrofon \
+iznini kontrol et.",
     "The microphone could not be opened. Check that the selected microphone is plugged in and \
 that microphone access is allowed in the Windows privacy settings.",
 );
 /// The microphone could not be opened (macOS trial, T015-B). The first open can fail or time
 /// out while the macOS permission prompt is still on screen.
 pub const CAPTURE_FAILED_MAC: Text = t(
-    "Mikrofon açılamadı. macOS mikrofon izni sorduysa \
-\"İzin Ver\"e basın ve testi yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → \
-Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Seçili \
-mikrofonun takılı olduğunu da kontrol edin.",
+    "Mikrofon açılamadı. macOS mikrofon izni sorduysa \"İzin Ver\"e bas ve testi yeniden dene. İzni \
+daha önce reddettiysen Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u aç, \
+sonra yeniden dene. Seçili mikrofonun takılı olduğunu da kontrol et.",
     "The microphone could not be opened. If macOS asked for microphone access, click \"Allow\" \
 and try the test again. If you refused it before, turn SefaVoice on under System Settings → \
 Privacy & Security → Microphone, then try again. Also check that the selected microphone is \
@@ -528,27 +519,27 @@ pub const NO_LOOPBACK: Text = t(
 
 /// My meter: muted.
 pub const METER_ME_MUTED: Text = t(
-    "Sesiniz: mikrofon kapalı, ses gitmiyor",
+    "Sesin: mikrofon kapalı, ses gitmiyor",
     "You: microphone off, nothing is sent",
 );
 /// My meter: speech while the push-to-talk key is released.
 pub const METER_ME_BLOCKED: Text = t(
-    "Sesiniz: ses var ama gitmiyor (bas-konuş tuşu bırakıldı)",
+    "Sesin: ses var ama gitmiyor (bas-konuş tuşu bırakıldı)",
     "You: sound detected but not sent (push-to-talk key released)",
 );
 /// My meter: talking.
-pub const METER_ME_TALKING: Text = t("Sesiniz: konuşuyorsunuz", "You: talking");
+pub const METER_ME_TALKING: Text = t("Sesin: konuşuyorsun", "You: talking");
 /// My meter: silent.
-pub const METER_ME_SILENT: Text = t("Sesiniz: sessiz", "You: silent");
+pub const METER_ME_SILENT: Text = t("Sesin: sessiz", "You: silent");
 /// Sibling's meter: talking.
-pub const METER_PEER_TALKING: Text = t("Kardeşiniz: konuşuyor", "Your sibling: talking");
+pub const METER_PEER_TALKING: Text = t("Kardeşin: konuşuyor", "Your sibling: talking");
 /// Sibling's meter: silent.
-pub const METER_PEER_SILENT: Text = t("Kardeşiniz: sessiz", "Your sibling: silent");
+pub const METER_PEER_SILENT: Text = t("Kardeşin: sessiz", "Your sibling: silent");
 /// Microphone test: sound.
 pub const METER_TEST_SOUND: Text = t("Mikrofon: ses algılanıyor", "Microphone: sound detected");
 /// Microphone test: silent.
 pub const METER_TEST_SILENT: Text = t(
-    "Mikrofon: sessiz (konuşun ya da mikrofonu kontrol edin)",
+    "Mikrofon: sessiz (konuş ya da mikrofonu kontrol et)",
     "Microphone: silent (speak, or check the microphone)",
 );
 
@@ -615,7 +606,7 @@ pub const LIST_DEVICES: Text = t("Cihazları listele", "List devices");
 pub const LISTING: Text = t("Listeleniyor…", "Listing…");
 /// Listing failed. T017: says what to do.
 pub const DEVICES_FAILED: Text = t(
-    "Cihazlar listelenemedi. Cihazların bağlı olduğunu kontrol edip yeniden deneyin.",
+    "Cihazlar listelenemedi. Cihazların bağlı olduğunu kontrol edip yeniden dene.",
     "The devices could not be listed. Check that they are connected and try again.",
 );
 /// Push-to-talk checkbox.
@@ -627,7 +618,7 @@ pub const PTT_LABEL: Text = t(
 pub const KEY_UNASSIGNED: Text = t("atanmadı", "not set");
 /// Waiting for a key.
 pub const PRESS_A_KEY: Text = t(
-    "Bir tuşa ya da fare yan tuşuna basın (Esc: vazgeç)…",
+    "Bir tuşa ya da fare yan tuşuna bas (Esc: vazgeç)…",
     "Press a key or a mouse side button (Esc: cancel)…",
 );
 /// Assign a key.
@@ -646,16 +637,15 @@ pub const MODE_STRONG_LABEL: Text = t(
 pub const MODE_LIGHT_LABEL: Text = t("Hafif (gürültü azaltma)", "Light (noise reduction)");
 /// Mode explanation.
 pub const MODE_RAW_HINT: Text = t(
-    "Sesiniz hiç işlenmeden gider. Sesiniz tuhaf gelirse bunu deneyin.",
+    "Sesin hiç işlenmeden gider. Sesin tuhaf gelirse bunu dene.",
     "Your voice is sent without any processing. Try this if your voice sounds odd.",
 );
 /// Mode explanation (T008-B1: every measured caveat is stated).
 pub const MODE_STRONG_HINT: Text = t(
-    "Konuşmadığınız anlarda klavye, fare ve arka plan seslerini kısar (tamamen yok \
-etmez). Konuşurken basılan tuşlar yine duyulabilir. 's', 'f', 'p', 't' gibi \
-seslerle ya da çok alçak sesle başlayan kelimelerin ilk anı kısılabilir; uzun \
-süren sesler (sürükleme, hışırtı) yalnızca biraz kısılır. Sesiniz karşıya \
-yaklaşık 10 ms daha geç gider.",
+    "Konuşmadığın anlarda klavye, fare ve arka plan seslerini kısar (tamamen yok etmez). Konuşurken \
+basılan tuşlar yine duyulabilir. 's', 'f', 'p', 't' gibi seslerle ya da çok alçak sesle başlayan \
+kelimelerin ilk anı kısılabilir; uzun süren sesler (sürükleme, hışırtı) yalnızca biraz kısılır. \
+Sesin karşıya yaklaşık 10 ms daha geç gider.",
     "Lowers keyboard, mouse and background sounds while you are not speaking (it does not \
 remove them completely). Keys pressed while you speak can still be heard. The first moment of \
 words that start with sounds like 's', 'f', 'p', 't', or very quietly, may be lowered; long \
@@ -687,7 +677,11 @@ pub const NOT_YET_RX: Text = t(
 pub const STANDBY_LABEL: Text = t("Hazır bekle", "Stay ready for calls");
 /// T016-B explanation under the switch (user-approved Turkish wording, 2026-12-14).
 pub const STANDBY_EXPLAIN: Text = t(
-    "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken ve ağınız ya da bağlantınız değiştiğinde (ör. uykudan dönüşte) dış adresinizi o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.",
+    "Açıkken, uygulama açık olduğu sürece eşleştiğin kişinin aramasını bekler ve bağlantı yolunu \
+açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; sen kabul \
+etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken ve \
+ağın ya da bağlantın değiştiğinde (ör. uykudan dönüşte) dış adresini o sunucuya sorar. Karşı \
+tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.",
     "When on, the app waits for a call from the person you paired with for as long as it is \
 open, and sends a very small packet every 20 seconds to keep the connection path open. A call \
 rings; no audio starts until you accept. If 'Find my outside address automatically' is also on, \
@@ -698,7 +692,11 @@ other side needs the current version too. When off, you both have to press 'Call
 /// T016-C (T016B-D7): macOS variant of [`STANDBY_EXPLAIN`] without the network-change/wake
 /// sentence (the macOS trial gets no such notifications, ADR-011).
 pub const STANDBY_EXPLAIN_MAC: Text = t(
-    "Açıkken, uygulama açık olduğu sürece eşleştiğiniz kişinin aramasını bekler ve bağlantı yolunu açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; siz kabul etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken dış adresinizi o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya basması gerekir.",
+    "Açıkken, uygulama açık olduğu sürece eşleştiğin kişinin aramasını bekler ve bağlantı yolunu \
+açık tutmak için 20 saniyede bir çok küçük bir paket gönderir. Arama gelince çalar; sen kabul \
+etmeden ses başlamaz. 'Dış adresimi otomatik bul' da açıksa, uygulama hazır beklemeye başlarken dış \
+adresini o sunucuya sorar. Karşı tarafta da güncel sürüm olmalı. Kapalıyken ikinizin de 'Ara'ya \
+basması gerekir.",
     "When on, the app waits for a call from the person you paired with for as long as it is \
 open, and sends a very small packet every 20 seconds to keep the connection path open. A call \
 rings; no audio starts until you accept. If 'Find my outside address automatically' is also on, \
@@ -709,41 +707,39 @@ standing by. The other side needs the current version too. When off, you both ha
 
 /// Load note: values corrected.
 pub const LOAD_SANITIZED: Text = t(
-    "Ayar dosyasındaki bazı değerler geçersizdi ve düzeltildi (ör. aynı tuş iki işe \
-             atanmıştı). Bas-konuş ve kısayol ayarlarınızı kontrol edin.",
+    "Ayar dosyasındaki bazı değerler geçersizdi ve düzeltildi (ör. aynı tuş iki işe atanmıştı). \
+Bas-konuş ve kısayol ayarlarını kontrol et.",
     "Some values in the settings file were invalid and were corrected (e.g. the same key was \
 set for two things). Check your push-to-talk and shortcut settings.",
 );
 /// Load note: unknown noise reduction mode.
 pub const LOAD_NS_RESET: Text = t(
-    "Kayıtlı gürültü azaltma ayarı tanınmadı; Hafif kullanılıyor. Ayarlar'dan yeniden \
-             seçebilirsiniz.",
+    "Kayıtlı gürültü azaltma ayarı tanınmadı; Hafif kullanılıyor. Ayarlar'dan yeniden seçebilirsin.",
     "The saved noise reduction setting was not recognized; Light is used. You can choose again \
 in Settings.",
 );
 /// Load note: file from a newer version.
 pub const LOAD_TOO_NEW: Text = t(
-    "Ayar dosyası bu sürümden daha yeni bir SefaVoice ile yazılmış. Varsayılan \
-             ayarlar kullanılıyor: bas-konuş ve kısayollar kapalı, mikrofonunuz sürekli açık. \
-             Dosyaya dokunulmaz; burada yaptığınız değişiklikler kaydedilmez.",
+    "Ayar dosyası bu sürümden daha yeni bir SefaVoice ile yazılmış. Varsayılan ayarlar \
+kullanılıyor: bas-konuş ve kısayollar kapalı, mikrofonun sürekli açık. Dosyaya dokunulmaz; burada \
+yaptığın değişiklikler kaydedilmez.",
     "The settings file was written by a newer SefaVoice. Default settings are used: \
 push-to-talk and shortcuts are off, your microphone is always on. The file is not touched; \
 changes you make here are not saved.",
 );
 /// Load note: damaged file.
 pub const LOAD_INVALID: Text = t(
-    "Ayar dosyası bozuk olduğu için okunamadı. Varsayılan ayarlar kullanılıyor: \
-             bas-konuş ve kısayollar kapalı, mikrofonunuz sürekli açık. Bir ayarı \
-             değiştirdiğinizde eski dosya \"settings.toml.invalid\" adıyla saklanır.",
+    "Ayar dosyası bozuk olduğu için okunamadı. Varsayılan ayarlar kullanılıyor: bas-konuş ve \
+kısayollar kapalı, mikrofonun sürekli açık. Bir ayarı değiştirdiğinde eski dosya \
+\"settings.toml.invalid\" adıyla saklanır.",
     "The settings file is damaged and could not be read. Default settings are used: \
 push-to-talk and shortcuts are off, your microphone is always on. When you change a setting, \
 the old file is kept as \"settings.toml.invalid\".",
 );
 /// Load note: file not accessible.
 pub const LOAD_UNREADABLE: Text = t(
-    "Ayar dosyasına erişilemedi. Varsayılan ayarlar kullanılıyor: bas-konuş ve \
-             kısayollar kapalı, mikrofonunuz sürekli açık. Bu çalıştırmada değişiklikler \
-             kaydedilmez.",
+    "Ayar dosyasına erişilemedi. Varsayılan ayarlar kullanılıyor: bas-konuş ve kısayollar kapalı, \
+mikrofonun sürekli açık. Bu çalıştırmada değişiklikler kaydedilmez.",
     "The settings file could not be accessed. Default settings are used: push-to-talk and \
 shortcuts are off, your microphone is always on. Changes are not saved in this run.",
 );
@@ -754,7 +750,7 @@ pub const SAVE_BLOCKED: Text = t(
 );
 /// Listening-port field error.
 pub const PORT_INVALID: Text = t(
-    "Port 1 ile 65535 arasında bir sayı olmalı. Boş bırakırsanız 47820 kullanılır.",
+    "Port 1 ile 65535 arasında bir sayı olmalı. Boş bırakırsan 47820 kullanılır.",
     "The port must be a number from 1 to 65535. If you leave it empty, 47820 is used.",
 );
 /// Applies at the next start.
@@ -774,8 +770,8 @@ pub const AUTOSTART_LABEL_MAC: Text = t(
 );
 /// The registry entry starts a SefaVoice in another folder (moved portable copy).
 pub const AUTOSTART_OTHER: Text = t(
-    "Windows başka bir klasördeki SefaVoice'u başlatıyor. Bu \
-kopyanın başlaması için kutuyu kaldırıp yeniden işaretleyin.",
+    "Windows başka bir klasördeki SefaVoice'u başlatıyor. Bu kopyanın başlaması için kutuyu \
+kaldırıp yeniden işaretle.",
     "Windows starts a SefaVoice in another folder. To start this copy instead, untick the box \
 and tick it again.",
 );
@@ -786,15 +782,15 @@ pub const AUTOSTART_UNREADABLE: Text = t(
 );
 /// The user's last change could not be written (T012E-D6).
 pub const AUTOSTART_CHANGE_FAILED: Text = t(
-    "Windows ile başlatma ayarı değiştirilemedi. Kutu \
-şu anki gerçek durumu gösteriyor; yeniden deneyebilirsiniz.",
+    "Windows ile başlatma ayarı değiştirilemedi. Kutu şu anki gerçek durumu gösteriyor; yeniden \
+deneyebilirsin.",
     "The start-with-Windows setting could not be changed. The box shows the real current \
 state; you can try again.",
 );
 /// Explains the checkbox (no system-wide change).
 pub const AUTOSTART_HINT: Text = t(
-    "Yalnız sizin Windows hesabınız için geçerlidir; yönetici \
-izni gerekmez. Kutuyu kaldırınca kayıt silinir.",
+    "Yalnız senin Windows hesabın için geçerlidir; yönetici izni gerekmez. Kutuyu kaldırınca kayıt \
+silinir.",
     "Applies only to your own Windows account; no administrator rights are needed. Unticking \
 the box removes the entry.",
 );
@@ -802,34 +798,34 @@ the box removes the entry.",
 /// also names the standby queries (Windows: standby start and network change; macOS:
 /// [`STUN_CONSENT_MAC`], standby start only).
 pub const STUN_CONSENT: Text = t(
-    "Açarsanız oda açarken, davete katılırken, kardeşinizi ararken ya \
-da adres kodu oluştururken bu sunucuya tek bir istek gönderilir. 'Hazır bekle' de açıksa, \
-hazır beklemeye başlarken ve ağınız ya da bağlantınız değiştiğinde de birer istek \
-gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı görür; ses oradan geçmez. Seçiminiz \
-kaydedilir; kutuyu kaldırarak istediğiniz zaman geri alabilirsiniz.",
-    "If you turn this on, one request is sent to this server when you create a room, join an \
-invite, call your sibling or create an address code. If 'Stay ready for calls' is also on, a \
-request is also sent when standing by starts and when your network or connection changes. The \
-server only sees your outside IP address and the time; no audio goes through it. Your choice \
-is saved; untick the box to take it back at any time.",
+    "Açarsan davet kodu oluştururken, davete katılırken, kardeşini ararken ya da adres kodu \
+oluştururken {server} sunucusuna tek bir istek gönderilir. 'Hazır bekle' de açıksa, hazır beklemeye \
+başlarken ve ağın ya da bağlantın değiştiğinde de birer istek gönderilir. Sunucu yalnız dış IP \
+adresini ve zamanı görür; ses oradan geçmez. Seçimin kaydedilir; kutuyu kaldırarak istediğin zaman \
+geri alabilirsin.",
+    "If you turn this on, one request is sent to the server {server} when you create an invite \
+code, join an invite, call your sibling or create an address code. If 'Stay ready for calls' is \
+also on, a request is also sent when standing by starts and when your network or connection \
+changes. The server only sees your outside IP address and the time; no audio goes through it. Your \
+choice is saved; untick the box to take it back at any time.",
 );
 /// macOS variant of [`STUN_CONSENT`]: no network-change query there (T016-C, T016B-D7).
 pub const STUN_CONSENT_MAC: Text = t(
-    "Açarsanız oda açarken, davete katılırken, kardeşinizi ararken ya \
-da adres kodu oluştururken bu sunucuya tek bir istek gönderilir. 'Hazır bekle' de açıksa, \
-hazır beklemeye başlarken de bir istek gönderilir. Sunucu yalnız dış IP adresinizi ve zamanı \
-görür; ses oradan geçmez. Seçiminiz kaydedilir; kutuyu kaldırarak istediğiniz zaman geri \
-alabilirsiniz.",
-    "If you turn this on, one request is sent to this server when you create a room, join an \
-invite, call your sibling or create an address code. If 'Stay ready for calls' is also on, a \
-request is also sent when standing by starts. The server only sees your outside IP address and \
-the time; no audio goes through it. Your choice is saved; untick the box to take it back at any \
-time.",
+    "Açarsan davet kodu oluştururken, davete katılırken, kardeşini ararken ya da adres kodu \
+oluştururken {server} sunucusuna tek bir istek gönderilir. 'Hazır bekle' de açıksa, hazır beklemeye \
+başlarken de bir istek gönderilir. Sunucu yalnız dış IP adresini ve zamanı görür; ses oradan \
+geçmez. Seçimin kaydedilir; kutuyu kaldırarak istediğin zaman geri alabilirsin.",
+    "If you turn this on, one request is sent to the server {server} when you create an invite \
+code, join an invite, call your sibling or create an address code. If 'Stay ready for calls' is \
+also on, a request is also sent when standing by starts. The server only sees your outside IP \
+address and the time; no audio goes through it. Your choice is saved; untick the box to take it \
+back at any time.",
 );
 /// The STUN server text could not be understood.
 pub const STUN_SERVER_INVALID: Text = t(
-    "Sunucu adresi anlaşılamadı. Örnek: stun.cloudflare.com:3478",
-    "The server address was not understood. Example: stun.cloudflare.com:3478",
+    "Ayarlar → Gelişmiş'teki adres bulma sunucusu anlaşılamadı. Örnek: stun.cloudflare.com:3478",
+    "The address-finding server in Settings → Advanced was not understood. Example: \
+stun.cloudflare.com:3478",
 );
 
 /// First device entry (Windows).
@@ -855,29 +851,29 @@ pub const DEVICE_UNNAMED: Text = t("Adsız cihaz", "Unnamed device");
 pub const DEVICE_IS_DEFAULT: Text = t("{name} (şu an varsayılan)", "{name} (current default)");
 /// Warning for a missing stored device (Windows).
 pub const MISSING_WARNING_WINDOWS: Text = t(
-    "Seçtiğiniz cihaz şu an bağlı değil. Bağlayın ya \
-da \"Windows varsayılanı\"nı seçin; yoksa ses açılamayabilir.",
+    "Seçtiğin cihaz şu an bağlı değil. Bağla ya da \"Windows varsayılanı\"nı seç; yoksa ses \
+açılamayabilir.",
     "The device you chose is not connected right now. Connect it or choose \"Windows default\"; \
 otherwise the sound may not open.",
 );
 /// Warning for a missing stored device (macOS trial).
 pub const MISSING_WARNING_MAC: Text = t(
-    "Seçtiğiniz cihaz şu an bağlı değil. Bağlayın ya da \
-\"Sistem varsayılanı\"nı seçin; yoksa ses açılamayabilir.",
+    "Seçtiğin cihaz şu an bağlı değil. Bağla ya da \"Sistem varsayılanı\"nı seç; yoksa ses \
+açılamayabilir.",
     "The device you chose is not connected right now. Connect it or choose \"System default\"; \
 otherwise the sound may not open.",
 );
 /// No microphone found (Windows).
 pub const NO_MIC_WINDOWS: Text = t(
-    "Mikrofon bulunamadı. Bağlı olduğundan ve Windows gizlilik \
-ayarlarında mikrofon izninin açık olduğundan emin olun.",
+    "Mikrofon bulunamadı. Bağlı olduğundan ve Windows gizlilik ayarlarında mikrofon izninin açık \
+olduğundan emin ol.",
     "No microphone found. Make sure one is connected and that microphone access is on in the \
 Windows privacy settings.",
 );
 /// No microphone found (macOS trial).
 pub const NO_MIC_MAC: Text = t(
-    "Mikrofon bulunamadı. Bağlı olduğundan ve Sistem Ayarları → \
-Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'a izin verildiğinden emin olun.",
+    "Mikrofon bulunamadı. Bağlı olduğundan ve Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon \
+bölümünde SefaVoice'a izin verildiğinden emin ol.",
     "No microphone found. Make sure one is connected and that SefaVoice is allowed under \
 System Settings → Privacy & Security → Microphone.",
 );
@@ -898,13 +894,13 @@ pub const SLOT_DEAFEN: Text = t(
 );
 /// Left/right mouse button refused.
 pub const REFUSE_LEFT_RIGHT: Text = t(
-    "Sol ve sağ fare tuşu atanamaz. Orta tuş ya da yan tuşlardan birini deneyin.",
+    "Sol ve sağ fare tuşu atanamaz. Orta tuş ya da yan tuşlardan birini dene.",
     "The left and right mouse buttons cannot be used. Try the middle button or one of the side \
 buttons.",
 );
 /// Layout-dependent or unknown key.
 pub const REFUSE_KEY: Text = t(
-    "Bu tuş atanamaz. Bir harf, rakam, F tuşu, Ctrl/Shift/Alt ya da fare yan tuşu deneyin.",
+    "Bu tuş atanamaz. Bir harf, rakam, F tuşu, Ctrl/Shift/Alt ya da fare yan tuşu dene.",
     "This key cannot be used. Try a letter, a digit, an F key, Ctrl/Shift/Alt or a mouse side \
 button.",
 );
@@ -917,12 +913,12 @@ pub const MOVED_FROM_OTHER: Text = t(
 );
 /// PTT on needs a key first.
 pub const PTT_NEEDS_KEY: Text = t(
-    "Önce bir bas-konuş tuşu atayın.",
+    "Önce bir bas-konuş tuşu ata.",
     "Set a push-to-talk key first.",
 );
 /// Waiting for a key timed out.
 pub const KEY_TIMEOUT: Text = t(
-    "Tuş beklenirken süre doldu; yeniden deneyin.",
+    "Tuş beklenirken süre doldu; yeniden dene.",
     "Time ran out while waiting for a key; try again.",
 );
 /// Key name.
@@ -968,8 +964,8 @@ pub const KEY_OTHER: Text = t("Tuş 0x{code}", "Key 0x{code}");
 pub const STATE_IDLE: Text = t("Boşta", "Idle");
 /// Session state.
 pub const STATE_LISTENING: Text = t(
-    "Oda açık: davet bekleniyor",
-    "Room open: waiting for the invite to be used",
+    "Davet açık: kullanılması bekleniyor",
+    "Invite open: waiting for it to be used",
 );
 /// Session state.
 pub const STATE_CONNECTING: Text = t("Bağlanıyor…", "Connecting…");
@@ -992,7 +988,7 @@ pub const STATE_RINGING_IN: Text = t("Gelen arama", "Incoming call");
 pub const STATE_RINGING_OUT: Text = t("Çalıyor…", "Ringing…");
 /// T016-B: incoming call view (callee). No audio flows before "Kabul et".
 pub const INCOMING_CALL: Text = t(
-    "Eşleşmiş kardeşiniz arıyor. Siz kabul etmeden ses başlamaz.",
+    "Eşleşmiş kardeşin arıyor. Sen kabul etmeden ses başlamaz.",
     "Your paired sibling is calling. No audio starts until you accept.",
 );
 /// T016-B: outgoing call view (caller) while the other side rings.
@@ -1002,8 +998,7 @@ pub const CALLER_RINGING: Text = t(
 );
 /// T016-B: idle line while standby is active.
 pub const STANDBY_ON: Text = t(
-    "Hazır bekleniyor: eşleştiğiniz kişi arayınca çalar (onda da \
-güncel sürüm olmalı).",
+    "Hazır bekleniyor: eşleştiğin kişi arayınca çalar (onda da güncel sürüm olmalı).",
     "Ready for calls: it rings when the person you paired with calls (they need the current \
 version too).",
 );
@@ -1021,34 +1016,33 @@ seconds.",
 /// Guidance after the reconnect window ran out (paired). T017 (T019-D4): names today's
 /// button ("Ara"/"Call") in both languages.
 pub const NEW_INVITE_GUIDE_PAIRED: Text = t(
-    "Bağlantı yeniden kurulamadı. Önce \"Ara\" \
-ile tekrar deneyin (ikiniz de basın). Olmazsa yeni bir davet oluşturup kardeşinize gönderin.",
+    "Bağlantı yeniden kurulamadı. Önce \"Ara\" ile tekrar dene (ikiniz de basın). Olmazsa yeni bir \
+davet oluşturup kardeşine gönder.",
     "The connection could not be restored. First try again with \"Call\" (both of you press \
 it). If that does not work, create a new invite and send it to your sibling.",
 );
 /// Same, without a pairing.
 pub const NEW_INVITE_GUIDE_UNPAIRED: Text = t(
-    "Bağlantı kurulamadı. Yeni bir davet oluşturup kardeşinize gönderin.",
+    "Bağlantı kurulamadı. Yeni bir davet oluşturup kardeşine gönder.",
     "The connection could not be made. Create a new invite and send it to your sibling.",
 );
 /// Warning next to every invite code.
 pub const INVITE_HAS_ADDRESS: Text = t(
-    "Davet kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız kardeşinizle paylaşın.",
+    "Davet kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız kardeşinle paylaş.",
     "The invite code contains this computer's network address (IP); share it only with your \
 sibling.",
 );
 /// T016-C: explanation under the address-code controls.
 pub const ADDRESS_CODE_HINT: Text = t(
-    "Eşleştiğiniz kişiye ulaşılamıyorsa (ör. modemin dış \
-adresi değiştiyse) bir taraf adres kodu oluşturup diğerine gönderir. Kod yalnız adres içerir; \
-kimliği yine kayıtlı anahtar doğrular.",
+    "Eşleştiğin kişiye ulaşılamıyorsa (ör. modemin dış adresi değiştiyse) bir taraf adres kodu \
+oluşturup diğerine gönderir. Kod yalnız adres içerir; kimliği yine kayıtlı anahtar doğrular.",
     "If the person you paired with cannot be reached (e.g. the router's outside address \
 changed), one of you creates an address code and sends it to the other. The code holds only \
 addresses; the identity is still checked with the saved key.",
 );
 /// T016-C: warning next to this side's address code.
 pub const ADDRESS_CODE_HAS_ADDRESS: Text = t(
-    "Adres kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız eşleştiğiniz kişiye gönderin.",
+    "Adres kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız eşleştiğin kişiye gönder.",
     "The address code contains this computer's network address (IP); send it only to the \
 person you paired with.",
 );
@@ -1075,7 +1069,7 @@ pub const PAIR_ALREADY: Text = t(
 );
 /// Pairing again while a pairing is saved.
 pub const REPAIR_WARNING: Text = t(
-    "Yeni eşleşmeyi dört kelimeyle onaylarsanız şu an kayıtlı olan eşleşmenin yerini alır.",
+    "Yeni eşleşmeyi dört kelimeyle onaylarsan şu an kayıtlı olan eşleşmenin yerini alır.",
     "If you confirm a new pairing with the four words, it replaces the pairing that is saved now.",
 );
 /// Back one wizard step.
@@ -1094,12 +1088,11 @@ pub const CONSENT_TITLE: Text = t("Dış adresini bulalım mı?", "Find your out
 /// Consent question (Windows): what is sent, to whom, when; audio does not pass; where to turn
 /// it off. `{server}`: the server that will be asked.
 pub const CONSENT_BODY: Text = t(
-    "Ayrı evlerdeyseniz kardeşinizin size ulaşabilmesi için SefaVoice'un internetteki \
-adresinizi bilmesi gerekir. İzin verirseniz davet kodu oluştururken, davete katılırken, \
-kardeşinizi ararken ya da adres kodu oluştururken {server} sunucusuna tek bir istek \
-gönderilir; 'Hazır bekle' de açıksa hazır beklemeye başlarken ve ağınız ya da bağlantınız \
-değiştiğinde de. Sunucu yalnız internet adresinizi ve zamanı görür; ses oradan geçmez. Bu izni \
-sonra Ayarlar → Bağlantı bölümünden kapatabilirsiniz.",
+    "Ayrı evlerdeyseniz kardeşinin sana ulaşabilmesi için SefaVoice'un internetteki adresini \
+bilmesi gerekir. İzin verirsen davet kodu oluştururken, davete katılırken, kardeşini ararken ya da \
+adres kodu oluştururken {server} sunucusuna tek bir istek gönderilir; 'Hazır bekle' de açıksa hazır \
+beklemeye başlarken ve ağın ya da bağlantın değiştiğinde de. Sunucu yalnız internet adresini ve \
+zamanı görür; ses oradan geçmez. Bu izni sonra Ayarlar → Bağlantı bölümünden kapatabilirsin.",
     "If you live apart, SefaVoice needs to know your address on the internet so your sibling \
 can reach you. If you allow it, one request is sent to the server {server} when you create an \
 invite code, join an invite, call your sibling or create an address code; if 'Stay ready for \
@@ -1109,12 +1102,11 @@ turn this off later in Settings → Connection.",
 );
 /// macOS variant of [`CONSENT_BODY`] (no network-change query on the Mac trial).
 pub const CONSENT_BODY_MAC: Text = t(
-    "Ayrı evlerdeyseniz kardeşinizin size ulaşabilmesi için SefaVoice'un internetteki \
-adresinizi bilmesi gerekir. İzin verirseniz davet kodu oluştururken, davete katılırken, \
-kardeşinizi ararken ya da adres kodu oluştururken {server} sunucusuna tek bir istek \
-gönderilir; 'Hazır bekle' de açıksa hazır beklemeye başlarken de. Sunucu yalnız internet \
-adresinizi ve zamanı görür; ses oradan geçmez. Bu izni sonra Ayarlar → Bağlantı bölümünden \
-kapatabilirsiniz.",
+    "Ayrı evlerdeyseniz kardeşinin sana ulaşabilmesi için SefaVoice'un internetteki adresini \
+bilmesi gerekir. İzin verirsen davet kodu oluştururken, davete katılırken, kardeşini ararken ya da \
+adres kodu oluştururken {server} sunucusuna tek bir istek gönderilir; 'Hazır bekle' de açıksa hazır \
+beklemeye başlarken de. Sunucu yalnız internet adresini ve zamanı görür; ses oradan geçmez. Bu izni \
+sonra Ayarlar → Bağlantı bölümünden kapatabilirsin.",
     "If you live apart, SefaVoice needs to know your address on the internet so your sibling \
 can reach you. If you allow it, one request is sent to the server {server} when you create an \
 invite code, join an invite, call your sibling or create an address code; if 'Stay ready for \
@@ -1183,7 +1175,7 @@ pub const HELP_NOT_REACHING: Text = t("Arama ulaşmıyor mu?", "Call not getting
 /// Collapsed explanation of the standby switch.
 pub const STANDBY_WHAT: Text = t("Bu ne işe yarar?", "What does this do?");
 /// In a call: the big status line (`{time}`: call duration).
-pub const IN_CALL_STATUS: Text = t("Görüşmedesiniz · {time}", "In a call · {time}");
+pub const IN_CALL_STATUS: Text = t("Görüşmedesin · {time}", "In a call · {time}");
 /// In a call: connection quality line (`{quality}`: one `QUALITY_*` word).
 pub const QUALITY_LINE: Text = t("Bağlantı: {quality}", "Connection: {quality}");
 /// Connection quality word.
@@ -1216,39 +1208,54 @@ pub const MAC_NO_AUTOSTART: Text = t(
 
 /// The command queue is full.
 pub const BUSY: Text = t(
-    "Uygulama şu an meşgul; işlem alınamadı. Lütfen tekrar deneyin.",
+    "Uygulama şu an meşgul; işlem alınamadı. Lütfen tekrar dene.",
     "The app is busy right now and could not take the action. Please try again.",
 );
 /// The session could not start (other than store/network errors).
 pub const START_FAILED: Text = t(
-    "Uygulama başlatılamadı. Yeniden başlatmayı deneyin.",
+    "Uygulama başlatılamadı. Yeniden başlatmayı dene.",
     "The app could not start. Try restarting it.",
 );
 /// The platform thread refused the new bindings.
 pub const HOTKEYS_NOT_APPLIED: Text = t(
-    "Kısayollar uygulanamadı; uygulamayı yeniden başlatın.",
+    "Kısayollar uygulanamadı; uygulamayı yeniden başlat.",
     "The shortcuts could not be applied; restart the app.",
+);
+/// T017 follow-up LOW-2: the internet address typed in Settings → Advanced is not an address
+/// (the engine's detailed text, with the format, is shown under that field).
+pub const ADDRESS_FIX_INVALID: Text = t(
+    "Ayarlar → Gelişmiş'e yazdığın internet adresi anlaşılamadı. Orada düzelt ya da sil; \
+doğru biçim alanın altında yazar.",
+    "The internet address you typed in Settings → Advanced was not understood. Correct or clear \
+it there; the right format is shown under the field.",
+);
+/// Same, for an address that cannot be used (loopback, broadcast, port 0, …).
+pub const ADDRESS_FIX_UNUSABLE: Text = t(
+    "Ayarlar → Gelişmiş'e yazdığın internet adresi kullanılamaz. Orada düzelt ya da sil; \
+nedeni alanın altında yazar.",
+    "The internet address you typed in Settings → Advanced cannot be used. Correct or clear it \
+there; the reason is shown under the field.",
 );
 /// The peer address field is not an address. T017: says what happened and what to do.
 pub const ADDRESS_FORMAT: Text = t(
-    "Karşı tarafın adresi anlaşılamadı. Ayarlar → Gelişmiş'te düzeltin ya da silin; biçim: \
+    "Karşı tarafın adresi anlaşılamadı. Ayarlar → Gelişmiş'te düzelt ya da sil; biçim: \
 192.168.1.20:47820",
     "The other side's address was not understood. Correct or clear it in Settings → Advanced; \
 format: 192.168.1.20:47820",
 );
 /// Pairing done.
 pub const PAIRED_DONE: Text = t(
-    "Eşleşme tamamlandı. Artık davetsiz arayabilirsiniz.",
+    "Eşleşme tamamlandı. Artık davetsiz arayabilirsin.",
     "Pairing complete. You can now call without an invite.",
 );
 /// Copying failed.
 pub const CLIPBOARD_UNAVAILABLE: Text = t(
-    "Pano kullanılamadı; kodu elle seçip kopyalayın.",
+    "Pano kullanılamadı; kodu elle seçip kopyala.",
     "The clipboard is not available; select the code and copy it by hand.",
 );
 /// Pasting found no text. T017: says what to do.
 pub const CLIPBOARD_EMPTY: Text = t(
-    "Panoda metin bulunamadı. Kodu yeniden kopyalayın ya da kutuya elle yapıştırın.",
+    "Panoda metin bulunamadı. Kodu yeniden kopyala ya da kutuya elle yapıştır.",
     "No text found on the clipboard. Copy the code again or paste it into the box by hand.",
 );
 
@@ -1275,18 +1282,17 @@ pub const COPIED_MAC: Text = t(
 );
 /// macOS help: permissions.
 pub const HELP_MAC_PERMISSIONS: Text = t(
-    "Mikrofon ya da aynı ağdaki görüşme çalışmıyorsa: \
-Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon ve Yerel Ağ bölümlerinde SefaVoice'un açık \
-olduğunu kontrol edin. SefaVoice bu ayarları kendisi değiştirmez.",
+    "Mikrofon ya da aynı ağdaki görüşme çalışmıyorsa: Sistem Ayarları → Gizlilik ve Güvenlik → \
+Mikrofon ve Yerel Ağ bölümlerinde SefaVoice'un açık olduğunu kontrol et. SefaVoice bu ayarları \
+kendisi değiştirmez.",
     "If the microphone or calls on the same network do not work: check that SefaVoice is \
 turned on under System Settings → Privacy & Security → Microphone and Local Network. SefaVoice \
 does not change these settings itself.",
 );
 /// macOS help: Keychain prompt.
 pub const HELP_MAC_KEYCHAIN: Text = t(
-    "Kimliğiniz ve eşleşmiş kardeşiniz Anahtar Zinciri'nde \
-saklanır. macOS SefaVoice'un Anahtar Zinciri'ni kullanmasına izin isterse \"Her Zaman İzin \
-Ver\"i seçin; reddederseniz eşleşme hatırlanmaz.",
+    "Kimliğin ve eşleşmiş kardeşin Anahtar Zinciri'nde saklanır. macOS SefaVoice'un Anahtar \
+Zinciri'ni kullanmasına izin isterse \"Her Zaman İzin Ver\"i seç; reddedersen eşleşme hatırlanmaz.",
     "Your identity and your paired sibling are kept in the Keychain. If macOS asks whether \
 SefaVoice may use the Keychain, choose \"Always Allow\"; if you refuse, the pairing is not \
 remembered.",
@@ -1301,8 +1307,8 @@ login. Closing the window quits the app.",
 );
 /// macOS (T015 fix 2, L2): an audio stream ended by itself; no automatic reopening promised.
 pub const AUDIO_STREAM_LOST_MAC: Text = t(
-    "Ses cihazı kayboldu. Ses geri gelmezse görüşmeyi \
-bitirip yeniden başlatın; mikrofonun ve hoparlörün bağlı olduğunu kontrol edin.",
+    "Ses cihazı kayboldu. Ses geri gelmezse görüşmeyi bitirip yeniden başlat; mikrofonun ve \
+hoparlörün bağlı olduğunu kontrol et.",
     "The audio device disappeared. If the sound does not come back, end the call and start it \
 again; check that the microphone and speakers are connected.",
 );
@@ -1313,9 +1319,8 @@ again; check that the microphone and speakers are connected.",
 
 /// Bluetooth hands-free.
 pub const BLUETOOTH: Text = t(
-    "Bluetooth mikrofon algılandı. Bluetooth kulaklıklar mikrofon \
-açıkken \"eller serbest\" kipine geçer ve ses kalitesi belirgin düşer. Mümkünse kablolu \
-mikrofon kullanın.",
+    "Bluetooth mikrofon algılandı. Bluetooth kulaklıklar mikrofon açıkken \"eller serbest\" kipine \
+geçer ve ses kalitesi belirgin düşer. Mümkünse kablolu mikrofon kullan.",
     "A Bluetooth microphone was detected. Bluetooth headsets switch to \"hands-free\" mode \
 while the microphone is on, and the sound quality drops a lot. Use a wired microphone if you \
 can.",
@@ -1328,38 +1333,36 @@ work right now.",
 );
 /// PTT is on in the settings but the hotkey thread did not start (T012 LOW-6).
 pub const PTT_UNAVAILABLE: Text = t(
-    "Bas-konuş çalışmıyor; mikrofonunuz sürekli açık. \
-Uygulamayı yeniden başlatmayı deneyin; olmazsa \"Mikrofonu kapat\" düğmesini kullanın.",
+    "Bas-konuş çalışmıyor; mikrofonun sürekli açık. Uygulamayı yeniden başlatmayı dene; olmazsa \
+\"Mikrofonu kapat\" düğmesini kullan.",
     "Push-to-talk is not working; your microphone is always on. Try restarting the app; if \
 that does not help, use the \"Mute microphone\" button.",
 );
 /// macOS trial (T015-B): the settings ask for push-to-talk, which the trial does not offer.
 pub const PTT_NOT_IN_MAC_TRIAL: Text = t(
-    "Bas-konuş Mac deneme sürümünde yok; mikrofonunuz \
-sürekli açık. Konuşmadığınızda \"Mikrofonu kapat\" düğmesini kullanın.",
+    "Bas-konuş Mac deneme sürümünde yok; mikrofonun sürekli açık. Konuşmadığında \"Mikrofonu \
+kapat\" düğmesini kullan.",
     "The Mac trial has no push-to-talk; your microphone is always on. Use the \"Mute \
 microphone\" button when you are not talking.",
 );
 /// PTT with an elevated foreground program.
 pub const ELEVATED_PTT: Text = t(
-    "Öndeki program yönetici olarak çalışıyor: bas-konuş tuşunuz \
-SefaVoice'a ulaşmayabilir. SefaVoice'u yönetici olarak çalıştırmayın; oyunu yönetici \
-olmadan açmayı deneyin.",
+    "Öndeki program yönetici olarak çalışıyor: bas-konuş tuşun SefaVoice'a ulaşmayabilir. \
+SefaVoice'u yönetici olarak çalıştırma; oyunu yönetici olmadan açmayı dene.",
     "The program in the foreground is running as administrator: your push-to-talk key may not \
 reach SefaVoice. Do not run SefaVoice as administrator; try starting the game without \
 administrator rights.",
 );
 /// An audio stream was lost (Windows: reopened automatically).
 pub const AUDIO_STREAM_LOST: Text = t(
-    "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağlayın; SefaVoice yeniden açmayı dener.",
+    "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağla; SefaVoice yeniden açmayı dener.",
     "The audio device disappeared or was turned off. Connect it again; SefaVoice will try to \
 open it again.",
 );
 /// Noise reduction fell back (deadline guard, T012-E).
 pub const NS_FALLBACK: Text = t(
-    "Gürültü azaltma, bilgisayar zamanında yetişemediği için daha \
-hafif kipe geçti. Sesiniz gitmeye devam ediyor; oyun ya da başka programlar işlemciyi \
-yoruyor olabilir.",
+    "Gürültü azaltma, bilgisayar zamanında yetişemediği için daha hafif kipe geçti. Sesin gitmeye \
+devam ediyor; oyun ya da başka programlar işlemciyi yoruyor olabilir.",
     "Noise reduction switched to a lighter mode because the computer could not keep up. Your \
 voice is still being sent; a game or other programs may be keeping the processor busy.",
 );
@@ -1370,65 +1373,62 @@ pub const SAVE_FAILED: Text = t(
 );
 /// T016-A: my code carries only home-network addresses and STUN is off.
 pub const OWN_CODE_LAN_ONLY: Text = t(
-    "Kodunuzda yalnız ev içi adres var; ayrı evlerdeyseniz \
-bu kodla büyük olasılıkla bağlanılamaz. En kolay yol: \"Dış adresimi otomatik bul\"u açıp kodu \
-yeniden oluşturun. (İleri düzey: internet adresinizi Ayarlar → Gelişmiş'te elle de \
-girebilirsiniz.)",
-    "Your code only contains home-network addresses; if you live apart, it will most likely \
-not connect. The easiest fix: turn on \"Find my outside address automatically\" and create the \
-code again. (Advanced: you can also type your internet address by hand in Settings → \
-Advanced.)",
+    "Kodunda yalnız ev içi adres var; ayrı evlerdeyseniz bu kodla büyük olasılıkla bağlanılamaz. En \
+kolay yol: Ayarlar → Bağlantı'da \"Dış adresimi otomatik bul\"u açıp kodu yeniden oluştur. (İleri \
+düzey: internet adresini Ayarlar → Gelişmiş'te elle de girebilirsin.)",
+    "Your code only contains home-network addresses; if you live apart, it will most likely not \
+connect. The easiest fix: turn on \"Find my outside address automatically\" in Settings → \
+Connection and create the code again. (Advanced: you can also type your internet address by hand in \
+Settings → Advanced.)",
 );
 /// T016-A: STUN is on but the server did not answer.
 pub const STUN_FAILED: Text = t(
-    "Dış adres bulunamadı: adres bulma sunucusu yanıt vermedi. \
-İnternet bağlantınızı (ve Ayarlar → Gelişmiş'teki sunucu adresini) kontrol edip kodu yeniden \
-oluşturun; ayrı evlerdeyseniz bu kodla bağlanılamayabilir.",
+    "Dış adres bulunamadı: adres bulma sunucusu yanıt vermedi. İnternet bağlantını (ve Ayarlar → \
+Gelişmiş'teki sunucu adresini) kontrol edip kodu yeniden oluştur; ayrı evlerdeyseniz bu kodla \
+bağlanılamayabilir.",
     "The outside address was not found: the address-finding server did not answer. Check your \
 internet connection (and the server address in Settings → Advanced), then create the code \
 again; if you live apart, this code may not connect.",
 );
 /// T016-A: the fixed port could not be used; this run listens on a random port.
 pub const PORT_FALLBACK: Text = t(
-    "SefaVoice ayarlardaki sabit bağlantı noktasını kullanamadı \
-(başka bir program kullanıyor olabilir); bu çalıştırmada başka bir bağlantı noktası \
-kullanılıyor. Modeminizde yönlendirme yaptıysanız şimdilik çalışmaz. Uygulamayı kapatıp \
-yeniden açmayı deneyin.",
+    "SefaVoice ayarlardaki sabit bağlantı noktasını kullanamadı (başka bir program kullanıyor \
+olabilir); bu çalıştırmada başka bir bağlantı noktası kullanılıyor. Modeminde yönlendirme yaptıysan \
+şimdilik çalışmaz. Uygulamayı kapatıp yeniden açmayı dene.",
     "SefaVoice could not use its usual network slot from the settings (another program may be \
 using it) and uses another one in this run. If you set up forwarding on your router, it will \
 not work for now. Try closing the app and opening it again.",
 );
 /// T016-A, Diagnostics only: the port STUN saw differs from the local port.
 pub const DIAG_PORT_MAPPED_DIFFERS: Text = t(
-    "Modeminiz dış portu değiştiriyor (STUN'un gördüğü \
-port yerel porttan farklı). Bu yalnız bilgi içindir; doğrudan bağlantı yine kurulabilir.",
+    "Modemin dış portu değiştiriyor (STUN'un gördüğü port yerel porttan farklı). Bu yalnız bilgi \
+içindir; doğrudan bağlantı yine kurulabilir.",
     "Your router changes the outside port (the port STUN sees differs from the local port). \
 This is for information only; a direct connection can still work.",
 );
 /// Help: firewall (the app never changes firewall rules).
 pub const HELP_FIREWALL: Text = t(
-    "Windows Güvenlik Duvarı ilk görüşmede SefaVoice için izin \
-isteyebilir. Ev ağındaysanız \"Özel ağlar\" işaretliyken izin verin. SefaVoice güvenlik \
-duvarı kuralı eklemez ve modem ayarlarına dokunmaz.",
+    "Windows Güvenlik Duvarı ilk görüşmede SefaVoice için izin isteyebilir. Ev ağındaysan \"Özel \
+ağlar\" işaretliyken izin ver. SefaVoice güvenlik duvarı kuralı eklemez ve modem ayarlarına \
+dokunmaz.",
     "Windows Defender Firewall may ask for permission for SefaVoice on the first call. On a home \
 network, allow it with \"Private networks\" ticked. SefaVoice adds no firewall rule and does \
 not touch your router settings.",
 );
 /// Help: Smart App Control (text only).
 pub const HELP_SMART_APP_CONTROL: Text = t(
-    "Windows 11'de \"Akıllı Uygulama Denetimi\" açıksa \
-imzasız programları engelleyebilir. SefaVoice açılmıyorsa Windows Güvenliği → Uygulama ve \
-tarayıcı denetimi bölümüne bakın. Bu ayarı kapatmak sizin kararınızdır; SefaVoice bu ayarı \
-değiştirmez.",
+    "Windows 11'de \"Akıllı Uygulama Denetimi\" açıksa imzasız programları engelleyebilir. \
+SefaVoice açılmıyorsa Windows Güvenliği → Uygulama ve tarayıcı denetimi bölümüne bak. Bu ayarı \
+kapatmak senin kararındır; SefaVoice bu ayarı değiştirmez.",
     "On Windows 11, \"Smart App Control\" may block unsigned programs when it is on. If \
 SefaVoice does not open, look under Windows Security → App & browser control. Turning this \
 setting off is your decision; SefaVoice does not change it.",
 );
 /// Help: PTT in elevated games.
 pub const HELP_ELEVATED_GAME: Text = t(
-    "Bazı oyunlar yönetici olarak çalışır. O oyun öndeyken \
-Windows, tuş basışlarını yönetici olmayan programlara iletmeyebilir; bas-konuş çalışmazsa \
-açık mikrofon kipine dönün. SefaVoice güvenlik için hiçbir zaman yönetici olarak çalışmaz.",
+    "Bazı oyunlar yönetici olarak çalışır. O oyun öndeyken Windows, tuş basışlarını yönetici \
+olmayan programlara iletmeyebilir; bas-konuş çalışmazsa açık mikrofon kipine dön. SefaVoice \
+güvenlik için hiçbir zaman yönetici olarak çalışmaz.",
     "Some games run as administrator. While such a game is in the foreground, Windows may not \
 pass key presses to programs that are not administrator; if push-to-talk does not work, go \
 back to open-microphone mode. For security, SefaVoice never runs as administrator.",
@@ -1442,8 +1442,8 @@ back to open-microphone mode. For security, SefaVoice never runs as administrato
 pub const FINGERPRINTS_TITLE: Text = t("Parmak izleri", "Fingerprints");
 /// What a fingerprint is.
 pub const FINGERPRINT_HINT: Text = t(
-    "Parmak izi, kimlik anahtarının kısa özetidir. Kardeşinizle karşılaştırmak \
-isterseniz sesli okuyun; kimseyle paylaşmanız gerekmez.",
+    "Parmak izi, kimlik anahtarının kısa özetidir. Kardeşinle karşılaştırmak istersen sesli oku; \
+kimseyle paylaşman gerekmez.",
     "A fingerprint is a short summary of the identity key. If you want to compare it with \
 your sibling, read it out loud; you do not need to share it with anyone.",
 );
@@ -1466,21 +1466,20 @@ pub const TRUST_ONLY_OUTSIDE_CALL: Text = t(
 /// Question title.
 pub const FORGET_TITLE: Text = t("Eşleşme silinsin mi?", "Delete the pairing?");
 /// Question title.
-pub const RENEW_TITLE: Text = t("Kimliğiniz yenilensin mi?", "Renew your identity?");
+pub const RENEW_TITLE: Text = t("Kimliğin yenilensin mi?", "Renew your identity?");
 /// Question body.
 pub const FORGET_BODY: Text = t(
-    "Kayıtlı kardeşiniz ve bilinen adresi bu bilgisayardan silinir. Yeniden \
-                 konuşmak için yeni bir davetle eşleşmeniz ve güvenlik kelimelerini yeniden \
-                 karşılaştırmanız gerekir. Bu işlem geri alınamaz.",
+    "Kayıtlı kardeşin ve bilinen adresi bu bilgisayardan silinir. Yeniden konuşmak için yeni bir \
+davetle eşleşmeniz ve güvenlik kelimelerini yeniden karşılaştırmanız gerekir. Bu işlem geri \
+alınamaz.",
     "Your saved sibling and their known address are deleted from this computer. To talk \
 again, you must pair with a new invite and compare the safety words again. This cannot be \
 undone.",
 );
 /// Question body.
 pub const RENEW_BODY: Text = t(
-    "Bu bilgisayarın SefaVoice kimliği yeniden oluşturulur ve eşleşme silinir. \
-                 Kardeşiniz sizi yeniden eşleşene kadar arayamaz. Uygulamayı yeniden \
-                 başlatmanız gerekir. Bu işlem geri alınamaz.",
+    "Bu bilgisayarın SefaVoice kimliği yeniden oluşturulur ve eşleşme silinir. Kardeşin seni \
+yeniden eşleşene kadar arayamaz. Uygulamayı yeniden başlatman gerekir. Bu işlem geri alınamaz.",
     "This computer's SefaVoice identity is created again and the pairing is deleted. Your \
 sibling cannot call you until you pair again. You need to restart the app. This cannot be \
 undone.",
@@ -1490,27 +1489,27 @@ pub const FORGET_CONFIRM: Text = t("Evet, eşleşmeyi sil", "Yes, delete the pai
 /// Confirm button.
 pub const RENEW_CONFIRM: Text = t("Evet, kimliğimi yenile", "Yes, renew my identity");
 /// "Bu bilgisayar" after a renewal (T012 LOW-2).
-pub const RENEWED_FINGERPRINT: Text = t("— (yeniden başlatın)", "— (restart the app)");
+pub const RENEWED_FINGERPRINT: Text = t("— (yeniden başlat)", "— (restart the app)");
 /// Note on the trust page after a renewal.
 pub const RENEWED_NOTE: Text = t(
-    "Kimliğiniz yenilendi. Yeni parmak izi ve güven işlemleri \
-uygulamayı yeniden başlattıktan sonra kullanılabilir.",
+    "Kimliğin yenilendi. Yeni parmak izi ve güven işlemleri uygulamayı yeniden başlattıktan sonra \
+kullanılabilir.",
     "Your identity was renewed. The new fingerprint and the trust actions are available after \
 you restart the app.",
 );
 /// SAS status: buttons open shortly.
 pub const SAS_READ_FIRST: Text = t(
-    "Kelimeleri kardeşinizle sesli karşılaştırın; düğmeler birazdan açılır.",
+    "Kelimeleri kardeşinle sesli karşılaştır; düğmeler birazdan açılır.",
     "Compare the words with your sibling BY VOICE; the buttons turn on in a moment.",
 );
 /// SAS status: local confirmation sent.
 pub const SAS_SENT: Text = t(
-    "Onayınız gönderildi; karşı tarafın onayı bekleniyor.",
+    "Onayın gönderildi; karşı tarafın onayı bekleniyor.",
     "Your confirmation was sent; waiting for the other side to confirm.",
 );
 /// SAS status: the words changed between drawing and clicking.
 pub const SAS_CHANGED: Text = t(
-    "Kelimeler değişti (yeni bağlantı). Lütfen yeni kelimeleri yeniden karşılaştırın.",
+    "Kelimeler değişti (yeni bağlantı). Lütfen yeni kelimeleri yeniden karşılaştır.",
     "The words changed (new connection). Please compare the new words again.",
 );
 
@@ -1723,15 +1722,17 @@ pub const TRAY_QUIT: Text = t("Çıkış", "Quit");
 
 /// macOS: the session could not open the audio device (engine `AUDIO_FAILED` names Windows).
 pub const AUDIO_FAILED_MAC: Text = t(
-    "Ses aygıtı açılamadı. macOS mikrofon izni sorduysa \"İzin Ver\"e basın ve yeniden deneyin. İzni daha önce reddettiyseniz Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u açın, sonra yeniden deneyin. Mikrofon/hoparlör bağlantısını da kontrol edin.",
+    "Ses aygıtı açılamadı. macOS mikrofon izni sorduysa \"İzin Ver\"e bas ve yeniden dene. İzni \
+daha önce reddettiysen Sistem Ayarları → Gizlilik ve Güvenlik → Mikrofon bölümünde SefaVoice'u aç, \
+sonra yeniden dene. Mikrofon/hoparlör bağlantısını da kontrol et.",
     "The audio device could not be opened. If macOS asked for microphone access, click \
 \"Allow\" and try again. If you refused it before, turn SefaVoice on under System Settings → \
 Privacy & Security → Microphone, then try again. Also check the microphone/speaker connection.",
 );
 /// macOS: the Keychain could not be read or written (engine `STORE_FAILED` names a file).
 pub const STORE_FAILED_MAC: Text = t(
-    "Anahtar Zinciri'ne erişilemedi. macOS izin sorarsa \
-\"Her Zaman İzin Ver\"i seçin ve SefaVoice'u yeniden açın.",
+    "Anahtar Zinciri'ne erişilemedi. macOS izin sorarsa \"Her Zaman İzin Ver\"i seç ve SefaVoice'u \
+yeniden aç.",
     "The Keychain could not be accessed. If macOS asks for permission, choose \"Always Allow\" \
 and open SefaVoice again.",
 );
@@ -1745,11 +1746,13 @@ new invite.",
 );
 /// macOS (T016-C, T016-D10): `RESPONSE_LAN_ONLY` with the neutral "güvenlik duvarı".
 pub const RESPONSE_LAN_ONLY_MAC: Text = t(
-    "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Oda açık. Aynı evdeyseniz güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.",
+    "Yanıt kodundaki adreslere ulaşılamadı: kodda yalnız ev içi adres var. Davetin açık. Aynı \
+evdeyseniz güvenlik duvarı engelliyor olabilir. Ayrı evlerdeyseniz karşı taraf \"Dış adresimi \
+otomatik bul\"u açıp davete yeniden katılsın ve yeni yanıt kodunu göndersin.",
     "The addresses in the reply code could not be reached: the code only has home-network \
-addresses. The room is open. If you are in the same home, the firewall may be blocking it. If \
-you live apart, the other side should turn on \"Find my outside address automatically\", join \
-the invite again and send the new reply code.",
+addresses. Your invite is open. If you are in the same home, the firewall may be blocking it. If \
+you live apart, the other side should turn on \"Find my outside address automatically\", join the \
+invite again and send the new reply code.",
 );
 
 /// One engine text: the Turkish key (= `text.tr`), its English text and, where the Windows
@@ -1815,7 +1818,7 @@ open on both sides.",
     ),
     row(
         et::BUSY_LOCAL,
-        "First end the current call or close the room.",
+        "First end the current call or cancel the invite.",
     ),
     row(
         et::PEER_REJECTED_SAS,
@@ -1847,7 +1850,7 @@ closed. Nothing was saved.",
 a new invite.",
     ),
     row(et::LINK_LOST, "The connection was lost."),
-    row(et::ROOM_EXPIRED, "The invite expired; the room was closed."),
+    row(et::ROOM_EXPIRED, "The invite expired and was closed."),
     row(
         et::NEW_INVITE_REQUIRED,
         "Could not reconnect. Call the paired person again or create a new invite.",
@@ -1878,8 +1881,8 @@ for the reply code again.",
     ),
     row(
         et::RESPONSE_NO_ROOM,
-        "A reply code can only be entered while a room is open. Open a room and send an invite \
-first.",
+        "A reply code can only be entered while an invite is open. First create an invite code and \
+send it to your sibling.",
     ),
     row(
         et::RESPONSE_ACCEPTED,
@@ -1887,7 +1890,7 @@ first.",
     ),
     row(
         et::RESPONSE_UNREACHABLE,
-        "The addresses in the reply code could not be reached. The room is open; you are waiting \
+        "The addresses in the reply code could not be reached. Your invite is open; you are waiting \
 for the other side to connect.",
     ),
     row(
@@ -1958,18 +1961,18 @@ new address code.",
     ),
     row(
         et::ADDRESS_CODE_IS_INVITE,
-        "This is an invite code, not an address code. Paste the invite code into the \"Join \
-with an invite code\" field.",
+        "This is an invite code, not an address code. Paste the invite code into the box of the \"I \
+got an invite\" step.",
     ),
     row(
         et::ADDRESS_CODE_IS_RESPONSE,
-        "This is a reply code, not an address code. A reply code goes into the \"Enter reply \
-code\" field while a room is open.",
+        "This is a reply code, not an address code. A reply code is entered with the \"Paste reply \
+code\" button while your invite is open.",
     ),
     row(
         et::ADDRESS_CODE_WRONG_FIELD,
         "This is an address code, not an invite or reply code. Paste the address code into the \
-address code field of the \"Call your paired sibling without an invite\" section.",
+address code box in the \"Call not getting through?\" section.",
     ),
     row(
         et::ADDRESS_CODE_OWN,
@@ -1987,7 +1990,8 @@ this call (within 10 minutes).",
     row(
         et::ADDRESS_CODE_LAN_ONLY,
         "Your address code only has home-network addresses; it will not help if you live apart. \
-Turn on \"Find my outside address automatically\" and create the code again.",
+Turn on \"Find my outside address automatically\" in Settings → Connection and create the code \
+again.",
     ),
     row(
         et::ADDRESS_CODE_STUN_FAILED,
@@ -2001,22 +2005,23 @@ addresses. Try creating the code again a little later.",
     row_mac(
         et::RESPONSE_LAN_ONLY,
         "The addresses in the reply code could not be reached: the code only has home-network \
-addresses. The room is open. If you are in the same home, Windows Defender Firewall may be \
-blocking it. If you live apart, the other side should turn on \"Find my outside address automatically\", \
-join the invite again and send the new reply code.",
+addresses. Your invite is open. If you are in the same home, Windows Defender Firewall may be \
+blocking it. If you live apart, the other side should turn on \"Find my outside address \
+automatically\", join the invite again and send the new reply code.",
         RESPONSE_LAN_ONLY_MAC,
     ),
     // `describe_net_error` (sv-engine controller.rs), the texts not already above.
     row(
-        "Bağlantı ayarlarında bir sorun var. Uygulamayı yeniden başlatmayı deneyin.",
+        "Bağlantı ayarlarında bir sorun var. Uygulamayı yeniden başlatmayı dene.",
         "There is a problem with the connection settings. Try restarting the app.",
     ),
     row(
-        "Ağ bağlantısı kullanılamıyor. İnternet bağlantınızı kontrol edin.",
+        "Ağ bağlantısı kullanılamıyor. İnternet bağlantını kontrol et.",
         "The network is not available. Check your internet connection.",
     ),
     row(
-        "Karşı tarafa ulaşılamadı. Uygulamanın açık olduğundan ve internetin çalıştığından emin olun; güvenlik duvarı engelliyor olabilir.",
+        "Karşı tarafa ulaşılamadı. Uygulamanın açık olduğundan ve internetin çalıştığından emin ol; \
+güvenlik duvarı engelliyor olabilir.",
         "The other side could not be reached. Make sure the app is open and the internet works; \
 a firewall may be blocking it.",
     ),
@@ -2030,19 +2035,19 @@ a firewall may be blocking it.",
         "The two apps' versions do not match. Both of you should use the current version.",
     ),
     row(
-        "Bu davet artık geçerli değil. Yeni bir davet isteyin.",
+        "Bu davet artık geçerli değil. Yeni bir davet iste.",
         "This invite is no longer valid. Ask for a new invite.",
     ),
     row(
-        "Karşı taraf şu anda başka bir görüşmede. Biraz sonra yeniden deneyin.",
+        "Karşı taraf şu anda başka bir görüşmede. Biraz sonra yeniden dene.",
         "The other side is in another call right now. Try again a little later.",
     ),
     row(
-        "Karşı taraf bağlantıyı kabul etmedi. Davet kodunu kontrol edin.",
+        "Karşı taraf bağlantıyı kabul etmedi. Davet kodunu kontrol et.",
         "The other side did not accept the connection. Check the invite code.",
     ),
     row(
-        "Davet kodu geçersiz. Kodu eksiksiz kopyaladığınızdan emin olun.",
+        "Davet kodu geçersiz. Kodu eksiksiz kopyaladığından emin ol.",
         "The invite code is not valid. Make sure you copied the whole code.",
     ),
     row(
@@ -2317,6 +2322,8 @@ pub const ALL: &[Text] = &[
     BUSY,
     START_FAILED,
     HOTKEYS_NOT_APPLIED,
+    ADDRESS_FIX_INVALID,
+    ADDRESS_FIX_UNUSABLE,
     ADDRESS_FORMAT,
     PAIRED_DONE,
     CLIPBOARD_UNAVAILABLE,
@@ -3282,6 +3289,255 @@ mod tests {
         // The detector sees a technical word.
         let d = declaration(tbl, "STUN_CONSENT").unwrap();
         assert!(d.split(|c: char| !c.is_alphanumeric()).any(|w| w == "IP"));
+    }
+
+    /// User decision 2026-12-19 ("hepsi sen olsun"): plural phrases that address both siblings
+    /// together stay plural. Removed before the "siz" scan.
+    const SIZ_ALLOWED_PHRASES: &[&str] = &[
+        "ikiniz de basın",
+        "İkiniz de \"Ara\"ya basın",
+        "ikiniz de Ara'ya basın",
+        "İkiniz de güncel sürümü kullanın",
+    ];
+
+    /// Words that look like "siz" but are not addressed to the user alone: both siblings
+    /// ("ikiniz", "biriniz", "ayrı evlerdeyseniz", "misiniz", "yaparsınız", "basabilirsiniz")
+    /// and macOS's own dialog text quoted verbatim ("yerel ağınızdaki aygıtları").
+    const SIZ_ALLOWED_WORDS: &[&str] = &[
+        "ikiniz",
+        "ikinizin",
+        "biriniz",
+        "evdeyseniz",
+        "evlerdeyseniz",
+        "misiniz",
+        "yaparsınız",
+        "basabilirsiniz",
+        "ağınızdaki",
+    ];
+
+    /// Plural/polite imperatives that have no "-iniz" ending.
+    const SIZ_IMPERATIVES: &[&str] = &[
+        "edin",
+        "olun",
+        "basın",
+        "girin",
+        "gönderin",
+        "bakın",
+        "seçin",
+        "açın",
+        "kapatın",
+        "yapıştırın",
+        "takın",
+        "kullanın",
+        "silin",
+        "düzeltin",
+        "başlatın",
+        "verin",
+        "dönün",
+        "oluşturun",
+        "karşılaştırın",
+        "eşleşin",
+        "bırakın",
+        "paylaşın",
+        "konuşun",
+        "deneyin",
+        "isteyin",
+        "söyleyin",
+        "bekleyin",
+        "kopyalayın",
+        "atayın",
+        "işaretleyin",
+        "bağlayın",
+        "arayın",
+        "okuyun",
+    ];
+
+    /// Turkish lower case without the dotted-İ combining mark.
+    fn tr_lower(w: &str) -> String {
+        w.replace('İ', "i").replace('I', "ı").to_lowercase()
+    }
+
+    /// Words of `tr` that address the user as "siz".
+    fn siz_markers(tr: &str) -> Vec<String> {
+        let mut t = tr.to_owned();
+        for p in SIZ_ALLOWED_PHRASES {
+            t = t.replace(p, " ");
+        }
+        t.split(|c: char| !c.is_alphabetic())
+            .map(tr_lower)
+            .filter(|w| !SIZ_ALLOWED_WORDS.contains(&w.as_str()))
+            .filter(|w| {
+                ["siz", "sizi", "size", "sizin", "sizde", "sizden"].contains(&w.as_str())
+                    || ["ınız", "iniz", "unuz", "ünüz", "seniz", "sanız"]
+                        .iter()
+                        .any(|m| w.contains(m))
+                    || SIZ_IMPERATIVES.contains(&w.as_str())
+            })
+            .collect()
+    }
+
+    /// Every Turkish text of the window (this table and every engine text it shows) says
+    /// "sen" (user decision 2026-12-19); plurals that address both siblings are listed above.
+    #[test]
+    fn turkish_texts_address_the_user_as_sen() {
+        let mut found = Vec::new();
+        let texts = ALL
+            .iter()
+            .chain(ENGINE.iter().map(|r| &r.text))
+            .chain(ENGINE.iter().filter_map(|r| r.mac.as_ref()));
+        for x in texts {
+            for w in siz_markers(x.tr) {
+                found.push(format!("{w}: {}", x.tr));
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        // Every engine text is checked (the keys are the engine's own strings).
+        for m in sv_engine::session::text::ALL {
+            assert!(siz_markers(m).is_empty(), "{m}");
+        }
+        // The detector itself.
+        assert_eq!(
+            siz_markers("Yeni bir davet isteyin. Kardeşinize gönderin; İzni reddettiyseniz."),
+            ["isteyin", "kardeşinize", "gönderin", "reddettiyseniz"]
+        );
+        assert!(siz_markers("Yeni bir davet iste. Kardeşine gönder; için izin, oyun.").is_empty());
+        assert!(siz_markers("İkiniz de \"Ara\"ya basın. Ayrı evlerdeyseniz.").is_empty());
+        assert_eq!(siz_markers("Siz arayın."), ["siz", "arayın"]);
+        // Every allow-list entry is still needed (keeps the lists short).
+        let all_tr: Vec<&str> = ALL
+            .iter()
+            .chain(ENGINE.iter().map(|r| &r.text))
+            .chain(ENGINE.iter().filter_map(|r| r.mac.as_ref()))
+            .map(|x| x.tr)
+            .collect();
+        for p in SIZ_ALLOWED_PHRASES {
+            assert!(all_tr.iter().any(|t| t.contains(p)), "unused phrase {p:?}");
+        }
+        for w in SIZ_ALLOWED_WORDS {
+            assert!(
+                all_tr.iter().any(|t| t
+                    .split(|c: char| !c.is_alphabetic())
+                    .any(|x| tr_lower(x) == *w)),
+                "unused word {w:?}"
+            );
+        }
+    }
+
+    /// A technical word (network jargon) in `s`.
+    fn technical_words(s: &str) -> Vec<&str> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| {
+                ["NAT", "STUN", "IP", "UDP", "IPv4", "IPv6"].contains(w)
+                    || w.to_lowercase().starts_with("port")
+            })
+            .collect()
+    }
+
+    /// T017 follow-up LOW-2: no text the window can show — main screens, banners, messages,
+    /// the engine's texts — uses network jargon, except these, each with its reason.
+    #[test]
+    fn shown_texts_use_no_technical_words() {
+        const EXEMPT: &[(Text, &str)] = &[
+            (
+                FIREWALL_NOTE,
+                "first-run note: names the port the firewall asks about",
+            ),
+            (
+                MAC_FIRST_USE_NOTE,
+                "first-run note: names the port the firewall asks about",
+            ),
+            (
+                INVITE_HAS_ADDRESS,
+                "security warning: the code contains the IP address",
+            ),
+            (
+                ADDRESS_CODE_HAS_ADDRESS,
+                "security warning: the code contains the IP address",
+            ),
+            (
+                STUN_CONSENT,
+                "consent: says exactly what the server sees (the IP address)",
+            ),
+            (
+                STUN_CONSENT_MAC,
+                "consent: says exactly what the server sees (the IP address)",
+            ),
+            (
+                STANDBY_EXPLAIN,
+                "collapsed explanation; T019 requires it to name STUN",
+            ),
+            (
+                STANDBY_EXPLAIN_MAC,
+                "collapsed explanation; T019 requires it to name STUN",
+            ),
+            (THIS_ADDRESS, "Settings → Advanced only"),
+            (INTERNET_ADDR_HINT, "Settings → Advanced only"),
+            (SECTION_ADDRESSES, "Settings → Advanced only"),
+            (STUN_SERVER_LABEL, "Settings → Advanced only"),
+            (PORT_LABEL, "Settings → Advanced only"),
+            (
+                PORT_INVALID,
+                "Settings → Advanced only (under the port field)",
+            ),
+            (NO_UPNP, "Settings → Advanced only"),
+            (
+                DIAG_PORT_MAPPED_DIFFERS,
+                "Settings → Advanced → Diagnostics only",
+            ),
+            (MODE_DIRECT_V4, "Settings → Advanced → Statistics only"),
+            (MODE_IPV6, "Settings → Advanced → Statistics only"),
+            (MODE_PUNCHED, "Settings → Advanced → Statistics only"),
+            (STAT_WIRE_TX, "Settings → Advanced → Statistics only"),
+            (STAT_WIRE_RX, "Settings → Advanced → Statistics only"),
+        ];
+        // Engine texts drawn only under the internet address field (Settings → Advanced);
+        // the banner shows `vm::warnings::address_input_text` instead.
+        const ENGINE_ADVANCED_ONLY: &[&str] = &[
+            et::INTERNAL_ADDRESS_WARNING,
+            et::ADDRESS_INVALID,
+            et::ADDRESS_UNUSABLE,
+            et::ADDRESS_PORT_ZERO,
+        ];
+        let mut found = Vec::new();
+        for x in ALL.iter().filter(|x| !EXEMPT.iter().any(|(e, _)| e == *x)) {
+            for w in technical_words(x.tr)
+                .into_iter()
+                .chain(technical_words(x.en))
+            {
+                found.push(format!("{w}: {}", x.tr));
+            }
+        }
+        for r in ENGINE {
+            if ENGINE_ADVANCED_ONLY.contains(&r.text.tr) {
+                continue;
+            }
+            for x in std::iter::once(&r.text).chain(r.mac.as_ref()) {
+                for w in technical_words(x.tr)
+                    .into_iter()
+                    .chain(technical_words(x.en))
+                {
+                    found.push(format!("{w}: {}", x.tr));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        // Each exemption is still needed.
+        for (x, why) in EXEMPT {
+            let n = technical_words(x.tr).len() + technical_words(x.en).len();
+            assert!(n > 0, "unneeded exemption ({why}): {}", x.tr);
+        }
+        // The Advanced-only engine texts really are drawn only there: app.rs never shows
+        // them, ui.rs only inside `fn addresses`.
+        let app = non_test_part(include_str!("../app.rs"));
+        assert!(!app.contains("address_input_error_text"));
+        assert!(!app.contains("INTERNAL_ADDRESS_WARNING"));
+        let ui = lf(include_str!("../ui.rs"));
+        let from = ui.find("\nfn addresses(").unwrap();
+        let to = from + 1 + ui[from + 1..].find("\nfn ").unwrap();
+        for needle in ["address_input_error_text", "INTERNAL_ADDRESS_WARNING"] {
+            assert_eq!(ui.matches(needle).count(), 1, "{needle}");
+            assert!(ui[from..to].contains(needle), "{needle}");
+        }
     }
 
     /// The source scans give the same answer on a CRLF checkout (Windows CI runner).

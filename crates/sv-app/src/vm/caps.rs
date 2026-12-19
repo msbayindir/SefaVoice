@@ -326,7 +326,7 @@ mod tests {
         assert!(!AUDIO_FAILED_MAC.en.contains("Windows"));
         assert!(AUDIO_FAILED_MAC.tr.contains("İzin Ver"));
         assert!(AUDIO_FAILED_MAC.tr.contains("Sistem Ayarları"));
-        assert!(AUDIO_FAILED_MAC.tr.contains("yeniden deneyin"));
+        assert!(AUDIO_FAILED_MAC.tr.contains("yeniden dene"));
     }
 
     /// T016-C (T016-D10): the firewall hint names Windows only on Windows; on macOS the
@@ -481,13 +481,13 @@ mod tests {
     fn audio_lost_text_per_build() {
         assert_eq!(
             audio_lost_text(WINDOWS).tr,
-            "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağlayın; SefaVoice yeniden açmayı dener."
+            "Ses cihazı kayboldu ya da kapandı. Cihazı yeniden bağla; SefaVoice yeniden açmayı dener."
         );
         assert_eq!(audio_lost_text(MAC_TRIAL), AUDIO_STREAM_LOST_MAC);
         let mac = audio_lost_text(MAC_TRIAL).tr;
         assert!(!mac.contains("yeniden açmayı dener"), "{mac}");
         assert!(!mac.contains("Windows"), "{mac}");
-        assert!(mac.contains("bitirip yeniden başlatın"), "{mac}");
+        assert!(mac.contains("bitirip yeniden başlat;"), "{mac}");
         assert!(mac.contains("bağlı olduğunu kontrol"), "{mac}");
     }
 

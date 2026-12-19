@@ -211,7 +211,7 @@ mod tests {
                 .unwrap()
                 .text
                 .tr
-                .contains("konuşuyorsunuz")
+                .contains("konuşuyorsun")
         );
         assert!(
             line(Who::Peer, v(true, false), false)

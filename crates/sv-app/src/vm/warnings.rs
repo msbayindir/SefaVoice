@@ -2,12 +2,23 @@
 //! help texts of the diagnostics page, are in [`super::i18n`].
 
 use sv_engine::events::HotkeyStatus;
-use sv_engine::session::OwnCodeWarning;
+use sv_engine::session::{AddressInputError, OwnCodeWarning};
 
 use super::i18n::{
-    BLUETOOTH, ELEVATED_PTT, HOTKEYS_FAILED, NS_FALLBACK, OWN_CODE_LAN_ONLY, PORT_FALLBACK,
-    PTT_NOT_IN_MAC_TRIAL, PTT_UNAVAILABLE, SAVE_FAILED, STUN_FAILED, Text,
+    ADDRESS_FIX_INVALID, ADDRESS_FIX_UNUSABLE, BLUETOOTH, ELEVATED_PTT, HOTKEYS_FAILED,
+    NS_FALLBACK, OWN_CODE_LAN_ONLY, PORT_FALLBACK, PTT_NOT_IN_MAC_TRIAL, PTT_UNAVAILABLE,
+    SAVE_FAILED, STUN_FAILED, Text,
 };
+
+/// T017 follow-up LOW-2: the banner text for an internet address from Settings → Advanced
+/// that cannot be used. It says where to fix it; the engine's detailed text (format, reason)
+/// is drawn under the field itself, on the Advanced page.
+pub const fn address_input_text(e: AddressInputError) -> Text {
+    match e {
+        AddressInputError::Invalid => ADDRESS_FIX_INVALID,
+        AddressInputError::Unusable | AddressInputError::PortZero => ADDRESS_FIX_UNUSABLE,
+    }
+}
 
 /// Whether the session listens on another port than the one it asked for (T016-A). `wanted`
 /// is the configured port (`0` = any, never a fallback); `local` the port the engine reports
@@ -244,6 +255,28 @@ mod tests {
 
     /// T016-A: the connection warnings follow engine/app state only, in a fixed order, and
     /// never contain an address or a port number.
+    /// LOW-2: every address input error is told with where to fix it.
+    #[test]
+    fn address_input_errors_name_the_place() {
+        for e in [
+            AddressInputError::Invalid,
+            AddressInputError::Unusable,
+            AddressInputError::PortZero,
+        ] {
+            let t = address_input_text(e);
+            assert!(t.tr.contains("Ayarlar → Gelişmiş"), "{e:?}");
+            assert!(t.en.contains("Settings → Advanced"), "{e:?}");
+        }
+        assert_eq!(
+            address_input_text(AddressInputError::Invalid),
+            ADDRESS_FIX_INVALID
+        );
+        assert_eq!(
+            address_input_text(AddressInputError::PortZero),
+            ADDRESS_FIX_UNUSABLE
+        );
+    }
+
     #[test]
     fn connection_warnings() {
         let mut i = WarnInput {
@@ -291,7 +324,7 @@ mod tests {
         let manual = OWN_CODE_LAN_ONLY.en.find("Advanced").unwrap();
         assert!(easy < manual);
         assert!(OWN_CODE_LAN_ONLY.en.contains("most likely"));
-        assert!(OWN_CODE_LAN_ONLY.tr.ends_with("girebilirsiniz.)"));
+        assert!(OWN_CODE_LAN_ONLY.tr.ends_with("girebilirsin.)"));
         assert!(DIAG_PORT_MAPPED_DIFFERS.tr.ends_with("yine kurulabilir."));
         assert!(!DIAG_PORT_MAPPED_DIFFERS.tr.contains("çoğu zaman"));
     }

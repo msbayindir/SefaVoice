@@ -393,14 +393,9 @@ fn place(app: &mut SefaApp, ui: &mut egui::Ui) {
 fn consent(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
     title(ui, l.t(tx::CONSENT_TITLE));
-    let server = app.stun_server.trim();
-    let server = if server.is_empty() {
-        sv_net::discovery::stun::DEFAULT_STUN_SERVER
-    } else {
-        server
-    };
+    let server = vm::settings::consent_server(&app.settings.settings.network, &app.stun_server);
     let body = caps::pick(CURRENT, tx::CONSENT_BODY, tx::CONSENT_BODY_MAC);
-    ui.label(fill(l.t(body), &[("server", server)]));
+    ui.label(fill(l.t(body), &[("server", server.as_str())]));
     ui.add_space(8.0);
     if big_button(ui, l.t(tx::CONSENT_YES), Some(GREEN)).clicked() {
         app.wizard_consent(true);
@@ -523,6 +518,9 @@ fn words(app: &mut SefaApp, ui: &mut egui::Ui) {
     ui.separator();
     ptt_line(app, ui);
     media(app, ui);
+    // LOW-8: the other side's microphone, as before T017.
+    let st = app.status;
+    peer_media(ui, app.lang, st.peer_muted, st.peer_deafened);
     ui.label(app.lang.t(tx::SAS_TIMEOUT_HINT));
 }
 
@@ -755,14 +753,13 @@ fn sas(app: &mut SefaApp, ui: &mut egui::Ui) {
         ui.label(l.t(t));
     }
     let mut decision = None;
+    // LOW-3: a security decision — both answers look the same (no primary highlight).
     ui.horizontal(|ui| {
         let size = egui::vec2(look::BIG_BUTTON[0], look::BIG_BUTTON[1]);
         if ui
             .add_enabled(
                 s.can_decide,
-                egui::Button::new(RichText::new(l.t(tx::SAS_SAME)).color(Color32::WHITE))
-                    .fill(GREEN)
-                    .min_size(size),
+                egui::Button::new(l.t(tx::SAS_SAME)).min_size(size),
             )
             .clicked()
         {
@@ -1049,8 +1046,11 @@ fn stun_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
     if ui.checkbox(&mut on, l.t(tx::STUN_LABEL)).changed() {
         app.set_stun_enabled(on);
     }
-    // Standby's network-change query exists only on Windows (T016B-D7).
-    ui.weak(l.t(caps::pick(CURRENT, tx::STUN_CONSENT, tx::STUN_CONSENT_MAC)));
+    // Standby's network-change query exists only on Windows (T016B-D7). The text names the
+    // server the box would use (MEDIUM-1; the field itself is under Advanced).
+    let consent = caps::pick(CURRENT, tx::STUN_CONSENT, tx::STUN_CONSENT_MAC);
+    let server = vm::settings::consent_server(&app.settings.settings.network, &app.stun_server);
+    ui.weak(fill(l.t(consent), &[("server", server.as_str())]));
 }
 
 /// Settings → Advanced: addresses, port, server, adaptation; trust, statistics, diagnostics.
@@ -1113,17 +1113,21 @@ fn addresses(app: &mut SefaApp, ui: &mut egui::Ui) {
             .hint_text(l.t(tx::INTERNET_ADDR_HINT))
             .desired_width(360.0),
     );
-    if let Ok(Some(a)) = sv_engine::session::parse_internet_address(&app.internet_addr_input)
-        && a.looks_internal()
-    {
-        warn(
+    // The detailed engine texts (format, reason) only here, under the field (LOW-2).
+    match sv_engine::session::parse_internet_address(&app.internet_addr_input) {
+        Ok(Some(a)) if a.looks_internal() => warn(
             ui,
             tx::engine_text(
                 l,
                 CURRENT,
                 sv_engine::session::text::INTERNAL_ADDRESS_WARNING,
             ),
-        );
+        ),
+        Err(e) => warn(
+            ui,
+            tx::engine_text(l, CURRENT, sv_engine::session::address_input_error_text(e)),
+        ),
+        Ok(_) => {}
     }
     ui.horizontal(|ui| {
         ui.label(l.t(tx::STUN_SERVER_LABEL));

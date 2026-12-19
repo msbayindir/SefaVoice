@@ -85,10 +85,11 @@ EVERY NEW VERSION. This is expected.
     program.
   - Starting automatically at login.
   - Sleep / network change notifications.
-These options appear grey in the program, marked "Not in the Mac trial" (in
-Turkish: "Mac deneme sürümünde yok"). Even if push-to-talk is on in your
-settings file, on the Mac your microphone is ALWAYS ON; use the "Mute" button
-when you are not talking.
+In their place the program shows a one-line note that says what is missing
+(for example "The Mac trial has no tray icon; closing the window quits the
+app."). Even if push-to-talk is on in your settings file, on the Mac your
+microphone is ALWAYS ON; use the "Mute microphone" button when you are not
+talking.
 
 
 5. If the program opens but the window looks empty or broken

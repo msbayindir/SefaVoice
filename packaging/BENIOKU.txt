@@ -3,7 +3,7 @@
 
 SefaVoice, iki kişinin bilgisayarları arasında doğrudan ve şifreli sesli görüşme
 yapmak için küçük bir Windows programıdır. Kurulum gerektirmez: bu klasörün
-içindeki SefaVoice.exe dosyasını çift tıklayarak açarsınız.
+içindeki SefaVoice.exe dosyasını çift tıklayarak açarsın.
 
 Bu sürüm bir ÖN SÜRÜMDÜR (deneme aşaması). Sorun çıkabilir.
 
@@ -16,7 +16,7 @@ Bu sürüm bir ÖN SÜRÜMDÜR (deneme aşaması). Sorun çıkabilir.
   BENİOKU.txt     Bu dosya.
   README.txt      Bu dosyanın İngilizcesi.
 
-Programın ayarları ve şifreli anahtarı bu klasöre değil, Windows kullanıcınızın
+Programın ayarları ve şifreli anahtarı bu klasöre değil, Windows kullanıcının
 kendi klasörüne (%APPDATA%\SefaVoice) kaydedilir. Program kayıt (log) dosyalarını da
 orada, "logs" klasöründe tutar; bu dosyalara davet kodu, anahtar veya IP adresi
 yazılmaz.
@@ -25,11 +25,11 @@ yazılmaz.
 2. İlk açılışta mavi "Windows kişisel bilgisayarınızı korudu" penceresi
 -----------------------------------------------------------------------
 SefaVoice dijital olarak imzalanmamıştır (imza ücretlidir). Bu yüzden Windows
-SmartScreen ilk açılışta mavi bir uyarı gösterebilir. Programı bu klasörü size
-gönderen kişiden aldıysanız ve parmak izini kontrol ettiyseniz (5. bölüm):
+SmartScreen ilk açılışta mavi bir uyarı gösterebilir. Programı bu klasörü sana
+gönderen kişiden aldıysan ve parmak izini kontrol ettiysen (5. bölüm):
 
-  1. Pencerede "Ek bilgi" yazısına tıklayın.
-  2. Altta beliren "Yine de çalıştır" düğmesine basın.
+  1. Pencerede "Ek bilgi" yazısına tıkla.
+  2. Altta beliren "Yine de çalıştır" düğmesine bas.
 
 Bu uyarı genellikle yalnız ilk açılışta çıkar.
 
@@ -40,27 +40,27 @@ Windows 11'de "Akıllı Uygulama Denetimi" açıksa imzasız programlar hiç
 çalıştırılmayabilir; bu durumda "Yine de çalıştır" seçeneği de görünmez.
 Durumu kontrol etmek için:
 
-  1. Başlat menüsünde "Windows Güvenliği" uygulamasını açın.
-  2. "Uygulama ve tarayıcı denetimi" bölümüne girin.
-  3. "Akıllı Uygulama Denetimi ayarları"na tıklayın.
+  1. Başlat menüsünde "Windows Güvenliği" uygulamasını aç.
+  2. "Uygulama ve tarayıcı denetimi" bölümüne gir.
+  3. "Akıllı Uygulama Denetimi ayarları"na tıkla.
   4. Orada "Açık", "Değerlendirme" veya "Kapalı" seçeneklerinden hangisinin
-     seçili olduğunu görürsünüz.
+     seçili olduğunu görürsün.
 
 "Açık" ise SefaVoice büyük olasılıkla engellenir. Bu ayarı değiştirmek bilgisayarın
-genel güvenliğini etkiler; kapatıp kapatmamak sizin kararınızdır. Emin değilseniz
-ayarı değiştirmeden önce programı size gönderen kişiye danışın. Windows 10'da bu
+genel güvenliğini etkiler; kapatıp kapatmamak senin kararındır. Emin değilsen
+ayarı değiştirmeden önce programı sana gönderen kişiye danış. Windows 10'da bu
 özellik yoktur.
 
 
 4. Güvenlik duvarı penceresi
 ----------------------------
-Görüşme başlatırken SefaVoice bilgisayarınızda bir UDP portu açar. Windows bunun
+Görüşme başlatırken SefaVoice bilgisayarında bir UDP portu açar. Windows bunun
 için "Windows Güvenlik Duvarı bu uygulamanın bazı özelliklerini engelledi"
 penceresini gösterebilir.
 
-  - Ev ağınızdaysanız "Özel ağlar" işaretliyken "Erişime izin ver"e basın.
-  - "Ortak ağlar"ı işaretlemeniz gerekmez.
-  - İzin vermezseniz karşı taraf size bağlanamayabilir; siz yine de arayabilirsiniz.
+  - Ev ağındaysan "Özel ağlar" işaretliyken "Erişime izin ver"e bas.
+  - "Ortak ağlar"ı işaretlemen gerekmez.
+  - İzin vermezsen karşı taraf sana bağlanamayabilir; sen yine de arayabilirsin.
 
 SefaVoice kendisi güvenlik duvarı kuralı eklemez, yönetici izni istemez ve modem
 ayarlarına dokunmaz.
@@ -71,29 +71,29 @@ ayarlarına dokunmaz.
 SHA256SUMS dosyası, bu klasördeki her dosyanın parmak izini içerir. Parmak izi tek
 bir harfi bile farklı olan dosyada tamamen değişir. Kontrol için:
 
-  1. SefaVoice klasöründe boş bir yere Shift tuşuna basılıyken sağ tıklayın.
-  2. "PowerShell penceresini burada açın" (veya "Terminalde aç") seçin.
-  3. Şu komutu yazıp Enter'a basın:
+  1. SefaVoice klasöründe boş bir yere Shift tuşuna basılıyken sağ tıkla.
+  2. "PowerShell penceresini burada açın" (veya "Terminalde aç") seç.
+  3. Şu komutu yazıp Enter'a bas:
 
        Get-FileHash .\SefaVoice.exe -Algorithm SHA256
 
   4. Ekranda çıkan uzun harf-rakam dizisini SHA256SUMS dosyasındaki
-     SefaVoice.exe satırıyla karşılaştırın (büyük/küçük harf fark etmez).
+     SefaVoice.exe satırıyla karşılaştır (büyük/küçük harf fark etmez).
 
 Önemli: SHA256SUMS dosyası klasörle birlikte geldiği için, klasörü değiştiren biri
 onu da değiştirebilir. Gerçek güvence için SefaVoice.exe parmak izini programı
 gönderen kişiden İKİNCİ BİR YOLLA (örneğin telefonda okuyarak veya ayrı bir
-mesajla) alın ve onunla karşılaştırın. Değerler farklıysa programı açmayın.
+mesajla) al ve onunla karşılaştır. Değerler farklıysa programı açma.
 
 
 6. Gizlilik
 -----------
 SefaVoice hesap istemez, telemetri göndermez ve ses kaydetmez. Ses yalnız iki
 bilgisayar arasında, şifreli olarak gider. Dış adres bulma (STUN) özelliği
-varsayılan olarak kapalıdır ve yalnız siz onay verirseniz kullanılır.
+varsayılan olarak kapalıdır ve yalnız sen onay verirsen kullanılır.
 
 Eşleşme sırasında iki tarafta dört kelime gösterilir. Bu kelimeleri karşı tarafla
-telefonda veya yüz yüze karşılaştırın; aynı değilse eşleşmeyi onaylamayın.
+telefonda veya yüz yüze karşılaştır; aynı değilse eşleşmeyi onaylama.
 
 
 7. Lisans

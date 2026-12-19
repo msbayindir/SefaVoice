@@ -15,6 +15,7 @@
 //!
 //! Nothing here logs.
 
+use sv_core::engine::SessionState;
 use sv_engine::session::CallStatsView;
 
 use super::i18n::{QUALITY_FAIR, QUALITY_GOOD, QUALITY_POOR, Text};
@@ -86,6 +87,16 @@ pub fn quality(i: &QualityInput) -> Option<Quality> {
     .into_iter()
     .flatten()
     .max()
+}
+
+/// The word the call screen shows: only in a confirmed call. While reconnecting the last
+/// measurements are stale, so the screen says "measuring" (T017 follow-up LOW-9).
+pub fn shown(state: SessionState, i: &QualityInput) -> Option<Quality> {
+    if matches!(state, SessionState::Connected) {
+        quality(i)
+    } else {
+        None
+    }
 }
 
 /// `lost / total` in per mille (rounded down); `None` without a denominator.
@@ -235,6 +246,22 @@ mod tests {
         assert_eq!(QUALITY_GOOD.tr, "İyi");
         assert_eq!(QUALITY_FAIR.tr, "Orta");
         assert_eq!(QUALITY_POOR.tr, "Zayıf");
+    }
+
+    #[test]
+    fn reconnecting_shows_measuring() {
+        let bad = QualityInput {
+            rtt_us: Some(RTT_FAIR_US),
+            ..QualityInput::default()
+        };
+        assert_eq!(shown(SessionState::Connected, &bad), Some(Quality::Poor));
+        for s in [
+            SessionState::Reconnecting,
+            SessionState::ConnectedProvisional,
+            SessionState::Idle,
+        ] {
+            assert_eq!(shown(s, &bad), None, "{s:?}");
+        }
     }
 
     #[test]

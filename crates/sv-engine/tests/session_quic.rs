@@ -259,8 +259,8 @@ fn end_to_end_pairing_used_invite_and_paired_call_after_restart() {
     assert_eq!(msg, text::INVITE_NOT_OPEN);
     assert_eq!(
         msg,
-        "Bu davet zaten kullanılmış ya da iptal edilmiş. Siz kullanmadıysanız başkası \
-         kullanmış olabilir; davet sahibine haber verin."
+        "Bu davet zaten kullanılmış ya da iptal edilmiş. Sen kullanmadıysan başkası \
+         kullanmış olabilir; davet sahibine haber ver."
     );
     assert_eq!(a.status().state, SessionState::Connected);
     c.shutdown();
