@@ -1019,3 +1019,9 @@ Kritik/yüksek açık bulgu yok; 1 orta + 9 düşük. Fark iddia edilen on dosya
 | T017-D7 | DÜŞÜK | `screen()` `Place`/`Consent` aşamalarında testsiz (hayatta kalan mutasyon). | Ek tur. |
 | T017-D8 | DÜŞÜK | Karşı tarafın mikrofon durumu 3/3 adımında görünmüyor; bas-konuş satırı yalnız iki ekranda. | Mikrofon durumu ek turda; gerisi elle testte izlenecek. |
 | T017-D9 | DÜŞÜK | Yeniden bağlanırken son kalite kelimesi görünmeye devam ediyor. | Ek tur. |
+
+### Ek tur (2026-12-19) — `c0b1534` (birleştirme `eaf6800`) — inceleme bekliyor
+
+Kullanıcı kararı "hepsi sen": uygulama tablosundaki, motorun kullanıcıya gösterilen metinlerindeki (`session.rs` `text` sabitleri, `controller.rs` `describe_net_error`) ve iki `BENIOKU.txt`'deki bütün Türkçe hitap "sen" oldu; iki kardeşe birden seslenen çoğullar ve işletim sistemi pencerelerinden alıntılar olduğu gibi kaldı; yeni test kalan "siz" biçimlerini yakalıyor (izin listeli). T017-O1, D1, D2, D3, D5, D6, D7, D8 (mikrofon durumu), D9 düzeltildi (yazarın bildirimi). "Oda" sözü kullanıcı metinlerinden çıkarıldı ("davet" kullanılıyor); bu nedenle bazı İngilizce satırlar da değişti. Motorda yalnız metin değişti (yazarın bildirimi; inceleme doğrulayacak).
+
+Yazarın bildirdiği (yalnız Linux bulut VM): `fmt` 0; `clippy -D warnings` 0 (Linux; Windows hedefi `sv-app`+`sv-platform`; macOS hedefi `sv-platform`); `cargo test --workspace --locked`: ilk iki koşu **kaldı** (684 geçti / 1 kaldı — `session_quic.rs` eski metni karşılaştırıyordu), düzeltmeden sonra iki koşu 1069 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0. ÇALIŞTIRILMADI: `cargo deny`/`audit` (bağımlılık değişmedi), macOS `sv-app` `clippy`'si, gerçek cihaz, ekran görüntüsü.
