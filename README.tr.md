@@ -36,7 +36,18 @@ Hesap yok. Telemetri yok. Ses kaydı yok. Uygulama varsayılan olarak hiçbir d�
 3. **Görüşme sırasında.** Süreyi gösteren bir durum satırı, tek kelimelik bağlantı kalitesi (*İyi / Orta / Zayıf*), mikrofon seviyen ve iki düğme: mikrofonu kapat, sesi kapat.
 4. **Ayarlar.** Mikrofon ve kulaklık seçimi, karşı taraf olmadan çalışan mikrofon testi, gürültü azaltma (hafif ya da güçlü), bas-konuş ve kısayol tuşları, dil. Adresler, istatistikler ve tanılama *Gelişmiş* başlığı altında katlı durur; çoğu kişinin açması gerekmez.
 
-<!-- screenshots: added once they have been captured from the real app -->
+<table>
+  <tr>
+    <td align="center"><img src="docs/assets/screenshots/tr-01-call.png" width="330" alt="İlk açılış: bir kez eşleş"><br><sub>İlk açılış: bir kez eşleş</sub></td>
+    <td align="center"><img src="docs/assets/screenshots/tr-02-wizard-place.png" width="330" alt="Sihirbaz her seferinde tek şey sorar"><br><sub>Sihirbaz her seferinde tek şey sorar</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/assets/screenshots/tr-03-settings.png" width="330" alt="Ayarlar: cihazlar ve gürültü azaltma"><br><sub>Ayarlar: cihazlar ve gürültü azaltma</sub></td>
+    <td align="center"><img src="docs/assets/screenshots/tr-04-settings-keys.png" width="330" alt="Ayarlar: bas-konuş, kısayollar, dil"><br><sub>Ayarlar: bas-konuş, kısayollar, dil</sub></td>
+  </tr>
+</table>
+
+<sub>Windows sürümünün gerçek ekran görüntüleri; bir CI makinesinde otomatik alındı (<a href=".github/workflows/screenshots.yml">iş akışı</a>), çizim ya da düzeltme yok. Görüşme sırasındaki ekran henüz yok, çünkü gerçek bir arama gerekiyor.</sub>
 
 ## 🎯 Neden?
 

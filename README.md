@@ -36,7 +36,18 @@ No sign-up screen, no server list, no friends list. A small window with two tabs
 3. **In a call.** A status line with the call time, a one-word connection quality (*Good / Fair / Poor*), your microphone level, and two buttons: mute and deafen.
 4. **Settings.** Microphone and headphone choice, a microphone test that works without the other person, noise reduction (light or strong), push-to-talk and shortcut keys, language. Addresses, statistics and diagnostics are folded away under *Advanced*; most people never open it.
 
-<!-- screenshots: added once they have been captured from the real app -->
+<table>
+  <tr>
+    <td align="center"><img src="docs/assets/screenshots/en-01-call.png" width="330" alt="First start: pair once"><br><sub>First start: pair once</sub></td>
+    <td align="center"><img src="docs/assets/screenshots/en-02-wizard-place.png" width="330" alt="The wizard asks one thing at a time"><br><sub>The wizard asks one thing at a time</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/assets/screenshots/en-03-settings.png" width="330" alt="Settings: devices and noise reduction"><br><sub>Settings: devices and noise reduction</sub></td>
+    <td align="center"><img src="docs/assets/screenshots/en-04-settings-keys.png" width="330" alt="Settings: push-to-talk, shortcuts, language"><br><sub>Settings: push-to-talk, shortcuts, language</sub></td>
+  </tr>
+</table>
+
+<sub>Real screenshots of the Windows build, taken automatically on a CI machine (<a href=".github/workflows/screenshots.yml">workflow</a>); nothing is drawn or edited. The in-call screen is not shown yet because it needs a real call.</sub>
 
 ## 🎯 Why
 
