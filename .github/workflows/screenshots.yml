@@ -1,0 +1,88 @@
+name: screenshots
+
+# README screenshots (user request 2026-12-19): builds the real Windows app (sv-app) and takes
+# REAL screenshots of its window only (no mock-ups), in Turkish and in English, using
+# packaging/screenshots/capture.ps1. Each pass starts the app with a throwaway profile
+# (APPDATA points to a temp folder: settings, logs and the identity are fresh and are thrown
+# away with the runner). The script never presses a button that creates an invite or dials,
+# and never lists audio devices. Nothing is sent to an outside server (cargo downloads only).
+#
+# Separate from `ci`: own concurrency group, so it neither cancels nor is cancelled by `ci`.
+
+on:
+  push:
+    branches: ["main-*"]
+    paths:
+      - ".github/workflows/screenshots.yml"
+      - "packaging/screenshots/capture.ps1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  capture:
+    name: screenshots (windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      SHOTS_DIR: ${{ github.workspace }}\sv-screenshots
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Environment record
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $os = Get-CimInstance Win32_OperatingSystem
+          "hardware: GitHub-hosted windows-latest runner (not PC-A)"
+          "cpu: $($cpu.Name.Trim()) | cores=$($cpu.NumberOfCores) logical=$($cpu.NumberOfLogicalProcessors)"
+          "os: $($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          Get-CimInstance Win32_VideoController | ForEach-Object { "video: $($_.Name) | $($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution) | driver $($_.DriverVersion)" }
+          "pwsh: $($PSVersionTable.PSVersion) | interactive=$([Environment]::UserInteractive) | session=$((Get-Process -Id $PID).SessionId)"
+          rustc -Vv
+          cargo -V
+
+      # Same cache paths as ci.yml; own key, but it may start from ci's cache.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: screenshots-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            screenshots-${{ runner.os }}-
+            ci-build-${{ runner.os }}-
+
+      - name: cargo fetch
+        run: cargo fetch --locked
+
+      - name: cargo build --release --locked -p sv-app (--offline)
+        run: cargo build --release --locked --offline -p sv-app
+
+      - name: Capture screenshots (packaging/screenshots/capture.ps1)
+        shell: pwsh
+        run: |
+          ./packaging/screenshots/capture.ps1 -Exe target/release/sefavoice.exe -OutDir $env:SHOTS_DIR
+
+      - name: Upload screenshots and log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sefavoice-screenshots
+          path: ${{ env.SHOTS_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
