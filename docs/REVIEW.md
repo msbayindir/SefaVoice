@@ -986,3 +986,13 @@ Kritik/yüksek/orta açık bulgu yok. Fark iddia edilen 9 dosya; `ui.rs`'te tek 
 | T019-D7 | DÜŞÜK | İki kaynak satırı 100 karakteri aşıyor (dize sabiti). | T017 turunda. |
 | T019-D4 | DÜŞÜK | (önceki) `USE_ADDRESS_CODE` TR/EN farkı; "Kardeşimi ara" yönlendirmesi. | T017. |
 | — | not | Tepsi menüsü dili yalnız açılışta alır; canlı değişim `message_window.rs` ister. | Sonraya. |
+
+## T017 — arayüzü sadeleştirme
+
+### Uygulama (2026-12-19) — `2854e8a` (birleştirme `908c529`) — inceleme bekliyor
+
+İki sekme (Görüşme / Ayarlar); ana ekran duruma göre tek iş (eşleşme sihirbazı, boşta büyük "Ara", bağlanıyor, gelen arama, görüşme); Güven/İstatistik/Tanılama Ayarlar → Gelişmiş altında kapalı; ayarlar gruplandı (Ses, Kısayollar, Genel, Bağlantı, Gelişmiş); bağlantı kalitesi tek kelime (İyi/Orta/Zayıf — eşikler plan değeri, DOĞRULANMADI); yeni `vm/{wizard, quality, look}.rs`. T019-D4…D7 bu turda kapatıldı (yazarın bildirimi). Motor/ağ/ses kasaları, Cargo, CI, paketleme değişmedi. Yazar bir kez kullanım sınırı yüzünden yarıda kesilip kaldığı yerden sürdürüldü.
+
+Yazarın bildirdiği (yalnız Linux bulut VM): `fmt` 0; `check` 0; `clippy -D warnings` 0 (Linux; Windows hedefi `sv-app`+`sv-platform`; macOS hedefi yalnız `sv-platform`); `cargo test --workspace --locked` iki kez 1064 geçti / 0 kaldı / 9 yok sayıldı; release derleme 0; `cargo deny --offline check` ve `cargo audit --no-fetch` temiz (çevrimdışı); 14 elle mutasyon yakalandı. ÇALIŞTIRILMADI: arayüz hiç çizilmedi (gerçek cihaz yok); ekran görüntüleri yapılmadı (`egui_kittest` çevrimdışı önbellekte yok — ağ gerekir); macOS `sv-app` `clippy`'si.
+
+Entegratör notları: ekran görüntüsü üretimi ertelendi (ağ izni ister; ayrı karar). Motorun kendi uyarı metinleri ana ekranda hâlâ "IP/adres" diyebilir (motor kapsam dışıydı). Yeni sihirbaz metinleri "sen", eski metinler "siz" diyor — incelemeden sonra karar.
