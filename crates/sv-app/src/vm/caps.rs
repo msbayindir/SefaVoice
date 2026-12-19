@@ -1,9 +1,11 @@
 //! What this build offers (T015-B, ADR-011): Windows has everything; the macOS trial has no
-//! push-to-talk / global hotkeys (they need the Input Monitoring permission), no tray / hide
-//! to tray, no "start with Windows", no single-instance check and no power/network
-//! notifications. A missing feature is **never faked**: its controls are shown disabled with
-//! [`NOT_IN_MAC_TRIAL`], and texts that only make sense on Windows get a macOS variant (the
-//! texts themselves are in [`super::i18n`]).
+//! tray / hide to tray, no "start with Windows", no single-instance check and no power/network
+//! notifications. Push-to-talk and the shortcut keys exist on both (T018, ADR-011 addendum
+//! 2026-12-19): on the Mac they go through a listen-only event tap that needs the "Input
+//! Monitoring" permission ([`permission_view`]) and a Mac key table (`vm::hotkey`). A missing
+//! feature is **never faked**: it is shown as one line ([`unavailable_note`]) or its controls
+//! are disabled with [`NOT_IN_MAC_TRIAL`], and texts that only make sense on Windows get a
+//! macOS variant (the texts themselves are in [`super::i18n`]).
 //!
 //! Every decision is a pure function of a [`Caps`] value so both variants are unit-tested on
 //! every OS; [`CURRENT`] picks the one for the build target.
@@ -12,9 +14,10 @@ use sv_platform::autostart::AutostartState;
 
 use super::i18n::{
     AUDIO_STREAM_LOST, AUDIO_STREAM_LOST_MAC, AUTOSTART_HINT, AUTOSTART_LABEL, AUTOSTART_LABEL_MAC,
-    HELP_ELEVATED_GAME, HELP_FIREWALL, HELP_MAC_KEYCHAIN, HELP_MAC_PERMISSIONS, HELP_MAC_TRIAL,
-    HELP_SMART_APP_CONTROL, HOTKEYS_NOT_STARTED, MAC_NO_AUTOSTART, MAC_NO_HOTKEYS, MAC_NO_TRAY,
-    NOT_IN_MAC_TRIAL, Text,
+    HELP_ELEVATED_GAME, HELP_FIREWALL, HELP_MAC_INPUT_MONITORING, HELP_MAC_KEYCHAIN,
+    HELP_MAC_PERMISSIONS, HELP_MAC_TRIAL, HELP_SMART_APP_CONTROL, HOTKEYS_FAILED,
+    HOTKEYS_FAILED_MAC, HOTKEYS_NOT_STARTED, MAC_NO_AUTOSTART, MAC_NO_TRAY, NOT_IN_MAC_TRIAL,
+    PERM_NEEDED, PERM_NOT_RUNNING, PERM_OK, PERM_REQUESTED, Text,
 };
 use super::settings::{AutostartUi, AutostartView};
 
@@ -22,8 +25,9 @@ use super::settings::{AutostartUi, AutostartView};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Caps {
-    /// Push-to-talk and global mute/deafen hotkeys.
-    pub hotkeys: bool,
+    /// Hotkeys go through the macOS event tap (T018): Mac key table, Mac key names and the
+    /// "Input Monitoring" permission. `false`: Windows Raw Input (unchanged).
+    pub mac_input: bool,
     /// Tray icon, hide to tray, start hidden.
     pub tray: bool,
     /// Start with the operating system.
@@ -36,7 +40,7 @@ pub struct Caps {
 
 /// Windows (the product).
 pub const WINDOWS: Caps = Caps {
-    hotkeys: true,
+    mac_input: false,
     tray: true,
     autostart: true,
     windows_texts: true,
@@ -45,7 +49,7 @@ pub const WINDOWS: Caps = Caps {
 
 /// macOS trial (ADR-011).
 pub const MAC_TRIAL: Caps = Caps {
-    hotkeys: false,
+    mac_input: true,
     tray: false,
     autostart: false,
     windows_texts: false,
@@ -67,8 +71,6 @@ pub const fn pick(c: Caps, windows: Text, mac: Text) -> Text {
 /// A feature group some builds do not offer (T017).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
-    /// Push-to-talk and shortcut keys.
-    Hotkeys,
     /// Tray icon, close to tray, start hidden.
     Tray,
     /// Start with the operating system.
@@ -80,10 +82,9 @@ pub enum Feature {
 /// controls.
 pub const fn unavailable_note(c: Caps, f: Feature) -> Option<Text> {
     match f {
-        Feature::Hotkeys if !c.hotkeys => Some(MAC_NO_HOTKEYS),
         Feature::Tray if !c.tray => Some(MAC_NO_TRAY),
         Feature::Autostart if !c.autostart => Some(MAC_NO_AUTOSTART),
-        Feature::Hotkeys | Feature::Tray | Feature::Autostart => None,
+        Feature::Tray | Feature::Autostart => None,
     }
 }
 
@@ -94,15 +95,11 @@ pub struct ControlsView {
     pub note: Option<Text>,
 }
 
-/// Push-to-talk checkbox and "assign key" buttons. Windows keeps its behaviour (usable; a
-/// warning when the platform thread did not start); macOS: disabled, "not in the Mac trial".
-pub const fn hotkeys_view(c: Caps, platform_running: bool) -> ControlsView {
-    if !c.hotkeys {
-        ControlsView {
-            enabled: false,
-            note: Some(NOT_IN_MAC_TRIAL),
-        }
-    } else if !platform_running {
+/// Push-to-talk checkbox and "assign key" buttons: usable; a warning when the platform bridge
+/// did not start (Windows behaviour unchanged; T018: the same on the Mac, whose permission
+/// state is shown separately by [`permission_view`]).
+pub const fn hotkeys_view(platform_running: bool) -> ControlsView {
+    if !platform_running {
         ControlsView {
             enabled: true,
             note: Some(HOTKEYS_NOT_STARTED),
@@ -132,7 +129,7 @@ pub const fn tray_view(c: Caps, tray_active: bool) -> ControlsView {
 }
 
 /// Value a feature checkbox shows: the stored setting where the feature is offered; always
-/// unchecked where it is not (macOS trial: tray, start hidden, push-to-talk). Only the shown
+/// unchecked where it is not (macOS trial: tray, start hidden). Only the shown
 /// value changes — the stored setting is kept as it is and never rewritten (the box is
 /// disabled, so it cannot report a change).
 pub const fn shown_checked(offered: bool, stored: bool) -> bool {
@@ -219,8 +216,83 @@ pub const fn help_texts(c: Caps) -> &'static [Text] {
     if c.windows_texts {
         &[HELP_FIREWALL, HELP_SMART_APP_CONTROL, HELP_ELEVATED_GAME]
     } else {
-        &[HELP_MAC_PERMISSIONS, HELP_MAC_KEYCHAIN, HELP_MAC_TRIAL]
+        &[
+            HELP_MAC_PERMISSIONS,
+            HELP_MAC_INPUT_MONITORING,
+            HELP_MAC_KEYCHAIN,
+            HELP_MAC_TRIAL,
+        ]
     }
+}
+
+/// "Shortcut keys could not be registered/started" banner for this build (Windows text
+/// unchanged).
+pub const fn hotkeys_failed_text(c: Caps) -> Text {
+    pick(c, HOTKEYS_FAILED, HOTKEYS_FAILED_MAC)
+}
+
+/// macOS Input Monitoring state (T018), from real state only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PermissionInput {
+    /// A shortcut usable on the Mac is set. Without one nothing is checked, requested or
+    /// shown.
+    pub needed: bool,
+    /// The last permission check (`CGPreflightListenEventAccess`) said "granted".
+    pub granted: bool,
+    /// The user pressed "Ask for permission" in this run.
+    pub requested: bool,
+    /// The event tap runs (the shortcuts work).
+    pub running: bool,
+}
+
+/// What Settings → Push-to-talk and shortcuts shows about the permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionView {
+    /// Status line.
+    pub status: Text,
+    /// Everything works (drawn as a normal line, not a warning).
+    pub ok: bool,
+    /// Show the "Ask for permission" button (an explicit user action is the only way the
+    /// system request is made).
+    pub ask_button: bool,
+}
+
+/// Permission line of the shortcut settings. `None`: nothing to show (Windows, no bridge, or
+/// no usable shortcut set). The "may be needed again with every new version" note is drawn
+/// under every `Some` (unsigned trial; UNVERIFIED).
+pub const fn permission_view(c: Caps, i: Option<PermissionInput>) -> Option<PermissionView> {
+    let Some(i) = i else {
+        return None;
+    };
+    if !c.mac_input || !i.needed {
+        return None;
+    }
+    Some(if i.running {
+        PermissionView {
+            status: PERM_OK,
+            ok: true,
+            ask_button: false,
+        }
+    } else if i.granted {
+        PermissionView {
+            status: PERM_NOT_RUNNING,
+            ok: false,
+            ask_button: false,
+        }
+    } else if i.requested {
+        PermissionView {
+            status: PERM_REQUESTED,
+            ok: false,
+            ask_button: true,
+        }
+    } else {
+        PermissionView {
+            status: PERM_NEEDED,
+            ok: false,
+            ask_button: true,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -246,33 +318,94 @@ mod tests {
         assert_eq!(pick(MAC_TRIAL, w, m), m);
     }
 
-    /// Windows: the hotkey controls behave as before (usable; warning only when the platform
-    /// thread did not start). macOS: disabled with the trial note, whatever the thread.
+    /// The hotkey controls are usable on both builds (T018); a warning only when the platform
+    /// bridge did not start.
     #[test]
-    fn hotkeys_disabled_on_mac_only() {
+    fn hotkey_controls_are_usable() {
         assert_eq!(
-            hotkeys_view(WINDOWS, true),
+            hotkeys_view(true),
             ControlsView {
                 enabled: true,
                 note: None
             }
         );
         assert_eq!(
-            hotkeys_view(WINDOWS, false),
+            hotkeys_view(false),
             ControlsView {
                 enabled: true,
                 note: Some(HOTKEYS_NOT_STARTED)
             }
         );
-        for running in [false, true] {
-            assert_eq!(
-                hotkeys_view(MAC_TRIAL, running),
-                ControlsView {
-                    enabled: false,
-                    note: Some(NOT_IN_MAC_TRIAL)
-                }
-            );
+        const { assert!(!WINDOWS.mac_input && MAC_TRIAL.mac_input) };
+        assert_eq!(hotkeys_failed_text(WINDOWS), HOTKEYS_FAILED);
+        assert_eq!(hotkeys_failed_text(MAC_TRIAL), HOTKEYS_FAILED_MAC);
+        assert!(!HOTKEYS_FAILED_MAC.tr.contains("Windows"));
+        assert!(!HOTKEYS_FAILED_MAC.en.contains("Windows"));
+    }
+
+    /// T018: the permission line follows the real state; nothing without a usable shortcut or
+    /// on Windows; the "ask" button only while the permission is missing.
+    #[test]
+    fn permission_line_per_state() {
+        let base = PermissionInput {
+            needed: true,
+            ..PermissionInput::default()
+        };
+        assert_eq!(permission_view(MAC_TRIAL, None), None);
+        assert_eq!(
+            permission_view(WINDOWS, Some(base)),
+            None,
+            "Windows: no permission"
+        );
+        assert_eq!(
+            permission_view(
+                MAC_TRIAL,
+                Some(PermissionInput {
+                    needed: false,
+                    granted: true,
+                    running: true,
+                    requested: true,
+                })
+            ),
+            None,
+            "no usable shortcut: nothing shown"
+        );
+        let v = |i| {
+            let v = permission_view(MAC_TRIAL, Some(i)).unwrap();
+            (v.status, v.ok, v.ask_button)
+        };
+        assert_eq!(v(base), (PERM_NEEDED, false, true));
+        let requested = PermissionInput {
+            requested: true,
+            ..base
+        };
+        assert_eq!(v(requested), (PERM_REQUESTED, false, true));
+        let granted = PermissionInput {
+            granted: true,
+            ..requested
+        };
+        assert_eq!(v(granted), (PERM_NOT_RUNNING, false, false));
+        let running = PermissionInput {
+            running: true,
+            ..granted
+        };
+        assert_eq!(v(running), (PERM_OK, true, false));
+        // The texts tell the way: the System Settings path and "quit and open again".
+        for t in [PERM_REQUESTED, PERM_NOT_RUNNING] {
+            assert!(t.tr.contains("kapatıp yeniden aç"), "{t:?}");
+            assert!(t.en.contains("open it again"), "{t:?}");
         }
+        assert!(
+            PERM_REQUESTED
+                .tr
+                .contains("Sistem Ayarları → Gizlilik ve Güvenlik → Girdi İzleme")
+        );
+        assert!(
+            PERM_REQUESTED
+                .en
+                .contains("System Settings → Privacy & Security → Input Monitoring")
+        );
+        assert!(PERM_NEEDED.tr.contains("mikrofonun açık kalır"));
     }
 
     #[test]
@@ -392,10 +525,8 @@ mod tests {
         for stored in [false, true] {
             // Windows: the stored value, unchanged.
             assert_eq!(shown_checked(WINDOWS.tray, stored), stored);
-            assert_eq!(shown_checked(WINDOWS.hotkeys, stored), stored);
             // macOS trial: never checked, whatever the settings file says.
             assert!(!shown_checked(MAC_TRIAL.tray, stored));
-            assert!(!shown_checked(MAC_TRIAL.hotkeys, stored));
         }
         // Autostart already renders unchecked on macOS (and nothing is read).
         assert!(!autostart_view(MAC_TRIAL, AutostartUi::loaded(None)).checked);
@@ -428,20 +559,17 @@ mod tests {
         }
     }
 
-    /// T017: Windows draws every control; the Mac trial gets one line per missing feature.
+    /// T017: Windows draws every control; the Mac trial gets one line per missing feature
+    /// (T018: push-to-talk and the shortcuts are no longer missing on the Mac).
     #[test]
     fn missing_features_are_one_line_notes() {
-        for f in [Feature::Hotkeys, Feature::Tray, Feature::Autostart] {
+        for f in [Feature::Tray, Feature::Autostart] {
             assert_eq!(unavailable_note(WINDOWS, f), None, "{f:?}");
             let n = unavailable_note(MAC_TRIAL, f).unwrap();
             assert!(n.tr.contains("Mac deneme sürümünde"), "{n:?}");
             assert!(n.en.contains("Mac trial"), "{n:?}");
             assert!(!n.tr.contains('\n') && !n.en.contains('\n'));
         }
-        assert_eq!(
-            unavailable_note(MAC_TRIAL, Feature::Hotkeys),
-            Some(MAC_NO_HOTKEYS)
-        );
         assert_eq!(
             unavailable_note(MAC_TRIAL, Feature::Tray),
             Some(MAC_NO_TRAY)
@@ -457,6 +585,7 @@ mod tests {
     #[test]
     fn mac_texts_do_not_name_windows() {
         assert_eq!(help_texts(WINDOWS).len(), 3);
+        assert_eq!(help_texts(MAC_TRIAL).len(), 4);
         for t in help_texts(MAC_TRIAL).iter().chain([
             &MAC_FIRST_USE_NOTE,
             &AUTOSTART_LABEL_MAC,
@@ -472,7 +601,21 @@ mod tests {
         assert!(MAC_FIRST_USE_NOTE.tr.contains("yerel ağ"));
         assert!(MAC_FIRST_USE_NOTE.tr.contains("kuralı eklemez"));
         assert!(HELP_MAC_KEYCHAIN.tr.contains("Her Zaman İzin"));
-        assert!(HELP_MAC_TRIAL.tr.contains("bas-konuş"));
+        // T018: push-to-talk is no longer listed as missing; the Input Monitoring help names
+        // the System Settings path and says what is (not) read.
+        assert!(!HELP_MAC_TRIAL.tr.contains("bas-konuş"));
+        assert!(!HELP_MAC_TRIAL.en.contains("push-to-talk"));
+        assert!(
+            HELP_MAC_INPUT_MONITORING
+                .tr
+                .contains("Gizlilik ve Güvenlik → Girdi İzleme")
+        );
+        assert!(HELP_MAC_INPUT_MONITORING.tr.contains("yazdıklarını okumaz"));
+        assert!(
+            HELP_MAC_INPUT_MONITORING
+                .en
+                .contains("does not read what you type")
+        );
     }
 
     /// L2: Windows keeps its text byte for byte; macOS gets a text that promises no automatic

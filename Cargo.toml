@@ -103,6 +103,10 @@ objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString"] }
 # T016-C: `NSGraphics` → `NSBeep()` (gelen arama uyarı sesi). Yeni paket eklemez.
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSGraphics"] }
+# T018: macOS push-to-talk (listen-only `CGEventTap`, ADR-011 addendum 2026-12-19). Both were
+# already in Cargo.lock (eframe/winit/wgpu); no new package. Only the features needed.
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFRunLoop", "CFMachPort", "CFDate"] }
 
 [profile.dev]
 # Bağımlılıkların hata ayıklama bilgisi CI süresini ve önbelleği büyütür.

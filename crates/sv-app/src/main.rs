@@ -97,7 +97,6 @@ mod desktop {
     use sv_platform::settings_store::{self, DataLocation, LoadNote, Loaded, SettingsFile};
     use sv_secrets::store::SecretStore;
 
-    #[cfg(windows)]
     use crate::platform;
     use crate::{app, settings_saver};
 
@@ -324,15 +323,17 @@ mod desktop {
         }
     }
 
-    /// macOS deneme sürümü (ADR-011): tek örnek denetimi, tepsi, kısayollar ve platform
-    /// thread'i yok (`SefaApp`'e köprü verilmez); pencereyi kapatmak uygulamayı kapatır.
+    /// macOS deneme sürümü (ADR-011): tek örnek denetimi, tepsi ve platform thread'i yok;
+    /// pencereyi kapatmak uygulamayı kapatır. T018: köprü yalnız kısayol yolunu taşır
+    /// (dinleme kancası yalnız kullanılabilir bir tuş atanmışken ve "Girdi İzleme" izni
+    /// varken çalışır; izin burada istenmez).
     #[cfg(target_os = "macos")]
     pub fn run() {
         // ADR-010: dosyaya döndürmeli log `~/Library/Application Support/SefaVoice/logs`
         // (yalnız kendi hedeflerimiz) + yükü ayıklayan panik kancası. Yol loglanmaz.
         let location = data_location();
         crate::applog::init(location.as_ref().map(|l| l.dir.as_path()));
-        tracing::info!("app: macOS trial build (no hotkeys, tray, autostart, single instance)");
+        tracing::info!("app: macOS trial build (no tray, autostart, single instance)");
 
         let loaded = load_settings(location.as_ref());
         let saver = settings_saver::SettingsSaver::start(
@@ -371,7 +372,14 @@ mod desktop {
         let r = eframe::run_native(
             "SefaVoice",
             options,
-            Box::new(move |cc| Ok(Box::new(app::SefaApp::new(&cc.egui_ctx, startup, None)))),
+            Box::new(move |cc| {
+                let c = cc.egui_ctx.clone();
+                let bridge = platform::PlatformBridge::start(
+                    &startup.settings,
+                    Arc::new(move || c.request_repaint()),
+                );
+                Ok(Box::new(app::SefaApp::new(&cc.egui_ctx, startup, bridge)))
+            }),
         );
         if let Err(e) = r {
             tracing::error!(error = %e, "app: ui failed");

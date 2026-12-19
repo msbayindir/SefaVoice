@@ -17,7 +17,7 @@ use sv_engine::controller::MediaIndicator;
 
 use crate::app::{Page, SefaApp};
 use crate::vm;
-use crate::vm::caps::{self, CURRENT, Feature};
+use crate::vm::caps::{self, CURRENT, Feature, PermissionInput};
 use crate::vm::confirm::Destructive;
 use crate::vm::connection::ConnActions;
 use crate::vm::hotkey::{AssignInput, KeySlot};
@@ -244,9 +244,13 @@ fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
         audio_lost: app.audio_lost,
         save_failed: app.saver.failed(),
         ptt_configured: crate::platform::effective_ptt(&app.settings).enabled,
-        hotkeys_running: app.platform.is_some(),
+        // T018: on the Mac, push-to-talk works only while the event tap runs.
+        hotkeys_running: app
+            .platform
+            .as_ref()
+            .is_some_and(|p| p.ptt_possible_for(&app.settings.settings.voice)),
         ns_fallback: app.ns_fallback,
-        ptt_not_offered: !CURRENT.hotkeys,
+        ptt_needs_permission: needs_permission(app),
         own_code: app.status.own_code_warning,
         port_fallback: app.port_fallback,
     };
@@ -950,12 +954,7 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     mic_test(app, ui);
 
     group(ui, l.t(tx::SECTION_KEYS));
-    match caps::unavailable_note(CURRENT, Feature::Hotkeys) {
-        Some(n) => {
-            ui.weak(l.t(n));
-        }
-        None => keys(app, ui),
-    }
+    keys(app, ui);
 
     group(ui, l.t(tx::SECTION_WINDOW));
     language_picker(app, ui);
@@ -1235,11 +1234,39 @@ fn devices(app: &mut SefaApp, ui: &mut egui::Ui) {
     }
 }
 
+/// T018 (macOS): a usable key is bound but the "Input Monitoring" permission is missing (the
+/// event tap does not run). Always `false` on Windows.
+fn needs_permission(app: &SefaApp) -> bool {
+    permission_input(app).is_some_and(|p| p.needed && !p.running && !p.granted)
+}
+
+fn permission_input(app: &SefaApp) -> Option<PermissionInput> {
+    app.platform.as_ref().and_then(|p| p.permission())
+}
+
+/// T018 (macOS): the permission line of the shortcut settings, with the "Ask for permission"
+/// button (the only place the system request is made). Nothing on Windows.
+fn permission(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let l = app.lang;
+    let Some(v) = caps::permission_view(CURRENT, permission_input(app)) else {
+        return;
+    };
+    if v.ok {
+        ui.label(l.t(v.status));
+    } else {
+        warn(ui, l.t(v.status));
+    }
+    if v.ask_button && ui.button(l.t(tx::PERM_ASK)).clicked() {
+        app.request_permission();
+    }
+    ui.weak(l.t(tx::PERM_NEW_BUILD));
+}
+
 fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
-    // Windows: platform thread'i başlamadıysa uyarı (macOS bu bölümde tek satır not görür).
-    let view = caps::hotkeys_view(CURRENT, app.platform.is_some());
-    let mut ptt = caps::shown_checked(CURRENT.hotkeys, app.settings.settings.voice.ptt.enabled);
+    // Platform köprüsü başlamadıysa uyarı; T018 macOS izni ayrı satırda (`permission`).
+    let view = caps::hotkeys_view(app.platform.is_some());
+    let mut ptt = app.settings.settings.voice.ptt.enabled;
     if ui
         .add_enabled(
             view.enabled,
@@ -1259,10 +1286,17 @@ fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
             ui.label(l.t(slot.label()));
             let current = vm::hotkey::key_of(&app.settings.settings.voice, slot).map_or_else(
                 || String::from(l.t(tx::KEY_UNASSIGNED)),
-                |k| vm::hotkey::hotkey_label(k, l),
+                |k| vm::hotkey::hotkey_label(k, l, CURRENT),
             );
+            let stored_note = vm::hotkey::key_of(&app.settings.settings.voice, slot)
+                .and_then(|k| vm::hotkey::stored_key_note(CURRENT, k));
             if waiting == Some(slot) {
                 ui.label(RichText::new(l.t(tx::PRESS_A_KEY)).strong());
+            } else if let Some(n) = stored_note {
+                ui.vertical(|ui| {
+                    ui.label(current);
+                    warn(ui, l.t(n));
+                });
             } else {
                 ui.label(current);
             }
@@ -1293,6 +1327,7 @@ fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
     if let Some(n) = app.key_note {
         warn(ui, l.t(n));
     }
+    permission(app, ui);
 }
 
 // --- Gelişmiş: güven, istatistik, tanılama ----------------------------------
@@ -1396,7 +1431,7 @@ fn diag_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         load_note: app.load_note,
         save_failed: app.saver.failed(),
         dropped_events: app.dropped_events,
-        hotkeys_offered: CURRENT.hotkeys,
+        needs_permission: needs_permission(app),
     };
     rows_grid(ui, "sv-diag", &vm::diag::rows(&input, l));
     // T016-A: yalnız bilgi (uyarı değil); sayı/adres göstermez.

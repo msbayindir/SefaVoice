@@ -13,17 +13,24 @@
 //!   is clicked with them).
 //! - One key serves one slot: assigning a key that another slot uses moves it (and says so).
 //! - Key codes are shown in the window only, never logged; `Debug` prints no key code.
+//! - T018 (macOS trial): the stored code stays the Windows virtual key; the Mac event tap
+//!   translates it with `sv_platform::mac_tap::mac_key`. Keys a Mac does not have or that lock
+//!   (Insert, F21–F24, Caps/Num/Scroll Lock) are refused with a text saying why, Command takes
+//!   the place of the Windows key, and Alt is named Option ([`hotkey_label`]).
 
 use std::time::{Duration, Instant};
 
 use sv_core::settings::{Hotkey, VoiceSettings};
+use sv_platform::mac_tap::{MacKeyRefusal, binding_usable, mac_key};
 use sv_platform::settings_store::hotkey_is_valid;
 
+use super::caps::{Caps, pick};
 use super::i18n::{
-    KEY_BACKSPACE, KEY_DOWN, KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_MOUSE_MIDDLE,
-    KEY_MOUSE_N, KEY_MOUSE_SIDE1, KEY_MOUSE_SIDE2, KEY_OTHER, KEY_RALT, KEY_RCTRL, KEY_RIGHT,
-    KEY_RSHIFT, KEY_SPACE, KEY_UP, Lang, MOVED_FROM_OTHER, PTT_NEEDS_KEY, REFUSE_KEY,
-    REFUSE_LEFT_RIGHT, REFUSE_WIN, SLOT_DEAFEN, SLOT_MUTE, SLOT_PTT, Text, fill,
+    KEY_BACKSPACE, KEY_DOWN, KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_LOPTION, KEY_LSHIFT,
+    KEY_MOUSE_MIDDLE, KEY_MOUSE_N, KEY_MOUSE_SIDE1, KEY_MOUSE_SIDE2, KEY_NOT_ON_MAC, KEY_OTHER,
+    KEY_RALT, KEY_RCTRL, KEY_RIGHT, KEY_ROPTION, KEY_RSHIFT, KEY_SPACE, KEY_UP, Lang,
+    MOVED_FROM_OTHER, PTT_NEEDS_KEY, REFUSE_CMD, REFUSE_KEY, REFUSE_KEY_MAC, REFUSE_LEFT_RIGHT,
+    REFUSE_MAC_LOCK, REFUSE_MAC_MISSING, REFUSE_WIN, SLOT_DEAFEN, SLOT_MUTE, SLOT_PTT, Text, fill,
 };
 
 /// Waiting for a key gives up after this long.
@@ -155,31 +162,62 @@ impl KeyAssign {
         }
     }
 
-    /// Feeds one input.
-    pub fn input(&mut self, i: AssignInput<'_>) -> AssignOutcome {
+    /// Feeds one input. `c`: the build (T018: the Mac refuses keys its keyboard does not have
+    /// or that lock, with Mac wording).
+    pub fn input(&mut self, i: AssignInput<'_>, c: Caps) -> AssignOutcome {
         let Some((slot, _)) = self.waiting else {
             return AssignOutcome::Idle;
         };
+        let refuse_key = pick(c, REFUSE_KEY, REFUSE_KEY_MAC);
         let key = match i {
             AssignInput::Key("Escape") => {
                 self.waiting = None;
                 return AssignOutcome::Cancelled;
             }
             AssignInput::Key("SuperLeft" | "SuperRight") => {
-                return AssignOutcome::Refused(REFUSE_WIN);
+                return AssignOutcome::Refused(pick(c, REFUSE_WIN, REFUSE_CMD));
             }
             AssignInput::Key(name) => match vk_from_key_name(name) {
                 Some(vk) => Hotkey::Keyboard(vk),
-                None => return AssignOutcome::Refused(REFUSE_KEY),
+                None => return AssignOutcome::Refused(refuse_key),
             },
             AssignInput::Mouse(1 | 2) => return AssignOutcome::Refused(REFUSE_LEFT_RIGHT),
             AssignInput::Mouse(b) => Hotkey::Mouse(b),
         };
         if !hotkey_is_valid(key) {
-            return AssignOutcome::Refused(REFUSE_KEY);
+            return AssignOutcome::Refused(refuse_key);
+        }
+        if let Some(t) = mac_refusal(c, key) {
+            return AssignOutcome::Refused(t);
         }
         self.waiting = None;
         AssignOutcome::Assigned { slot, key }
+    }
+}
+
+/// T018: why a key cannot be used by this build (`None`: usable, and always on Windows).
+pub const fn mac_refusal(c: Caps, k: Hotkey) -> Option<Text> {
+    if !c.mac_input {
+        return None;
+    }
+    match k {
+        Hotkey::Keyboard(vk) => match mac_key(vk) {
+            Ok(_) => None,
+            Err(MacKeyRefusal::Locking) => Some(REFUSE_MAC_LOCK),
+            Err(MacKeyRefusal::NotOnMac) => Some(REFUSE_MAC_MISSING),
+        },
+        Hotkey::Mouse(_) if binding_usable(k) => None,
+        Hotkey::Mouse(_) => Some(REFUSE_KEY_MAC),
+    }
+}
+
+/// T018: note under a stored key this build cannot use (a settings file written on Windows:
+/// e.g. Caps Lock or Insert on the Mac). `None` on Windows and for usable keys.
+pub const fn stored_key_note(c: Caps, k: Hotkey) -> Option<Text> {
+    if c.mac_input && !binding_usable(k) {
+        Some(KEY_NOT_ON_MAC)
+    } else {
+        None
     }
 }
 
@@ -268,7 +306,8 @@ pub fn vk_from_key_name(name: &str) -> Option<u16> {
 
 /// Display name of a key in `lang` (window only; never logged). Names that are the same in
 /// both languages (letters, digits, F keys, Tab, Enter, Ctrl …) are written here as they are.
-pub fn hotkey_label(k: Hotkey, lang: Lang) -> String {
+/// T018: on the Mac (`c.mac_input`) Alt is named Option.
+pub fn hotkey_label(k: Hotkey, lang: Lang, c: Caps) -> String {
     let l = |t: Text| t.get(lang).to_owned();
     match k {
         Hotkey::Mouse(3) => l(KEY_MOUSE_MIDDLE),
@@ -294,13 +333,14 @@ pub fn hotkey_label(k: Hotkey, lang: Lang) -> String {
             0x28 => l(KEY_DOWN),
             0x10 => "Shift".to_owned(),
             0x11 => "Ctrl".to_owned(),
+            0x12 if c.mac_input => "Option".to_owned(),
             0x12 => "Alt".to_owned(),
             0xA0 => l(KEY_LSHIFT),
             0xA1 => l(KEY_RSHIFT),
             0xA2 => l(KEY_LCTRL),
             0xA3 => l(KEY_RCTRL),
-            0xA4 => l(KEY_LALT),
-            0xA5 => l(KEY_RALT),
+            0xA4 => l(pick(c, KEY_LALT, KEY_LOPTION)),
+            0xA5 => l(pick(c, KEY_RALT, KEY_ROPTION)),
             0x14 => "Caps Lock".to_owned(),
             0x90 => "Num Lock".to_owned(),
             0x91 => "Scroll Lock".to_owned(),
@@ -313,6 +353,7 @@ pub fn hotkey_label(k: Hotkey, lang: Lang) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::vm::caps::{MAC_TRIAL, WINDOWS};
     use sv_platform::settings_store::sanitize_hotkeys;
 
     #[test]
@@ -320,27 +361,27 @@ mod tests {
         let t0 = Instant::now();
         let mut a = KeyAssign::default();
         assert_eq!(
-            a.input(AssignInput::Key("A")),
+            a.input(AssignInput::Key("A"), WINDOWS),
             AssignOutcome::Idle,
             "not waiting"
         );
         a.start(KeySlot::Ptt, t0);
         assert_eq!(a.waiting(), Some(KeySlot::Ptt));
         assert_eq!(
-            a.input(AssignInput::Mouse(1)),
+            a.input(AssignInput::Mouse(1), WINDOWS),
             AssignOutcome::Refused(REFUSE_LEFT_RIGHT)
         );
         assert_eq!(
-            a.input(AssignInput::Key("Comma")),
+            a.input(AssignInput::Key("Comma"), WINDOWS),
             AssignOutcome::Refused(REFUSE_KEY)
         );
         assert_eq!(
-            a.input(AssignInput::Key("SuperLeft")),
+            a.input(AssignInput::Key("SuperLeft"), WINDOWS),
             AssignOutcome::Refused(REFUSE_WIN)
         );
         assert_eq!(a.waiting(), Some(KeySlot::Ptt), "refusal keeps waiting");
         assert_eq!(
-            a.input(AssignInput::Mouse(4)),
+            a.input(AssignInput::Mouse(4), WINDOWS),
             AssignOutcome::Assigned {
                 slot: KeySlot::Ptt,
                 key: Hotkey::Mouse(4)
@@ -349,7 +390,7 @@ mod tests {
         assert_eq!(a.waiting(), None);
         a.start(KeySlot::Mute, t0);
         assert_eq!(
-            a.input(AssignInput::Key("Escape")),
+            a.input(AssignInput::Key("Escape"), WINDOWS),
             AssignOutcome::Cancelled
         );
         assert_eq!(a.waiting(), None, "Escape ends the wait");
@@ -359,7 +400,7 @@ mod tests {
         assert_eq!(a.waiting(), None);
         a.start(KeySlot::Mute, t0);
         assert_eq!(
-            a.input(AssignInput::Key("F13")),
+            a.input(AssignInput::Key("F13"), WINDOWS),
             AssignOutcome::Assigned {
                 slot: KeySlot::Mute,
                 key: Hotkey::Keyboard(0x7C)
@@ -367,7 +408,7 @@ mod tests {
         );
         a.start(KeySlot::Mute, t0);
         assert_eq!(
-            a.input(AssignInput::Mouse(6)),
+            a.input(AssignInput::Mouse(6), WINDOWS),
             AssignOutcome::Refused(REFUSE_KEY),
             "outside the valid mouse range"
         );
@@ -463,30 +504,166 @@ mod tests {
             let vk = vk_from_key_name(n).unwrap();
             assert!(hotkey_is_valid(Hotkey::Keyboard(vk)), "{n}");
             assert!(
-                !hotkey_label(Hotkey::Keyboard(vk), Lang::Tr).starts_with("Tuş 0x"),
+                !hotkey_label(Hotkey::Keyboard(vk), Lang::Tr, WINDOWS).starts_with("Tuş 0x"),
                 "{n}"
             );
             assert!(
-                !hotkey_label(Hotkey::Keyboard(vk), Lang::En).starts_with("Key 0x"),
+                !hotkey_label(Hotkey::Keyboard(vk), Lang::En, WINDOWS).starts_with("Key 0x"),
                 "{n}"
             );
         }
-        assert_eq!(hotkey_label(Hotkey::Keyboard(0x70), Lang::Tr), "F1");
-        assert_eq!(hotkey_label(Hotkey::Keyboard(0x41), Lang::Tr), "A");
         assert_eq!(
-            hotkey_label(Hotkey::Mouse(4), Lang::Tr),
+            hotkey_label(Hotkey::Keyboard(0x70), Lang::Tr, WINDOWS),
+            "F1"
+        );
+        assert_eq!(hotkey_label(Hotkey::Keyboard(0x41), Lang::Tr, WINDOWS), "A");
+        assert_eq!(
+            hotkey_label(Hotkey::Mouse(4), Lang::Tr, WINDOWS),
             "Fare yan tuşu 1 (geri)"
         );
         // T019: English names; formatted names keep their number.
         assert_eq!(
-            hotkey_label(Hotkey::Mouse(4), Lang::En),
+            hotkey_label(Hotkey::Mouse(4), Lang::En, WINDOWS),
             "Mouse side button 1 (back)"
         );
-        assert_eq!(hotkey_label(Hotkey::Mouse(7), Lang::Tr), "Fare tuşu 7");
-        assert_eq!(hotkey_label(Hotkey::Mouse(7), Lang::En), "Mouse button 7");
-        assert_eq!(hotkey_label(Hotkey::Keyboard(0x07), Lang::Tr), "Tuş 0x07");
-        assert_eq!(hotkey_label(Hotkey::Keyboard(0xFE), Lang::En), "Key 0xFE");
-        assert_eq!(hotkey_label(Hotkey::Keyboard(0x20), Lang::En), "Space");
+        assert_eq!(
+            hotkey_label(Hotkey::Mouse(7), Lang::Tr, WINDOWS),
+            "Fare tuşu 7"
+        );
+        assert_eq!(
+            hotkey_label(Hotkey::Mouse(7), Lang::En, WINDOWS),
+            "Mouse button 7"
+        );
+        assert_eq!(
+            hotkey_label(Hotkey::Keyboard(0x07), Lang::Tr, WINDOWS),
+            "Tuş 0x07"
+        );
+        assert_eq!(
+            hotkey_label(Hotkey::Keyboard(0xFE), Lang::En, WINDOWS),
+            "Key 0xFE"
+        );
+        assert_eq!(
+            hotkey_label(Hotkey::Keyboard(0x20), Lang::En, WINDOWS),
+            "Space"
+        );
+    }
+
+    /// T018: on the Mac the keys it does not have or that lock are refused with their reason,
+    /// Command replaces the Windows key, Alt is named Option; Windows is unchanged.
+    #[test]
+    fn mac_refuses_keys_it_cannot_use() {
+        let t0 = Instant::now();
+        let mut a = KeyAssign::default();
+        for (name, why) in [
+            ("CapsLock", REFUSE_MAC_LOCK),
+            ("NumLock", REFUSE_MAC_LOCK),
+            ("ScrollLock", REFUSE_MAC_LOCK),
+            ("Insert", REFUSE_MAC_MISSING),
+            ("F21", REFUSE_MAC_MISSING),
+            ("F24", REFUSE_MAC_MISSING),
+            ("SuperLeft", REFUSE_CMD),
+            ("Comma", REFUSE_KEY_MAC),
+        ] {
+            a.start(KeySlot::Ptt, t0);
+            assert_eq!(
+                a.input(AssignInput::Key(name), MAC_TRIAL),
+                AssignOutcome::Refused(why),
+                "{name}"
+            );
+            assert_eq!(a.waiting(), Some(KeySlot::Ptt), "refusal keeps waiting");
+        }
+        // The same keys are accepted on Windows (unchanged), except the Windows key.
+        for name in ["CapsLock", "Insert", "F21"] {
+            a.start(KeySlot::Ptt, t0);
+            assert!(
+                matches!(
+                    a.input(AssignInput::Key(name), WINDOWS),
+                    AssignOutcome::Assigned { .. }
+                ),
+                "{name}"
+            );
+        }
+        a.start(KeySlot::Ptt, t0);
+        assert_eq!(
+            a.input(AssignInput::Key("SuperLeft"), WINDOWS),
+            AssignOutcome::Refused(REFUSE_WIN)
+        );
+        // Every key the Mac accepts maps to a Mac key; every refused one has a reason.
+        for name in [
+            "A",
+            "9",
+            "F13",
+            "F20",
+            "Space",
+            "Delete",
+            "AltRight",
+            "ShiftLeft",
+            "PageDown",
+        ] {
+            a.start(KeySlot::Mute, t0);
+            assert!(
+                matches!(
+                    a.input(AssignInput::Key(name), MAC_TRIAL),
+                    AssignOutcome::Assigned { .. }
+                ),
+                "{name}"
+            );
+        }
+        a.start(KeySlot::Mute, t0);
+        assert_eq!(
+            a.input(AssignInput::Mouse(4), MAC_TRIAL),
+            AssignOutcome::Assigned {
+                slot: KeySlot::Mute,
+                key: Hotkey::Mouse(4)
+            }
+        );
+        assert_eq!(mac_refusal(WINDOWS, Hotkey::Keyboard(0x14)), None);
+        assert_eq!(
+            mac_refusal(MAC_TRIAL, Hotkey::Mouse(9)),
+            Some(REFUSE_KEY_MAC)
+        );
+        assert_eq!(mac_refusal(MAC_TRIAL, Hotkey::Mouse(5)), None);
+        // A key stored on Windows that the Mac cannot use gets a note under it.
+        assert_eq!(
+            stored_key_note(MAC_TRIAL, Hotkey::Keyboard(0x14)),
+            Some(KEY_NOT_ON_MAC)
+        );
+        assert_eq!(stored_key_note(MAC_TRIAL, Hotkey::Keyboard(0x41)), None);
+        assert_eq!(stored_key_note(WINDOWS, Hotkey::Keyboard(0x14)), None);
+        // Mac key names.
+        assert_eq!(
+            hotkey_label(Hotkey::Keyboard(0xA5), Lang::Tr, MAC_TRIAL),
+            "Sağ Option"
+        );
+        assert_eq!(
+            hotkey_label(Hotkey::Keyboard(0xA4), Lang::En, MAC_TRIAL),
+            "Left Option"
+        );
+        assert_eq!(
+            hotkey_label(Hotkey::Keyboard(0x12), Lang::En, MAC_TRIAL),
+            "Option"
+        );
+        assert_eq!(
+            hotkey_label(Hotkey::Keyboard(0xA5), Lang::Tr, WINDOWS),
+            "Sağ Alt (AltGr)"
+        );
+        assert_eq!(
+            hotkey_label(Hotkey::Keyboard(0x12), Lang::En, WINDOWS),
+            "Alt"
+        );
+        for x in [
+            REFUSE_MAC_LOCK,
+            REFUSE_MAC_MISSING,
+            REFUSE_CMD,
+            REFUSE_KEY_MAC,
+            KEY_NOT_ON_MAC,
+        ] {
+            assert!(
+                !x.tr.contains("Windows") && !x.en.contains("Windows"),
+                "{x:?}"
+            );
+        }
+        assert!(!REFUSE_KEY_MAC.en.contains("Alt"));
     }
 
     #[test]

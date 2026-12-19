@@ -319,8 +319,12 @@ impl SefaApp {
             platform.as_ref().is_some_and(PlatformBridge::tray_active),
             settings.settings.ui.start_hidden,
         );
-        // Kısayol yoksa (platform thread'i başlamadı) PTT kipi mikrofonu kalıcı kapatırdı.
-        let ptt = if platform.is_some() {
+        // Kısayol yoksa (platform thread'i başlamadı; T018 macOS: dinleme kancası izin
+        // olmadığı için çalışmıyor) PTT kipi mikrofonu kalıcı kapatırdı.
+        let ptt = if platform
+            .as_ref()
+            .is_some_and(|p| p.ptt_possible_for(&settings.settings.voice))
+        {
             crate::platform::effective_ptt(&settings)
         } else {
             PttConfig::default()
@@ -558,6 +562,18 @@ impl SefaApp {
     }
 
     fn platform_logic(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.platform.as_mut() else {
+            return;
+        };
+        // T018 (macOS): the permission is checked (never requested) while it is needed; once
+        // the tap runs, push-to-talk applies. Windows: nothing to do.
+        let (started, next_check) = p.maintain(Instant::now());
+        if let Some(t) = next_check {
+            ctx.request_repaint_after(t.saturating_duration_since(Instant::now()));
+        }
+        if started {
+            self.sync_ptt_possible();
+        }
         let Some(p) = self.platform.as_mut() else {
             return;
         };
@@ -1014,7 +1030,7 @@ impl SefaApp {
 
     /// Bekleyen atamaya girdi (ui.rs egui olaylarını çevirir).
     pub fn key_assign_input(&mut self, i: AssignInput<'_>) {
-        match self.key_assign.input(i) {
+        match self.key_assign.input(i, vm::caps::CURRENT) {
             AssignOutcome::Assigned { slot, key } => {
                 self.key_note = vm::hotkey::apply(&mut self.settings.settings.voice, slot, key);
                 self.settings_changed();
@@ -1034,10 +1050,17 @@ impl SefaApp {
             self.ptt = PttConfig::default();
             return;
         }
-        let next = crate::platform::effective_ptt(&self.settings);
-        let enabling = next.enabled && !self.ptt.enabled;
-        self.ptt = next;
+        let want = crate::platform::effective_ptt(&self.settings);
+        // Windows: PTT is always possible here (order unchanged). T018 macOS: only while the
+        // event tap runs and the PTT key is usable; known for sure after rebinding.
+        let enabling = want.enabled
+            && !self.ptt.enabled
+            && self
+                .platform
+                .as_ref()
+                .is_some_and(|p| p.ptt_possible_for(&self.settings.settings.voice));
         if enabling {
+            self.ptt = want;
             self.apply_ptt_config(true);
         }
         let voice = &self.settings.settings.voice;
@@ -1048,9 +1071,39 @@ impl SefaApp {
         if !bound {
             self.message = Some((Message::App(tx::HOTKEYS_NOT_APPLIED), true));
         }
-        if !enabling {
+        let possible = self
+            .platform
+            .as_ref()
+            .is_some_and(|p| p.ptt_possible_for(&self.settings.settings.voice));
+        let next = if possible { want } else { PttConfig::default() };
+        if !enabling || next != self.ptt {
+            self.ptt = next;
             self.apply_ptt_config(true);
         }
+    }
+
+    /// T018 (macOS): the event tap started or stopped on its own (permission given): PTT
+    /// follows. Nothing changes when PTT stays as it is.
+    fn sync_ptt_possible(&mut self) {
+        let want = crate::platform::effective_ptt(&self.settings);
+        let possible = self
+            .platform
+            .as_ref()
+            .is_some_and(|p| p.ptt_possible_for(&self.settings.settings.voice));
+        let next = if possible { want } else { PttConfig::default() };
+        if next != self.ptt {
+            self.ptt = next;
+            self.apply_ptt_config(true);
+        }
+    }
+
+    /// T018 (macOS): "Ask for permission" (explicit user action; the only place the system
+    /// request is made). Windows: nothing.
+    pub fn request_permission(&mut self) {
+        if let Some(p) = self.platform.as_mut() {
+            p.request_permission();
+        }
+        self.sync_ptt_possible();
     }
 
     // --- Güven (T012) -----------------------------------------------------

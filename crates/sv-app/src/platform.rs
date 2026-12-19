@@ -23,10 +23,16 @@
 //!   forced-release counters (T011-D8) and Bluetooth/audio-loss hints are exposed for the
 //!   diagnostics view and warnings.
 //!
-//! The bridge itself is Windows only. T015-B (ADR-011): on the macOS trial there is no
-//! platform thread at all — [`PlatformBridge`] is an uninhabited type there, so the app's
-//! `Option<PlatformBridge>` is always `None` (open microphone, no tray, no hotkeys); nothing
-//! pretends to work.
+//! T018 (ADR-011 addendum 2026-12-19): on the macOS trial there is no platform thread (no
+//! tray, power/network notifications or device watcher, T015-B). The bridge there owns only
+//! the hotkey path: the same hub and mailbox as on Windows, fed by a listen-only event tap
+//! (`sv_platform::mac_tap`) that runs **only** while a key usable on the Mac is bound and the
+//! "Input Monitoring" permission is granted. The permission is checked (never requested) every
+//! [`PERMISSION_CHECK`] while it is needed and missing; it is requested only from the
+//! "Ask for permission" button ([`PlatformBridge::request_permission`]). Without a running
+//! tap push-to-talk is not applied (open microphone + banner; nothing pretends to work).
+//! The code shared by both bridges (the hub sink) is in `mod hub`, moved unchanged out of the
+//! Windows module.
 
 use sv_platform::settings_store::SettingsFile;
 
@@ -121,85 +127,34 @@ pub const fn set_autostart(_on: bool) -> crate::vm::settings::AutostartUi {
 #[cfg(windows)]
 pub use self::win::{PlatformBridge, ShowSlot};
 
-#[cfg(not(windows))]
-pub use self::none::PlatformBridge;
+#[cfg(target_os = "macos")]
+pub use self::mac::PlatformBridge;
 
-/// macOS trial (T015-B): no platform thread. The bridge cannot be constructed (no variants),
-/// so every method below is statically unreachable.
-#[cfg(not(windows))]
-mod none {
-    use sv_core::settings::VoiceSettings;
-    use sv_engine::session::{SessionHandle, StatusView};
-    use sv_platform::message_window::ReleaseCounts;
+/// T018: how often the macOS permission is checked while it is needed and missing (a check,
+/// `CGPreflightListenEventAccess`, never a request).
+#[cfg(target_os = "macos")]
+pub const PERMISSION_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
-    use super::UiActions;
-
-    /// Never constructed on this platform.
-    #[derive(Debug)]
-    pub enum PlatformBridge {}
-
-    impl PlatformBridge {
-        pub const fn tray_active(&self) -> bool {
-            match *self {}
-        }
-
-        pub fn poll(&mut self, _session: Option<&SessionHandle>) -> UiActions {
-            match *self {}
-        }
-
-        pub fn set_bindings(&mut self, _voice: &VoiceSettings) -> bool {
-            match *self {}
-        }
-
-        pub const fn release_counts(&self) -> ReleaseCounts {
-            match *self {}
-        }
-
-        pub const fn retry_pending(&self) -> bool {
-            match *self {}
-        }
-
-        pub fn sync_tray(&mut self, _status: &StatusView) {
-            match *self {}
-        }
-    }
-}
-
-#[cfg(windows)]
-mod win {
+/// Shared by the Windows and macOS bridges (moved unchanged out of the Windows module, T018):
+/// the sink that turns platform events into hub decisions and mailbox posts.
+mod hub {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU8, Ordering};
-    use std::sync::{Arc, OnceLock};
     use std::time::Instant;
 
-    use sv_audio_io::events::DeviceWatcher;
-    use sv_core::audio::Direction;
-    use sv_core::engine::EngineEvent;
     use sv_core::settings::VoiceSettings;
     use sv_engine::events::{
-        Binding, EngineEventRetry, EventHub, HotkeyBindings, HubConfig, HubInput, MailboxReader,
-        MailboxWake, MailboxWriter, TrayCommand, mailbox,
+        Binding, EventHub, HotkeyBindings, HubConfig, HubInput, MailboxWriter, TrayCommand,
     };
-    use sv_engine::session::{SessionHandle, StatusView};
-    use sv_platform::message_window::{
-        PlatformConfig, PlatformEvent, PlatformHandle, PlatformProxy, PlatformSink, ReleaseCounts,
-    };
+    use sv_platform::message_window::{PlatformEvent, PlatformSink};
     use sv_platform::power::PowerEvent;
-    use sv_platform::raw_input::{KeyBindings, Slot};
-    use sv_platform::settings_store::SettingsFile;
-    use sv_platform::tray::{TrayItem, TrayLabels, TrayState};
-
-    use crate::vm::i18n as tx;
-
-    use super::UiActions;
-
-    /// Filled once the platform thread runs; the single-instance server posts "show" through
-    /// it (requests before that are dropped: the window is being created and shown anyway).
-    pub type ShowSlot = Arc<OnceLock<PlatformProxy>>;
+    use sv_platform::raw_input::Slot;
+    use sv_platform::tray::TrayItem;
 
     /// Pending hub bindings (T012 runtime rebinding): bit 3 = pending, bits 0..2 = PTT, mute,
     /// deafen. Written by the UI thread, taken by the platform thread before it routes the
     /// next input (lock-free; no key code inside).
-    type PendingHubBindings = Arc<AtomicU8>;
+    pub type PendingHubBindings = Arc<AtomicU8>;
 
     const PENDING: u8 = 1 << 3;
 
@@ -215,14 +170,30 @@ mod win {
         }
     }
 
+    /// UI thread: new bindings for the hub's router (taken before the next input).
+    pub fn store_pending(pending: &PendingHubBindings, voice: &VoiceSettings) {
+        pending.store(
+            pack_hub(HotkeyBindings::from_settings(voice)),
+            Ordering::Release,
+        );
+    }
+
     /// Runs on the platform thread: decode → hub → mailbox (never blocks).
-    struct HubSink {
+    pub struct HubSink {
         hub: EventHub,
         out: MailboxWriter,
         pending: PendingHubBindings,
     }
 
     impl HubSink {
+        pub fn new(voice: &VoiceSettings, out: MailboxWriter, pending: PendingHubBindings) -> Self {
+            Self {
+                hub: EventHub::new(HotkeyBindings::from_settings(voice), HubConfig::default()),
+                out,
+                pending,
+            }
+        }
+
         /// New bindings from the UI apply before the next input is routed.
         fn take_bindings(&mut self) {
             let v = self.pending.swap(0, Ordering::AcqRel);
@@ -288,6 +259,286 @@ mod win {
         }
     }
 
+    /// Mailbox batch → UI actions, engine events → the session through the bounded retry
+    /// (shared by both bridges; unchanged from the Windows bridge).
+    pub fn drain(
+        reader: &mut sv_engine::events::MailboxReader,
+        retry: &mut sv_engine::events::EngineEventRetry,
+        session: Option<&sv_engine::session::SessionHandle>,
+    ) -> super::UiActions {
+        use sv_core::audio::Direction;
+        use sv_core::engine::EngineEvent;
+        let batch = reader.drain();
+        let bluetooth_capture = batch.events.iter().any(|e| {
+            matches!(
+                e,
+                EngineEvent::BluetoothEndpoint {
+                    direction: Direction::Capture
+                }
+            )
+        });
+        match session {
+            Some(h) => {
+                let mut send = |e: EngineEvent| h.engine_event(e);
+                retry.flush(&mut send);
+                for ev in batch.events {
+                    retry.dispatch(ev, &mut send);
+                }
+            }
+            None => *retry = sv_engine::events::EngineEventRetry::new(),
+        }
+        super::UiActions {
+            ptt: batch.ptt,
+            mute_toggles: batch.mute_toggles,
+            deafen_toggles: batch.deafen_toggles,
+            show: batch.show,
+            quit: batch.quit,
+            hotkey_status: batch.hotkey_status,
+            bluetooth_capture,
+        }
+    }
+}
+
+/// macOS trial (T018): the hotkey path only (see the module documentation).
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU8;
+    use std::time::Instant;
+
+    use sv_core::settings::VoiceSettings;
+    use sv_engine::events::{EngineEventRetry, MailboxReader, MailboxWake, mailbox};
+    use sv_engine::session::{SessionHandle, StatusView};
+    use sv_platform::mac_tap::{
+        TapError, TapHandle, binding_usable, listen_access, request_listen_access, tap_mask,
+    };
+    use sv_platform::message_window::{
+        PlatformEvent, PlatformSink, ReleaseCounters, ReleaseCounts,
+    };
+    use sv_platform::raw_input::KeyBindings;
+    use sv_platform::settings_store::SettingsFile;
+
+    use super::hub::{self, HubSink, PendingHubBindings};
+    use super::{PERMISSION_CHECK, UiActions};
+    use crate::vm::caps::PermissionInput;
+
+    /// UI-thread side. Dropping it stops the tap thread (held keys are released first).
+    pub struct PlatformBridge {
+        reader: MailboxReader,
+        retry: EngineEventRetry,
+        pending: PendingHubBindings,
+        counters: Arc<ReleaseCounters>,
+        // Field order = drop order: the tap thread (which owns the sink while it runs) first.
+        tap: Option<TapHandle>,
+        /// The sink while no tap runs.
+        sink: Option<Box<dyn PlatformSink>>,
+        bindings: KeyBindings,
+        /// Last permission check said "granted".
+        granted: bool,
+        /// "Ask for permission" was pressed in this run.
+        requested: bool,
+        last_check: Option<Instant>,
+        /// The tap could not be created although permitted: not retried on its own (no
+        /// thread every few seconds); the next rebinding tries again.
+        failed: bool,
+    }
+
+    impl core::fmt::Debug for PlatformBridge {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("PlatformBridge")
+                .field("tap_running", &self.tap.is_some())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl PlatformBridge {
+        /// Builds the bridge; the tap starts only if a usable key is bound and the permission
+        /// is already granted (nothing is requested here). Always `Some` (the `Option` keeps
+        /// the Windows signature).
+        pub fn start(file: &SettingsFile, wake: MailboxWake) -> Option<Self> {
+            let voice = &file.settings.voice;
+            let (writer, reader) = mailbox(Some(wake));
+            let pending: PendingHubBindings = Arc::new(AtomicU8::new(0));
+            let sink = HubSink::new(voice, writer, pending.clone());
+            let mut b = Self {
+                reader,
+                retry: EngineEventRetry::new(),
+                pending,
+                counters: Arc::new(ReleaseCounters::default()),
+                tap: None,
+                sink: Some(Box::new(sink)),
+                bindings: KeyBindings::from_settings(voice),
+                granted: false,
+                requested: false,
+                last_check: None,
+                failed: false,
+            };
+            b.try_start(Instant::now());
+            Some(b)
+        }
+
+        /// A usable key is bound (a tap is needed at all).
+        fn needed(&self) -> bool {
+            tap_mask(&self.bindings).is_some()
+        }
+
+        /// Starts the tap for the current bindings if needed and permitted (permission
+        /// checked, never requested). `true`: it runs now.
+        fn try_start(&mut self, now: Instant) -> bool {
+            if self.tap.is_some() {
+                return true;
+            }
+            if !self.needed() {
+                return false;
+            }
+            self.last_check = Some(now);
+            self.granted = listen_access();
+            if !self.granted {
+                return false;
+            }
+            let Some(sink) = self.sink.take() else {
+                return false;
+            };
+            match TapHandle::start(self.bindings, sink, self.counters.clone()) {
+                Ok(t) => {
+                    self.tap = Some(t);
+                    true
+                }
+                Err((e, mut sink)) => {
+                    if e == TapError::CreateFailed || e == TapError::Thread {
+                        self.failed = true;
+                        // The registration failed although the permission is there: the
+                        // usual "shortcuts failed" warning (no key code, no details).
+                        tracing::warn!(error = %e, "platform: macOS event tap not started");
+                        sink.event(PlatformEvent::HotkeyRegistration { ok: false }, now);
+                    }
+                    self.sink = Some(sink);
+                    false
+                }
+            }
+        }
+
+        /// Stops the tap (if any) and takes the sink back. `rebind`: held keys are released
+        /// as a rebinding.
+        fn stop_tap(&mut self, rebind: bool) {
+            if let Some(t) = self.tap.take()
+                && let Some(sink) = t.stop(rebind)
+            {
+                self.sink = Some(sink);
+            }
+        }
+
+        /// No tray on the macOS trial.
+        pub const fn tray_active(&self) -> bool {
+            false
+        }
+
+        /// Drains the mailbox (UI thread); see the Windows bridge.
+        pub fn poll(&mut self, session: Option<&SessionHandle>) -> UiActions {
+            hub::drain(&mut self.reader, &mut self.retry, session)
+        }
+
+        /// New hotkey bindings at runtime: the tap is stopped (held keys released, counted as
+        /// `Rebind`) and started again for the new keys if any is usable and the permission
+        /// is granted. `false`: the hotkey path is lost (the sink did not come back).
+        pub fn set_bindings(&mut self, voice: &VoiceSettings) -> bool {
+            hub::store_pending(&self.pending, voice);
+            self.stop_tap(true);
+            self.bindings = KeyBindings::from_settings(voice);
+            self.failed = false;
+            if self.sink.is_none() {
+                return false;
+            }
+            self.try_start(Instant::now());
+            true
+        }
+
+        /// Forced PTT releases per reason (plain counts).
+        pub fn release_counts(&self) -> ReleaseCounts {
+            self.counters.snapshot()
+        }
+
+        /// Rejected engine events wait for another `poll`.
+        pub fn retry_pending(&self) -> bool {
+            self.retry.has_pending()
+        }
+
+        /// No tray on the macOS trial.
+        pub fn sync_tray(&mut self, _status: &StatusView) {}
+
+        /// Push-to-talk can work for `voice`: the tap runs and the PTT key is usable on the
+        /// Mac. Otherwise the session gets the open microphone.
+        pub fn ptt_possible_for(&self, voice: &VoiceSettings) -> bool {
+            self.tap.is_some() && voice.ptt_key.is_some_and(binding_usable)
+        }
+
+        /// Permission state for Settings and the banners (`needed`: a usable key is bound).
+        pub fn permission(&self) -> Option<PermissionInput> {
+            Some(PermissionInput {
+                needed: self.needed(),
+                granted: self.granted || self.tap.is_some(),
+                requested: self.requested,
+                running: self.tap.is_some(),
+            })
+        }
+
+        /// "Ask for permission" (explicit user action, the only place the system request is
+        /// made). Starts the tap at once if it is granted already.
+        pub fn request_permission(&mut self) {
+            if !self.needed() || self.tap.is_some() {
+                return;
+            }
+            self.requested = true;
+            self.granted = request_listen_access();
+            self.try_start(Instant::now());
+        }
+
+        /// Called every UI pass: while a usable key is bound and no tap runs, checks the
+        /// permission every [`PERMISSION_CHECK`] and starts the tap once it is granted.
+        /// `true`: the tap started (push-to-talk may now apply). `next`: when to call again.
+        pub fn maintain(&mut self, now: Instant) -> (bool, Option<Instant>) {
+            if self.tap.is_some() || !self.needed() || self.sink.is_none() || self.failed {
+                return (false, None);
+            }
+            let due = self
+                .last_check
+                .is_none_or(|t| now.saturating_duration_since(t) >= PERMISSION_CHECK);
+            let started = due && self.try_start(now);
+            let next = (!started)
+                .then(|| self.last_check.map(|t| t + PERMISSION_CHECK))
+                .flatten();
+            (started, next)
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::sync::atomic::AtomicU8;
+    use std::sync::{Arc, OnceLock};
+
+    use sv_audio_io::events::DeviceWatcher;
+    use sv_core::engine::EngineEvent;
+    use sv_core::settings::VoiceSettings;
+    use sv_engine::events::{EngineEventRetry, MailboxReader, MailboxWake, mailbox};
+    use sv_engine::session::{SessionHandle, StatusView};
+    use sv_platform::message_window::{
+        PlatformConfig, PlatformHandle, PlatformProxy, ReleaseCounts,
+    };
+    use sv_platform::raw_input::KeyBindings;
+    use sv_platform::settings_store::SettingsFile;
+    use sv_platform::tray::{TrayLabels, TrayState};
+
+    use crate::vm::caps::PermissionInput;
+    use crate::vm::i18n as tx;
+
+    use super::UiActions;
+    use super::hub::{self, HubSink, PendingHubBindings};
+
+    /// Filled once the platform thread runs; the single-instance server posts "show" through
+    /// it (requests before that are dropped: the window is being created and shown anyway).
+    pub type ShowSlot = Arc<OnceLock<PlatformProxy>>;
+
     /// UI-thread side. Dropping it stops the device watcher, then the platform thread (tray
     /// icon removed, hooks/registrations released).
     pub struct PlatformBridge {
@@ -313,11 +564,7 @@ mod win {
             let voice = &file.settings.voice;
             let (writer, reader) = mailbox(Some(wake));
             let pending: PendingHubBindings = Arc::new(AtomicU8::new(0));
-            let sink = HubSink {
-                hub: EventHub::new(HotkeyBindings::from_settings(voice), HubConfig::default()),
-                out: writer,
-                pending: pending.clone(),
-            };
+            let sink = HubSink::new(voice, writer, pending.clone());
             // T019: tray menu texts in the language at launch (the menu is not relabelled
             // when the language is changed later in this run).
             let lang = tx::resolve(file.settings.ui.language, crate::app::os_lang());
@@ -377,44 +624,14 @@ mod win {
         /// ones stay in the bounded retry. Without a session they are dropped (nothing to
         /// reopen; a new session reads the current devices and addresses itself).
         pub fn poll(&mut self, session: Option<&SessionHandle>) -> UiActions {
-            let batch = self.reader.drain();
-            let bluetooth_capture = batch.events.iter().any(|e| {
-                matches!(
-                    e,
-                    EngineEvent::BluetoothEndpoint {
-                        direction: Direction::Capture
-                    }
-                )
-            });
-            match session {
-                Some(h) => {
-                    let mut send = |e: EngineEvent| h.engine_event(e);
-                    self.retry.flush(&mut send);
-                    for ev in batch.events {
-                        self.retry.dispatch(ev, &mut send);
-                    }
-                }
-                None => self.retry = EngineEventRetry::new(),
-            }
-            UiActions {
-                ptt: batch.ptt,
-                mute_toggles: batch.mute_toggles,
-                deafen_toggles: batch.deafen_toggles,
-                show: batch.show,
-                quit: batch.quit,
-                hotkey_status: batch.hotkey_status,
-                bluetooth_capture,
-            }
+            hub::drain(&mut self.reader, &mut self.retry, session)
         }
 
         /// T012: new hotkey bindings at runtime (PTT only if PTT mode is on and a key is
         /// set). Re-registers Raw Input (held keys are released, counted as `Rebind`) and
         /// updates the hub's router. `false`: the platform thread is gone.
         pub fn set_bindings(&mut self, voice: &VoiceSettings) -> bool {
-            self.pending.store(
-                pack_hub(HotkeyBindings::from_settings(voice)),
-                Ordering::Release,
-            );
+            hub::store_pending(&self.pending, voice);
             self.handle
                 .proxy()
                 .set_bindings(KeyBindings::from_settings(voice))
@@ -439,6 +656,31 @@ mod win {
             if self.tray_state != Some(s) && self.handle.proxy().set_tray_state(s) {
                 self.tray_state = Some(s);
             }
+        }
+
+        /// T018: push-to-talk can work whenever the platform thread runs (unchanged).
+        #[allow(clippy::unused_self)]
+        pub const fn ptt_possible_for(&self, _voice: &VoiceSettings) -> bool {
+            true
+        }
+
+        /// T018: no permission on Windows.
+        #[allow(clippy::unused_self)]
+        pub const fn permission(&self) -> Option<PermissionInput> {
+            None
+        }
+
+        /// T018: nothing to ask on Windows.
+        #[allow(clippy::unused_self)]
+        pub const fn request_permission(&mut self) {}
+
+        /// T018: nothing to maintain on Windows.
+        #[allow(clippy::unused_self)]
+        pub const fn maintain(
+            &mut self,
+            _now: std::time::Instant,
+        ) -> (bool, Option<std::time::Instant>) {
+            (false, None)
         }
     }
 }
