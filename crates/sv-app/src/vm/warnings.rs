@@ -5,9 +5,9 @@ use sv_engine::events::HotkeyStatus;
 use sv_engine::session::{AddressInputError, OwnCodeWarning};
 
 use super::i18n::{
-    ADDRESS_FIX_INVALID, ADDRESS_FIX_UNUSABLE, BLUETOOTH, ELEVATED_PTT, HOTKEYS_FAILED,
-    NS_FALLBACK, OWN_CODE_LAN_ONLY, PORT_FALLBACK, PTT_NOT_IN_MAC_TRIAL, PTT_UNAVAILABLE,
-    SAVE_FAILED, STUN_FAILED, Text,
+    ADDRESS_FIX_INVALID, ADDRESS_FIX_UNUSABLE, BLUETOOTH, ELEVATED_PTT, NS_FALLBACK,
+    OWN_CODE_LAN_ONLY, PORT_FALLBACK, PTT_NEEDS_PERMISSION, PTT_UNAVAILABLE, SAVE_FAILED,
+    STUN_FAILED, Text,
 };
 
 /// T017 follow-up LOW-2: the banner text for an internet address from Settings → Advanced
@@ -53,12 +53,14 @@ pub struct WarnInput {
     pub save_failed: bool,
     /// The settings ask for push-to-talk (enabled and a key bound).
     pub ptt_configured: bool,
-    /// The hotkey/platform thread is running (push-to-talk can work at all).
+    /// The hotkey/platform thread is running (push-to-talk can work at all; on the macOS
+    /// trial: the event tap runs).
     pub hotkeys_running: bool,
     /// Noise reduction fell back during this call (deadline guard).
     pub ns_fallback: bool,
-    /// This build does not offer push-to-talk at all (macOS trial, `vm::caps`).
-    pub ptt_not_offered: bool,
+    /// T018: push-to-talk waits for the macOS "Input Monitoring" permission (macOS trial only;
+    /// always `false` on Windows).
+    pub ptt_needs_permission: bool,
     /// T016-A: warning about my current invite/response code (engine, while the code is in use).
     pub own_code: Option<OwnCodeWarning>,
     /// T016-A: the fixed port could not be used this run.
@@ -75,8 +77,8 @@ pub fn active(i: &WarnInput) -> Vec<Text> {
     // The microphone is open although the user chose push-to-talk: as important as a lost
     // device (privacy), so right after it.
     if i.ptt_configured && !i.hotkeys_running {
-        out.push(if i.ptt_not_offered {
-            PTT_NOT_IN_MAC_TRIAL
+        out.push(if i.ptt_needs_permission {
+            PTT_NEEDS_PERMISSION
         } else {
             PTT_UNAVAILABLE
         });
@@ -89,7 +91,8 @@ pub fn active(i: &WarnInput) -> Vec<Text> {
         out.push(PORT_FALLBACK);
     }
     if i.any_hotkey && i.hotkey.registration_failed {
-        out.push(HOTKEYS_FAILED);
+        // Windows text unchanged; the macOS trial names no Windows reason (`vm::caps`).
+        out.push(super::caps::hotkeys_failed_text(super::caps::CURRENT));
     }
     if i.ptt_mode && i.hotkey.elevated_foreground {
         out.push(ELEVATED_PTT);
@@ -139,10 +142,14 @@ mod tests {
     use super::*;
     use crate::vm::i18n::{
         DIAG_PORT_MAPPED_DIFFERS, HELP_ELEVATED_GAME, HELP_FIREWALL, HELP_SMART_APP_CONTROL,
+        HOTKEYS_FAILED_MAC,
     };
 
     /// The lost-device text this build shows (Windows text on Windows/Linux, `vm::caps`).
     const LOST: Text = super::super::caps::audio_lost_text(super::super::caps::CURRENT);
+    /// The shortcut-failure text this build shows (Windows text on Windows/Linux).
+    const HOTKEYS_FAILED: Text =
+        super::super::caps::hotkeys_failed_text(super::super::caps::CURRENT);
 
     #[test]
     fn warnings_follow_state_only() {
@@ -195,27 +202,45 @@ mod tests {
         assert!(PTT_UNAVAILABLE.en.contains("always on"));
     }
 
-    /// T015-B: on the macOS trial a settings file asking for push-to-talk shows the "open
-    /// microphone" banner with the trial wording (never the "restart" advice).
+    /// T018: on the macOS trial, push-to-talk waiting for the "Input Monitoring" permission
+    /// shows the "open microphone" banner saying where to give it (never the "restart" advice).
     #[test]
-    fn ptt_in_settings_on_mac_trial_is_an_open_mic_banner() {
+    fn ptt_waiting_for_mac_permission_is_an_open_mic_banner() {
         let mut i = WarnInput {
             ptt_configured: true,
             hotkeys_running: false,
-            ptt_not_offered: true,
+            ptt_needs_permission: true,
             ..WarnInput::default()
         };
-        assert_eq!(active(&i), [PTT_NOT_IN_MAC_TRIAL]);
-        assert!(PTT_NOT_IN_MAC_TRIAL.tr.contains("sürekli açık"));
-        assert!(PTT_NOT_IN_MAC_TRIAL.en.contains("always on"));
-        assert!(!PTT_NOT_IN_MAC_TRIAL.tr.contains("Windows"));
+        assert_eq!(active(&i), [PTT_NEEDS_PERMISSION]);
+        assert!(PTT_NEEDS_PERMISSION.tr.contains("sürekli açık"));
+        assert!(PTT_NEEDS_PERMISSION.en.contains("always on"));
+        assert!(
+            PTT_NEEDS_PERMISSION
+                .tr
+                .contains("Ayarlar → Bas-konuş ve kısayollar")
+        );
+        assert!(
+            PTT_NEEDS_PERMISSION
+                .en
+                .contains("Settings → Push-to-talk and shortcuts")
+        );
+        assert!(!PTT_NEEDS_PERMISSION.tr.contains("Windows"));
+        assert!(!PTT_NEEDS_PERMISSION.en.contains("Windows"));
+        // The permission was given and the tap runs: nothing to say.
+        i.hotkeys_running = true;
+        assert!(active(&i).is_empty());
         // Open-mic mode chosen: nothing to say.
+        i.hotkeys_running = false;
         i.ptt_configured = false;
         assert!(active(&i).is_empty());
-        // Windows wording unchanged when PTT is offered.
+        // Windows wording unchanged when no permission is involved.
         i.ptt_configured = true;
-        i.ptt_not_offered = false;
+        i.ptt_needs_permission = false;
         assert_eq!(active(&i), [PTT_UNAVAILABLE]);
+        // The Mac shortcut-failure text names no Windows reason.
+        assert!(!HOTKEYS_FAILED_MAC.tr.contains("Windows"));
+        assert!(HOTKEYS_FAILED_MAC.tr.contains("kapatıp yeniden aç"));
     }
 
     /// T012-E: the noise-reduction fallback is a visible warning while it applies (this
@@ -253,8 +278,6 @@ mod tests {
         assert!(!t.update(true, 4, false));
     }
 
-    /// T016-A: the connection warnings follow engine/app state only, in a fixed order, and
-    /// never contain an address or a port number.
     /// LOW-2: every address input error is told with where to fix it.
     #[test]
     fn address_input_errors_name_the_place() {
@@ -272,11 +295,17 @@ mod tests {
             ADDRESS_FIX_INVALID
         );
         assert_eq!(
+            address_input_text(AddressInputError::Unusable),
+            ADDRESS_FIX_UNUSABLE
+        );
+        assert_eq!(
             address_input_text(AddressInputError::PortZero),
             ADDRESS_FIX_UNUSABLE
         );
     }
 
+    /// T016-A: the connection warnings follow engine/app state only, in a fixed order, and
+    /// never contain an address or a port number.
     #[test]
     fn connection_warnings() {
         let mut i = WarnInput {

@@ -6,6 +6,7 @@
 pub mod alert;
 pub mod autostart;
 pub mod ll_hook;
+pub mod mac_tap;
 pub mod message_window;
 pub mod network;
 pub mod power;

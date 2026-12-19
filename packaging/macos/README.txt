@@ -73,6 +73,14 @@ change these settings; the decision is yours.
     refuse, the pairing is not remembered.
   - If the firewall is on, it may ask for permission for incoming connections:
     "Allow".
+  - Input Monitoring (needed only if you set a push-to-talk or shortcut key):
+    press the "Ask for permission" button in Settings → "Push-to-talk and
+    shortcuts". If macOS opens a window, allow SefaVoice; if it does not, turn
+    SefaVoice on in System Settings → Privacy & Security → Input Monitoring.
+    Then quit SefaVoice and open it again. SefaVoice only looks at the keys you
+    set; it does not read what you type and records no key. Until the
+    permission is given, push-to-talk does not work and your microphone stays
+    always on; use the "Mute microphone" button when you are not talking.
 
 Because this trial version is unsigned, these questions may come again WITH
 EVERY NEW VERSION. This is expected.
@@ -80,16 +88,19 @@ EVERY NEW VERSION. This is expected.
 
 4. Not in the Mac trial version
 -------------------------------
-  - Push-to-talk and shortcut keys (on the Mac they need a separate permission).
   - Menu bar / tray icon and hiding the window: closing the window quits the
     program.
   - Starting automatically at login.
   - Sleep / network change notifications.
 In their place the program shows a one-line note that says what is missing
 (for example "The Mac trial has no tray icon; closing the window quits the
-app."). Even if push-to-talk is on in your settings file, on the Mac your
-microphone is ALWAYS ON; use the "Mute microphone" button when you are not
-talking.
+app.").
+
+Push-to-talk and shortcut keys ARE in this version, but they need macOS's
+"Input Monitoring" permission (section 3). On the Mac, Caps Lock, Num Lock,
+Scroll Lock, Insert, F21–F24 and the Command (⌘) key cannot be set. While a
+password field is open in another app, macOS may not show the keys to
+SefaVoice; push-to-talk and the shortcuts may not work then (UNVERIFIED).
 
 
 5. If the program opens but the window looks empty or broken

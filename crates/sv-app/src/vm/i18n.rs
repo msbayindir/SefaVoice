@@ -906,6 +906,29 @@ button.",
 );
 /// Windows key.
 pub const REFUSE_WIN: Text = t("Windows tuşu atanamaz.", "The Windows key cannot be used.");
+/// macOS (T018): layout-dependent or unknown key, with the Mac key names.
+pub const REFUSE_KEY_MAC: Text = t(
+    "Bu tuş atanamaz. Bir harf, rakam, F tuşu, Control/Shift/Option ya da fare yan tuşu dene.",
+    "This key cannot be used. Try a letter, a digit, an F key, Control/Shift/Option or a mouse \
+side button.",
+);
+/// macOS (T018): the Command key.
+pub const REFUSE_CMD: Text = t(
+    "Command (⌘) tuşu atanamaz.",
+    "The Command (⌘) key cannot be used.",
+);
+/// macOS (T018): a locking key (Caps Lock, Num Lock, Scroll Lock).
+pub const REFUSE_MAC_LOCK: Text = t(
+    "Caps Lock gibi kilitlenen tuşlar Mac'te bırakıldığını bildirmez; atanamaz. Başka bir tuş \
+dene.",
+    "Locking keys like Caps Lock do not report their release on the Mac; they cannot be used. \
+Try another key.",
+);
+/// macOS (T018): a key a Mac keyboard does not have (Insert, F21–F24).
+pub const REFUSE_MAC_MISSING: Text = t(
+    "Bu tuş Mac klavyesinde yok; atanamaz. Başka bir tuş dene.",
+    "This key does not exist on a Mac keyboard; it cannot be used. Try another key.",
+);
 /// The key was taken from another slot.
 pub const MOVED_FROM_OTHER: Text = t(
     "Bu tuş başka bir kısayolda kullanılıyordu; oradan kaldırıldı.",
@@ -953,6 +976,10 @@ pub const KEY_RCTRL: Text = t("Sağ Ctrl", "Right Ctrl");
 pub const KEY_LALT: Text = t("Sol Alt", "Left Alt");
 /// Key name.
 pub const KEY_RALT: Text = t("Sağ Alt (AltGr)", "Right Alt (AltGr)");
+/// Key name on the Mac (T018).
+pub const KEY_LOPTION: Text = t("Sol Option", "Left Option");
+/// Key name on the Mac (T018).
+pub const KEY_ROPTION: Text = t("Sağ Option", "Right Option");
 /// Key name of any other key (`{code}`: two hex digits).
 pub const KEY_OTHER: Text = t("Tuş 0x{code}", "Key 0x{code}");
 
@@ -1186,11 +1213,6 @@ pub const QUALITY_FAIR: Text = t("Orta", "Fair");
 pub const QUALITY_POOR: Text = t("Zayıf", "Poor");
 /// Nothing measured yet.
 pub const QUALITY_MEASURING: Text = t("ölçülüyor…", "measuring…");
-/// macOS trial: one line instead of disabled push-to-talk/shortcut controls.
-pub const MAC_NO_HOTKEYS: Text = t(
-    "Bas-konuş ve kısayol tuşları Mac deneme sürümünde yok.",
-    "The Mac trial has no push-to-talk or shortcut keys.",
-);
 /// macOS trial: one line instead of disabled tray controls.
 pub const MAC_NO_TRAY: Text = t(
     "Tepsi simgesi Mac deneme sürümünde yok; pencereyi kapatınca uygulama kapanır.",
@@ -1299,11 +1321,70 @@ remembered.",
 );
 /// macOS help: what the trial does not have.
 pub const HELP_MAC_TRIAL: Text = t(
-    "Mac deneme sürümünde bas-konuş ve kısayol tuşları, menü \
-çubuğu/tepsi simgesi ve oturum açılınca başlatma yoktur. Pencereyi kapatınca uygulama \
-kapanır.",
-    "The Mac trial has no push-to-talk or shortcut keys, no menu bar/tray icon and no start at \
-login. Closing the window quits the app.",
+    "Mac deneme sürümünde menü çubuğu/tepsi simgesi ve oturum açılınca başlatma yoktur. \
+Pencereyi kapatınca uygulama kapanır.",
+    "The Mac trial has no menu bar/tray icon and no start at login. Closing the window quits the \
+app.",
+);
+/// macOS help (T018): push-to-talk needs Input Monitoring.
+pub const HELP_MAC_INPUT_MONITORING: Text = t(
+    "Bas-konuş ya da kısayollar çalışmıyorsa: Sistem Ayarları → Gizlilik ve Güvenlik → Girdi \
+İzleme'de SefaVoice'un açık olduğunu kontrol et, sonra uygulamayı kapatıp yeniden aç. Yeni bir \
+sürüm kurunca izni yeniden vermen gerekebilir. SefaVoice yalnız atadığın tuşlara bakar; \
+yazdıklarını okumaz ve hiçbir tuşu kaydetmez.",
+    "If push-to-talk or the shortcuts do not work: check that SefaVoice is turned on under \
+System Settings → Privacy & Security → Input Monitoring, then quit the app and open it again. \
+After installing a new version you may need to give the permission again. SefaVoice only looks \
+at the keys you set; it does not read what you type and records no key.",
+);
+/// macOS (T018), Settings → Shortcuts: permission granted and the shortcuts run.
+pub const PERM_OK: Text = t(
+    "macOS \"Girdi İzleme\" izni var: kısayollar başka bir uygulama öndeyken de çalışır.",
+    "macOS \"Input Monitoring\" permission is on: the shortcuts also work while another app is \
+in front.",
+);
+/// macOS (T018): permission needed (nothing has been asked yet).
+pub const PERM_NEEDED: Text = t(
+    "İzin gerekli: kısayolların başka bir uygulama öndeyken de çalışması için macOS'un \
+\"Girdi İzleme\" iznini vermen gerekiyor. İzin verilene kadar kısayollar çalışmaz ve \
+mikrofonun açık kalır. SefaVoice yalnız atadığın tuşlara bakar; yazdıklarını okumaz.",
+    "Permission needed: for the shortcuts to work while another app is in front, macOS needs \
+your \"Input Monitoring\" permission. Until then the shortcuts do not work and your microphone \
+stays on. SefaVoice only looks at the keys you set; it does not read what you type.",
+);
+/// macOS (T018): the button that asks macOS for the permission.
+pub const PERM_ASK: Text = t("İzin iste", "Ask for permission");
+/// macOS (T018): asked in this run, still not granted (granted-but-needs-restart and denied
+/// both covered; which applies is UNVERIFIED).
+pub const PERM_REQUESTED: Text = t(
+    "macOS bir izin penceresi açtıysa SefaVoice'a izin ver, sonra uygulamayı kapatıp yeniden \
+aç. Pencere açılmadıysa ya da daha önce reddettiysen: Sistem Ayarları → Gizlilik ve Güvenlik → \
+Girdi İzleme'de SefaVoice'u aç, sonra uygulamayı kapatıp yeniden aç.",
+    "If macOS opened a permission window, allow SefaVoice, then quit the app and open it again. \
+If no window opened or you refused before: turn SefaVoice on under System Settings → Privacy & \
+Security → Input Monitoring, then quit the app and open it again.",
+);
+/// macOS (T018): the permission looks granted but the shortcuts did not start.
+pub const PERM_NOT_RUNNING: Text = t(
+    "İzin verilmiş görünüyor ama kısayollar başlamadı. Uygulamayı kapatıp yeniden aç.",
+    "The permission looks granted but the shortcuts did not start. Quit the app and open it \
+again.",
+);
+/// macOS (T018): unsigned trial — the permission may be needed again after an update.
+pub const PERM_NEW_BUILD: Text = t(
+    "Bu deneme sürümü imzasız olduğu için her yeni sürümde bu izni yeniden vermen gerekebilir.",
+    "Because this trial is unsigned, you may need to give this permission again with every new \
+version.",
+);
+/// macOS (T018): a key stored in the settings that a Mac keyboard does not have.
+pub const KEY_NOT_ON_MAC: Text = t(
+    "Bu tuş Mac'te çalışmaz; başka bir tuş ata.",
+    "This key does not work on the Mac; set another key.",
+);
+/// macOS (T018): diagnostics — the permission is missing.
+pub const HK_NO_PERMISSION: Text = t(
+    "macOS izni yok (Girdi İzleme)",
+    "no macOS permission (Input Monitoring)",
 );
 /// macOS (T015 fix 2, L2): an audio stream ended by itself; no automatic reopening promised.
 pub const AUDIO_STREAM_LOST_MAC: Text = t(
@@ -1338,12 +1419,21 @@ pub const PTT_UNAVAILABLE: Text = t(
     "Push-to-talk is not working; your microphone is always on. Try restarting the app; if \
 that does not help, use the \"Mute microphone\" button.",
 );
-/// macOS trial (T015-B): the settings ask for push-to-talk, which the trial does not offer.
-pub const PTT_NOT_IN_MAC_TRIAL: Text = t(
-    "Bas-konuş Mac deneme sürümünde yok; mikrofonun sürekli açık. Konuşmadığında \"Mikrofonu \
-kapat\" düğmesini kullan.",
-    "The Mac trial has no push-to-talk; your microphone is always on. Use the \"Mute \
-microphone\" button when you are not talking.",
+/// macOS (T018): push-to-talk is set but the Input Monitoring permission is missing, so the
+/// microphone stays open.
+pub const PTT_NEEDS_PERMISSION: Text = t(
+    "Bas-konuş için macOS izni gerekiyor; izin verilene kadar mikrofonun sürekli açık. İzni \
+Ayarlar → Bas-konuş ve kısayollar bölümünden ver; o zamana kadar konuşmadığında \"Mikrofonu kapat\" düğmesini kullan.",
+    "Push-to-talk needs a macOS permission; until it is given, your microphone is always on. \
+Give it in Settings → Push-to-talk and shortcuts; until then, use the \"Mute microphone\" button when you are not \
+talking.",
+);
+/// macOS (T018): the event tap could not be created (no "Windows" in the text).
+pub const HOTKEYS_FAILED_MAC: Text = t(
+    "Kısayol tuşları başlatılamadı; bas-konuş ve kısayollar şu an çalışmıyor. Uygulamayı kapatıp \
+yeniden aç.",
+    "The shortcut keys could not be started; push-to-talk and shortcuts do not work right now. \
+Quit the app and open it again.",
 );
 /// PTT with an elevated foreground program.
 pub const ELEVATED_PTT: Text = t(
@@ -2239,6 +2329,10 @@ pub const ALL: &[Text] = &[
     REFUSE_LEFT_RIGHT,
     REFUSE_KEY,
     REFUSE_WIN,
+    REFUSE_KEY_MAC,
+    REFUSE_CMD,
+    REFUSE_MAC_LOCK,
+    REFUSE_MAC_MISSING,
     MOVED_FROM_OTHER,
     PTT_NEEDS_KEY,
     KEY_TIMEOUT,
@@ -2258,6 +2352,8 @@ pub const ALL: &[Text] = &[
     KEY_RCTRL,
     KEY_LALT,
     KEY_RALT,
+    KEY_LOPTION,
+    KEY_ROPTION,
     KEY_OTHER,
     STATE_IDLE,
     STATE_LISTENING,
@@ -2316,7 +2412,6 @@ pub const ALL: &[Text] = &[
     QUALITY_FAIR,
     QUALITY_POOR,
     QUALITY_MEASURING,
-    MAC_NO_HOTKEYS,
     MAC_NO_TRAY,
     MAC_NO_AUTOSTART,
     BUSY,
@@ -2335,11 +2430,21 @@ pub const ALL: &[Text] = &[
     HELP_MAC_PERMISSIONS,
     HELP_MAC_KEYCHAIN,
     HELP_MAC_TRIAL,
+    HELP_MAC_INPUT_MONITORING,
+    PERM_OK,
+    PERM_NEEDED,
+    PERM_ASK,
+    PERM_REQUESTED,
+    PERM_NOT_RUNNING,
+    PERM_NEW_BUILD,
+    KEY_NOT_ON_MAC,
+    HK_NO_PERMISSION,
     AUDIO_STREAM_LOST_MAC,
     BLUETOOTH,
     HOTKEYS_FAILED,
     PTT_UNAVAILABLE,
-    PTT_NOT_IN_MAC_TRIAL,
+    PTT_NEEDS_PERMISSION,
+    HOTKEYS_FAILED_MAC,
     ELEVATED_PTT,
     AUDIO_STREAM_LOST,
     NS_FALLBACK,
@@ -3197,6 +3302,7 @@ mod tests {
         "Caps Lock",
         "Num Lock",
         "Scroll Lock",
+        "Option",
     ];
 
     /// T019-D6: the `vm` modules (except this table) show no literal word either.
@@ -3291,31 +3397,67 @@ mod tests {
         assert!(d.split(|c: char| !c.is_alphanumeric()).any(|w| w == "IP"));
     }
 
-    /// User decision 2026-12-19 ("hepsi sen olsun"): plural phrases that address both siblings
-    /// together stay plural. Removed before the "siz" scan.
-    const SIZ_ALLOWED_PHRASES: &[&str] = &[
-        "ikiniz de basın",
-        "İkiniz de \"Ara\"ya basın",
-        "ikiniz de Ara'ya basın",
-        "İkiniz de güncel sürümü kullanın",
+    /// The engine's version-mismatch text (a row of [`ENGINE`] keyed by its own Turkish text).
+    const ENGINE_VERSION_MISMATCH: &str =
+        "İki uygulamanın sürümü uyumsuz. İkiniz de güncel sürümü kullanın.";
+
+    /// User decision 2026-12-19 ("hepsi sen olsun"): plural words and phrases that address both
+    /// siblings together (or quote macOS verbatim) stay plural — each only in the texts listed
+    /// with it (by their Turkish text). A phrase (with a space) is removed before the scan; a
+    /// word is skipped. Anywhere else the same word is reported.
+    const SIZ_ALLOWED: &[(&str, &[&str])] = &[
+        ("ikiniz de basın", &[NEW_INVITE_GUIDE_PAIRED.tr]),
+        ("İkiniz de \"Ara\"ya basın", &[STORED_ADDRESS_NO.tr]),
+        ("ikiniz de Ara'ya basın", &[IDLE_BOTH_PRESS.tr]),
+        (
+            "İkiniz de güncel sürümü kullanın",
+            &[ENGINE_VERSION_MISMATCH],
+        ),
+        ("ikiniz", &[STORED_ADDRESS_YES.tr]),
+        ("basabilirsiniz", &[STORED_ADDRESS_YES.tr]),
+        ("ikinizin", &[STANDBY_EXPLAIN.tr, STANDBY_EXPLAIN_MAC.tr]),
+        ("biriniz", &[STORED_ADDRESS_NO.tr, PAIR_HINT.tr]),
+        ("yaparsınız", &[PAIR_HINT.tr]),
+        ("misiniz", &[PLACE_QUESTION.tr]),
+        (
+            "evdeyseniz",
+            &[
+                et::PEER_INVITE_LAN_ONLY,
+                et::RESPONSE_LAN_ONLY,
+                PEER_INVITE_LAN_ONLY_MAC.tr,
+                RESPONSE_LAN_ONLY_MAC.tr,
+            ],
+        ),
+        (
+            "evlerdeyseniz",
+            &[
+                INTERNET_ADDR_HINT.tr,
+                CONSENT_BODY.tr,
+                CONSENT_BODY_MAC.tr,
+                OWN_CODE_LAN_ONLY.tr,
+                STUN_FAILED.tr,
+                et::PEER_INVITE_LAN_ONLY_WAIT,
+                et::PEER_INVITE_LAN_ONLY,
+                et::ADDRESS_CODE_LAN_ONLY,
+                et::RESPONSE_LAN_ONLY,
+                PEER_INVITE_LAN_ONLY_MAC.tr,
+                RESPONSE_LAN_ONLY_MAC.tr,
+            ],
+        ),
+        // macOS's own Local Network dialog, quoted verbatim.
+        ("ağınızdaki", &[MAC_FIRST_USE_NOTE.tr]),
     ];
 
-    /// Words that look like "siz" but are not addressed to the user alone: both siblings
-    /// ("ikiniz", "biriniz", "ayrı evlerdeyseniz", "misiniz", "yaparsınız", "basabilirsiniz")
-    /// and macOS's own dialog text quoted verbatim ("yerel ağınızdaki aygıtları").
-    const SIZ_ALLOWED_WORDS: &[&str] = &[
-        "ikiniz",
-        "ikinizin",
-        "biriniz",
-        "evdeyseniz",
-        "evlerdeyseniz",
-        "misiniz",
-        "yaparsınız",
-        "basabilirsiniz",
-        "ağınızdaki",
+    /// Operating-system dialog texts the read-me files quote verbatim (plural there).
+    const PACKAGING_DIALOG_QUOTES: &[&str] = &[
+        "kişisel bilgisayarınızı korudu",
+        "PowerShell penceresini burada açın",
+        "yerel ağınızdaki aygıtları",
+        "anahtar zincirinizdeki",
     ];
 
-    /// Plural/polite imperatives that have no "-iniz" ending.
+    /// Plural/polite imperatives after a consonant (their ending "-ın/-in/-un/-ün" is also
+    /// the singular possessive, e.g. "kodun", so they are listed one by one).
     const SIZ_IMPERATIVES: &[&str] = &[
         "edin",
         "olun",
@@ -3340,87 +3482,191 @@ mod tests {
         "bırakın",
         "paylaşın",
         "konuşun",
-        "deneyin",
-        "isteyin",
-        "söyleyin",
-        "bekleyin",
-        "kopyalayın",
-        "atayın",
-        "işaretleyin",
-        "bağlayın",
-        "arayın",
-        "okuyun",
+        "kaydırın",
+        "kapatmayın",
     ];
+
+    /// Words that end like a plural imperative after a vowel ("-yın/-yin/-yun/-yün", e.g.
+    /// "deneyin", "okuyun", "yapmayın", "beklemeyin") but are not one.
+    const NOT_PLURAL_IMPERATIVES: &[&str] = &["oyun", "onayın", "neyin", "yayın"];
 
     /// Turkish lower case without the dotted-İ combining mark.
     fn tr_lower(w: &str) -> String {
         w.replace('İ', "i").replace('I', "ı").to_lowercase()
     }
 
-    /// Words of `tr` that address the user as "siz".
+    /// A plural/polite imperative: listed, or a vowel stem + "-(y)In" (incl. the negative
+    /// "-mayın/-meyin"), except the listed look-alikes.
+    fn plural_imperative(w: &str) -> bool {
+        SIZ_IMPERATIVES.contains(&w)
+            || (w.chars().count() >= 4
+                && ["yın", "yin", "yun", "yün"].iter().any(|e| w.ends_with(e))
+                && !NOT_PLURAL_IMPERATIVES.contains(&w))
+    }
+
+    /// Words of `tr` that address the user as "siz", with no exception.
     fn siz_markers(tr: &str) -> Vec<String> {
+        siz_markers_except(tr, &[])
+    }
+
+    /// Words of `tr` that address the user as "siz"; `allowed` phrases are removed first and
+    /// `allowed` words skipped.
+    fn siz_markers_except(tr: &str, allowed: &[&str]) -> Vec<String> {
         let mut t = tr.to_owned();
-        for p in SIZ_ALLOWED_PHRASES {
+        for p in allowed.iter().filter(|p| p.contains(' ')) {
             t = t.replace(p, " ");
         }
         t.split(|c: char| !c.is_alphabetic())
             .map(tr_lower)
-            .filter(|w| !SIZ_ALLOWED_WORDS.contains(&w.as_str()))
+            .filter(|w| !allowed.contains(&w.as_str()))
             .filter(|w| {
                 ["siz", "sizi", "size", "sizin", "sizde", "sizden"].contains(&w.as_str())
                     || ["ınız", "iniz", "unuz", "ünüz", "seniz", "sanız"]
                         .iter()
                         .any(|m| w.contains(m))
-                    || SIZ_IMPERATIVES.contains(&w.as_str())
+                    || plural_imperative(w)
             })
             .collect()
     }
 
+    /// The [`SIZ_ALLOWED`] entries that belong to the text `tr`.
+    fn siz_allowed_for(tr: &str) -> Vec<&'static str> {
+        SIZ_ALLOWED
+            .iter()
+            .filter(|(_, owners)| owners.contains(&tr))
+            .map(|(w, _)| *w)
+            .collect()
+    }
+
     /// Every Turkish text of the window (this table and every engine text it shows) says
-    /// "sen" (user decision 2026-12-19); plurals that address both siblings are listed above.
+    /// "sen" (user decision 2026-12-19); plurals that address both siblings are listed above,
+    /// each with the texts it belongs to.
     #[test]
     fn turkish_texts_address_the_user_as_sen() {
         let mut found = Vec::new();
-        let texts = ALL
+        let texts: Vec<&Text> = ALL
             .iter()
             .chain(ENGINE.iter().map(|r| &r.text))
-            .chain(ENGINE.iter().filter_map(|r| r.mac.as_ref()));
-        for x in texts {
-            for w in siz_markers(x.tr) {
+            .chain(ENGINE.iter().filter_map(|r| r.mac.as_ref()))
+            .collect();
+        for x in &texts {
+            for w in siz_markers_except(x.tr, &siz_allowed_for(x.tr)) {
                 found.push(format!("{w}: {}", x.tr));
             }
         }
         assert!(found.is_empty(), "{found:#?}");
         // Every engine text is checked (the keys are the engine's own strings).
         for m in sv_engine::session::text::ALL {
-            assert!(siz_markers(m).is_empty(), "{m}");
+            assert!(siz_markers_except(m, &siz_allowed_for(m)).is_empty(), "{m}");
         }
-        // The detector itself.
+        // The detector itself: front and back vowels, consonant and vowel stems, negative.
         assert_eq!(
             siz_markers("Yeni bir davet isteyin. Kardeşinize gönderin; İzni reddettiyseniz."),
             ["isteyin", "kardeşinize", "gönderin", "reddettiyseniz"]
         );
-        assert!(siz_markers("Yeni bir davet iste. Kardeşine gönder; için izin, oyun.").is_empty());
-        assert!(siz_markers("İkiniz de \"Ara\"ya basın. Ayrı evlerdeyseniz.").is_empty());
+        assert_eq!(
+            siz_markers("Kodu okuyun, sonra yapmayın; beklemeyin, uygulamayı kapatmayın."),
+            ["okuyun", "yapmayın", "beklemeyin", "kapatmayın"]
+        );
+        assert!(
+            siz_markers("Yeni bir davet iste. Kardeşine gönder; için izin, oyun, kodun.")
+                .is_empty()
+        );
         assert_eq!(siz_markers("Siz arayın."), ["siz", "arayın"]);
-        // Every allow-list entry is still needed (keeps the lists short).
-        let all_tr: Vec<&str> = ALL
+        // An exception holds only in its own text.
+        assert_eq!(
+            siz_markers("İkiniz de \"Ara\"ya basın. Ayrı evlerdeyseniz."),
+            ["ikiniz", "basın", "evlerdeyseniz"]
+        );
+        assert!(siz_allowed_for("Ayrı evlerdeyseniz.").is_empty());
+        assert!(!siz_markers(STORED_ADDRESS_NO.tr).is_empty());
+        // Every exception is still needed, in every text it names, and every look-alike is
+        // still met (keeps the lists short).
+        for (w, owners) in SIZ_ALLOWED {
+            assert!(!owners.is_empty(), "{w:?}");
+            for o in *owners {
+                assert!(
+                    texts.iter().any(|x| x.tr == *o),
+                    "{w:?}: not a shown text: {o}"
+                );
+                let without = siz_markers_except(
+                    o,
+                    &siz_allowed_for(o)
+                        .into_iter()
+                        .filter(|a| a != w)
+                        .collect::<Vec<_>>(),
+                );
+                assert!(!without.is_empty(), "unneeded exception {w:?} in {o}");
+            }
+        }
+        let readmes = packaging_readmes();
+        let words: Vec<String> = texts
             .iter()
-            .chain(ENGINE.iter().map(|r| &r.text))
-            .chain(ENGINE.iter().filter_map(|r| r.mac.as_ref()))
             .map(|x| x.tr)
+            .chain(readmes.iter().map(|(_, t)| t.as_str()))
+            .flat_map(|t| t.split(|c: char| !c.is_alphabetic()).map(tr_lower))
             .collect();
-        for p in SIZ_ALLOWED_PHRASES {
-            assert!(all_tr.iter().any(|t| t.contains(p)), "unused phrase {p:?}");
+        for w in NOT_PLURAL_IMPERATIVES {
+            assert!(words.iter().any(|x| x == w), "unused look-alike {w:?}");
         }
-        for w in SIZ_ALLOWED_WORDS {
+    }
+
+    /// The Turkish read-me files (the English ones are `README.txt`), with the BOM removed and
+    /// all white space (CRLF, line breaks, indentation) folded into single spaces.
+    fn packaging_readmes() -> [(&'static str, String); 2] {
+        let fold = |s: &str| {
+            s.trim_start_matches('\u{feff}')
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        [
+            (
+                "packaging/BENIOKU.txt",
+                fold(include_str!("../../../../packaging/BENIOKU.txt")),
+            ),
+            (
+                "packaging/macos/BENIOKU.txt",
+                fold(include_str!("../../../../packaging/macos/BENIOKU.txt")),
+            ),
+        ]
+    }
+
+    /// T017-D11: the Turkish read-me files say "sen" too; only the operating system's own
+    /// dialog texts they quote verbatim are plural.
+    #[test]
+    fn packaging_readmes_address_the_user_as_sen() {
+        let readmes = packaging_readmes();
+        let mut found = Vec::new();
+        for (name, text) in &readmes {
+            assert!(text.len() > 1000, "{name}");
+            let mut t = text.clone();
+            for q in PACKAGING_DIALOG_QUOTES {
+                t = t.replace(q, " ");
+            }
+            for w in siz_markers(&t) {
+                found.push(format!("{name}: {w}"));
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        // Every quotation is still in a read-me file (and is plural, so it is needed).
+        for q in PACKAGING_DIALOG_QUOTES {
             assert!(
-                all_tr.iter().any(|t| t
-                    .split(|c: char| !c.is_alphabetic())
-                    .any(|x| tr_lower(x) == *w)),
-                "unused word {w:?}"
+                readmes.iter().any(|(_, t)| t.contains(q)),
+                "unused quote {q:?}"
             );
+            assert!(!siz_markers(q).is_empty(), "unneeded quote {q:?}");
         }
+        // BOM/CRLF do not change the result.
+        let raw = include_str!("../../../../packaging/BENIOKU.txt");
+        assert!(raw.starts_with('\u{feff}'));
+        let folded = crlf(raw.trim_start_matches('\u{feff}'))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(folded, readmes[0].1);
+        // T017-D10: the plural "kaydırın" is gone from the macOS read-me.
+        assert!(readmes[1].1.contains("Aşağı kaydır;"));
     }
 
     /// A technical word (network jargon) in `s`.
@@ -3537,6 +3783,79 @@ mod tests {
         for needle in ["address_input_error_text", "INTERNAL_ADDRESS_WARNING"] {
             assert_eq!(ui.matches(needle).count(), 1, "{needle}");
             assert!(ui[from..to].contains(needle), "{needle}");
+        }
+        // T017-D13: the other three come only from `address_input_error_text` (the one call
+        // above, inside `fn addresses`); neither app.rs nor ui.rs names them directly.
+        let ident = |src: &str, n: &str| {
+            src.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|w| w == n)
+        };
+        let ui_code = non_test_part(&ui);
+        for n in ["ADDRESS_INVALID", "ADDRESS_UNUSABLE", "ADDRESS_PORT_ZERO"] {
+            assert!(!ident(&app, n), "app.rs names {n}");
+            assert!(!ident(&ui_code, n), "ui.rs names {n}");
+        }
+        for e in [
+            sv_engine::session::AddressInputError::Invalid,
+            sv_engine::session::AddressInputError::Unusable,
+            sv_engine::session::AddressInputError::PortZero,
+        ] {
+            let m = sv_engine::session::address_input_error_text(e);
+            assert!(ENGINE_ADVANCED_ONLY.contains(&m), "{e:?}");
+        }
+        assert!(ident("x(et::ADDRESS_INVALID)", "ADDRESS_INVALID"));
+        assert!(!ident("tx::ADDRESS_FIX_INVALID", "ADDRESS_INVALID"));
+    }
+
+    /// The quoted phrases ("…") of `s`.
+    fn quoted(s: &str) -> Vec<&str> {
+        s.split('"').skip(1).step_by(2).collect()
+    }
+
+    /// T017-D13: an engine text that names a button or option of the window ("…") names it
+    /// exactly as the window shows it, in both languages (e.g. "Bana davet geldi",
+    /// "Yanıt kodunu yapıştır", "Arama ulaşmıyor mu?", "Ara", "Dış adresimi otomatik bul").
+    #[test]
+    fn engine_texts_name_labels_as_shown() {
+        // Quoted words that are not a label of the window: macOS's own dialog buttons.
+        const NOT_LABELS: &[&str] = &["Her Zaman İzin Ver", "Always Allow", "İzin Ver", "Allow"];
+        let labels: Vec<&str> = ALL.iter().flat_map(|x| [x.tr, x.en]).collect();
+        let mut found = Vec::new();
+        let mut checked = 0;
+        for r in ENGINE {
+            for x in std::iter::once(&r.text).chain(r.mac.as_ref()) {
+                for (lang, s) in [("tr", x.tr), ("en", x.en)] {
+                    for q in quoted(s) {
+                        checked += 1;
+                        if !labels.contains(&q) && !NOT_LABELS.contains(&q) {
+                            found.push(format!("{lang}: \"{q}\" in {s}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+        assert!(checked > 10, "{checked}");
+        // The labels the brief names are among them, in both languages.
+        let engine_quotes: Vec<&str> = ENGINE
+            .iter()
+            .flat_map(|r| std::iter::once(&r.text).chain(r.mac.as_ref()))
+            .flat_map(|x| quoted(x.tr).into_iter().chain(quoted(x.en)))
+            .collect();
+        for x in [
+            PAIR_I_WAS_INVITED,
+            ENTER_RESPONSE,
+            CALL,
+            STUN_LABEL,
+            HELP_NOT_REACHING,
+        ] {
+            assert!(engine_quotes.contains(&x.tr), "{}", x.tr);
+            assert!(engine_quotes.contains(&x.en), "{}", x.en);
+        }
+        assert_eq!(quoted("a \"b\" c \"d\"u"), ["b", "d"]);
+        // Each non-label is still quoted somewhere.
+        for n in NOT_LABELS {
+            assert!(engine_quotes.contains(n), "unused {n:?}");
         }
     }
 

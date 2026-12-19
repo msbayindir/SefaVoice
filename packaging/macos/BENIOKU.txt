@@ -37,7 +37,7 @@ aldıysan ve parmak izini kontrol ettiysen (6. bölüm):
 macOS 15 (Sequoia) ve sonrası:
   1. SefaVoice.app'i çift tıkla. Uyarı çıkınca "Bitti" (veya "Tamam") de.
   2. Apple menüsü → Sistem Ayarları → Gizlilik ve Güvenlik'i aç.
-  3. Aşağı kaydırın; "SefaVoice engellendi…" satırının yanındaki "Yine de Aç"
+  3. Aşağı kaydır; "SefaVoice engellendi…" satırının yanındaki "Yine de Aç"
      düğmesine bas.
   4. Çıkan pencerede yine "Yine de Aç" de; Mac parolanı isteyebilir.
 Not: macOS 15'ten beri "sağ tık → Aç" yolu bu uyarıyı geçmez.
@@ -68,6 +68,14 @@ değiştirmez; karar senindir.
     kullanmak istiyor" diye sorarsa Mac parolanı yazıp "Her Zaman İzin Ver"i
     seç. Reddedersen eşleşme hatırlanmaz.
   - Güvenlik duvarı açıksa gelen bağlantılar için izin sorabilir: "İzin Ver".
+  - Girdi İzleme (yalnız bas-konuş ya da bir kısayol tuşu atadıysan gerekir):
+    Ayarlar → "Bas-konuş ve kısayollar" bölümündeki "İzin iste" düğmesine bas.
+    macOS bir pencere açarsa SefaVoice'a izin ver; açmazsa Sistem Ayarları →
+    Gizlilik ve Güvenlik → Girdi İzleme'de SefaVoice'u aç. Sonra SefaVoice'u
+    kapatıp yeniden aç. SefaVoice yalnız atadığın tuşlara bakar; yazdıklarını
+    okumaz ve hiçbir tuşu kaydetmez. İzin verilene kadar bas-konuş çalışmaz ve
+    mikrofonun sürekli açık kalır; konuşmadığında "Mikrofonu kapat" düğmesini
+    kullan.
 
 Bu deneme sürümü imzasız olduğu için bu sorular HER YENİ SÜRÜMDE yeniden
 gelebilir. Bu beklenen bir durumdur.
@@ -75,15 +83,18 @@ gelebilir. Bu beklenen bir durumdur.
 
 4. Mac deneme sürümünde olmayanlar
 ----------------------------------
-  - Bas-konuş ve kısayol tuşları (Mac'te ayrı bir izin gerektirir).
   - Menü çubuğu / tepsi simgesi ve pencereyi gizleme: pencereyi kapatınca
     program kapanır.
   - Oturum açılınca otomatik başlatma.
   - Uyku / ağ değişimi bildirimleri.
 Programda bu seçeneklerin yerinde, neyin olmadığını söyleyen tek satırlık bir not
-görünür (ör. "Tepsi simgesi Mac deneme sürümünde yok"). Ayar dosyanda bas-konuş
-açık olsa bile Mac'te mikrofonun SÜREKLİ AÇIKTIR; konuşmadığında
-"Mikrofonu kapat" düğmesini kullan.
+görünür (ör. "Tepsi simgesi Mac deneme sürümünde yok").
+
+Bas-konuş ve kısayol tuşları bu sürümde VAR, ama macOS'un "Girdi İzleme" iznini
+ister (3. bölüm). Mac'te Caps Lock, Num Lock, Scroll Lock, Insert, F21–F24 ve
+Command (⌘) tuşu atanamaz. Başka bir uygulamada bir parola alanı açıkken macOS
+tuşları SefaVoice'a göstermeyebilir; o sırada bas-konuş ve kısayollar
+çalışmayabilir (DOĞRULANMADI).
 
 
 5. Program açılıyor ama pencere boş ya da bozuk görünüyorsa

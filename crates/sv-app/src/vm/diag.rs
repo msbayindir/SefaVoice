@@ -11,8 +11,8 @@ use super::i18n::{
     DIAG_ELEVATED, DIAG_HOTKEYS, DIAG_LAST_SAVE, DIAG_PTT_MODE, DIAG_PTT_SENDING, DIAG_REL_DESKTOP,
     DIAG_REL_ELEVATED, DIAG_REL_REBIND, DIAG_REL_REG_FAILED, DIAG_REL_SESSION, DIAG_REL_WATCHDOG,
     DIAG_SAVE_FAILED, DIAG_SAVE_OK, DIAG_SETTINGS_FILE, DIAG_TRAY, DROPPED_EVENTS, HK_FAILED,
-    HK_NONE, HK_NOT_RUNNING, HK_OK, LN_INVALID, LN_MISSING, LN_NS_RESET, LN_OK, LN_SANITIZED,
-    LN_TOO_LARGE, LN_TOO_NEW, LN_UNREADABLE, Lang, NO, NOT_IN_MAC_TRIAL, Text, YES,
+    HK_NO_PERMISSION, HK_NONE, HK_NOT_RUNNING, HK_OK, LN_INVALID, LN_MISSING, LN_NS_RESET, LN_OK,
+    LN_SANITIZED, LN_TOO_LARGE, LN_TOO_NEW, LN_UNREADABLE, Lang, NO, Text, YES,
 };
 
 /// Inputs (all real state).
@@ -36,8 +36,9 @@ pub struct DiagInput {
     pub save_failed: bool,
     /// UI events dropped (`None`: no session).
     pub dropped_events: Option<u64>,
-    /// This build offers hotkeys at all (`false`: macOS trial, `vm::caps`).
-    pub hotkeys_offered: bool,
+    /// T018: a usable key is bound but the macOS "Input Monitoring" permission is missing
+    /// (macOS trial only; always `false` on Windows).
+    pub needs_permission: bool,
 }
 
 /// One row.
@@ -49,8 +50,8 @@ const fn yes_no(b: bool) -> Text {
 
 /// Hotkey registration text.
 pub const fn hotkey_text(i: &DiagInput) -> Text {
-    if !i.hotkeys_offered {
-        NOT_IN_MAC_TRIAL
+    if i.needs_permission {
+        HK_NO_PERMISSION
     } else if i.releases.is_none() {
         HK_NOT_RUNNING
     } else if !i.any_hotkey {
@@ -144,7 +145,7 @@ mod tests {
             load_note: LoadNote::Ok,
             save_failed: false,
             dropped_events: Some(0),
-            hotkeys_offered: true,
+            needs_permission: false,
         }
     }
 
@@ -188,20 +189,26 @@ mod tests {
         );
     }
 
-    /// T015-B: the macOS trial says hotkeys are not offered (not "not running").
+    /// T018: the macOS trial says the "Input Monitoring" permission is missing (not "not
+    /// running" or "failed"), whatever the other state is.
     #[test]
     fn mac_trial_hotkeys_row() {
         let mut i = base();
-        i.releases = None;
-        i.hotkeys_offered = false;
+        i.needs_permission = true;
         assert_eq!(
             value(&rows(&i, Lang::Tr), "Kısayollar"),
-            NOT_IN_MAC_TRIAL.tr
+            HK_NO_PERMISSION.tr
         );
         assert_eq!(
             value(&rows(&i, Lang::En), DIAG_HOTKEYS.en),
-            NOT_IN_MAC_TRIAL.en
+            HK_NO_PERMISSION.en
         );
+        i.hotkey.registration_failed = true;
+        assert_eq!(hotkey_text(&i), HK_NO_PERMISSION);
+        assert!(HK_NO_PERMISSION.tr.contains("Girdi İzleme"));
+        assert!(HK_NO_PERMISSION.en.contains("Input Monitoring"));
+        i.needs_permission = false;
+        assert_eq!(hotkey_text(&i), HK_FAILED);
     }
 
     #[test]
