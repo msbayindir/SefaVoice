@@ -14,14 +14,14 @@
 
 use std::time::Instant;
 
-use eframe::egui::{self, Align2, Margin, Rect, RichText, pos2, vec2};
+use eframe::egui::{self, Align2, Margin, Rect, pos2, vec2};
 use sv_core::audio::Direction;
 use sv_core::engine::{SessionCommand, SessionState};
 use sv_engine::controller::MediaIndicator;
 
 use crate::app::{Page, SefaApp};
 use crate::ui_kit::{self as kit, Circle, Icon, Notice};
-use crate::ui_theme::{color, regular, strong};
+use crate::ui_theme::{color, strong};
 use crate::vm;
 use crate::vm::caps::{self, CURRENT, Feature, PermissionInput};
 use crate::vm::confirm::Destructive;
@@ -85,6 +85,26 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
             kit::footer(ui, foot, l.t(tx::FOOTER_PRIVACY));
             let body = Rect::from_min_max(pos2(full.left(), top.bottom()), foot.right_top());
             ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                // Review LOW-4: warnings stay pinned under the top bar (not scrolled away).
+                let list = if overlay { Vec::new() } else { banners(app) };
+                if !list.is_empty() {
+                    let x = look::MARGIN_X as i8;
+                    egui::Frame::new()
+                        .inner_margin(Margin {
+                            left: x,
+                            right: x,
+                            top: look::CONTENT_TOP as i8,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            kit::group(ui, |g| {
+                                for (kind, text) in &list {
+                                    g.notice(*kind, text);
+                                }
+                            });
+                        });
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -105,7 +125,7 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
         });
 }
 
-/// The body under the top bar: a waiting question, or the banners and the selected page.
+/// The scrolled body: a waiting question, or the selected page (the banners are above it).
 fn page(app: &mut SefaApp, ui: &mut egui::Ui, page_before: Page) {
     if app.show_firewall_note {
         firewall_note(app, ui);
@@ -119,7 +139,6 @@ fn page(app: &mut SefaApp, ui: &mut egui::Ui, page_before: Page) {
     if app.page != page_before {
         app.enforce_mic_test();
     }
-    banners(app, ui);
     match app.page {
         Page::Call => main_screen(app, ui),
         Page::Settings => settings_page(app, ui),
@@ -164,20 +183,10 @@ fn gap(ui: &mut egui::Ui) {
     ui.add_space(look::GROUP_GAP - ui.spacing().item_spacing.y);
 }
 
-/// A collapsed-by-default section header in the row text style.
-fn collapsing(ui: &egui::Ui, text: &str, id: &str) -> egui::CollapsingHeader<'static> {
-    let c = color(kit::pal(ui).text);
-    egui::CollapsingHeader::new(RichText::new(text).font(regular(look::ROW_TITLE)).color(c))
-        .id_salt(id)
-        .default_open(false)
-}
-
-/// The waiting spinner with a secondary line next to it.
+/// A static waiting mark with a secondary line next to it (review HIGH-1: no animation, so
+/// no continuous repaint; the window repaints at the app's own tick, `vm::repaint`).
 fn busy(ui: &mut egui::Ui, text: &str) {
-    ui.horizontal(|ui| {
-        ui.add(egui::Spinner::new());
-        kit::secondary(ui, text);
-    });
+    kit::waiting(ui, text);
 }
 
 fn firewall_note(app: &mut SefaApp, ui: &mut egui::Ui) {
@@ -224,9 +233,9 @@ fn any_hotkey(app: &SefaApp) -> bool {
 
 /// Uyarılar (en önemlisi önce), açılıştaki ayar dosyası notu, başlatma hatası, son ileti.
 /// Hatalar kırmızı, uyarılar turuncu işaretli; hepsi tek bir grup içinde.
-fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
+fn banners(app: &SefaApp) -> Vec<(Notice, &'static str)> {
     let l = app.lang;
-    let mut list: Vec<(Notice, &str)> = Vec::new();
+    let mut list: Vec<(Notice, &'static str)> = Vec::new();
     if let Some(e) = app.start_error {
         list.push((Notice::Error, e.get(l, CURRENT)));
     }
@@ -265,15 +274,7 @@ fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
         let kind = if is_err { Notice::Error } else { Notice::Ok };
         list.push((kind, m.get(l, CURRENT)));
     }
-    if list.is_empty() {
-        return;
-    }
-    kit::group(ui, |g| {
-        for (kind, text) in &list {
-            g.notice(*kind, text);
-        }
-    });
-    gap(ui);
+    list
 }
 
 fn peer_media(ui: &mut egui::Ui, l: Lang, muted: bool, deafened: bool) {
@@ -285,10 +286,12 @@ fn peer_media(ui: &mut egui::Ui, l: Lang, muted: bool, deafened: bool) {
     kit::status_line(ui, None, None, l.t(t));
 }
 
-/// Push-to-talk held/released in push-to-talk mode; otherwise, while the microphone is on,
-/// that it is always on.
-fn ptt_line(app: &SefaApp, ui: &mut egui::Ui) {
+/// Push-to-talk held/released in push-to-talk mode; otherwise, only while the microphone is
+/// really on (not muted, not deafened, the mute state confirmed: review LOW-3), that it is
+/// always on.
+fn ptt_line(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
+    let confirmed = app.media_indicator(Instant::now()) == MediaIndicator::Applied;
     let text = if app.ptt_mode() {
         app.handle.as_ref().map(|h| {
             if h.ptt_applied() {
@@ -297,7 +300,7 @@ fn ptt_line(app: &SefaApp, ui: &mut egui::Ui) {
                 tx::PTT_RELEASED
             }
         })
-    } else if app.status.user_muted {
+    } else if app.status.user_muted || app.status.user_deafened || !confirmed {
         None
     } else {
         Some(tx::PTT_OFF_LINE)
@@ -636,8 +639,15 @@ fn idle(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
     gap(ui);
     kit::group(ui, |g| {
         g.custom(|ui| {
-            collapsing(ui, l.t(tx::HELP_NOT_REACHING), "sv-not-reaching")
-                .show(ui, |ui| address_code(app, ui));
+            kit::disclosure(
+                ui,
+                l.t(tx::HELP_NOT_REACHING),
+                "sv-not-reaching",
+                false,
+                |ui| {
+                    address_code(app, ui);
+                },
+            );
         });
     });
     gap(ui);
@@ -676,9 +686,14 @@ fn incoming_call(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
         ui.ctx()
             .request_repaint_after(vm::connection::ACCEPT_ARM_DELAY);
     }
+    // Review LOW-5: in a short window the avatar and gaps shrink so the buttons stay visible.
+    let body_h = ui.clip_rect().height() - look::CONTENT_TOP - look::CONTENT_BOTTOM;
+    let fit = look::ring_layout(body_h);
     ui.vertical_centered(|ui| {
-        ui.add_space(look::GROUP_GAP);
-        kit::avatar(ui, look::AVATAR_RING);
+        ui.add_space(fit.top_gap);
+        if fit.avatar > 0.0 {
+            kit::avatar(ui, fit.avatar);
+        }
         kit::strong_text(ui, l.t(tx::PEER_NAME), look::NAME);
         kit::strong_text(ui, l.t(tx::STATE_RINGING_IN), look::DURATION);
         kit::secondary(ui, l.t(tx::INCOMING_CALL));
@@ -686,7 +701,7 @@ fn incoming_call(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
     if !acts.answer {
         return;
     }
-    ui.add_space(2.0 * look::GROUP_GAP);
+    ui.add_space(fit.button_gap);
     let width = 2.0 * look::CIRCLE_SLOT_W + look::RING_BUTTON_GAP;
     let (accepted, rejected) = kit::centered(ui, width, |ui| {
         let reject = ui
@@ -790,7 +805,7 @@ fn standby_switch(app: &mut SefaApp, ui: &mut egui::Ui, id: &str) {
     let changed = kit::group(ui, |g| {
         let changed = g.toggle(l.t(tx::STANDBY_LABEL), &mut on, true);
         g.custom(|ui| {
-            collapsing(ui, l.t(tx::STANDBY_WHAT), id).show(ui, |ui| {
+            kit::disclosure(ui, l.t(tx::STANDBY_WHAT), id, false, |ui| {
                 // T016-C (T016B-D7): macOS'ta ağ değişimi/uyanma bildirimi yok.
                 kit::secondary(
                     ui,
@@ -1048,12 +1063,6 @@ fn mic_test(app: &mut SefaApp, ui: &mut egui::Ui) {
 
 // --- Ayarlar ----------------------------------------------------------------
 
-/// The heading of a settings part.
-fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(look::GROUP_GAP);
-    kit::strong_text(ui, text, look::HEADING);
-}
-
 fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
     kit::title(ui, l.t(tx::PAGE_SETTINGS));
@@ -1063,8 +1072,10 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         kit::notice(ui, Notice::Warn, l.t(n));
     }
 
-    heading(ui, l.t(tx::SECTION_SOUND));
-    kit::section(ui, l.t(tx::SECTION_DEVICES));
+    // Review LOW-8b: only the small section labels; a part name joins the label of its first
+    // group (no text disappears).
+    let sound = format!("{} · {}", l.t(tx::SECTION_SOUND), l.t(tx::SECTION_DEVICES));
+    kit::section(ui, &sound);
     devices(app, ui);
     kit::section(ui, l.t(tx::SECTION_QUALITY));
     let current = vm::settings::effective_mode(app.settings.settings.voice.ns_mode);
@@ -1090,14 +1101,14 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     }
     mic_test(app, ui);
 
-    heading(ui, l.t(tx::SECTION_KEYS));
+    kit::section(ui, l.t(tx::SECTION_KEYS));
     keys(app, ui);
 
-    heading(ui, l.t(tx::SECTION_WINDOW));
+    kit::section(ui, l.t(tx::SECTION_WINDOW));
     language_picker(app, ui);
     general(app, ui);
 
-    heading(ui, l.t(tx::SECTION_NETWORK));
+    kit::section(ui, l.t(tx::SECTION_NETWORK));
     stun_switch(app, ui);
     gap(ui);
     standby_switch(app, ui, "sv-standby-settings");
@@ -1105,15 +1116,9 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     gap(ui);
     kit::group(ui, |g| {
         g.custom(|ui| {
-            let c = color(kit::pal(ui).text);
-            egui::CollapsingHeader::new(
-                RichText::new(l.t(tx::SECTION_ADVANCED))
-                    .font(strong(look::ROW_TITLE))
-                    .color(c),
-            )
-            .id_salt("sv-advanced")
-            .default_open(false)
-            .show(ui, |ui| advanced(app, ui));
+            kit::disclosure(ui, l.t(tx::SECTION_ADVANCED), "sv-advanced", true, |ui| {
+                advanced(app, ui);
+            });
         });
     });
 }
@@ -1208,15 +1213,21 @@ fn advanced(app: &mut SefaApp, ui: &mut egui::Ui) {
     gap(ui);
     let (stats_open, diag_open) = kit::group(ui, |g| {
         g.custom(|ui| {
-            collapsing(ui, l.t(tx::PAGE_TRUST), "sv-adv-trust").show(ui, |ui| trust_page(app, ui));
+            kit::disclosure(ui, l.t(tx::PAGE_TRUST), "sv-adv-trust", false, |ui| {
+                trust_page(app, ui);
+            });
         });
         let stats = g.custom(|ui| {
-            collapsing(ui, l.t(tx::PAGE_STATS), "sv-adv-stats").show(ui, |ui| stats_page(app, ui))
+            kit::disclosure(ui, l.t(tx::PAGE_STATS), "sv-adv-stats", false, |ui| {
+                stats_page(app, ui);
+            })
         });
         let diag = g.custom(|ui| {
-            collapsing(ui, l.t(tx::PAGE_DIAG), "sv-adv-diag").show(ui, |ui| diag_page(app, ui))
+            kit::disclosure(ui, l.t(tx::PAGE_DIAG), "sv-adv-diag", false, |ui| {
+                diag_page(app, ui);
+            })
         });
-        (stats.body_returned.is_some(), diag.body_returned.is_some())
+        (stats.is_some(), diag.is_some())
     });
     // Live repaint only while one of them is really open on screen.
     app.live_section_open = stats_open || diag_open;
@@ -1355,6 +1366,7 @@ fn devices(app: &mut SefaApp, ui: &mut egui::Ui) {
                     .map_or(l.t(vm::devices::FOLLOW_DEFAULT), |c| c.label.as_str());
                 let w = (ui.available_width() - 8.0).clamp(140.0, 300.0);
                 egui::ComboBox::from_id_salt(*salt)
+                    .icon(kit::picker_icon)
                     .selected_text(selected)
                     .width(w)
                     .show_ui(ui, |ui| {
@@ -1426,6 +1438,14 @@ fn permission(app: &mut SefaApp, ui: &mut egui::Ui) {
     kit::note(ui, l.t(tx::PERM_NEW_BUILD));
 }
 
+/// A small capsule of a shortcut row.
+#[derive(Clone, Copy)]
+enum KeyAction {
+    Assign,
+    Cancel,
+    Remove,
+}
+
 fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
     // Platform köprüsü başlamadıysa uyarı; T018 macOS izni ayrı satırda (`permission`).
@@ -1451,29 +1471,31 @@ fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
                 for (slot, current, stored_note, assigned) in &slots {
                     let slot = *slot;
                     g.custom(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            kit::body(ui, l.t(slot.label()));
-                            if waiting == Some(slot) {
-                                kit::strong_text(ui, l.t(tx::PRESS_A_KEY), look::BODY);
-                            } else {
-                                kit::secondary(ui, current);
-                            }
-                            let free = view.enabled && waiting.is_none();
-                            if kit::small_capsule(ui, l.t(tx::ASSIGN_KEY), free).clicked() && free {
-                                assign = Some(slot);
-                            }
-                            if waiting == Some(slot)
-                                && kit::small_capsule(ui, l.t(tx::CANCEL), true).clicked()
-                            {
-                                cancel = true;
-                            }
-                            if free
-                                && *assigned
-                                && kit::small_capsule(ui, l.t(tx::REMOVE_KEY), true).clicked()
-                            {
-                                clear = Some(slot);
-                            }
-                        });
+                        // Same capsules and conditions as before T021-follow-up; only their
+                        // place changed (right edge, wrapped below the label when narrow).
+                        let free = view.enabled && waiting.is_none();
+                        let mut buttons = vec![(l.t(tx::ASSIGN_KEY), free, KeyAction::Assign)];
+                        if waiting == Some(slot) {
+                            buttons.push((l.t(tx::CANCEL), true, KeyAction::Cancel));
+                        }
+                        if free && *assigned {
+                            buttons.push((l.t(tx::REMOVE_KEY), true, KeyAction::Remove));
+                        }
+                        let caps: Vec<(&str, bool)> =
+                            buttons.iter().map(|(t, on, _)| (*t, *on)).collect();
+                        let (status, strong_status) = if waiting == Some(slot) {
+                            (l.t(tx::PRESS_A_KEY), true)
+                        } else {
+                            (current.as_str(), false)
+                        };
+                        let hit =
+                            kit::trailing_row(ui, l.t(slot.label()), status, strong_status, &caps);
+                        match hit.and_then(|i| buttons.get(i)).map(|b| b.2) {
+                            Some(KeyAction::Assign) => assign = Some(slot),
+                            Some(KeyAction::Cancel) => cancel = true,
+                            Some(KeyAction::Remove) => clear = Some(slot),
+                            None => {}
+                        }
                         if waiting != Some(slot)
                             && let Some(n) = stored_note
                         {
