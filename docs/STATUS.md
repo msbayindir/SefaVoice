@@ -1,8 +1,12 @@
 # SefaVoice — durum
 
-Son güncelleme: 2026-12-12 (bulut oturumu) · Aşama: **T001, T002 (kısmi), T003 (kısmi), T004 (kısmi), T005 (kısmi), T006 (kısmi), T010 (kısmi) kabul edildi; T008 kademe A (kısmi) kabul edildi. Kullanıcı kararı 2026-12-12: Windows PC'ye uzun süre erişim yok → uygulama önce tamamlanır (T009 ∥ T011 → T008-B → T012 → T013), tüm elle/iki-PC testleri (T007 M1 dahil) sonra topluca yapılır.** Çalışma dalı `main-rqaht3` (bulut oturumu yalnız buna push edebilir; CI `main-*` dallarında koşar). DFN3/tract workspace'ten çıkarıldı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)). Kullanıcının toplu kodlama onayı (T000–T014) geçerli; durulacak yerler: SAC, iki-PC testleri, modem/firewall, dış servis, ücret. Ayrıntı [HANDOFF](HANDOFF.md) "Güncel devir".
+Son güncelleme: 2026-12-21 · Çalışma dalı `main-ns-ui` (CI `main` ve `main-*` dallarında koşar).
 
-Ürün kodu yok. Ortam (PC-A): Ryzen 7 7800X3D, 31 GB RAM, rustc 1.100.1, cmake 4.4.4, MSVC 14.50 (VS 2026), Windows SDK 10.0.26100. Rust ve cmake 2026-12-06'da kullanıcı onayıyla winget üzerinden kuruldu. Depo `git init` edildi, commit yok.
+**Özet:** ürün kodu var ve `main` dalında: Windows x64 uygulaması + imzasız macOS Apple Silicon deneme sürümü; ~1100 otomatik test, Windows ve macOS CI yeşil. Gerçek cihaz kanıtı sınırlı: PC-A'da tek bilgisayar yerel döngü koşuları (60 sn ve 30 dk, temiz) ve iki ev arasında bir Mac↔Windows görüşmesi (≈10 dk, kullanıcı bildirimi, ölçüm yok). Elle test listelerinin (`*-GC`) çoğu ÇALIŞTIRILMADI. Aşağıdaki tabloda "kısmi" = kod ve otomatik testler kabul edildi, gerçek cihaz testi açık.
+
+**Faz 1 (kullanıcı kararı 2026-12-21):** yeni özellik yok; belgeler düzeltilir, küçük temizlik yapılır, arayüz metinleri genelleştirilir, T022 (ilk eşleşmede mikrofon kapalı) uygulanır, gerçek cihaz test planı hazırlanır. Kapsam dışı: IPv6, relay, AI gürültü engelleme, çoklu kişi, tampon ayarı, imzalama, yayın.
+
+Ortam (PC-A, 2026-12-06 kaydı): Ryzen 7 7800X3D, 31 GB RAM, rustc 1.100.1, cmake 4.4.4, MSVC 14.50 (VS 2026), Windows SDK 10.0.26100. DFN3/tract workspace'ten çıkarıldı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)); `sv-ai` boş iskelettir.
 
 Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.github/workflows/spikes-{net,dsp,win}.yml` ve kök `.gitignore` eklendi; ajanlara yalnızca kendi `t000/*` dallarına commit/push izni verildi (kullanıcının GitHub/CI talebi üzerine). (2) Spike sonuçları ortak `spikes/README.md` yerine her spike'ın kendi `RESULT.md` dosyasına yazılır (paralel ajanların aynı dosyaya yazmaması için); özet Fable tarafından derlenir.
 
@@ -35,7 +39,8 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T014 | İki PC kabul testi + soak | PLANNED | — | — | — | T013 | — |
 
 ## Kullanıcıdan beklenenler
-- **Engelleyici:** Smart App Control kararı (yukarıdaki T000 blocker'ı). Aynı engel imzasız `SefaVoice.exe` için de geçerli → ADR-009 varsayımı PC-A'da gözlemle çürüdü; ADR güncellemesi T000 triage'ında.
+- **Bilinen sınır (engelleyici değil):** Smart App Control açık bir bilgisayarda imzasız `SefaVoice.exe` çalışmaz (PC-A'da gözlendi; ADR-009). Kod imzalama kararı kullanıcıda; Faz 1 kapsamı dışında.
+- Faz 1 sonunda: gerçek cihaz test planının uygulanması ([TEST_PLAN.md](TEST_PLAN.md) "Faz 1 gerçek cihaz testi").
 - T007'den önce: iki evin ağ türü ([PLAN §7.2](PLAN.md) kontrolü).
 - Engelleyici değil: ikinci PC'nin işlemcisi; iki tarafın kulaklık/mikrofon türü.
 

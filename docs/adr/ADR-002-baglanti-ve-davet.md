@@ -11,11 +11,11 @@
 ## Karar, gerekçe, alternatifler ve fallback
 | Senaryo | Üçüncü taraf olmadan | Aşama |
 |---|---|---|
-| Aynı LAN | mDNS + manuel IP | MVP |
+| Aynı LAN | mDNS + manuel IP | MVP — **durum 2026-12-21: mDNS uygulanmadı** (yalnız etiket türetimi var); aynı ağda bağlantı kodlardaki ev içi adreslerle kurulur |
 | Genel IPv4 + manuel port yönlendirme | Evet | MVP |
 | İki tarafta global IPv6 | Evet; güvenlik duvarı kuralı gerekebilir | MVP (aday), punch T010 |
 | Cone NAT ↔ cone NAT | İki yönlü kopyala-yapıştır davet+yanıt; kamu adresi için **isteğe bağlı, varsayılan kapalı** STUN | T010 |
-| UPnP/NAT-PMP | Yalnızca her seferinde açık onayla; tek UDP portu, sınırlı kira, çıkışta silinir | T010 |
+| UPnP/NAT-PMP | Yalnızca her seferinde açık onayla; tek UDP portu, sınırlı kira, çıkışta silinir | T010 — **durum 2026-12-21: uygulanmadı**; kullanıcı kararıyla ("modeme dokunmayalım") ertelendi |
 | Tek taraf simetrik NAT/CGNAT | Bazen | T010 |
 | **Çift CGNAT** | **Garanti edilemez.** Çıkış: IPv6; kullanıcının kurduğu Tailscale/ZeroTier (uygulama LAN arayüzü gibi görür); kendi VPS/ev sunucusunda relay (yalnızca belgelenir) | Belge |
 

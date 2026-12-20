@@ -2,7 +2,16 @@
 
 Metrik tanımları, hedefler, ölçüm yöntemi ve sonuç tabloları.
 
-> **Henüz hiçbir ölçüm yapılmadı.** Aşağıdaki "Ölçülen" sütunları boştur ve yalnızca gerçek ölçümle doldurulur. "Tahmin" sütunları hesaplanmış değerlerdir.
+> **Ölçüm durumu (2026-12-21):** aşağıdaki hedef tablolarının "Ölçülen" sütunları hâlâ boştur; "Tahmin" sütunları hesaplanmış değerlerdir. Bugüne kadarki gerçek ölçümler yalnız şunlardır (hiçbiri oyun yükü altında değildir; ağızdan-kulağa gecikme, CPU, RAM, FPS ve ping **ölçülmedi**):
+>
+> | Tarih | Ne | Tür | Sonuç | Eksikler |
+> |---|---|---|---|---|
+> | 2026-12-07 | PC-A, `call.exe --local --secs 60` | Gerçek cihaz, tek PC yerel döngü | CLEAN; kaçan süre/taşma/kesinti 0; TX p99 ≤ 256 µs, RX p99 ≤ 128 µs; Opus 55,6 kbps | İşlemci, Windows yapısı, ses cihazı türü kaydedilmedi |
+> | 2026-12-07 | PC-A, `call.exe --local --secs 1800` | Gerçek cihaz, tek PC yerel döngü | CLEAN; 90 002 frame; kaçan süre/taşma/kesinti 0; TX p99 ≤ 256 µs (en çok 420 µs), RX p99 ≤ 128 µs; Opus 62,6 kbps | Aynı; oyun yükü yok |
+> | 2026-12-07 | T005, sahte cihaz + 30 ms sahte kablo | **Benzetim** (gerçek donanım değil, ağ yok) | Uçtan uca p50 137,7 ms → hat ≈ 107 ms | DSP zinciri (Hafif +7 ms, Güçlü +17 ms) o tarihte yoktu; gerçek ses kartı gecikmesi ve ağ dahil değil |
+> | 2026-12-14 | Mac ↔ Windows, iki ev, ≈10 dk | Gerçek görüşme | Kullanıcı izlenimi: sorunsuz, "gecikme neredeyse yok" | Hiçbir sayı ölçülmedi |
+>
+> Ayrıntılar: [HANDOFF.md](HANDOFF.md) "Güncel devir" bölümleri ve [REVIEW.md](REVIEW.md).
 
 ## 1. Ölçüm kaydı kuralı
 Her sonuç satırı şunları içerir; eksikse sonuç karşılaştırılamaz sayılır:

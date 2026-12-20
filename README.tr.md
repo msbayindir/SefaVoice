@@ -4,7 +4,7 @@
 
 <h1 align="center">SefaVoice</h1>
 
-<p align="center"><b>İki kişi için özel, düşük gecikmeli sesli görüşme. Sunucu yok. Hesap yok.</b></p>
+<p align="center"><b>İki kişi için özel, düşük gecikmeli sesli görüşme. Ses sunucusu yok. Hesap yok.</b></p>
 
 <p align="center">
   <a href="../../actions/workflows/ci.yml"><img src="https://github.com/msbayindir/SefaVoice/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -21,9 +21,9 @@
   <img src="docs/assets/how-it-works.svg" width="720" alt="İki bilgisayar doğrudan ve şifreli bağlı; arada sunucu yok">
 </p>
 
-İki kişi için Windows'ta çalışan, şifreli, düşük gecikmeli, **sunucusuz** (P2P) sesli görüşme uygulaması; Rust ile yazılıyor. Oyun oynarken konuşmak için tasarlandı: önce doğal ses, oyunun ping ve FPS'ine dokunmamak ve üçüncü taraf bir servise bağımlı olmamak.
+İki kişi için Windows'ta çalışan, şifreli, düşük gecikmeli, doğrudan (P2P) sesli görüşme uygulaması; Rust ile yazılıyor. Ses iki bilgisayar arasında gider, hiçbir sunucudan geçmez. Oyun oynarken konuşmak için tasarlandı; hedefler sırasıyla: doğal ses, oyunun ping ve FPS'ine az etki, düşük gecikme. **Bunlar tasarım hedefidir; gecikme, işlemci/bellek kullanımı ve oyuna etki henüz gerçek cihazda ölçülmedi.**
 
-Hesap yok. Telemetri yok. Ses kaydı yok. Uygulama varsayılan olarak hiçbir dış sunucuya istek atmaz.
+Hesap yok. Telemetri yok. Ses kaydı yok. Uygulama varsayılan olarak hiçbir dış sunucuya istek atmaz. Ayrı evler arasında bağlanmak için çoğunlukla isteğe bağlı "dış adresimi bul" seçeneğini açman gerekir (herkese açık bir sunucuya tek bir STUN sorgusu; aşağıda *Gizlilik sınırları*).
 
 > **Durum: erken geliştirme (ön sürüm).** Çekirdek, otomatik testlerde ve tek bir gerçek bilgisayarda yerel döngüde çalışıyor. İlk gerçek görüşme 2026-12-14'te yapıldı: iki ayrı evdeki bir Apple Silicon Mac ile bir Windows bilgisayar doğrudan bağlandı (NAT delme, modem ayarına dokunmadan) ve iki kullanıcının bildirdiğine göre yaklaşık 10 dakika sorunsuz konuşuldu. O görüşmede hiçbir şey ölçülmedi ve bu yalnızca tek bir ağ çifti. Günlük kullanıma hazır değil. Güncel durum: [docs/STATUS.md](docs/STATUS.md).
 
@@ -57,10 +57,10 @@ Hesap yok. Telemetri yok. Ses kaydı yok. Uygulama varsayılan olarak hiçbir d�
 
 Yaygın sesli sohbet uygulamaları sesi bir şirketin sunucusundan geçirir, hesap ister ve arka planda bir tarayıcı motoru çalıştırır. SefaVoice'un hedefi tersi:
 
-- **Doğrudan bağlantı.** Ses iki bilgisayar arasında gider; arada sunucu yoktur.
+- **Doğrudan bağlantı.** Ses iki bilgisayar arasında gider; arada ses sunucusu yoktur.
 - **Uçtan uca şifreli.** QUIC / TLS 1.3 üzerinde, karşı tarafın anahtarı sabitlenerek. Kendi kriptografimizi yazmıyoruz (quinn + rustls + ring).
 - **Doğrulanmış eşleşme.** Kopyala-yapıştır davet kodu; ardından iki taraf dört kelimeyi karşılaştırır, sonra karşı tarafa güvenilir.
-- **Hafif.** Saf Rust; Electron, tarayıcı motoru ya da ek çalışma zamanı yok. Arayüz gizliyken çizim yapmaz.
+- **Hafif olacak şekilde tasarlandı.** Saf Rust; Electron, tarayıcı motoru ya da ek çalışma zamanı yok. Arayüz gizliyken çizim yapmaz. (İşlemci ve bellek kullanımı henüz ölçülmedi.)
 - **Taşınabilir.** Kurulum gerektirmeyen tek klasör.
 
 ## ✅ Bugün çalışanlar
@@ -95,10 +95,22 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 - Oyun etkisi (ping/FPS) ölçümü ve uyarlamalı ağ mantığının gerçek bağlantıda ayarlanması.
 - Kod imzalama ve yükleyici.
 
+## 🔒 Gizlilik sınırları
+
+Tasarımın garanti ettikleri ve edemedikleri:
+
+- Ses iki bilgisayar arasında şifreli gider, hiçbir sunucudan geçmez. Hesap yoktur; geliştiricilere hiçbir veri gönderilmez.
+- **Karşı taraf IP adresini öğrenir.** Doğrudan bağlantı böyle çalışır; bunu ancak bir aktarma sunucusu gizleyebilir, o da yok.
+- **"Dış adresimi bul" seçeneğini açarsan STUN sunucusu (varsayılan `stun.cloudflare.com`) IP adresini ve sorgu zamanını görür.** Sesi hiç görmez. Ayrı evler arasında bu seçenek çoğunlukla gerekir; yani "hiç sunucu yok" ancak aynı ağda ya da ulaşılabilir bir adres varken doğrudur.
+- **Davet, yanıt ve adres kodları ağ adreslerini içerir** (ev içi ağ adresleri dahil). Kodları yalnız eşleşeceğin kişiye gönder.
+- Eşleşme, dört kelime karşılaştırması kadar güvenlidir: kelimeleri karşılaştırmadan onaylarsan daveti ele geçirmiş bir saldırgan fark edilmez.
+- İndirilen dosyalar kod imzalı değildir; SHA-256 listesi bozuk indirmeyi gösterir ama dosyayı kimin yayımladığını kanıtlamaz.
+
 ## ⚠️ Bilinen sınırlar
 
 - Ana hedef Windows 10/11 x64. macOS (Apple Silicon, 14.2+) imzasız bir deneme sürümüdür.
-- Tam iki kişi. Grup görüşmesi yok.
+- Tam iki kişi ve tek kayıtlı kişi. Grup görüşmesi yok.
+- IPv6 bağlantısı henüz desteklenmiyor. UDP'yi engelleyen ağlarda (bazı okul ve şirket ağları) çalışmaz.
 - Delik açma bazı NAT türleri arasında çalışmaz (örneğin iki taraf da operatör düzeyinde NAT arkasındaysa). **Aktarma (relay) sunucusu yok**; bu bilinçli bir tercih. Bkz. [ADR-002](docs/adr/ADR-002-baglanti-ve-davet.md), Ek B.
 - İkililer kod imzalı değil. Windows Akıllı Uygulama Denetimi engelleyebilir.
 - Bağımsız bir güvenlik denetimi yapılmadı. Hassas iletişim için buna güvenmeyin.

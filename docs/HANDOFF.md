@@ -1,11 +1,12 @@
 # SefaVoice — handoff (yeni oturumun giriş noktası)
 
-Son güncelleme: 2026-12-06
+Son güncelleme: 2026-12-21
 
 ## Şu an neredeyiz
-- **Planlama bitti.** Mimari, 10 ADR, 15 görev paketi, test/performans/güvenlik planı yazıldı. Üç araştırma ajanı, bağımsız mimari ve güvenlik denetimi, iki yeniden denetim turu çalıştı ([REVIEW.md](REVIEW.md)).
-- **Kod yok.** Depo yalnızca belge içeriyor. Cargo workspace henüz oluşturulmadı.
-- **Kodlama onayı verilmedi.** Kullanıcı açıkça onaylamadan hiçbir görev başlatılmaz.
+- **Uygulama yazıldı ve `main` dalında.** Windows x64 ana hedef; imzasız macOS Apple Silicon deneme sürümü var. Görev durumları: [STATUS.md](STATUS.md). İnceleme kayıtları: [REVIEW.md](REVIEW.md).
+- **Gerçek cihaz kanıtı sınırlı:** aşağıdaki "Güncel devir" bölümlerindeki PC-A yerel döngü koşuları ve iki ev arasındaki tek Mac↔Windows görüşmesi. Elle test listelerinin çoğu koşulmadı.
+- **Faz 1 (2026-12-21):** yeni özellik yok; belge düzeltme, küçük temizlik, T022 ve gerçek cihaz test planı. Faz 2'ye kullanıcı onayı olmadan geçilmez.
+- **Bu dosyanın yapısı:** aşağıdaki "Kesinleşmiş kararlar" tablosu ve "Güncel devir" bölümleri tarih sırasıyla birikmiş **geçmiş kayıtlardır** (ölçüm kayıtları dahil, korunur). Çelişki olursa sırasıyla STATUS.md, sonra en yeni tarihli bölüm geçerlidir. Planlama dönemine ait "Sıradaki görev" ve "Opus geliştirici oturumu için başlatma talimatı" bölümleri tarihseldir, artık uygulanmaz.
 
 ## Okuma sırası
 1. [../CLAUDE.md](../CLAUDE.md) — kurallar ve yetki sınırları
@@ -18,13 +19,13 @@ Son güncelleme: 2026-12-06
 | Konu | Karar | ADR |
 |---|---|---|
 | Transport | QUIC datagram: quinn 0.11 + rustls + ring; TLS 1.3, ALPN `sefavoice/1`, 0-RTT ve biletler kapalı | [001](adr/ADR-001-transport.md) |
-| Bağlantı | LAN (mDNS/manuel), doğrudan host, eşzamanlı arama ile hole punch, isteğe bağlı STUN; çift CGNAT garanti değil | [002](adr/ADR-002-baglanti-ve-davet.md) |
+| Bağlantı | LAN (manuel/kod içindeki ev içi adresler; **mDNS uygulanmadı**), doğrudan host, eşzamanlı arama ile hole punch, isteğe bağlı STUN; **yalnız IPv4**; UPnP ve relay yok; çift CGNAT garanti değil | [002](adr/ADR-002-baglanti-ve-davet.md) |
 | Ses G/Ç | `wasapi` crate, event-driven shared mode; fallback cpal | [003](adr/ADR-003-windows-ses.md) |
 | Codec | libopus 1.6 (`opus` + `opusic-sys`), 48 kHz mono 20 ms; Kalite / Dayanıklı profilleri | [004](adr/ADR-004-codec.md) |
-| DSP/AI | `sonora` klasik zincir; AI modeli T008 bake-off'unda; varsayılan `Hafif`; çıkarım `tract` | [005](adr/ADR-005-dsp-ve-ai.md) |
+| DSP/AI | `sonora` klasik zincir; AI modeli T008 bake-off'unda; varsayılan `Hafif`; `Güçlü` klasik kip eklendi; **AI modeli üründe yok** (`sv-ai` boş iskelet, `tract` workspace'ten çıkarıldı) | [005](adr/ADR-005-dsp-ve-ai.md) |
 | Jitter/saat | RX render talebiyle sürülür; tek resampler; kendi jitter buffer'ımız | [006](adr/ADR-006-jitter-ve-saat.md) |
-| GUI/girdi | eframe + glow; Raw Input ile PTT; tray | [007](adr/ADR-007-gui-ve-girdi.md) |
-| Güvenlik | Ed25519 kimlik, sabitleme, tek kullanımlık davet, zorunlu SAS onayı, DPAPI | [008](adr/ADR-008-guvenlik-ve-kimlik.md) |
+| GUI/girdi | eframe (Windows'ta varsayılan glow, `SEFAVOICE_RENDERER=wgpu` seçilebilir); Windows'ta Raw Input, macOS'ta olay dinleyicisi ile PTT; tray (yalnız Windows) | [007](adr/ADR-007-gui-ve-girdi.md) |
+| Güvenlik | Ed25519 kimlik, sabitleme, tek kullanımlık davet, zorunlu SAS onayı, DPAPI (Windows) / Keychain (macOS) | [008](adr/ADR-008-guvenlik-ve-kimlik.md) |
 | Paketleme | Taşınabilir klasör, statik CRT, imzasız, DLL arama sertleştirmesi | [009](adr/ADR-009-paketleme.md) |
 | Log/hata | `tracing`, hiçbir düzeyde sır yok, pipeline panikte yeniden başlar | [010](adr/ADR-010-log-ve-hata.md) |
 

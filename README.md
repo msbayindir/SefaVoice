@@ -4,7 +4,7 @@
 
 <h1 align="center">SefaVoice</h1>
 
-<p align="center"><b>Private, low-latency voice chat for two. No servers. No accounts.</b></p>
+<p align="center"><b>Private, low-latency voice chat for two. No audio server. No accounts.</b></p>
 
 <p align="center">
   <a href="../../actions/workflows/ci.yml"><img src="https://github.com/msbayindir/SefaVoice/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -21,9 +21,9 @@
   <img src="docs/assets/how-it-works.svg" width="720" alt="Two PCs connected directly with encrypted audio; no server in between">
 </p>
 
-Encrypted, low-latency, **serverless** (peer-to-peer) voice chat for two people on Windows, written in Rust. Built for talking while gaming: natural sound first, no impact on the game's ping or FPS, and no dependence on a third-party service.
+Encrypted, low-latency, peer-to-peer voice chat for two people on Windows, written in Rust: audio goes directly between the two computers, never through a server. Built for talking while gaming, with these goals in order: natural sound, low impact on the game's ping and FPS, low latency. **These are design goals; latency, CPU/RAM use and game impact have not been measured on real devices yet.**
 
-No accounts. No telemetry. No audio recording. By default the app makes no request to any outside server.
+No accounts. No telemetry. No audio recording. By default the app makes no request to any outside server. To connect two different homes you will usually need to switch on the optional external-address lookup (one STUN query to a public server, see *Privacy limits* below).
 
 > **Status: early development (pre-release).** The core works in automated tests and on one real PC in local loopback. On 2026-12-14 the first real call was made: an Apple Silicon Mac and a Windows PC in two different homes, connected directly (NAT hole punching, no router changes) and talked for about 10 minutes without problems, as reported by the two users. Nothing was measured in that call, and it is a single pair of networks. Not ready for everyday use. Live status: [docs/STATUS.md](docs/STATUS.md) (Turkish).
 
@@ -57,10 +57,10 @@ No sign-up screen, no server list, no friends list. A small window with two tabs
 
 Mainstream voice apps route audio through a company's servers, require an account, and run a browser engine in the background. SefaVoice aims for the opposite:
 
-- **Direct connection.** Audio travels between the two computers; there is no server in the middle.
+- **Direct connection.** Audio travels between the two computers; there is no audio server in the middle.
 - **End-to-end encrypted.** QUIC / TLS 1.3 with the peer's key pinned. No home-made cryptography (quinn + rustls + ring).
 - **Verified pairing.** A copy-paste invite code, then both sides compare four words before the peer is trusted.
-- **Lightweight.** Pure Rust; no Electron, no browser engine, no extra runtime. The UI does not draw while hidden.
+- **Lightweight by design.** Pure Rust; no Electron, no browser engine, no extra runtime. The UI does not draw while hidden. (CPU and memory use are not measured yet.)
 - **Portable.** A single folder, no installer.
 
 ## ✅ What works today
@@ -95,10 +95,22 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 - Game impact (ping/FPS) measurement, and tuning of the adaptive network logic on a real connection.
 - Code signing and an installer.
 
+## 🔒 Privacy limits
+
+What the design guarantees, and what it cannot:
+
+- Audio is encrypted between the two computers and does not pass through any server. There is no account and nothing is sent to the authors.
+- **The other person learns your IP address.** That is how a direct connection works; only a relay server could hide it, and there is none.
+- **If you switch on the external-address lookup, the STUN server (default `stun.cloudflare.com`) sees your IP address and the time of the query.** It never sees audio. Between two homes this option is usually needed, so "no server at all" is true only on the same network or with a reachable address.
+- **Invite, response and address codes contain your network addresses** (including addresses inside your home network). Send them only to the person you are pairing with.
+- Pairing is only as safe as the four-word check: if you confirm without comparing the words, an attacker who intercepted the invite is not detected.
+- The downloads are not code-signed; the SHA-256 list detects a damaged download but does not prove who published it.
+
 ## ⚠️ Known limits
 
 - Windows 10/11 x64 is the main target. macOS (Apple Silicon, 14.2+) is an unsigned trial build.
-- Exactly two people. No group calls.
+- Exactly two people, and one saved contact. No group calls.
+- IPv6 connections are not supported yet. Networks that block UDP (some school and company networks) do not work.
 - Hole punching does not work between some NAT types (for example when both sides are behind carrier-grade NAT). There is **no relay server**; that is a deliberate choice, not an oversight. See [ADR-002](docs/adr/ADR-002-baglanti-ve-davet.md), Appendix B.
 - Binaries are not code-signed. Windows Smart App Control may block them.
 - No independent security audit has been performed. Do not rely on this for sensitive communication.

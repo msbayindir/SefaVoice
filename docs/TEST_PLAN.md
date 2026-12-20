@@ -2,7 +2,7 @@
 
 Birim, entegrasyon, uçtan uca, ağ bozma, kalite, güvenlik ve elle iki-PC testleri. Ölçüm tanımları ve sonuç tabloları: [PERFORMANCE.md](PERFORMANCE.md).
 
-> Hiçbir test henüz yazılmadı veya çalıştırılmadı. Buradaki eşikler hedeftir.
+> **Durum (2026-12-21):** otomatik testler yazıldı ve CI'da koşuyor (~1100 test, Windows + macOS). Elle (gerçek cihaz / iki PC) testlerin çoğu **ÇALIŞTIRILMADI**; buradaki eşikler hedeftir. Faz 1 için sadeleştirilmiş gerçek cihaz planı bu dosyanın sonundadır.
 
 ## 1. İlkeler
 - Testler her görevle birlikte gelir; güvenlik ve performans sona ertelenmez.
