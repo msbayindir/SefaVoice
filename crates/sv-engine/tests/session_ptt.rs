@@ -6,6 +6,9 @@
 //! - PTT mode: nothing before the press; audio while held; nothing after release + tail.
 //! - Muted: a held PTT key sends nothing, and unmuting after the release sends nothing either.
 //! - No session/pipeline: the calls are accepted and nothing panics.
+//! - T022 (first pairing, real QUIC): while `ConnectedProvisional` no microphone energy reaches
+//!   the peer unless the in-window button is held (`SetProvisionalTalk`); after both SAS
+//!   confirmations the open microphone works as before.
 //! - T011-D2: `try_set_ptt_gate` reports `Full` for a full control queue (the session thread is
 //!   held inside the UI notifier, so the queue fills deterministically) and `Closed` once the
 //!   session thread is gone (a fault injected in the notifier ends the thread while the handle
@@ -361,4 +364,99 @@ fn try_set_ptt_gate_reports_closed_once_the_session_thread_is_gone() {
     f.edge(Some(false), &mut |p| h.try_set_ptt_gate(p));
     assert!(!f.release_pending(), "Closed: no endless retry");
     h.shutdown();
+}
+
+/// T022 (a)+(b) over real QUIC on loopback: A (fake 440 Hz mic, open-microphone mode) joins B's
+/// room; B counts loud decoded blocks. While provisional nothing loud reaches B without the
+/// button; holding it carries A's voice; releasing it stops it; the global PTT key does not
+/// open it. After both confirmations the normal rule (open microphone) applies. The peer is not
+/// told "muted" because of the gate (design decision 7: `MediaState` unchanged).
+#[test]
+fn provisional_quic_no_energy_at_peer_until_button_held() {
+    let loud = Arc::new(AtomicU64::new(0));
+    let maker: ChainFactoryMaker = {
+        let loud = loud.clone();
+        Arc::new(move || {
+            let l = loud.clone();
+            ChainFactories {
+                tx: None,
+                rx: Some(Box::new(move |_after_restart| {
+                    let mut chain = build_rx_chain();
+                    chain.stages.push(Box::new(Loud(l.clone()))).ok()?;
+                    Some(chain)
+                })),
+                jitter: None,
+                adapt: None,
+            }
+        })
+    };
+    let sa: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+    let sb: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+    let a = SessionHandle::start(runtime_cfg(68), sa, Some(fake()), None).unwrap();
+    let b = SessionHandle::start_with_chains(runtime_cfg(69), sb, Some(fake()), None, Some(maker))
+        .unwrap();
+    assert!(b.command(SessionCommand::CreateRoom));
+    let SessionEvent::InviteReady(code) =
+        wait_event(&b, |e| matches!(e, SessionEvent::InviteReady(_)))
+    else {
+        unreachable!()
+    };
+    assert!(a.command(SessionCommand::JoinWithInvite(code)));
+    let _ = wait_event(&a, |e| matches!(e, SessionEvent::SasPrompt { .. }));
+    let _ = wait_event(&b, |e| matches!(e, SessionEvent::SasPrompt { .. }));
+    wait_state(&a, SessionState::ConnectedProvisional);
+    assert!(wait(
+        || a.status().pipeline_running && b.status().pipeline_running
+    ));
+    // (a) no button: nothing loud at B (pipeline and QUIC path running).
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(
+        loud.load(Ordering::Relaxed),
+        0,
+        "mic audio before the button"
+    );
+    assert!(!a.status().provisional_talk);
+    assert!(
+        !a.status().user_muted,
+        "the user's mute setting is untouched"
+    );
+    assert!(
+        !b.status().peer_muted,
+        "B is not told A muted (gate is not announced)"
+    );
+    // (g) the global PTT key does not open it.
+    assert!(a.set_ptt_gate(true));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        loud.load(Ordering::Relaxed),
+        0,
+        "global PTT key opened the gate"
+    );
+    assert!(a.set_ptt_gate(false));
+    // (b) hold: A's voice reaches B.
+    assert!(a.command(SessionCommand::SetProvisionalTalk(true)));
+    assert!(wait(|| a.status().provisional_talk));
+    assert!(
+        wait(|| loud.load(Ordering::Relaxed) >= 20),
+        "no audio while the button is held: {}",
+        loud.load(Ordering::Relaxed)
+    );
+    // Release: it stops (jitter buffer drain first).
+    assert!(a.command(SessionCommand::SetProvisionalTalk(false)));
+    assert!(wait(|| !a.status().provisional_talk && a.status().confirmed));
+    std::thread::sleep(Duration::from_millis(600));
+    let after = loud.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(loud.load(Ordering::Relaxed), after, "audio after release");
+    assert!(!b.status().peer_muted);
+    // Both confirm: Connected, open microphone as before.
+    assert!(a.command(SessionCommand::ConfirmSas(true)));
+    assert!(b.command(SessionCommand::ConfirmSas(true)));
+    wait_state(&a, SessionState::Connected);
+    wait_state(&b, SessionState::Connected);
+    assert!(
+        wait(|| loud.load(Ordering::Relaxed) >= after + 20),
+        "open microphone did not work after confirmation"
+    );
+    hang_up(a, b);
 }

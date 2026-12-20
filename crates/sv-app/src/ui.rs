@@ -592,14 +592,54 @@ fn step(app: &mut SefaApp, ui: &mut egui::Ui, v: StepView, acts: ConnActions) {
 fn words(app: &mut SefaApp, ui: &mut egui::Ui) {
     sas(app, ui);
     gap(ui);
-    media_status(app, ui);
+    talk(app, ui);
     media_bar(app, ui, false);
-    ptt_line(app, ui);
-    // LOW-8: the other side's microphone, as before T017.
+    media_details(app, ui);
+    // T022 decision 7: the friend's microphone is also gated by their button, which the
+    // announcement does not carry; "on" would mislead here, so only muted / sound off is shown.
     let st = app.status;
-    peer_media(ui, app.lang, st.peer_muted, st.peer_deafened);
+    if st.peer_muted || st.peer_deafened {
+        peer_media(ui, app.lang, st.peer_muted, st.peer_deafened);
+    }
     gap(ui);
+    kit::secondary(ui, app.lang.t(tx::TALK_AFTER));
     kit::secondary(ui, app.lang.t(tx::SAS_TIMEOUT_HINT));
+}
+
+/// T022: the words screen's hold-to-talk button and its lines. The microphone opens only while
+/// the primary pointer button is held on the button and the window is focused and shown; the
+/// engine closes it on every other path (and after 30 s per press). The lines come only from
+/// the engine's real state (`provisional_talk`, the applied media state).
+fn talk(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let l = app.lang;
+    let st = app.status;
+    let held = kit::hold_button(ui, l.t(tx::TALK_HOLD), st.provisional_talk, true);
+    let focused = ui.input(|i| i.focused);
+    let shown = !ui.input(|i| i.viewport().minimized.unwrap_or(false));
+    app.provisional_talk(held, focused, shown);
+    let facts = vm::sas::TalkFacts {
+        gate_open: st.provisional_talk,
+        user_muted: st.user_muted,
+        user_deafened: st.user_deafened,
+        indicator: app.media_indicator(Instant::now()),
+        ptt_mode: app.ptt_mode(),
+    };
+    let v = vm::sas::talk_view(&facts, &app.talk, Instant::now());
+    let p = kit::pal(ui);
+    match v.line {
+        vm::sas::TalkLine::On(t) => kit::status_line(ui, Some(color(p.green)), None, l.t(t)),
+        vm::sas::TalkLine::Off(t) | vm::sas::TalkLine::Applying(t) => {
+            kit::status_line(ui, None, None, l.t(t));
+        }
+        vm::sas::TalkLine::TimeUp(t) => kit::notice(ui, Notice::Warn, l.t(t)),
+        vm::sas::TalkLine::Unconfirmed(t) => kit::notice(ui, Notice::Error, l.t(t)),
+    }
+    if let Some(t) = v.note {
+        kit::notice(ui, Notice::Warn, l.t(t));
+    }
+    if let Some(t) = v.ptt_note {
+        kit::status_line(ui, None, Some(Icon::Keyboard), l.t(t));
+    }
 }
 
 /// Paired (or perhaps paired), idle: the friend card with "Ara", short status, the standby
@@ -917,6 +957,13 @@ fn media_status(app: &mut SefaApp, ui: &mut egui::Ui) {
     if st.user_deafened && ind == MediaIndicator::Applied {
         kit::notice(ui, Notice::Warn, l.t(tx::DEAFENED_STATE));
     }
+    media_details(app, ui);
+}
+
+/// Device failure and the measured level lines (shared by the call and the words screen).
+fn media_details(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let st = app.status;
+    let l = app.lang;
     if !st.pipeline_running && st.media_on {
         kit::notice(ui, Notice::Error, l.t(tx::AUDIO_DEVICE_NOT_RUNNING));
     }

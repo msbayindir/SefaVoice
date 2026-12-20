@@ -250,6 +250,10 @@ pub struct SefaApp {
     /// PTT yapılandırması dolu kuyruk yüzünden henüz verilemedi.
     pub ptt_config_pending: bool,
     pub ptt_fwd: PttForwarder,
+    /// T022: the words screen's hold-to-talk edges (`SetProvisionalTalk`).
+    pub talk: vm::sas::TalkLatch,
+    /// T022: the hold-to-talk button was drawn in this UI pass (else it is released).
+    talk_drawn: bool,
     /// Kısayol sağlığı (kayıt başarısız / yükseltilmiş ön plan).
     pub hotkey_status: HotkeyStatus,
     // --- T012 ---
@@ -396,6 +400,8 @@ impl SefaApp {
             ptt,
             ptt_config_pending: false,
             ptt_fwd: PttForwarder::default(),
+            talk: vm::sas::TalkLatch::default(),
+            talk_drawn: false,
             hotkey_status: HotkeyStatus::default(),
             page: Page::Call,
             port_input: settings
@@ -486,6 +492,52 @@ impl SefaApp {
         self.ptt_fwd.edge(pressed, &mut |p| h.try_set_ptt_gate(p));
     }
 
+    /// T022: one frame of the words screen's hold-to-talk button (`held`: the primary pointer
+    /// button is down on it). Sends `SetProvisionalTalk` only on edges; `true` only while held
+    /// in a focused, shown window during the provisional state.
+    pub fn provisional_talk(&mut self, held: bool, focused: bool, shown: bool) {
+        self.talk_drawn = true;
+        let input = vm::sas::TalkInput {
+            provisional: self.status.state == SessionState::ConnectedProvisional,
+            held,
+            focused,
+            visible: shown && !self.hidden,
+        };
+        self.talk_edge(vm::sas::talk_wanted(&input));
+    }
+
+    /// T022: let go of the microphone gate (focus lost, hidden, minimised, screen gone).
+    /// Returns `true` if a refused release is still pending.
+    fn talk_release(&mut self) -> bool {
+        self.talk_edge(false);
+        self.talk.is_on()
+    }
+
+    fn talk_edge(&mut self, wanted: bool) {
+        let Some(h) = self.handle.as_ref() else {
+            self.talk.reset();
+            return;
+        };
+        if let Some(v) = self.talk.update(wanted) {
+            let ok = h.command(SessionCommand::SetProvisionalTalk(v));
+            self.talk.sent(v, ok, Instant::now());
+        }
+    }
+
+    /// T022: in every pass (also while hidden): outside the provisional state the engine has
+    /// already closed the gate (forget the latch); unfocused, minimised or hidden → release.
+    fn talk_logic(&mut self, ctx: &egui::Context) {
+        if self.handle.is_none() || self.status.state != SessionState::ConnectedProvisional {
+            self.talk.reset();
+            return;
+        }
+        let (focused, minimized) =
+            ctx.input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
+        if (self.hidden || !focused || minimized) && self.talk_release() {
+            ctx.request_repaint_after(Duration::from_millis(10));
+        }
+    }
+
     /// Susturmayı `n` kez değiştirir. Komut reddedilirse son istek unutulur.
     pub fn toggle_mute(&mut self, n: u32) {
         let Some(v) = self
@@ -528,6 +580,10 @@ impl SefaApp {
             // T012E-D4: no later UI pass comes while hidden; stop the test (and the
             // self-listen playback) now.
             self.enforce_mic_test();
+            // T022: a hidden window does not hold the microphone open.
+            if self.talk_release() {
+                ctx.request_repaint_after(Duration::from_millis(10));
+            }
         }
     }
 
@@ -625,6 +681,10 @@ impl SefaApp {
             self.hidden = true;
             // T012E-D4: `close_to_tray` runs after `mic_test_logic` in this pass.
             self.enforce_mic_test();
+            // T022: a hidden window does not hold the microphone open.
+            if self.talk_release() {
+                ctx.request_repaint_after(Duration::from_millis(10));
+            }
         }
     }
 
@@ -1725,6 +1785,7 @@ impl eframe::App for SefaApp {
         #[cfg(target_os = "macos")]
         self.stream_lost_logic(ctx);
         self.close_to_tray(ctx);
+        self.talk_logic(ctx);
         self.flush_settings(ctx);
     }
 
@@ -1734,7 +1795,12 @@ impl eframe::App for SefaApp {
         if self.hidden {
             return;
         }
+        self.talk_drawn = false;
         ui::draw(self, ui);
+        // T022: the button was not drawn in this pass (another page or screen): let go.
+        if !self.talk_drawn && self.talk_release() {
+            ui.ctx().request_repaint_after(Duration::from_millis(10));
+        }
         let now = Instant::now();
         let focused = ui.ctx().input(|i| i.focused);
         if let Some(d) = vm::repaint::repaint_after(&self.repaint_input(now, focused)) {

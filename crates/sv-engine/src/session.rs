@@ -1014,6 +1014,10 @@ pub const CODE_DIAL_ROUNDS: u32 = 4;
 /// T016C (T016B-D1): kayıttaki kanıt zamanı "şimdi"den bu kadar ileri ise kanıtsız sayılır ve
 /// kayıtta bir kez düzeltilir (saat sapması payı).
 pub const PROOF_FUTURE_SKEW_SECS: u64 = 300;
+/// T022: ilk eşleşmede pencere düğmesinin mikrofon kapısını **tek basışta** en çok açık
+/// tuttuğu süre. Dolunca motor kapıyı kendisi kapatır (arayüz takılsa da mikrofon açık
+/// kalmaz); yeniden açmak için düğme bırakılıp yeniden basılmalıdır.
+pub const PROVISIONAL_TALK_MAX: Duration = Duration::from_secs(30);
 
 /// Dönüşte kullanılan yerel/sabit bilgiler.
 struct LocalInfo {
@@ -1038,6 +1042,9 @@ pub struct Session<L: PeerLink> {
     room_expires: Option<Instant>,
     /// `BağlıGeçici` sona erme anı.
     provisional_deadline: Option<Instant>,
+    /// T022: pencere düğmesinin açtığı mikrofon kapısının kendiliğinden kapanacağı an
+    /// ([`PROVISIONAL_TALK_MAX`]). `None`: kapı kapalı ya da geçici durum yok.
+    provisional_talk_until: Option<Instant>,
     joining: bool,
     call: Option<CallAttempt>,
     reconnect_deadline: Option<Instant>,
@@ -1231,6 +1238,7 @@ impl<L: PeerLink> Session<L> {
             closing: Vec::new(),
             room_expires: None,
             provisional_deadline: None,
+            provisional_talk_until: None,
             joining: false,
             call: None,
             reconnect_deadline: None,
@@ -1544,6 +1552,49 @@ impl<L: PeerLink> Session<L> {
     /// Durum geçişi. Yalnız [`SessionState::can_transition_to`]'nun izin verdiği kenarlar
     /// kullanılır; izin verilmeyen istek `Idle` üzerinden yapılır (ulaşılamayan durum yok).
     fn go(&mut self, next: SessionState) {
+        let prev = self.state;
+        self.go_inner(next);
+        self.sync_provisional_gate(prev);
+    }
+
+    /// T022: geçici duruma her girişte mikrofon kapısı kapalı kurulur; çıkışta kapı kavramı
+    /// kalkar (normal kurallar). `Bağlı` dışındaki bir duruma çıkışta (iptal, red, zaman aşımı,
+    /// kopma) ses akmaz: pipeline bu yollarda zaten durdurulmuştur; savunma olarak burada da
+    /// durdurulur (kapı kalkınca açılmış bir mikrofon kalmasın).
+    fn sync_provisional_gate(&mut self, prev: SessionState) {
+        let was = prev == SessionState::ConnectedProvisional;
+        let now = self.state == SessionState::ConnectedProvisional;
+        if was == now {
+            return;
+        }
+        self.provisional_talk_until = None;
+        if !now && self.state != SessionState::Connected {
+            self.controller.stop_pipeline();
+        }
+        if let Err(e) = self.controller.set_provisional(now) {
+            // Kirli kalır; `poll` yeniden dener (önce susturma).
+            tracing::debug!(error = %e, "session: provisional gate pending");
+        }
+    }
+
+    /// T022: pencere içindeki "basılı tut, konuş" düğmesi. Yalnız `BağlıGeçici`de etkilidir.
+    /// Açık kapıya yeniden `true` süreyi uzatmaz ([`PROVISIONAL_TALK_MAX`] basıştan sayılır).
+    fn set_provisional_talk(&mut self, talk: bool, now: Instant) {
+        if self.state != SessionState::ConnectedProvisional {
+            return;
+        }
+        let was_open = self.controller.provisional_gate() == Some(true);
+        if talk == was_open {
+            return;
+        }
+        if let Err(e) = self.controller.set_provisional_talk(talk) {
+            tracing::debug!(error = %e, "session: provisional talk pending");
+        }
+        self.provisional_talk_until =
+            (self.controller.provisional_gate() == Some(true)).then(|| now + PROVISIONAL_TALK_MAX);
+    }
+
+    fn go_inner(&mut self, next: SessionState) {
         if self.state == next {
             return;
         }
@@ -1625,6 +1676,7 @@ impl<L: PeerLink> Session<L> {
             SessionCommand::AcceptInviteResponse(text_in) => self.accept_response(&text_in),
             SessionCommand::CreateAddressCode => self.create_address_code(),
             SessionCommand::UseAddressCode(text_in) => self.use_address_code(&text_in, now),
+            SessionCommand::SetProvisionalTalk(talk) => self.set_provisional_talk(talk, now),
             media @ (SessionCommand::SetMuted(_)
             | SessionCommand::SetDeafened(_)
             | SessionCommand::SetNsMode(_)) => {
@@ -3891,6 +3943,15 @@ impl<L: PeerLink> Session<L> {
 
     fn run_timers(&mut self, now: Instant) {
         self.run_ring_timer(now);
+        if let Some(t) = self.provisional_talk_until
+            && now >= t
+        {
+            // T022: tek basışta en çok `PROVISIONAL_TALK_MAX`; yeniden basmak gerekir.
+            self.provisional_talk_until = None;
+            if let Err(e) = self.controller.set_provisional_talk(false) {
+                tracing::debug!(error = %e, "session: provisional talk close pending");
+            }
+        }
         if let Some(t) = self.provisional_deadline
             && now >= t
         {
@@ -4111,6 +4172,8 @@ pub struct SharedStatus {
     addr_mismatches: AtomicU64,
     /// TX'in uyguladığı PTT kapısı (T011, tanılama).
     ptt_applied: AtomicBool,
+    /// T022: ilk eşleşmede pencere düğmesinin mikrofon kapısı açık.
+    provisional_talk: AtomicBool,
     /// Encoder uyarlaması (T009, tanılama): [`AdaptView`] alanları.
     adapt_enabled: AtomicBool,
     adapt_bitrate_bps: AtomicU32,
@@ -4186,6 +4249,9 @@ pub struct StatusView {
     pub stun_port_changed: bool,
     /// T016-B: hazır bekleme etkin (ayar açık ve eşleşilmiş kişi var).
     pub standby: bool,
+    /// T022: ilk eşleşmede (`BağlıGeçici`) pencere düğmesinin mikrofon kapısı motor tarafında
+    /// açık. Gönderimin gerçekten sürdüğü ayrıca `confirmed` ve susturma/sağırlıkla okunur.
+    pub provisional_talk: bool,
 }
 
 const ALL_MODES: [ConnectionMode; 6] = [
@@ -4249,6 +4315,7 @@ impl SharedStatus {
             },
             stun_port_changed: r(&self.stun_port_changed),
             standby: r(&self.standby),
+            provisional_talk: r(&self.provisional_talk),
         }
     }
 
@@ -4306,6 +4373,10 @@ impl SharedStatus {
         self.addr_mismatches
             .store(s.addr_mismatch_count(), Ordering::Release);
         w(&self.ptt_applied, m.applied.ptt_pressed);
+        w(
+            &self.provisional_talk,
+            s.controller.provisional_gate() == Some(true),
+        );
         let ad = s.adapter.as_ref().map(EncoderAdapter::controller);
         w(&self.adapt_enabled, ad.is_some());
         self.adapt_bitrate_bps
