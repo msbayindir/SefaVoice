@@ -27,6 +27,12 @@ Details: [PLAN](docs/PLAN.md) · [ARCHITECTURE](docs/ARCHITECTURE.md) · [SECURI
 - Coding does not start without the user's **explicit approval**. An approval does not carry over to the next stage.
 - Without the user's permission: no firewall/UPnP/router/system setting is changed, no outside network request is made, no commit/push is made.
 
+## Process weight (user decision 2026-12-21)
+Two tracks; when in doubt, use the full one.
+- **Full track** — anything touching security (crypto, identity, pairing, secrets, logging of sensitive data), networking (`sv-net`, connection/session logic), the audio path (`sv-audio-io`, `sv-dsp*`, `sv-codec`, `sv-jitter`, `sv-engine` pipeline, mute/PTT gating), `sv-core` contracts, or a new/changed dependency. Needs a task file, an implementer limited to its authorized files, an independent reviewer, and entries in REVIEW.md and STATUS.md. The task cycle below applies.
+- **Light track** — UI texts, visual tweaks, documentation, packaging texts, removal of a verified-unused dependency, and other small low-risk changes. One implementer, the test gates below must be green, the commit message is the record. No task file, no separate reviewer, no REVIEW.md entry; STATUS.md only if a listed task changes state. Fable still does not write application code.
+- Documentation is corrected in place: no new document unless the user asks for one, and stale statements are fixed rather than appended to. Measurement records and ADR history are kept.
+
 ## Task cycle
 `PLANNED → IN_PROGRESS → IMPLEMENTED → REVIEW → FIX_REQUIRED | ACCEPTED`
 - A task is not accepted while a critical/high finding is open; deferred medium/low findings are written to [REVIEW.md](docs/REVIEW.md) with the reason.
