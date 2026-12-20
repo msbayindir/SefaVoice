@@ -1128,3 +1128,5 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 **CI 50574634014 (`1805fed`): tam yeşil değil.** supply-chain ve Windows yeşil (1116/0, arama adımları 2/2 CLEAN). macOS: testler 1163/0, ama `call --ns strong --expect-clean` adımı 3 denemede 1 CLEAN ile kırıldı — T021'in dokunmadığı ses adımı, T008B-CI ile aynı. CI-1 notu: `pipeline_quic::quic_loopback_both_directions_with_impairment` bilinen 4 Windows koşusunun 2'sinde kırıldı (50525818706, 50570189551).
 
 ÇALIŞTIRILMADI: elle test T021-GC (Windows ve Mac); yerelde release/deny/audit; macOS arayüzü.
+
+**CI 50578288617 (`f421bc1`, aynı kod + belgeler/görüntüler): yeşil** — supply-chain, Windows ve macOS işleri başarılı. `main` bu commit'e ileri sarıldı (2026-12-20, kullanıcı isteği).
