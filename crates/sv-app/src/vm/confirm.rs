@@ -15,7 +15,7 @@ use super::i18n::{
 pub enum Destructive {
     /// Delete the pinned peer (and its stored addresses).
     ForgetPeer,
-    /// New own identity: every pairing is deleted, the sibling must pair again.
+    /// New own identity: every pairing is deleted, the friend must pair again.
     RenewIdentity,
 }
 

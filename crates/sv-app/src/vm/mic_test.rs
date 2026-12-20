@@ -5,7 +5,7 @@
 //! disk; it ends by itself after `sv_engine::mic_test::MAX_DURATION` (10 s). It is started
 //! and stopped only by the user, never during a call, and it is stopped as soon as a call
 //! starts or the window is hidden. It starts in the saved outgoing mode (`Ham`, `Hafif` or
-//! `Güçlü`, T008-B1) so the user hears what the sibling would hear; the A/B switch offers the
+//! `Güçlü`, T008-B1) so the user hears what the friend would hear; the A/B switch offers the
 //! same modes and does not change the saved setting.
 //!
 //! T012E-D3/D4: the app asks for the (non-blocking) stop **at the moment** the reason

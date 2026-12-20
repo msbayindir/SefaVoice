@@ -23,7 +23,7 @@ program açılmaz. Sürümünü görmek için: Apple menüsü → Bu Mac Hakkın
 
 Ayarlar ve kayıt (log) dosyaları şu klasöre yazılır:
   ~/Library/Application Support/SefaVoice
-Kimliğin ve eşleşmiş kardeşinin bilgisi Mac'inin Anahtar Zinciri'nde
+Kimliğin ve eşleşmiş arkadaşının bilgisi Mac'inin Anahtar Zinciri'nde
 ("SefaVoice" adıyla) saklanır. Log dosyalarına davet kodu, anahtar veya IP adresi
 yazılmaz.
 

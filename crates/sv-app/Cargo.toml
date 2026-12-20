@@ -23,7 +23,6 @@ sv-audio-io.workspace = true
 sv-platform.workspace = true
 sv-secrets.workspace = true
 sv-net.workspace = true
-sv-ai.workspace = true
 assert_no_alloc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

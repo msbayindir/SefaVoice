@@ -49,7 +49,7 @@ pub fn accept_armed(shown_at: Option<std::time::Instant>, now: std::time::Instan
 pub struct ConnActions {
     /// "Oda oluştur" / join with an invite.
     pub create_or_join: bool,
-    /// Call the paired sibling without an invite.
+    /// Call the paired friend without an invite.
     pub call_paired: bool,
     /// Close the open room.
     pub cancel_invite: bool,

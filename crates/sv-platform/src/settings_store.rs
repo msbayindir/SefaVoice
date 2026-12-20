@@ -906,6 +906,15 @@ mod tests {
         let old = parse("version = 1\n[network]\nstun_enabled = false\nmdns_enabled = true\n");
         assert_eq!(old.note, LoadNote::Ok);
         assert!(!old.file.settings.network.standby);
+        // mDNS discovery is not implemented: the stored default no longer claims it is on,
+        // and an old file with `mdns_enabled = true` still loads (the value has no effect).
+        assert!(!SettingsFile::default().settings.network.mdns_enabled);
+        assert!(
+            to_text(&SettingsFile::default())
+                .unwrap()
+                .contains("mdns_enabled = false")
+        );
+        assert!(old.file.settings.network.mdns_enabled);
         // Forward compatibility as relied on by older builds: an unknown network field does
         // not invalidate the file.
         let newer = parse("version = 1\n[network]\nstandby = true\nsome_future_field = 3\n");

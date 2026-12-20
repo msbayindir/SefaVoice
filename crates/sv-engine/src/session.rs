@@ -466,7 +466,7 @@ pub mod text {
     /// Yanıt kodu çözülemedi ya da bu davete ait değil.
     pub const RESPONSE_INVALID: &str = "Yanıt kodu bu davete ait değil ya da hatalı kopyalanmış. Karşı taraftan yanıt kodunu yeniden iste.";
     /// Yanıt kodu yalnız oda açıkken girilir.
-    pub const RESPONSE_NO_ROOM: &str = "Yanıt kodu yalnız açık bir davet varken girilebilir. Önce davet kodu oluştur ve kardeşine gönder.";
+    pub const RESPONSE_NO_ROOM: &str = "Yanıt kodu yalnız açık bir davet varken girilebilir. Önce davet kodu oluştur ve arkadaşına gönder.";
     /// Yanıt kodu kabul edildi; katılımcı aranıyor.
     pub const RESPONSE_ACCEPTED: &str = "Yanıt kodu alındı; karşı taraf aranıyor.";
     /// Yanıt kodundaki adreslere ulaşılamadı; host beklemeye devam eder.
@@ -482,7 +482,10 @@ pub mod text {
     /// Elle girilen internet adresi iç ağ aralığında (uyarı; reddedilmez).
     pub const INTERNAL_ADDRESS_WARNING: &str = "Bu bir iç ağ adresi gibi görünüyor; internet üzerinden çalışmaz. Modeminin dış IP adresini gir.";
     /// Adres çözümlenemedi.
-    pub const ADDRESS_INVALID: &str = "İnternet adresi anlaşılamadı. Yalnız IP adresi gir, ör. 203.0.113.7 ya da 203.0.113.7:47820 (IPv6: [2001:db8::7]:47820). Alan adı kullanılamaz.";
+    pub const ADDRESS_INVALID: &str = "İnternet adresi anlaşılamadı. Yalnız IP adresi gir, ör. 203.0.113.7 ya da 203.0.113.7:47820. Alan adı kullanılamaz.";
+    /// Elle girilen IPv6 adresi: uç nokta yalnız IPv4 dinler, bu yüzden reddedilir.
+    pub const ADDRESS_IPV6_UNSUPPORTED: &str =
+        "IPv6 adresleri henüz desteklenmiyor; IPv4 adresi gir.";
     /// Kullanılamayan adres türü.
     pub const ADDRESS_UNUSABLE: &str = "Bu adres kullanılamaz (yerel döngü, 0.0.0.0, yayın ya da çok noktaya yayın adresi). Modeminin dış IP adresini gir.";
     /// Port 0.
@@ -568,6 +571,7 @@ pub mod text {
         PROTOCOL,
         INTERNAL_ADDRESS_WARNING,
         ADDRESS_INVALID,
+        ADDRESS_IPV6_UNSUPPORTED,
         ADDRESS_UNUSABLE,
         ADDRESS_PORT_ZERO,
         PEER_INVITE_LAN_ONLY_WAIT,
@@ -672,7 +676,8 @@ fn is_external(a: &PeerAddr) -> bool {
 // Elle girilen internet adresi (davetin ek adayı; T007 hazırlığı)
 // ---------------------------------------------------------------------------
 
-/// Elle girilen adres metninin üst sınırı (girdi denetimi; en uzun IPv6 + port sığar).
+/// Elle girilen adres metninin üst sınırı (girdi denetimi; en uzun IPv6 + port sığar, IPv6
+/// sonra [`AddressInputError::Ipv6Unsupported`] ile reddedilir).
 pub const INTERNET_ADDRESS_MAX_LEN: usize = 64;
 
 /// Davete eklenebilecek en çok elle aday (kalan yer LAN adaylarınındır).
@@ -701,8 +706,8 @@ impl InternetAddress {
         self.addr
     }
 
-    /// İç ağ aralığında mı (192.168/16, 10/8, 172.16/12, 100.64/10, bağlantı-yerel, IPv6
-    /// ULA/bağlantı-yerel). Reddedilmez; UI uyarı gösterir.
+    /// İç ağ aralığında mı (192.168/16, 10/8, 172.16/12, 100.64/10, bağlantı-yerel).
+    /// Reddedilmez; UI uyarı gösterir.
     pub const fn looks_internal(&self) -> bool {
         self.internal
     }
@@ -717,6 +722,10 @@ pub enum AddressInputError {
     Unusable,
     /// Açıkça port 0.
     PortZero,
+    /// Geçerli ama IPv6 (IPv4-eşlemeli değil): uç nokta yalnız IPv4 dinlediği için elle
+    /// girilen IPv6 adresi kabul edilmez. Eşten gelen kodlardaki IPv6 adayları bundan
+    /// etkilenmez (yalnız bu elle girdi ayrıştırıcısı).
+    Ipv6Unsupported,
 }
 
 /// Hata → UI metni.
@@ -725,11 +734,14 @@ pub const fn address_input_error_text(e: AddressInputError) -> &'static str {
         AddressInputError::Invalid => text::ADDRESS_INVALID,
         AddressInputError::Unusable => text::ADDRESS_UNUSABLE,
         AddressInputError::PortZero => text::ADDRESS_PORT_ZERO,
+        AddressInputError::Ipv6Unsupported => text::ADDRESS_IPV6_UNSUPPORTED,
     }
 }
 
-/// Elle girilen internet adresini ayrıştırır: `IPv4`, `IPv6`, `[IPv6]`, `IPv4:port`,
-/// `[IPv6]:port`. Alan adı çözümlenmez (dış ağ isteği yok). Boş metin `Ok(None)`.
+/// Elle girilen internet adresini ayrıştırır: `IPv4`, `IPv4:port` (IPv4-eşlemeli IPv6 da).
+/// `IPv6`, `[IPv6]`, `[IPv6]:port` tanınır ama [`AddressInputError::Ipv6Unsupported`] ile
+/// reddedilir (uç nokta yalnız IPv4). Alan adı çözümlenmez (dış ağ isteği yok). Boş metin
+/// `Ok(None)`.
 pub fn parse_internet_address(input: &str) -> Result<Option<InternetAddress>, AddressInputError> {
     let t = input.trim();
     if t.is_empty() {
@@ -761,16 +773,11 @@ pub fn parse_internet_address(input: &str) -> Result<Option<InternetAddress>, Ad
     if unusable {
         return Err(AddressInputError::Unusable);
     }
-    let internal = match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_private() || v4.is_link_local() || (a == 100 && (b & 0xC0) == 64)
-        }
-        IpAddr::V6(v6) => {
-            let [a, b, ..] = v6.octets();
-            (a & 0xFE) == 0xFC || (a == 0xFE && (b & 0xC0) == 0x80)
-        }
+    let IpAddr::V4(v4) = ip else {
+        return Err(AddressInputError::Ipv6Unsupported);
     };
+    let [a, b, _, _] = v4.octets();
+    let internal = v4.is_private() || v4.is_link_local() || (a == 100 && (b & 0xC0) == 64);
     Ok(Some(InternetAddress {
         addr: PeerAddr::new(SocketAddr::new(ip, sa.port())),
         internal,
@@ -5741,7 +5748,7 @@ impl SessionHandle {
     /// "Dış adresimi otomatik bul" anahtarı (STUN). `None` kapatır; `Some(sunucu)` açar (boş
     /// metin önerilen varsayılan sunucu). Oturum her açılışta kapalı başlar; kalıcı onayı
     /// uygulama saklar ve açılışta bildirir (T016-A). Açıkken yalnız oda açarken, katılırken ve
-    /// eşleşmiş kardeşi ararken tek sorgu yapılır (açılışta sorgu yok); kapalıyken hiçbir DNS
+    /// eşleşmiş arkadaşı ararken tek sorgu yapılır (açılışta sorgu yok); kapalıyken hiçbir DNS
     /// ya da ağ isteği yoktur. Kapatmak süren sorguyu iptal eder ve bulunan adresi unutur.
     /// `Err`: sunucu metni geçersiz; `Ok(false)`: kuyruk dolu (çağıran yeniden göndermeli).
     pub fn set_stun(&self, server: Option<&str>) -> Result<bool, NetError> {
@@ -6687,19 +6694,23 @@ mod tests {
             ok("203.0.113.7:47820").peer_addr().expose(),
             sa("203.0.113.7:47820")
         );
-        // IPv6: çıplak, köşeli parantezli, köşeli parantez + port.
-        assert_eq!(
-            ok("2001:db8::7").peer_addr().expose(),
-            sa("[2001:db8::7]:0")
-        );
-        assert_eq!(
-            ok("[2001:db8::7]").peer_addr().expose(),
-            sa("[2001:db8::7]:0")
-        );
-        assert_eq!(
-            ok("[2001:db8::7]:47820").peer_addr().expose(),
-            sa("[2001:db8::7]:47820")
-        );
+        // IPv6 (çıplak, köşeli parantezli, köşeli parantez + port, genel ya da iç ağ):
+        // tanınır ama reddedilir — uç nokta yalnız IPv4 dinler.
+        for v6 in [
+            "2001:db8::7",
+            "[2001:db8::7]",
+            "[2001:db8::7]:47820",
+            " 2001:db8::1 ",
+            "fd12:3456::1",
+            "fe80::1",
+            "[fe80::1]:47820",
+        ] {
+            assert_eq!(
+                parse_internet_address(v6),
+                Err(AddressInputError::Ipv6Unsupported),
+                "{v6}"
+            );
+        }
         // IPv4 eşlemeli IPv6 → IPv4.
         assert_eq!(
             ok("::ffff:203.0.113.9").peer_addr().expose(),
@@ -6763,12 +6774,10 @@ mod tests {
             "100.64.0.1",
             "100.127.255.255",
             "169.254.1.1",
-            "fd12:3456::1",
-            "fe80::1",
         ] {
             assert!(ok(internal).looks_internal(), "{internal}");
         }
-        for public in ["172.32.0.1", "100.128.0.1", "100.63.255.255", "2001:db8::1"] {
+        for public in ["172.32.0.1", "100.128.0.1", "100.63.255.255"] {
             assert!(!ok(public).looks_internal(), "{public}");
         }
         // Hata metinleri dolu ve adres içermez.
@@ -6776,9 +6785,16 @@ mod tests {
             AddressInputError::Invalid,
             AddressInputError::Unusable,
             AddressInputError::PortZero,
+            AddressInputError::Ipv6Unsupported,
         ] {
             assert!(!address_input_error_text(e).is_empty());
         }
+        assert_eq!(
+            address_input_error_text(AddressInputError::Ipv6Unsupported),
+            "IPv6 adresleri henüz desteklenmiyor; IPv4 adresi gir."
+        );
+        // İpucu metni artık IPv6 örneği vermez.
+        assert!(!text::ADDRESS_INVALID.contains("IPv6"));
     }
 
     #[test]
@@ -6799,10 +6815,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .peer_addr(),
-            parse_internet_address("[2001:db8::7]:5000")
-                .unwrap()
-                .unwrap()
-                .peer_addr(),
+            // IPv6 aday (elle girilemez; kod/biçim katmanı yine taşır).
+            PeerAddr::new(sa("[2001:db8::7]:5000")),
         ];
         let lan = CandidateSource::Fixed(vec![sa("192.168.1.20:0"), sa("203.0.113.7:0")]);
         let l = invite_candidates(&lan, &ext, 47820).unwrap();

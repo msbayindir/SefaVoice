@@ -369,7 +369,7 @@ fn cancel_row(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
     }
 }
 
-/// Not paired (or pairing again): "Kardeşinle eşleş" + two choices as list rows.
+/// Not paired (or pairing again): "Arkadaşınla eşleş" + two choices as list rows.
 fn choose(app: &mut SefaApp, ui: &mut egui::Ui, repair: bool, acts: ConnActions) {
     let l = app.lang;
     kit::title(ui, l.t(tx::PAIR_TITLE));
@@ -602,7 +602,7 @@ fn words(app: &mut SefaApp, ui: &mut egui::Ui) {
     kit::secondary(ui, app.lang.t(tx::SAS_TIMEOUT_HINT));
 }
 
-/// Paired (or perhaps paired), idle: the sibling card with "Ara", short status, the standby
+/// Paired (or perhaps paired), idle: the friend card with "Ara", short status, the standby
 /// row, help.
 fn idle(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
     let l = app.lang;
@@ -744,7 +744,7 @@ fn incoming_call(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
     }
 }
 
-/// In a call: the sibling, the duration, quality word + dot, level bars, the other side's
+/// In a call: the friend, the duration, quality word + dot, level bars, the other side's
 /// microphone; at the bottom the glass bar (microphone, sound, end) and the push-to-talk line.
 fn in_call(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
     let st = app.status;

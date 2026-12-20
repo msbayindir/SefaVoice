@@ -1158,20 +1158,17 @@ impl SefaApp {
     }
 
     pub fn apply_peer_address(&mut self) -> bool {
-        let text = self.peer_addr_input.trim();
-        if text.is_empty() {
-            return true;
-        }
-        match text.parse::<std::net::SocketAddr>() {
-            Ok(a) => match self.handle.as_ref() {
+        match vm::warnings::parse_peer_address(&self.peer_addr_input) {
+            Ok(None) => true,
+            Ok(Some(a)) => match self.handle.as_ref() {
                 Some(h) if !h.set_peer_address(a) => {
                     self.message = Some((BUSY_TEXT, true));
                     false
                 }
                 _ => true,
             },
-            Err(_) => {
-                self.message = Some((Message::App(tx::ADDRESS_FORMAT), true));
+            Err(t) => {
+                self.message = Some((Message::App(t), true));
                 false
             }
         }
@@ -1555,7 +1552,7 @@ impl SefaApp {
         )
     }
 
-    /// "Ara": call the paired sibling (the optional address from Settings → Advanced first).
+    /// "Ara": call the paired friend (the optional address from Settings → Advanced first).
     pub fn call_paired(&mut self) {
         if self.apply_peer_address() {
             self.message = None;

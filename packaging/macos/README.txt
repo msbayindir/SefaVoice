@@ -24,7 +24,7 @@ open on an older macOS. To see your version: Apple menu → About This Mac.
 
 Settings and log files are written to this folder:
   ~/Library/Application Support/SefaVoice
-Your identity and your paired sibling's information are kept in your Mac's
+Your identity and your paired friend's information are kept in your Mac's
 Keychain (under the name "SefaVoice"). No invite code, key or IP address is
 written to the log files.
 
