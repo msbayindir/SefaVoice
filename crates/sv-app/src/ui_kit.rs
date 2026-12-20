@@ -63,6 +63,12 @@ pub enum Icon {
     Back,
     /// Right chevron.
     Chevron,
+    /// Down chevron (a closed disclosure row).
+    ChevronDown,
+    /// Up chevron (an open disclosure row).
+    ChevronUp,
+    /// Up/down chevrons (a value that opens a list).
+    UpDown,
     /// Check mark.
     Check,
     /// Keyboard.
@@ -217,6 +223,12 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, rect: Rect, c: Color32, w
         }
         Icon::Back => g.line(painter, &[[15.0, 5.0], [8.0, 12.0], [15.0, 19.0]], st),
         Icon::Chevron => g.line(painter, &[[9.0, 5.0], [16.0, 12.0], [9.0, 19.0]], st),
+        Icon::ChevronDown => g.line(painter, &[[5.0, 9.0], [12.0, 16.0], [19.0, 9.0]], st),
+        Icon::ChevronUp => g.line(painter, &[[5.0, 15.0], [12.0, 8.0], [19.0, 15.0]], st),
+        Icon::UpDown => {
+            g.line(painter, &[[8.0, 9.0], [12.0, 5.0], [16.0, 9.0]], st);
+            g.line(painter, &[[8.0, 15.0], [12.0, 19.0], [16.0, 15.0]], st);
+        }
         Icon::Check => g.line(painter, &[[5.0, 12.5], [9.5, 17.0], [19.0, 7.5]], st),
         Icon::Keyboard => {
             g.rrect(painter, [3.0, 6.0, 21.0, 18.0], 2.0, st);
@@ -1000,6 +1012,184 @@ pub fn small_capsule(ui: &mut Ui, text: &str, enabled: bool) -> Response {
         color(p.blue_on_fill),
     );
     resp
+}
+
+/// A static "waiting" mark: three dots in the secondary colour, then `text`. Nothing moves,
+/// so nothing asks for a repaint (the window repaints at the app's own slow tick).
+pub fn waiting(ui: &mut Ui, text: &str) {
+    let p = pal(ui);
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(26.0, 18.0), Sense::hover());
+        for k in 0..3_u8 {
+            let c = pos2(rect.left() + 5.0 + 8.0 * f32::from(k), rect.center().y);
+            ui.painter().circle_filled(c, 2.5, color(p.muted));
+        }
+        secondary(ui, text);
+    });
+}
+
+/// A full-width disclosure row: `title` on the left, a chevron on the right (down when
+/// closed, up when open); the whole row is the target. The open/closed state is egui's
+/// collapsing state under the same id `CollapsingHeader::id_salt(salt)` uses. Returns what
+/// `add` returned while the body is shown.
+pub fn disclosure<R>(
+    ui: &mut Ui,
+    title: &str,
+    salt: &str,
+    bold: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let p = pal(ui);
+    let id = ui.make_persistent_id(egui::IdSalt::new(salt));
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let font = if bold {
+        strong(look::ROW_TITLE)
+    } else {
+        regular(look::ROW_TITLE)
+    };
+    let width = ui.available_width();
+    let galley = ui.painter().layout(
+        title.to_owned(),
+        font,
+        color(p.text),
+        (width - 32.0).max(60.0),
+    );
+    let h = (galley.size().y + 8.0).max(look::HIT);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+    if resp.clicked() {
+        state.set_open(!state.is_open());
+    }
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, radius(8.0), color(p.fill).gamma_multiply(0.5));
+    }
+    let gh = galley.size().y;
+    ui.painter().galley(
+        pos2(rect.left(), rect.center().y - gh / 2.0),
+        galley,
+        color(p.text),
+    );
+    let ic = if state.is_open() {
+        Icon::ChevronUp
+    } else {
+        Icon::ChevronDown
+    };
+    let chev = Rect::from_center_size(pos2(rect.right() - 9.0, rect.center().y), vec2(16.0, 16.0));
+    paint_icon(ui.painter(), ic, chev, color(p.muted), 2.0);
+    state.show_body_unindented(ui, add).map(|r| r.inner)
+}
+
+/// The list icon of a picker (`ComboBox::icon`): up/down chevrons instead of egui's triangle.
+pub fn picker_icon(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
+    paint_icon(
+        ui.painter(),
+        Icon::UpDown,
+        rect,
+        visuals.fg_stroke.color,
+        2.0,
+    );
+}
+
+/// Width of [`small_capsule`] for `text` (for laying out a row before drawing it).
+fn small_capsule_width(ui: &Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), strong(look::SEG_TEXT), Color32::WHITE)
+        .size()
+        .x
+        + 28.0
+}
+
+/// Inside a group row: `label` on the left; on the right edge `status` (secondary colour, or
+/// the text colour and semibold when `strong_status`) followed by small capsules, aligned to
+/// the same right edge as the switches of the neighbouring rows. When the label and the right
+/// part do not fit side by side, the right part moves to a second line (still right-aligned);
+/// in a very narrow row it wraps left to right. Returns the index of the enabled capsule that
+/// was clicked.
+pub fn trailing_row(
+    ui: &mut Ui,
+    label: &str,
+    status: &str,
+    strong_status: bool,
+    buttons: &[(&str, bool)],
+) -> Option<usize> {
+    let p = pal(ui);
+    let gap = ui.spacing().item_spacing.x;
+    let (status_font, status_c) = if strong_status {
+        (strong(look::BODY), color(p.text))
+    } else {
+        (regular(look::SECONDARY), color(p.muted))
+    };
+    let status_w = ui
+        .painter()
+        .layout_no_wrap(status.to_owned(), status_font.clone(), status_c)
+        .size()
+        .x;
+    let buttons_w: f32 = buttons
+        .iter()
+        .map(|(t, _)| small_capsule_width(ui, t) + gap)
+        .sum();
+    let right_w = status_w + buttons_w;
+    let label_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), regular(look::ROW_TITLE), color(p.text))
+        .size()
+        .x;
+    let width = ui.available_width();
+    let label_text = egui::RichText::new(label)
+        .font(regular(look::ROW_TITLE))
+        .color(color(p.text));
+    let status_label = egui::Label::new(
+        egui::RichText::new(status)
+            .font(status_font)
+            .color(status_c),
+    );
+    // Right to left: the last capsule first, the status text last (it ends up leftmost).
+    let right = |ui: &mut Ui| {
+        let mut clicked = None;
+        for (i, (t, on)) in buttons.iter().enumerate().rev() {
+            if small_capsule(ui, t, *on).clicked() && *on {
+                clicked = Some(i);
+            }
+        }
+        ui.add(status_label.wrap_mode(egui::TextWrapMode::Extend));
+        clicked
+    };
+    let rtl = egui::Layout::right_to_left(egui::Align::Center);
+    if label_w + 2.0 * gap + right_w <= width {
+        return ui
+            .horizontal(|ui| {
+                ui.set_min_height(look::HIT);
+                ui.label(label_text);
+                ui.with_layout(rtl, right).inner
+            })
+            .inner;
+    }
+    ui.label(label_text);
+    if right_w <= width {
+        return ui
+            .allocate_ui_with_layout(vec2(width, look::HIT), rtl, right)
+            .inner;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(status)
+                .font(if strong_status {
+                    strong(look::BODY)
+                } else {
+                    regular(look::SECONDARY)
+                })
+                .color(status_c),
+        );
+        let mut clicked = None;
+        for (i, (t, on)) in buttons.iter().enumerate() {
+            if small_capsule(ui, t, *on).clicked() && *on {
+                clicked = Some(i);
+            }
+        }
+        clicked
+    })
+    .inner
 }
 
 /// Blue text action outside a group, 44 high.

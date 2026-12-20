@@ -31,6 +31,15 @@
   desktop). The app log of the throwaway profile is copied for diagnosis (the app never logs
   codes, keys or addresses; the identity is the runner's throwaway one).
 
+  Dark pass (CI only): after the language passes, the current user's app theme of the
+  throwaway runner is set to dark (HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\
+  Personalize, AppsUseLightTheme = 0; created when missing), one more Turkish pass takes
+  dark-01-call, dark-02-wizard-place, dark-03-settings and dark-04-settings-scrolled, and the
+  previous value is restored in a `finally` (removed again when it did not exist). The script
+  touches the registry ONLY when $env:GITHUB_ACTIONS is 'true'; elsewhere the dark pass is
+  skipped with a message. No other system setting is changed. The app follows the system
+  theme through winit (uxtheme ShouldAppsUseDarkMode, read when the window is created).
+
   Exit code: 1 if the window never appeared in a pass (or nothing was captured), else 0.
   Navigation that did not reach a screen is a warning, not a failure.
 #>
@@ -650,17 +659,19 @@ function Copy-AppLog([string] $dataDir, [string] $lang, [bool] $windowSeen = $tr
 }
 
 # ------------------------------------------------------------------------------------
-# One pass per language
+# One pass: a throwaway profile in `$lang`; pictures named "$tag-NN-...". At most
+# `$maxScroll` scrolled Settings pictures.
 # ------------------------------------------------------------------------------------
-$windowMissing = 0
-$prevPid = 0
-$callShots = @{}
+$script:windowMissing = 0
+$script:passCount = 0
+$script:prevPid = 0
+$script:callShots = @{}
 
 Stop-OurApp $null
 
-foreach ($lang in $Languages) {
-    $tag = $lang.ToLowerInvariant()
-    Log "===== pass $lang ====="
+function Invoke-Pass([string] $lang, [string] $tag, [int] $maxScroll) {
+    $script:passCount++
+    Log "===== pass $tag (language $lang) ====="
     if ([SvShot]::GetForegroundWindow() -eq [IntPtr]::Zero) { Log "  no foreground window before start" }
 
     # Throwaway profile with the language preset.
@@ -682,9 +693,9 @@ foreach ($lang in $Languages) {
     $hwnd = [IntPtr]::Zero
     try {
         $proc = [System.Diagnostics.Process]::Start($psi)
-        Log "  started pid $($proc.Id) (previous pass pid $prevPid)"
-        if ($proc.Id -eq $prevPid) { Warn "same pid as the previous pass" }
-        $prevPid = $proc.Id
+        Log "  started pid $($proc.Id) (previous pass pid $script:prevPid)"
+        if ($proc.Id -eq $script:prevPid) { Warn "same pid as the previous pass" }
+        $script:prevPid = $proc.Id
 
         $deadline = (Get-Date).AddSeconds($WindowTimeoutSec)
         $lastSeen = ''
@@ -698,7 +709,7 @@ foreach ($lang in $Languages) {
         }
 
         if ($hwnd -eq [IntPtr]::Zero) {
-            $windowMissing++
+            $script:windowMissing++
             if (-not $proc.HasExited) { Fail "pass $lang : no window within $WindowTimeoutSec s" }
             $ok = $false
             $full = [SvShot]::FullScreen([ref] $ok)
@@ -706,7 +717,7 @@ foreach ($lang in $Languages) {
                 $st = [SvShot]::Stats($full)
                 Save-Capture ([pscustomobject]@{ Img = $full; Method = 'FullScreen(diagnostic)'; Stats = $st }) "diag-fullscreen-$tag"
             }
-            continue
+            return
         }
 
         Log "  window: $([SvShot]::Describe($hwnd))"
@@ -735,7 +746,7 @@ foreach ($lang in $Languages) {
 
         # 01: Call tab as first opened.
         Save-Capture $cap "$tag-01-call"
-        $callShots[$tag] = $cap
+        $script:callShots[$tag] = $cap
 
         # 02: one of the two big buttons -> "same home or apart?".
         $attempts = @()
@@ -758,7 +769,7 @@ foreach ($lang in $Languages) {
             # it stops changing. Each picture is compared with the previous one.
             $n = 4
             $shots = 0
-            while ($shots -lt $Layout.ScrollMaxShots) {
+            while ($shots -lt $maxScroll) {
                 $label = "{0}-{1:00}" -f $tag, $n
                 $steps = @(
                     @{ Kind = 'wheel'; X = $Layout.ScrollX; Y = $Layout.ScrollY; N = $Layout.ScrollPageNotches; HoldMs = $Layout.ScrollHoldMs },
@@ -783,7 +794,7 @@ foreach ($lang in $Languages) {
                 $n++
                 $shots++
             }
-            if ($shots -ge $Layout.ScrollMaxShots) { Log "  [$tag] ScrollMaxShots ($($Layout.ScrollMaxShots)) reached; the page may continue below" }
+            if ($shots -ge $maxScroll) { Log "  [$tag] scroll limit ($maxScroll) reached; the page may continue below" }
         } else {
             Warn "pass $lang : Settings tab not reached; scrolled Settings screens skipped"
         }
@@ -796,9 +807,53 @@ foreach ($lang in $Languages) {
     }
 }
 
+foreach ($lang in $Languages) {
+    Invoke-Pass $lang $lang.ToLowerInvariant() $Layout.ScrollMaxShots
+}
+
+# ------------------------------------------------------------------------------------
+# Dark pass (CI runner only; see the header). Turkish, four pictures.
+# ------------------------------------------------------------------------------------
+if ($env:GITHUB_ACTIONS -eq 'true') {
+    $themeKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    $themeName = 'AppsUseLightTheme'
+    $keyExisted = Test-Path -LiteralPath $themeKey
+    $hadValue = $false
+    $oldValue = $null
+    try {
+        if (-not $keyExisted) { New-Item -Path $themeKey -Force | Out-Null }
+        $item = Get-ItemProperty -LiteralPath $themeKey -Name $themeName -ErrorAction SilentlyContinue
+        if ($null -ne $item) { $hadValue = $true; $oldValue = $item.$themeName }
+        Log "dark pass: $themeName was $(if ($hadValue) { $oldValue } else { 'not set' }) (key existed: $keyExisted); setting 0 (dark) for this pass"
+        New-ItemProperty -LiteralPath $themeKey -Name $themeName -PropertyType DWord -Value 0 -Force | Out-Null
+        Start-Sleep -Milliseconds 1500
+        Invoke-Pass 'Tr' 'dark' 1
+    } catch {
+        Fail "dark pass: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+    } finally {
+        try {
+            if ($hadValue) {
+                New-ItemProperty -LiteralPath $themeKey -Name $themeName -PropertyType DWord -Value $oldValue -Force | Out-Null
+                Log "dark pass: $themeName restored to $oldValue"
+            } elseif (Test-Path -LiteralPath $themeKey) {
+                Remove-ItemProperty -LiteralPath $themeKey -Name $themeName -ErrorAction SilentlyContinue
+                if (-not $keyExisted) { Remove-Item -LiteralPath $themeKey -ErrorAction SilentlyContinue }
+                Log "dark pass: $themeName removed again (it did not exist before)"
+            }
+        } catch { Warn "dark pass: restoring $themeName failed: $($_.Exception.Message)" }
+    }
+    if ($script:callShots.ContainsKey('tr') -and $script:callShots.ContainsKey('dark')) {
+        $d = [SvShot]::Diff($script:callShots['tr'].Img, $script:callShots['dark'].Img)
+        Log ("tr vs dark Call screen: {0:P2} of pixels differ (about 0 % would mean the app stayed light)" -f $d)
+        if ($d -le 0.05) { Warn "the dark pass looks like the light one: the app may not have picked up the dark app theme" }
+    }
+} else {
+    Log "dark pass skipped: not running on CI (GITHUB_ACTIONS is not 'true'); the registry is not touched"
+}
+
 # Evidence that the language preset took effect: the two Call screens must differ.
-if ($callShots.ContainsKey('tr') -and $callShots.ContainsKey('en')) {
-    $d = [SvShot]::Diff($callShots['tr'].Img, $callShots['en'].Img)
+if ($script:callShots.ContainsKey('tr') -and $script:callShots.ContainsKey('en')) {
+    $d = [SvShot]::Diff($script:callShots['tr'].Img, $script:callShots['en'].Img)
     Log ("tr vs en Call screen: {0:P2} of pixels differ (0 % would mean the language preset did not apply)" -f $d)
     if ($d -le 0.001) { Warn "Turkish and English Call screens are identical" }
 }
@@ -809,7 +864,7 @@ Log "saved: $($script:Saved.Count) file(s): $($script:Saved -join ', ')"
 if ($env:GITHUB_STEP_SUMMARY) {
     $summary = @('## SefaVoice screenshots', '', ('Artifact sefavoice-screenshots: {0} PNG file(s).' -f $script:Saved.Count), '')
     $summary += $script:Saved | ForEach-Object { "- $_" }
-    if ($windowMissing -gt 0) { $summary += '', "**The window did not appear in $windowMissing pass(es)**; see capture-log.txt and applog-*/." }
+    if ($script:windowMissing -gt 0) { $summary += '', "**The window did not appear in $script:windowMissing pass(es)**; see capture-log.txt and applog-*/." }
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summary -join "`n") -Encoding utf8
 }
 
@@ -818,7 +873,7 @@ if ($env:GITHUB_STEP_SUMMARY) {
 # already in the job log line by line (Log writes every line with Write-Host).
 $dump = @($script:Saved | Where-Object { $_ -notlike 'diag-*' })
 if ($dump.Count -eq 0) { $dump = @($script:Saved) }
-# Size of the dump up front (up to 2 x 11 window PNGs; each one is base64 in 4000-char lines).
+# Size of the dump up front (up to 2 x 11 + 4 dark window PNGs; base64 in 4000-char lines).
 $dumpBytes = 0
 foreach ($name in $dump) { $f = Join-Path $OutDir $name; if (Test-Path -LiteralPath $f) { $dumpBytes += (Get-Item -LiteralPath $f).Length } }
 Log ("log dump: {0} PNG file(s), {1:N0} bytes before base64 (~{2:N0} KB in the log)" -f $dump.Count, $dumpBytes, ($dumpBytes * 4 / 3 / 1024))
@@ -835,6 +890,6 @@ foreach ($name in $dump) {
     Write-Host "=====END-PNG $name====="
 }
 
-if ($windowMissing -gt 0) { Fail "window never appeared in $windowMissing of $($Languages.Count) pass(es)"; exit 1 }
+if ($script:windowMissing -gt 0) { Fail "window never appeared in $script:windowMissing of $script:passCount pass(es)"; exit 1 }
 if (@($script:Saved | Where-Object { $_ -notlike 'diag-*' }).Count -eq 0) { Fail "no window screenshot was saved"; exit 1 }
 exit 0

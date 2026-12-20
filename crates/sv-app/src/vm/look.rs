@@ -95,6 +95,61 @@ pub fn call_bar_width(buttons: u8) -> f32 {
 pub const AVATAR_READY: f32 = 84.0;
 /// Avatar diameter (incoming call).
 pub const AVATAR_RING: f32 = 120.0;
+/// Smallest avatar worth drawing on the incoming-call screen; below it the avatar is left out.
+pub const AVATAR_RING_MIN: f32 = 56.0;
+/// Incoming-call screen: estimated height of the three text lines (name, state, one or two
+/// lines of explanation), of the ring buttons with their labels, and of the item spacing.
+pub const RING_TEXT_H: f32 = 96.0;
+/// Height of a ring button with its label (estimate, one label line).
+pub const RING_BUTTONS_H: f32 = RING_BUTTON + CIRCLE_LABEL_GAP + 18.0;
+/// Item spacing on the incoming-call screen (five gaps between six items).
+const RING_SPACING_H: f32 = 5.0 * ITEM_SPACING[1];
+
+/// Sizes of the incoming-call screen for a body (scroll view) height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RingLayout {
+    /// Space above the avatar.
+    pub top_gap: f32,
+    /// Avatar diameter (0: not drawn).
+    pub avatar: f32,
+    /// Space between the text and the buttons.
+    pub button_gap: f32,
+}
+
+/// The incoming-call sizes for a body of `body_h` points: the full design when it fits;
+/// otherwise small gaps and a smaller (or no) avatar, so Reject / Accept stay visible without
+/// scrolling (review LOW-5).
+pub fn ring_layout(body_h: f32) -> RingLayout {
+    let full = RingLayout {
+        top_gap: GROUP_GAP,
+        avatar: AVATAR_RING,
+        button_gap: 2.0 * GROUP_GAP,
+    };
+    if ring_height(full) <= body_h {
+        return full;
+    }
+    let compact = RingLayout {
+        top_gap: 0.0,
+        avatar: 0.0,
+        button_gap: GROUP_GAP,
+    };
+    let room = body_h - ring_height(compact);
+    let avatar = room.min(AVATAR_RING);
+    RingLayout {
+        avatar: if avatar >= AVATAR_RING_MIN {
+            avatar
+        } else {
+            0.0
+        },
+        ..compact
+    }
+}
+
+/// Estimated height of the incoming-call screen with sizes `l`.
+pub fn ring_height(l: RingLayout) -> f32 {
+    l.top_gap + l.avatar + RING_TEXT_H + l.button_gap + RING_BUTTONS_H + RING_SPACING_H
+}
+
 /// Avatar diameter (in a call, ringing out).
 pub const AVATAR_CALL: f32 = 112.0;
 /// Level meter: width on the call screen, bar height.
@@ -127,8 +182,6 @@ pub const LARGE_TITLE: f32 = 28.0;
 pub const NAME: f32 = 28.0;
 /// The sibling's name on the ready card.
 pub const NAME_SMALL: f32 = 22.0;
-/// Heading of a settings part ("Ses", "Kısayol tuşları").
-pub const HEADING: f32 = 20.0;
 /// Body text.
 pub const BODY: f32 = 15.0;
 /// Title of a list row.
@@ -722,6 +775,47 @@ mod tests {
         // Choice rows start below the top bar.
         assert!(num("ChooseYFrom") > TOP_BAR_H + CONTENT_TOP + LARGE_TITLE);
         assert!(num("ChooseYTo") > num("ChooseYFrom"));
+        // Review LOW-7: the click column stays inside the two rows and clearly above the
+        // "already paired" link (it would start a call). Lower-bound estimate of the layout
+        // (ui.rs `choose`, no banner): a line is at least 1.2 x its font size.
+        let line = |size: f32| 1.2 * size;
+        let gap = GROUP_GAP; // `gap()` = add_space(GROUP_GAP - spacing) + spacing
+        let rows_top =
+            TOP_BAR_H + CONTENT_TOP + line(LARGE_TITLE) + ITEM_SPACING[1] + line(BODY) + gap;
+        let row_h = BADGE.max(line(ROW_TITLE) + 2.0 + line(SECONDARY)) + 2.0 * ROW_PAD_Y;
+        let link_top = rows_top + 2.0 * row_h + gap;
+        assert!(num("ChooseYFrom") >= rows_top, "{rows_top}");
+        assert!(
+            num("ChooseYTo") + num("ChooseYStep") <= link_top,
+            "link at {link_top}"
+        );
+        // Horizontally inside the rows, left of the chevron, right of the badge.
+        let x = num("ChooseX");
+        assert!(
+            x > MARGIN_X + ROW_INSET + BADGE && x < WINDOW_SIZE[0] - MARGIN_X - 40.0,
+            "{x}"
+        );
+    }
+
+    #[test]
+    fn incoming_call_fits_small_windows() {
+        let body = |win_h: f32| win_h - TOP_BAR_H - FOOTER_H - CONTENT_TOP - CONTENT_BOTTOM;
+        // The default window shows the full design.
+        let full = ring_layout(body(WINDOW_SIZE[1]));
+        assert_eq!(full.avatar, AVATAR_RING);
+        assert!(ring_height(full) <= body(WINDOW_SIZE[1]));
+        // The smallest window keeps the buttons on screen.
+        let small = ring_layout(body(MIN_WINDOW_SIZE[1]));
+        assert!(ring_height(small) <= body(MIN_WINDOW_SIZE[1]), "{small:?}");
+        assert!(small.avatar == 0.0 || small.avatar >= AVATAR_RING_MIN);
+        // In between the avatar shrinks smoothly and never grows past the design.
+        let mut last = 0.0;
+        for h in (300..=800).step_by(10) {
+            let l = ring_layout(h as f32);
+            assert!(l.avatar <= AVATAR_RING);
+            assert!(l.avatar >= last || l.avatar == AVATAR_RING, "{h}");
+            last = l.avatar;
+        }
     }
 
     #[test]

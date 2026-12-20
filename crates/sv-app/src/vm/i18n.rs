@@ -1218,10 +1218,11 @@ pub const QUALITY_MEASURING: Text = t("ölçülüyor…", "measuring…");
 // T021 (Apple-style look): the few new texts of the redesigned screens
 // ---------------------------------------------------------------------------
 
-/// T021: the privacy line at the bottom of every page.
+/// T021: the privacy line at the bottom of every page (review MEDIUM-2: "audio server", since
+/// the optional outside-address lookup does ask a server).
 pub const FOOTER_PRIVACY: Text = t(
-    "Sunucu yok · Hesap yok · Uçtan uca şifreli",
-    "No server · No account · End-to-end encrypted",
+    "Ses sunucusu yok · Hesap yok · Uçtan uca şifreli",
+    "No audio server · No account · End-to-end encrypted",
 );
 /// T021: the other side on the call screens (there is no name; a generic person icon).
 pub const PEER_NAME: Text = t("Kardeşin", "Your sibling");
@@ -3431,6 +3432,72 @@ mod tests {
         let start = src.find(&format!("pub const {name}: Text = t("))?;
         let end = src[start..].find(");\n")?;
         Some(src[start..start + end].to_owned())
+    }
+
+    /// The body of the top-level function `name` in `src` (up to the next top-level `fn`).
+    fn fn_body<'s>(src: &'s str, name: &str) -> &'s str {
+        let from = src.find(&format!("\n{name}(")).unwrap();
+        let rest = &src[from + 1..];
+        let end = ["\nfn ", "\npub fn "]
+            .iter()
+            .filter_map(|n| rest.find(n))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// T021 review (HIGH-1, LOW-7): guards on the drawing code.
+    #[test]
+    fn ui_drawing_guards() {
+        let ui = non_test_part(include_str!("../ui.rs"));
+        let kit = non_test_part(include_str!("../ui_kit.rs"));
+        let theme = non_test_part(include_str!("../ui_theme.rs"));
+        // HIGH-1: no widget that repaints every frame and no repaint request; the only timed
+        // repaint is the incoming call's arming delay.
+        for (name, src) in [("ui.rs", &ui), ("ui_kit.rs", &kit)] {
+            assert!(!src.contains("Spinner"), "{name}");
+            assert!(!src.contains("request_repaint("), "{name}");
+        }
+        assert_eq!(kit.matches("request_repaint_after(").count(), 0);
+        assert_eq!(ui.matches("request_repaint_after(").count(), 1);
+        // LOW-7: "Accept" by pointer only, after the arming delay, with fixed ids; focus is
+        // never left on it.
+        let ring = fn_body(&ui, "fn incoming_call");
+        assert!(ring.contains("request_repaint_after("));
+        for needle in [
+            "accept_armed(",
+            "\"sv_ring_accept\"",
+            "\"sv_ring_reject\"",
+            "armed && accept.clicked_by(egui::PointerButton::Primary)",
+            "surrender_focus()",
+            "reject.clicked()",
+        ] {
+            assert!(ring.contains(needle), "{needle}");
+        }
+        // LOW-7: the drawing code does not log; the theme module logs only a `reason` field
+        // (an error kind; never a path or file contents).
+        assert!(!ui.contains("tracing::") && !kit.contains("tracing::"));
+        let mut calls = 0;
+        for (i, _) in theme.match_indices("tracing::") {
+            // Every log call ends with its message literal: `..., "message")`.
+            let call = &theme[i..i + theme[i..].find("\")").unwrap()];
+            let parts: Vec<&str> = call.split(" = ").collect();
+            for p in &parts[..parts.len() - 1] {
+                let field = p
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap();
+                assert_eq!(field, "reason", "{call}");
+            }
+            calls += 1;
+        }
+        assert!(calls > 0);
+        // LOW-7: the small capsule's target is 44 high whatever its drawn height.
+        let cap = fn_body(&kit, "pub fn small_capsule");
+        assert!(
+            cap.contains("allocate_exact_size(vec2(w, look::HIT)"),
+            "{cap}"
+        );
     }
 
     /// T017: the main screens (the "Görüşme" page: wizard, idle, ringing, in call, words) use
