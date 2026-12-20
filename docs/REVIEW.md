@@ -1130,3 +1130,12 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 ÇALIŞTIRILMADI: elle test T021-GC (Windows ve Mac); yerelde release/deny/audit; macOS arayüzü.
 
 **CI 50578288617 (`f421bc1`, aynı kod + belgeler/görüntüler): yeşil** — supply-chain, Windows ve macOS işleri başarılı. `main` bu commit'e ileri sarıldı (2026-12-20, kullanıcı isteği).
+
+
+## Faz 1 doğrulama koşuları (2026-12-21; bağımsız doğrulayıcı, `4296919`; **hepsi benzetim** — Linux kapsayıcı, sahte ses cihazı, gerçek ağ ve gerçek ses kartı yok)
+
+**Gecikme aracı (`call --local --latency`):** A'nın gönderdiği sesi 1 ms'lik tıkla değiştirir ve A'nın yakalama girişinde geri dönüşünü arar; yalnız `--local` ile çalışır; ağ dahil değildir; DSP zinciri dahildir. Sahte cihaz + 30 ms sahte kablo (±10 ms belirsizlik), 20 sn, 3'er koşu: DSP yok p50 137,0 ms → hat ≈ 107 ms; `--ns light` 143,8–143,9 → ≈ 114 ms; `--ns strong` 153,8 → ≈ 124 ms; `--ns light --adapt` 134,6–151,4 (koşular arası ≈ 17 ms). Aşama aşama döküm kuramsaldır (çerçeve 20 + jitter 40 + çıkış halkası 20 + iki cihaz periyodu ≈ 20 + Opus birkaç ms). `call.exe` yalnız `sefavoice-dev-windows-x64` çıktısındadır; taşınabilir kullanıcı paketinde yoktur. Gerçek cihazda ÇALIŞTIRILMADI.
+
+**T009-D3 (dar bantta takılma) yeniden üretimi:** soyut modelde (`bottleneck_sim` ile aynı) **aynen üretildi**: 65,0–65,8 kbps sınırda 40 kbps + FEC, 250 ms kalıcı kuyruk, %0,8–2,2 kayıp; sınır kalkınca 4 sn'de toparlanır. İnce taramada başka kilit bantları da var: 57,1–57,7 kbps (250 ms kuyruk, **%12–13 kayıp** — yeni, D3'ten kötü), 73,3–73,6, 89,4, 49,0–49,7. Örüntü: sınır bir basamağın tel hızının hemen altındaysa. Gerçek Opus'lu matris benzetiminde (tek tohum, sentetik sinyal) 65 kbps'te **üretilmedi** (48 kbps, ortalama kuyruk 25 ms); ancak 49–52 kbps'te alıcının jitter hedefi 128–178 ms'ye çıkıyor (≈ +100 ms dinleme gecikmesi). Gerçek konuşmada ve gerçek ağda durum DOĞRULANMADI. Kullanıcı etkisi (çıkarım): ≈ +210–250 ms ses gecikmesi ve aynı hattaki oyun trafiğine ≈ +250 ms ping. Algoritma bu fazda **değiştirilmedi**; bulgu açık kalır (ORTA), gerçek cihaz testi 14 ile bakılacak.
+
+**Süreç notu:** ortak `CARGO_TARGET_DIR` farklı ağaç kopyaları arasında derleme çıktısını karıştırabiliyor (doğrulayıcının ilk test koşusu başka ağacın derlemesini kullandı; yalıtılmış koşu 1099/0). Bundan sonra bağımsız inceleme koşuları yalıtılmış derleme ayarıyla yapılır; CI sonucu belirleyicidir.

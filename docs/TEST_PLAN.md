@@ -111,3 +111,48 @@ Actions SHA ile sabitlenir, `permissions: read-all`. Gerçek cihaz gerektiren te
 
 ## 10. Kıyas
 Mumble (varsayılan: Opus 40 kbps, 20 ms) aynı donanım ve ağda gecikme ve kalite referansı olarak ölçülür. Kıyas yapılmadan başka bir üründen iyi olunduğu iddia edilmez.
+
+
+## 11. Faz 1 gerçek cihaz testi (iki kişi, masrafsız)
+
+Bu bölüm sade dille yazılmıştır; iki kullanıcı kendi başına uygular. Hiçbiri henüz **ÇALIŞTIRILMADI**. Sonuçlar aşağıdaki tabloya yazılır; fotoğraf çekilirse içinde **kod, IP adresi, kullanıcı ya da cihaz adı görünmemelidir**. İki taraf da **aynı paketi** kullanır.
+
+**Başlamadan bir kez not edin (tablonun üstüne):** tarih · paketin alındığı koşu numarası · her bilgisayar için: işlemci, Windows/macOS sürümü, kulaklık ve mikrofon (USB / 3,5 mm / Bluetooth), internet türü (fiber/DSL/mobil).
+
+| No | Test | Nasıl yapılır | Ne beklenir |
+|---|---|---|---|
+| 1 | İlk eşleşme | İkiniz de Ayarlar → Gelişmiş'ten kayıtlı kişiyi unutun, sonra baştan eşleşin ("Ayrı evlerdeyiz"). Süreyi ve takıldığınız yeri not edin. | Kodlar alınıp verilir, dört kelime görünür, onaydan sonra "kayıtlı" olur |
+| 2 | Mikrofon gizliliği (T022) | Dört kelime ekranında düğmeye **basmadan** konuşun; sonra basılı tutup konuşun; bırakın; basılıyken başka pencereye geçin. | Basmadan: karşı taraf **duymaz**. Basılıyken duyar. Bırakınca ve pencere değişince kesilir. Onaydan sonra normal konuşma. |
+| 3 | Tek tuşla arama | Biri "Hazır bekle"yi açar, diğeri "Ara"ya basar. 3 kez, iki yönde. | Bip çalar, Kabul'e basınca ses başlar; kod gerekmez |
+| 4 | Hazır bekle | "Hazır bekle" açıkken uygulamayı 1 saat açık bırakın, sonra aratın. Bir de bilgisayar yeniden başladıktan sonra deneyin. | Arama yine ulaşır. Ulaşmazsa "Arama ulaşmıyor mu?" → adres kodu ile deneyin ve not edin |
+| 5 | Gürültü engelleme | Sırayla Ham, Hafif, Güçlü: konuşmazken ve konuşurken klavyeye/fareye basın; karşı taraf 1–5 arası puan versin (tuş sesi ne kadar geliyor, ses doğal mı, kelime başı yutuluyor mu). | Güçlü'de konuşmazken tuş sesi belirgin azalır; ses doğal kalır |
+| 6 | İki saatlik oyun oturumu | Normal oyun oynayarak 2 saat konuşun. Bitince **kapatmadan önce** Ayarlar → Gelişmiş → İstatistik bölümünün fotoğrafını çekin. Kopma, cızırtı, robot ses olduysa saatini not edin. | Kopma yok; sayaçlarda kaçan süre / kesinti az ya da sıfır |
+| 7 | İşlemci ve bellek | Oturumun başında ve sonunda Görev Yöneticisi'nde (Mac: Etkinlik Monitörü) SefaVoice satırının İşlemci % ve Bellek değerini yazın. | Bellek 2 saatte belirgin büyümez |
+| 8 | FPS ve ping | Aynı oyunda, aynı yerde 5'er dakika: (a) SefaVoice kapalı, (b) görüşme açık. Oyunun kendi FPS/ping göstergesinden ortalamayı yazın. İmkân varsa (c) aynı şeyi Discord ile. | (a) ile (b) arasında belirgin fark yok |
+| 9 | Ses gecikmesi — tek bilgisayar | Geliştirici paketindeki (`sefavoice-dev-windows-x64`) `call.exe` ile: kulaklığın bir tekini mikrofona dayayın, `call.exe --local --latency --secs 30 --ns light --adapt` çalıştırın, çıktıdaki `summary.latency … p50_ms=` değerini yazın. `matched=0` ise `--threshold 0.03` ekleyin. | Sayı o bilgisayarın ses kartı dahil hat gecikmesidir; **ağ dahil değildir** (üstüne ping ÷ 2 eklenir) |
+| 10 | Ses gecikmesi — gerçek görüşme (kaba) | Biri kalemle masaya vurur; diğeri kulaklıkta duyduğu anda o da vurur; ilk kişi telefonla ikisini kaydeder ve aradaki süreye bakar. 5 tekrar. | Kaba bir üst sınırdır (karşı tarafın tepki süresi dahil) |
+| 11 | Kulaklık çıkarma/takma | Görüşme sırasında kulaklığı çıkarıp 10 sn sonra takın (USB ve varsa Bluetooth). | Ses birkaç saniyede geri gelir; uygulama kapanmaz. (Mac'te varsayılan cihaz değişimini izlemediği biliniyor) |
+| 12 | Uyku sonrası | Görüşme yokken bilgisayarı 5 dk uyutup uyandırın, sonra arayın. Bir de görüşme sırasında uyutun. | Uyandıktan sonra arama yapılabilir; görüşme koptuysa uygulama bunu söyler |
+| 13 | İnternet kesintisi | Görüşmede modemi/Wi-Fi'ı 20 sn kapatıp açın. | "Yeniden bağlanıyor" yazar, 60 sn içinde ses geri gelir ya da yeni kod ister |
+| 14 | Telefon interneti | Bir taraf telefonun internet paylaşımına bağlanıp eşleşmeyi ve aramayı dener. Mümkünse o sırada telefonda başka yükleme yapın. | Bağlanırsa: gecikme ve oyun pingi artıyor mu not edin (dar bağlantı bulgusu T009-D3). Bağlanmazsa: hangi adımda kaldığını yazın — bu da geçerli bir sonuçtur |
+| 15 | IPv6 var mı | İki taraf da tarayıcıdan bir "IPv6 test" sayfası açar (ör. test-ipv6.com) ve yalnız **"IPv6 var / yok"** sonucunu yazar. | Yalnız bilgi; Faz 2'de IPv6 kararına girdi |
+
+**Sonuç tablosu (kullanıcı doldurur):**
+
+| No | Tarih | Sonuç (Oldu / Olmadı / Kısmen) | Sayı ya da gözlem | Not |
+|---|---|---|---|---|
+| 1 İlk eşleşme | | | süre: … dk | |
+| 2 Mikrofon gizliliği | | | | |
+| 3 Tek tuşla arama | | | … / 6 başarılı | |
+| 4 Hazır bekle | | | | |
+| 5 Gürültü: Ham / Hafif / Güçlü | | | puanlar: … / … / … | |
+| 6 İki saatlik oturum | | | kopma sayısı: … | |
+| 7 İşlemci % / Bellek | | | baş: … / son: … | |
+| 8 FPS / ping | | | kapalı: … · açık: … · Discord: … | |
+| 9 Gecikme (tek PC) | | | p50: … ms | |
+| 10 Gecikme (görüşme, kaba) | | | … ms | |
+| 11 Kulaklık çıkar-tak | | | geri gelme: … sn | |
+| 12 Uyku | | | | |
+| 13 İnternet kesintisi | | | geri gelme: … sn | |
+| 14 Telefon interneti | | | | |
+| 15 IPv6 | | | ben: … · arkadaşım: … | |
