@@ -1084,3 +1084,27 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 | CI-1 | DÜŞÜK (not) | İki `sv-engine` zamanlama testi Windows koşucusunda bir kez kırıldı, aynı kodla sonraki koşuda geçti | İzlenecek; tekrarlarsa eşikler ayrı görevde ele alınır |
 
 ÇALIŞTIRILMADI: gerçek macOS'ta hiçbir şey; `platform.rs` `drop_lost_tap` mutantları (yalnız macOS'ta derlenir); `glow` ile ve macOS'ta arka plan düzeltmesinin görüntüsü (yalnız Windows + wgpu görüntüsü var).
+
+
+## T021 — Arayüzü baştan tasarlama (Apple tarzı, açık + koyu)
+
+**Uygulama:** `d9fd283` (birleştirme `968b32e`, taban `97d6cde`). Yalnız yetkili dosyalar; `app.rs`, Cargo ve bağımlılık değişmedi.
+
+**Gerçek ekran görüntüleri (CI Windows, açık tema, koşu 50570189595):** entegratör 12 görüntüye baktı; ana sayfa, sihirbaz "yer" adımı ve Ayarlar onaylanan tasarıma uyuyor, Segoe UI yüklendi. Görülmeyenler: koyu tema, hazır/gelen arama/görüşme içi/bağlanıyor/SAS ekranları, macOS.
+
+**Denetim 1 (bağımsız denetçi): FIX_REQUIRED.** Davranış karşılaştırması: `app.*`/`wizard.*` çağrıları aynı, kapılar korunmuş; gelen arama korumaları zayıflamamış (Reddet solda, Kabul sağda). Kodlar hâlâ gizli alan; günlükte yol yok. Linux: fmt, clippy, Windows çapraz clippy temiz; test 1097/0 ×2. 21 mutanttan 15'i yakalandı.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T021-Y1 | YÜKSEK | `egui::Spinner` her karede yeniden çizim istiyor (bağlanıyor/bekleme ekranları); görev dosyasına ve `vm/repaint.rs` kuralına aykırı | Düzeltilecek (ek tur) |
+| T021-O1 | ORTA | Alt yazı "Sunucu yok": dış adres seçeneği açıkken doğru değil | Düzeltilecek: "Ses sunucusu yok · …" |
+| T021-D1 | DÜŞÜK | Bas-konuş kapalı satırı sağırlaştırılmışken / susturma doğrulanmamışken de "mikrofonun açık" diyor | Düzeltilecek |
+| T021-D2 | DÜŞÜK | Uyarılar kaydırma alanının içine alınmış; aşağı kaydırılmışken yeni uyarı görünmeyebilir | Düzeltilecek |
+| T021-D3 | DÜŞÜK (DOĞRULANMADI, tahmin) | Küçük pencerede gelen arama düğmeleri için kaydırma gerekebilir | Basitse düzeltilecek |
+| T021-D4 | DÜŞÜK | Yazı tipi: ön denetim epaint'in denetlediğinden fazlasını denetliyor; kalan çökme riski düşük. SFNS ağırlık ekseni DOĞRULANMADI | Kabul; Mac denemesinde bakılır |
+| T021-D5 | DÜŞÜK | Çizim kodu Linux'ta derlenmediği için testler ona bağlı değil (6 mutant yaşadı: küçük düğme hedefi, yıkama önbelleği, yol günlüğü, Kabul koruması, `ChooseYTo`, `ChooseX`) | Kaynak tarama testleri eklenecek |
+| T021-D6 | DÜŞÜK | Görsel farklar: açılır kutular, katlanır satır oku, çift başlık düzeyi, tuş satırları hizası | Ek turda; mikrofon testinin yeri ve eski metinlerdeki "kutu" sözü ertelendi |
+
+**CI 50570189551 (`968b32e`): yeşil sayılmaz.** Windows'ta yalnız `sv-engine` `pipeline_quic::quic_loopback_both_directions_with_impairment` kırıldı (T021 `sv-engine`'e dokunmuyor; CI-1 ile aynı test, ikinci kez görüldü); Windows `sv-app` 161/0. macOS işi denetim bittiğinde sürüyordu.
+
+ÇALIŞTIRILMADI: gerçek Windows/Mac cihazda hiçbir şey; koyu tema görüntüsü; yerelde release, deny, audit.
