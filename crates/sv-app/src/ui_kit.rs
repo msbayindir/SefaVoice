@@ -955,6 +955,50 @@ pub fn capsule(
     resp
 }
 
+/// T022 "hold to talk": a full-width capsule (≥ [`look::HIT`] high) with a microphone icon,
+/// blue at rest and green while `talking`. It reports only whether the **primary pointer
+/// button is held down on it** this frame (`true` from the press frame on, also while the
+/// pointer is dragged off it, `false` once released anywhere). It senses drags only and is not
+/// focusable: no keyboard key can press or latch it, and it has no click semantics.
+pub fn hold_button(ui: &mut Ui, text: &str, talking: bool, enabled: bool) -> bool {
+    let p = pal(ui);
+    let sense = if enabled { Sense::DRAG } else { Sense::hover() };
+    let width = ui.available_width();
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        strong(look::BUTTON),
+        Color32::WHITE,
+        (width - 64.0).max(60.0),
+    );
+    let h = (galley.size().y + 16.0).max(look::CAPSULE_H).max(look::HIT);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), sense);
+    let held = enabled
+        && resp.is_pointer_button_down_on()
+        && ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+    let base = if talking || held {
+        p.green_fill
+    } else {
+        p.blue
+    };
+    let mut f = dim(color(base), enabled);
+    if resp.hovered() && enabled && !held {
+        f = f.gamma_multiply(0.92);
+    }
+    ui.painter()
+        .rect_filled(rect, radius(look::CAPSULE_H / 2.0), f);
+    let icon_w = 19.0 + 9.0;
+    let left = rect.center().x - (icon_w + galley.size().x) / 2.0;
+    let r = Rect::from_center_size(pos2(left + 9.5, rect.center().y), vec2(19.0, 19.0));
+    paint_icon(ui.painter(), Icon::Mic, r, Color32::WHITE, 2.0);
+    let gh = galley.size().y;
+    ui.painter().galley(
+        pos2(left + icon_w, rect.center().y - gh / 2.0),
+        galley,
+        Color32::WHITE,
+    );
+    held
+}
+
 /// Secondary action: a full-width grey capsule with normal text.
 pub fn plain_capsule(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     let p = pal(ui);

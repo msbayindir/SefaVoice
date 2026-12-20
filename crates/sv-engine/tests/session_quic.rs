@@ -391,8 +391,11 @@ fn end_to_end_with_fake_audio_backend_starts_and_stops_pipeline() {
     let a = SessionHandle::start(ca, sa.clone(), Some(fake()), None).unwrap();
     let b = SessionHandle::start(cb, sb.clone(), Some(fake()), None).unwrap();
     let _ = invite_to_prompts(&a, &b);
-    // Geçici bağlantıda ses akar (ARCHITECTURE §5).
+    // Geçici bağlantıda pipeline çalışır (gelen ses çalınır), ama mikrofon kapısı kapalıdır
+    // (T022: pencere düğmesi basılı değil; kullanıcının susturma ayarı değişmez).
     assert!(a.status().pipeline_running && b.status().pipeline_running);
+    assert!(!a.status().provisional_talk && !b.status().provisional_talk);
+    assert!(!a.status().user_muted && !b.status().user_muted);
     assert!(a.command(SessionCommand::ConfirmSas(true)));
     assert!(b.command(SessionCommand::ConfirmSas(true)));
     wait_state(&a, SessionState::Connected);

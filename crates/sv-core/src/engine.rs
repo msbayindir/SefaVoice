@@ -43,8 +43,11 @@ pub enum SessionState {
     Connecting,
     /// `Doğrulanıyor`: QUIC kuruldu, Auth/sabitleme denetimi sürüyor.
     Authenticating,
-    /// `BağlıGeçici`: Auth tamam (ilk kez); ses akar, kalıcı sabitleme ve otomatik
-    /// yeniden bağlanma yok; SAS onayı bekleniyor.
+    /// `BağlıGeçici`: Auth tamam (ilk kez ya da yeniden eşleşme); kalıcı sabitleme ve
+    /// otomatik yeniden bağlanma yok; SAS onayı bekleniyor. Pipeline çalışır ve gelen ses
+    /// çalınır, ama **mikrofon kapalıdır** (T022): kullanıcı pencere içindeki "basılı tut,
+    /// konuş" düğmesini tutmadıkça ([`SessionCommand::SetProvisionalTalk`]) hiçbir mikrofon
+    /// örneği gönderilmez. Kapı motor tarafındadır; her girişte kapalı başlar.
     ConnectedProvisional,
     /// `Bağlı`: sabitlenmiş eşle görüşme.
     Connected,
@@ -283,6 +286,15 @@ pub enum SessionCommand {
     /// Gürültü bastırma kipi (ADR-005). Motor yeni TX zincirini RT dışında kurar, pipeline'a
     /// verir ve eşe `NsState` bildirir.
     SetNsMode(NsMode),
+    /// T022: ilk eşleşmede (`ConnectedProvisional`) pencere içindeki "basılı tut, konuş"
+    /// düğmesi: `true` = basılı (mikrofon kapısı açılır), `false` = bırakıldı (kapanır).
+    /// **Yalnız `ConnectedProvisional` durumunda etkilidir**; başka durumda yok sayılır.
+    /// Kullanıcının susturma/sağırlaştırma ayarı her zaman önce gelir (susturulmuşken hiçbir
+    /// örnek gitmez); susturma ve bas-konuş ayarları değiştirilmez, kalıcı ayara yazılmaz.
+    /// Motor kapıyı tek basışta en çok 30 s açık tutar (arayüz takılsa da), geçici duruma her
+    /// girişte ve bağlantı bitince kapatır. Eşe bildirilen `MediaState` bu kapıyı içermez
+    /// (kablo biçimi değişmez).
+    SetProvisionalTalk(bool),
 }
 
 #[cfg(test)]
@@ -407,12 +419,16 @@ mod tests {
     #[test]
     fn media_commands_debug() {
         let out = format!(
-            "{:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?}",
             SessionCommand::SetMuted(true),
             SessionCommand::SetDeafened(false),
-            SessionCommand::SetNsMode(NsMode::Light)
+            SessionCommand::SetNsMode(NsMode::Light),
+            SessionCommand::SetProvisionalTalk(true)
         );
-        assert_eq!(out, "SetMuted(true) SetDeafened(false) SetNsMode(Light)");
+        assert_eq!(
+            out,
+            "SetMuted(true) SetDeafened(false) SetNsMode(Light) SetProvisionalTalk(true)"
+        );
     }
 
     #[test]

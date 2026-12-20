@@ -390,6 +390,46 @@ pub const SAS_SAME: Text = t(
 );
 /// Different words.
 pub const SAS_DIFFERENT: Text = t("Kelimeler farklı", "The words are different");
+/// T022: the in-window hold-to-talk button on the words screen.
+pub const TALK_HOLD: Text = t("Basılı tut, konuş", "Hold to talk");
+/// T022: the microphone is off until the words are confirmed (button not held).
+pub const TALK_OFF_HINT: Text = t(
+    "Mikrofonun kapalı. Kelimeleri okumak için düğmeyi basılı tut.",
+    "Your microphone is off. Hold the button to read the words aloud.",
+);
+/// T022: the button is held and the microphone is really on.
+pub const TALK_ON: Text = t(
+    "Mikrofonun açık. Onaylayana kadar yalnız kelimeleri söyle.",
+    "Your microphone is on. Until you confirm, say only the words.",
+);
+/// T022: the app turned the microphone off by itself after 30 seconds of holding.
+pub const TALK_TIME_UP: Text = t(
+    "Mikrofon 30 saniye sonra kendiliğinden kapandı. Konuşmak için düğmeyi bırakıp yeniden \
+bas.",
+    "The microphone turned off by itself after 30 seconds. To talk, let go of the button and \
+press it again.",
+);
+/// T022: the user muted, so the button does nothing.
+pub const TALK_MUTED_NOTE: Text = t(
+    "Mikrofonunu kapattın; düğme çalışmaz. Önce aşağıdan mikrofonu aç.",
+    "You muted your microphone, so the button does nothing. Unmute it below first.",
+);
+/// T022: the user turned the sound off, so the button does nothing.
+pub const TALK_DEAFENED_NOTE: Text = t(
+    "Sesi kapattın; düğme çalışmaz ve arkadaşını duymazsın. Önce aşağıdan sesi aç.",
+    "You turned the sound off, so the button does nothing and you cannot hear your friend. \
+Turn the sound on below first.",
+);
+/// T022: the push-to-talk key does not open the microphone on the words screen.
+pub const TALK_PTT_KEY_NOTE: Text = t(
+    "Bas-konuş tuşun bu ekranda çalışmaz; bu düğmeyi kullan.",
+    "Your push-to-talk key does not work on this screen; use this button.",
+);
+/// T022: what happens after both confirmations.
+pub const TALK_AFTER: Text = t(
+    "Sen ve arkadaşın onaylayınca mikrofonun her zamanki ayarınla çalışır.",
+    "Once you both confirm, your microphone works with your usual setting.",
+);
 /// Microphone muted (applied).
 pub const MIC_STATE_OFF: Text = t("Mikrofon: KAPALI", "Microphone: OFF");
 /// Microphone on (applied).
@@ -2286,6 +2326,14 @@ pub const ALL: &[Text] = &[
     SAS_PEER_CONFIRMED,
     SAS_SAME,
     SAS_DIFFERENT,
+    TALK_HOLD,
+    TALK_OFF_HINT,
+    TALK_ON,
+    TALK_TIME_UP,
+    TALK_MUTED_NOTE,
+    TALK_DEAFENED_NOTE,
+    TALK_PTT_KEY_NOTE,
+    TALK_AFTER,
     MIC_STATE_OFF,
     MIC_STATE_ON,
     MIC_STATE_APPLYING,
@@ -3457,6 +3505,18 @@ mod tests {
         &rest[..end]
     }
 
+    /// The body of the method `name` (indented once, in an `impl` block) up to the next method.
+    fn method_body<'s>(src: &'s str, name: &str) -> &'s str {
+        let from = src.find(&format!("\n    {name}(")).unwrap();
+        let rest = &src[from + 1..];
+        let end = ["\n    fn ", "\n    pub fn ", "\n}"]
+            .iter()
+            .filter_map(|n| rest.find(n))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
     /// T021 review (HIGH-1, LOW-7): guards on the drawing code.
     #[test]
     fn ui_drawing_guards() {
@@ -3508,6 +3568,48 @@ mod tests {
         assert!(
             cap.contains("allocate_exact_size(vec2(w, look::HIT)"),
             "{cap}"
+        );
+        // T022 (j): the hold-to-talk button sends `true` only while the primary pointer button
+        // is held on it (no click latch, not focusable, no keyboard), and only in a focused,
+        // shown window; focus loss, hiding and an undrawn button send `false`.
+        let hold = fn_body(&kit, "pub fn hold_button");
+        for needle in [
+            "Sense::DRAG",
+            "is_pointer_button_down_on()",
+            "PointerButton::Primary",
+            "look::HIT",
+        ] {
+            assert!(hold.contains(needle), "{needle}");
+        }
+        assert!(!hold.contains("Sense::click") && !hold.contains("CLICK"));
+        assert!(!hold.contains("clicked") && !hold.contains("request_focus"));
+        let talk = fn_body(&ui, "fn talk");
+        for needle in [
+            "kit::hold_button(",
+            "i.focused",
+            "minimized",
+            "app.provisional_talk(held, focused, shown)",
+        ] {
+            assert!(talk.contains(needle), "{needle}");
+        }
+        assert!(!talk.contains("clicked") && !talk.contains("key_"));
+        assert!(fn_body(&ui, "fn words").contains("talk(app, ui)"));
+        let app = non_test_part(include_str!("../app.rs"));
+        let edge = method_body(&app, "pub fn provisional_talk");
+        assert!(edge.contains("SessionState::ConnectedProvisional"));
+        assert!(edge.contains("vm::sas::talk_wanted("));
+        let logic = method_body(&app, "fn talk_logic");
+        assert!(logic.contains("!focused") && logic.contains("minimized"));
+        assert!(logic.contains("self.hidden") && logic.contains("self.talk_release()"));
+        for f in ["pub fn hide_to_tray", "fn close_to_tray"] {
+            assert!(method_body(&app, f).contains("self.talk_release()"), "{f}");
+        }
+        assert!(method_body(&app, "fn logic").contains("self.talk_logic(ctx)"));
+        assert!(method_body(&app, "fn ui").contains("!self.talk_drawn && self.talk_release()"));
+        assert_eq!(
+            app.matches("SessionCommand::SetProvisionalTalk(").count(),
+            1,
+            "sent only by the edge latch"
         );
     }
 

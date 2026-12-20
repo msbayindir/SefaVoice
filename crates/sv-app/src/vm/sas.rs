@@ -16,13 +16,25 @@
 //! generation, so a connection switch between this check and the session thread processing
 //! the command (one control-queue hop) cannot be detected here. See the T012 report
 //! ("missing contracts").
+//!
+//! T022: the words screen's "hold to talk" button. The microphone gate itself is in the engine
+//! (`SessionCommand::SetProvisionalTalk`; closed on every entry, 30 s cap per press); here only
+//! the edges are decided: [`talk_wanted`] (primary button held on it, window focused and
+//! visible, still provisional) and [`TalkLatch`] (send `true` once on the press, `false` once
+//! on any release; a refused press is not retried until released, a refused release is retried
+//! every pass). [`talk_view`] picks the words-screen lines from the engine's real state.
 
 use std::time::{Duration, Instant};
 
 use sv_core::engine::SessionState;
+use sv_engine::controller::MediaIndicator;
 use sv_engine::session::SasView;
 
-use super::i18n::{SAS_CHANGED, SAS_READ_FIRST, SAS_SENT, Text};
+use super::i18n::{
+    MIC_STATE_APPLYING, MUTE_UNCONFIRMED, SAS_CHANGED, SAS_READ_FIRST, SAS_SENT,
+    TALK_DEAFENED_NOTE, TALK_MUTED_NOTE, TALK_OFF_HINT, TALK_ON, TALK_PTT_KEY_NOTE, TALK_TIME_UP,
+    Text,
+};
 
 /// The same generation must be visible this long before it can be confirmed.
 pub const SAS_MIN_VIEW: Duration = Duration::from_millis(1_500);
@@ -143,6 +155,155 @@ impl SasGate {
     }
 }
 
+// ---------------------------------------------------------------------------
+// T022: hold to talk
+// ---------------------------------------------------------------------------
+
+/// One frame's input of the hold-to-talk button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TalkInput {
+    /// The engine state is `ConnectedProvisional` (the button is drawn only then).
+    pub provisional: bool,
+    /// The primary pointer button is held down on the button (pointer only; no keyboard).
+    pub held: bool,
+    /// The native window has focus.
+    pub focused: bool,
+    /// The window is shown and not minimised.
+    pub visible: bool,
+}
+
+/// Should the microphone gate be open: held by the pointer, and the window focused, visible and
+/// still provisional. Any of them false → release.
+pub const fn talk_wanted(i: &TalkInput) -> bool {
+    i.provisional && i.held && i.focused && i.visible
+}
+
+/// After this long holding without the engine gate open, the engine's cap closed it.
+const TIME_UP_GRACE: Duration = Duration::from_secs(1);
+
+/// Edge latch of the hold-to-talk button (UI thread).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TalkLatch {
+    /// `true` was sent (and accepted) and no accepted `false` since.
+    on: bool,
+    /// When `on` became true.
+    since: Option<Instant>,
+    /// A press was refused (queue full): not retried until the button is released.
+    refused: bool,
+}
+
+impl TalkLatch {
+    /// The command to send for this frame (`None`: nothing to send). After sending, call
+    /// [`Self::sent`].
+    pub fn update(&mut self, wanted: bool) -> Option<bool> {
+        if !wanted {
+            self.refused = false;
+        }
+        if wanted == self.on || (wanted && self.refused) {
+            return None;
+        }
+        Some(wanted)
+    }
+
+    /// The command `v` was offered to the session queue; `accepted`: it was queued.
+    pub fn sent(&mut self, v: bool, accepted: bool, now: Instant) {
+        if accepted {
+            self.on = v;
+            self.since = v.then_some(now);
+        } else if v {
+            // A late-opening microphone is not fail-safe: no retry of the press.
+            self.refused = true;
+        }
+        // A refused release keeps `on`: the next pass sends it again.
+    }
+
+    /// The press was sent and not released yet.
+    pub const fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// Forget everything without sending (the session is gone; the engine closed the gate).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Held for at least [`TIME_UP_GRACE`].
+    fn held_long(&self, now: Instant) -> bool {
+        self.on
+            && self
+                .since
+                .is_some_and(|t| now.saturating_duration_since(t) >= TIME_UP_GRACE)
+    }
+}
+
+/// What the words screen shows around the button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TalkView {
+    /// Main line under the button.
+    pub line: TalkLine,
+    /// Why the button does nothing (muted / sound off), if so.
+    pub note: Option<Text>,
+    /// The push-to-talk key does not work here (shown in push-to-talk mode).
+    pub ptt_note: Option<Text>,
+}
+
+/// The main line under the button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TalkLine {
+    /// Microphone off: hold the button.
+    Off(Text),
+    /// The microphone is really on (gate open, applied, not muted/deafened).
+    On(Text),
+    /// The app closed it after 30 s while the button is still held.
+    TimeUp(Text),
+    /// The change is being applied.
+    Applying(Text),
+    /// The change is not confirmed after a while (fail-safe warning).
+    Unconfirmed(Text),
+}
+
+/// Engine and UI facts for [`talk_view`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TalkFacts {
+    /// Engine: the provisional gate is open (`StatusView::provisional_talk`).
+    pub gate_open: bool,
+    /// User muted / deafened (their own choices).
+    pub user_muted: bool,
+    /// User turned the sound off.
+    pub user_deafened: bool,
+    /// The media state indicator (the pipeline applied the requested state).
+    pub indicator: MediaIndicator,
+    /// Push-to-talk mode is on.
+    pub ptt_mode: bool,
+}
+
+/// The words-screen lines (only from the engine's real state; "on" only once applied).
+pub fn talk_view(f: &TalkFacts, latch: &TalkLatch, now: Instant) -> TalkView {
+    let line = match f.indicator {
+        MediaIndicator::Unconfirmed => TalkLine::Unconfirmed(MUTE_UNCONFIRMED),
+        MediaIndicator::Applying => TalkLine::Applying(MIC_STATE_APPLYING),
+        MediaIndicator::Applied if f.gate_open && !f.user_muted && !f.user_deafened => {
+            TalkLine::On(TALK_ON)
+        }
+        MediaIndicator::Applied if !f.gate_open && latch.held_long(now) => {
+            TalkLine::TimeUp(TALK_TIME_UP)
+        }
+        MediaIndicator::Applied => TalkLine::Off(TALK_OFF_HINT),
+    };
+    let note = if f.user_muted {
+        Some(TALK_MUTED_NOTE)
+    } else if f.user_deafened {
+        Some(TALK_DEAFENED_NOTE)
+    } else {
+        None
+    };
+    TalkView {
+        line,
+        note,
+        ptt_note: f.ptt_mode.then_some(TALK_PTT_KEY_NOTE),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -253,5 +414,143 @@ mod tests {
         for w in &s.words {
             assert!(!d.contains(w.as_str()), "{d}");
         }
+    }
+
+    // --- T022 ---------------------------------------------------------------
+
+    fn input(provisional: bool, held: bool, focused: bool, visible: bool) -> TalkInput {
+        TalkInput {
+            provisional,
+            held,
+            focused,
+            visible,
+        }
+    }
+
+    /// (j) The button opens the gate only while held by the pointer in a focused, visible
+    /// window during the provisional state; any of them dropping sends `false`.
+    #[test]
+    fn talk_is_wanted_only_while_held_focused_visible_and_provisional() {
+        assert!(talk_wanted(&input(true, true, true, true)));
+        for i in [
+            input(false, true, true, true),
+            input(true, false, true, true),
+            input(true, true, false, true),
+            input(true, true, true, false),
+            TalkInput::default(),
+        ] {
+            assert!(!talk_wanted(&i), "{i:?}");
+        }
+    }
+
+    /// (j) Edges only: one `true` on press, one `false` on release (also on focus loss).
+    #[test]
+    fn latch_sends_one_edge_per_press_and_release() {
+        let t = Instant::now();
+        let mut l = TalkLatch::default();
+        assert_eq!(l.update(false), None, "nothing at rest");
+        assert_eq!(l.update(true), Some(true));
+        l.sent(true, true, t);
+        assert!(l.is_on());
+        for _ in 0..5 {
+            assert_eq!(l.update(true), None, "no repeat while held");
+        }
+        // Focus lost while held: `talk_wanted` is false → release.
+        let lost = talk_wanted(&input(true, true, false, true));
+        assert_eq!(l.update(lost), Some(false));
+        l.sent(false, true, t);
+        assert!(!l.is_on());
+        assert_eq!(l.update(false), None);
+    }
+
+    /// A refused release is retried every pass; a refused press is not (until released).
+    #[test]
+    fn refused_release_retries_and_refused_press_does_not() {
+        let t = Instant::now();
+        let mut l = TalkLatch::default();
+        assert_eq!(l.update(true), Some(true));
+        l.sent(true, false, t);
+        assert!(!l.is_on());
+        assert_eq!(l.update(true), None, "no late press");
+        assert_eq!(l.update(false), None, "nothing was on");
+        assert_eq!(l.update(true), Some(true), "a new press after release");
+        l.sent(true, true, t);
+        assert_eq!(l.update(false), Some(false));
+        l.sent(false, false, t);
+        assert!(l.is_on());
+        assert_eq!(l.update(false), Some(false), "release retried");
+        l.sent(false, true, t);
+        assert!(!l.is_on());
+        l.sent(true, true, t);
+        l.reset();
+        assert!(!l.is_on());
+        assert_eq!(l.update(false), None);
+    }
+
+    fn facts(gate_open: bool, muted: bool, deafened: bool, ind: MediaIndicator) -> TalkFacts {
+        TalkFacts {
+            gate_open,
+            user_muted: muted,
+            user_deafened: deafened,
+            indicator: ind,
+            ptt_mode: false,
+        }
+    }
+
+    #[test]
+    fn talk_view_says_on_only_when_really_on() {
+        use MediaIndicator::{Applied, Applying, Unconfirmed};
+        let t = Instant::now();
+        let idle = TalkLatch::default();
+        assert_eq!(
+            talk_view(&facts(false, false, false, Applied), &idle, t).line,
+            TalkLine::Off(TALK_OFF_HINT)
+        );
+        assert_eq!(
+            talk_view(&facts(true, false, false, Applied), &idle, t).line,
+            TalkLine::On(TALK_ON)
+        );
+        assert_eq!(
+            talk_view(&facts(true, false, false, Applying), &idle, t).line,
+            TalkLine::Applying(MIC_STATE_APPLYING)
+        );
+        assert_eq!(
+            talk_view(&facts(true, false, false, Unconfirmed), &idle, t).line,
+            TalkLine::Unconfirmed(MUTE_UNCONFIRMED)
+        );
+        // Muted or sound off: never "on", and a note says why.
+        let v = talk_view(&facts(true, true, false, Applied), &idle, t);
+        assert_eq!(v.line, TalkLine::Off(TALK_OFF_HINT));
+        assert_eq!(v.note, Some(TALK_MUTED_NOTE));
+        let v = talk_view(&facts(true, false, true, Applied), &idle, t);
+        assert_eq!(v.line, TalkLine::Off(TALK_OFF_HINT));
+        assert_eq!(v.note, Some(TALK_DEAFENED_NOTE));
+        assert_eq!(v.ptt_note, None);
+        let mut f = facts(false, false, false, Applied);
+        f.ptt_mode = true;
+        assert_eq!(talk_view(&f, &idle, t).ptt_note, Some(TALK_PTT_KEY_NOTE));
+        // Still held but the engine closed the gate (30 s cap): say so after a grace.
+        let mut held = TalkLatch::default();
+        held.sent(true, true, t);
+        assert_eq!(
+            talk_view(&facts(false, false, false, Applied), &held, t).line,
+            TalkLine::Off(TALK_OFF_HINT),
+            "not yet applied right after the press"
+        );
+        assert_eq!(
+            talk_view(
+                &facts(false, false, false, Applied),
+                &held,
+                t + TIME_UP_GRACE
+            )
+            .line,
+            TalkLine::TimeUp(TALK_TIME_UP)
+        );
+        // The text names the engine's cap.
+        assert_eq!(
+            sv_engine::session::PROVISIONAL_TALK_MAX,
+            Duration::from_secs(30)
+        );
+        assert!(TALK_TIME_UP.tr.contains("30") && TALK_TIME_UP.en.contains("30"));
     }
 }

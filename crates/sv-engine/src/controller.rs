@@ -30,6 +30,20 @@
 //!
 //! UI hata metni [`describe_net_error`] ile `NetError`'dan üretilir (T004-D12); metinler
 //! adres, anahtar ya da davet içermez.
+//!
+//! **İlk eşleşme mikrofon kapısı (T022):** oturum `ConnectedProvisional`'a girince
+//! [`Controller::set_provisional`] ile kapıyı **kapalı** kurar. Kapı ayrı bir gönderim
+//! kaynağıdır ve mevcut susturma yolunu kullanır: kapalıyken pipeline'a `SetMuted(true)` gider
+//! ([`Controller::effective_tx_muted`]); böylece "susturma etkinken yakalanan hiçbir örnek
+//! gönderilmez" kuralı (ön-kayıt/PTT kuyruğu, zincir gecikmesi, yakalama birikimi dahil; TX
+//! çekirdeği) aynen geçerlidir ve yeni sıcak yol kodu yoktur. Pencere düğmesi
+//! ([`Controller::set_provisional_talk`]) kapıyı açar/kapatır; kullanıcının susturması,
+//! sağırlaştırması ve eşin sağırlığı yine önce gelir. Bas-konuş kipinde düğme tek başına
+//! yeterlidir (denetleyici PTT kapısını kendisi basar/bırakır); **genel bas-konuş tuşu**
+//! ([`Controller::set_ptt_gate`]) geçici durumda yok sayılır. Kullanıcının `user_muted` ve PTT
+//! ayarı değişmez; eşe bildirilen `MediaState` kapıyı içermez (yalnız kullanıcının seçimi;
+//! eşte yanıltıcı "mikrofonu kapattı" uyarısı çıkmaz). Geçici durumdan çıkınca kapı kavramı
+//! kalkar ve normal kurallar uygulanır.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -190,6 +204,10 @@ pub struct Controller {
     ns_mode: NsMode,
     /// PTT yapılandırması (T005-D2): başlangıç durumuna yazılır.
     ptt: PttConfig,
+    /// T022: ilk eşleşme mikrofon kapısı. `None`: geçici durum yok (normal kurallar);
+    /// `Some(false)`: kapı kapalı (gönderim susturma yoluyla kesilir); `Some(true)`: kullanıcı
+    /// pencere düğmesini basılı tutuyor.
+    provisional: Option<bool>,
     outbox: VecDeque<EngineEvent>,
     outbox_dropped: u64,
     restarts_total: u32,
@@ -213,6 +231,7 @@ impl core::fmt::Debug for Controller {
             .field("peer_muted", &self.peer_muted)
             .field("peer_deafened", &self.peer_deafened)
             .field("ns_mode", &self.ns_mode)
+            .field("provisional", &self.provisional)
             .field("dirty", &self.dirty)
             .finish_non_exhaustive()
     }
@@ -235,6 +254,7 @@ impl Controller {
             peer_deafened: false,
             ns_mode: NsMode::default(),
             ptt: PttConfig::default(),
+            provisional: None,
             outbox: VecDeque::with_capacity(OUTBOX_CAPACITY),
             outbox_dropped: 0,
             restarts_total: 0,
@@ -380,6 +400,14 @@ impl Controller {
     /// başlangıç durumuna yazılır (PTT kullanıcısında mikrofon açık başlamaz). Bağlı
     /// pipeline'a `SetPtt` gönderilir; kuyruk doluysa kirli kalır ve `poll` yeniden dener.
     pub fn set_ptt_config(&mut self, cfg: PttConfig) -> Result<(), ControllerError> {
+        // T022: geçici durumda ayar değişirse açık pencere kapısı kapanır (kapalı-güvenli;
+        // yeniden basmak gerekir). Önce susturma gider, sonra yeni PTT ayarı; düğmenin bastığı
+        // PTT kapısı da bırakılır (yeni ayar da PTT ise basılı kalmasın).
+        if self.provisional == Some(true) {
+            self.provisional = Some(false);
+            self.dirty.media = true;
+            self.dirty.ptt_release |= self.ptt.enabled;
+        }
         self.ptt = cfg.clamped();
         self.dirty.ptt_config = true;
         self.flush_dirty()
@@ -394,7 +422,18 @@ impl Controller {
     /// ve `poll` ulaşana kadar yeniden dener; **basma** yeniden denenmez (geç açılan mikrofon
     /// kapalı-güvenli değildir). Bekleyen bırakma varken basma önce bırakmayı gönderir (sıra
     /// korunur).
+    ///
+    /// T022: geçici durumda (ilk eşleşme, SAS onaylanmadı) genel bas-konuş tuşu **yok
+    /// sayılır**: mikrofonu yalnız pencere düğmesi açar ([`Self::set_provisional_talk`]).
     pub fn set_ptt_gate(&mut self, pressed: bool) -> Result<(), ControllerError> {
+        if self.provisional.is_some() {
+            return Ok(());
+        }
+        self.ptt_gate_to_pipeline(pressed)
+    }
+
+    /// PTT kapısını pipeline'a verir (genel tuş ve T022 pencere düğmesi ortak yolu).
+    fn ptt_gate_to_pipeline(&mut self, pressed: bool) -> Result<(), ControllerError> {
         let Some(p) = self.pipeline.as_mut() else {
             return Ok(());
         };
@@ -453,9 +492,76 @@ impl Controller {
         self.ns_mode
     }
 
-    /// Gönderim fiilen kapalı mı (kullanıcı susturdu/sağırlaştırdı ya da eş sağır).
+    /// Gönderim fiilen kapalı mı (kullanıcı susturdu/sağırlaştırdı, eş sağır ya da T022
+    /// geçici durum kapısı kapalı).
     pub const fn effective_tx_muted(&self) -> bool {
-        self.user_muted || self.peer_deafened
+        self.user_muted || self.peer_deafened || matches!(self.provisional, Some(false))
+    }
+
+    /// T022 kapısının durumu: `None` geçici durum yok; `Some(açık)`.
+    pub const fn provisional_gate(&self) -> Option<bool> {
+        self.provisional
+    }
+
+    /// T022: geçici duruma giriş (`true`) ya da çıkış (`false`). Girişte kapı **kapalı**
+    /// kurulur (açık olsa da; yeni geçici oturum her zaman kapalı başlar). Çıkışta kapı
+    /// kavramı kalkar ve kullanıcının susturma/PTT durumu aynen uygulanır; pencere düğmesinin
+    /// bastığı PTT kapısı bırakılır. Pipeline'a ulaşmayan komut kirli kalır, `poll` yeniden
+    /// dener (önce susturma, kapalı-güvenli).
+    pub fn set_provisional(&mut self, on: bool) -> Result<(), ControllerError> {
+        let was_open = self.provisional == Some(true);
+        if on {
+            self.provisional = Some(false);
+            // Önce susturma, sonra (basılıysa) PTT bırakma.
+            let media = self.push_media_to_pipeline();
+            let ptt = self.release_window_ptt(was_open);
+            media.and(ptt)
+        } else {
+            if self.provisional.take().is_none() {
+                return Ok(());
+            }
+            // Önce düğmenin bastığı PTT bırakılır, sonra normal susturma durumu: PTT
+            // kullanıcısında mikrofon onaydan sonra tuşa basılana kadar kapalı kalır.
+            let ptt = self.release_window_ptt(was_open);
+            let media = self.push_media_to_pipeline();
+            ptt.and(media)
+        }
+    }
+
+    /// T022: pencere içindeki "basılı tut, konuş" düğmesi. Yalnız geçici durumda etkilidir
+    /// (başka durumda yok sayılır). Açarken önce susturma kalkar (kullanıcı susturduysa ya da
+    /// sağırlaştırdıysa gönderim yine kapalı kalır), PTT kipinde sonra PTT kapısı basılır;
+    /// kapatırken önce susturma gelir, sonra PTT bırakılır. Basma yeniden denenmez (PTT
+    /// kuralı); bırakma ve susturma ulaşana kadar `poll`da yeniden denenir.
+    pub fn set_provisional_talk(&mut self, talk: bool) -> Result<(), ControllerError> {
+        match (self.provisional, talk) {
+            (Some(false), true) => {
+                self.provisional = Some(true);
+                let media = self.push_media_to_pipeline();
+                let ptt = if self.ptt.enabled && self.pipeline.is_some() {
+                    self.ptt_gate_to_pipeline(true)
+                } else {
+                    Ok(())
+                };
+                media.and(ptt)
+            }
+            (Some(true), false) => {
+                self.provisional = Some(false);
+                let media = self.push_media_to_pipeline();
+                let ptt = self.release_window_ptt(true);
+                media.and(ptt)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Pencere düğmesinin bastığı PTT kapısını bırakır (PTT kipinde ve düğme açıktıysa).
+    fn release_window_ptt(&mut self, was_open: bool) -> Result<(), ControllerError> {
+        if was_open && self.ptt.enabled {
+            self.ptt_gate_to_pipeline(false)
+        } else {
+            Ok(())
+        }
     }
 
     /// Tek giriş noktası. Oturum katmanına ait girdiler [`Unhandled`] olarak geri döner.
@@ -1031,6 +1137,60 @@ mod tests {
                 .unwrap_err(),
             ControllerError::Transport(TransportError::ControlQueueFull)
         );
+    }
+
+    /// T022: the provisional gate rides on the mute path (`effective_tx_muted`, the pipeline's
+    /// start state) without touching the user's mute, PTT setting or the announced `MediaState`.
+    #[test]
+    fn provisional_gate_uses_the_mute_path_and_is_not_announced() {
+        let mut c = Controller::new();
+        assert_eq!(c.provisional_gate(), None);
+        // Outside the provisional state the talk command does nothing.
+        c.set_provisional_talk(true).unwrap();
+        assert_eq!(c.provisional_gate(), None);
+        assert!(!c.effective_tx_muted());
+        c.set_provisional(true).unwrap();
+        assert_eq!(c.provisional_gate(), Some(false));
+        assert!(c.effective_tx_muted() && c.media_start().muted);
+        assert!(!c.user_muted(), "user's mute untouched");
+        // Announcements carry the user's choice only.
+        let mut t = FakeTransport::default();
+        c.announce_media_state(&mut t).unwrap();
+        assert!(matches!(
+            t.sent[0],
+            ControlMessage::MediaState {
+                muted: false,
+                deafened: false
+            }
+        ));
+        c.set_provisional_talk(true).unwrap();
+        assert_eq!(c.provisional_gate(), Some(true));
+        assert!(!c.effective_tx_muted());
+        // User mute still wins while the gate is open.
+        c.handle_session(SessionCommand::SetMuted(true), None)
+            .unwrap();
+        assert!(c.effective_tx_muted());
+        c.handle_session(SessionCommand::SetMuted(false), None)
+            .unwrap();
+        // Re-entry closes an open gate; leaving restores the normal rule.
+        c.set_provisional(true).unwrap();
+        assert_eq!(c.provisional_gate(), Some(false));
+        c.set_provisional(false).unwrap();
+        assert_eq!(c.provisional_gate(), None);
+        assert!(!c.effective_tx_muted());
+        // A PTT setting change while talking closes the gate; the setting itself is kept.
+        let ptt = PttConfig {
+            enabled: true,
+            ..PttConfig::default()
+        };
+        c.set_provisional(true).unwrap();
+        c.set_provisional_talk(true).unwrap();
+        c.set_ptt_config(ptt).unwrap();
+        assert_eq!(c.provisional_gate(), Some(false));
+        assert_eq!(c.ptt_config(), ptt.clamped());
+        // The global PTT key is ignored while provisional (no pipeline here: just no error).
+        c.set_ptt_gate(true).unwrap();
+        assert!(!c.has_pending());
     }
 
     #[test]
