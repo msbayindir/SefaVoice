@@ -178,9 +178,9 @@ pub const ITEM_SPACING: [f32; 2] = [10.0, 8.0];
 
 /// Large page title.
 pub const LARGE_TITLE: f32 = 28.0;
-/// The sibling's name on the call screens.
+/// The friend's name on the call screens.
 pub const NAME: f32 = 28.0;
-/// The sibling's name on the ready card.
+/// The friend's name on the ready card.
 pub const NAME_SMALL: f32 = 22.0;
 /// Body text.
 pub const BODY: f32 = 15.0;

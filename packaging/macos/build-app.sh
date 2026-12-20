@@ -274,7 +274,7 @@ $ICON_KEY
     <key>NSMicrophoneUsageDescription</key>
     <string>SefaVoice, görüşmede sesini karşı tarafa iletmek ve mikrofon testini yapmak için mikrofonu kullanır. Ses kaydedilmez.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>SefaVoice, aynı evdeki ağda kardeşinin bilgisayarıyla doğrudan görüşebilmek için yerel ağa bağlanır.</string>
+    <string>SefaVoice, aynı evdeki ağda arkadaşının bilgisayarıyla doğrudan görüşebilmek için yerel ağa bağlanır.</string>
 </dict>
 </plist>
 PLIST

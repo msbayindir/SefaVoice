@@ -1,13 +1,15 @@
 //! Warnings shown at the top of the window (from real state only). The texts, and the fixed
 //! help texts of the diagnostics page, are in [`super::i18n`].
 
+use std::net::SocketAddr;
+
 use sv_engine::events::HotkeyStatus;
 use sv_engine::session::{AddressInputError, OwnCodeWarning};
 
 use super::i18n::{
-    ADDRESS_FIX_INVALID, ADDRESS_FIX_UNUSABLE, BLUETOOTH, ELEVATED_PTT, NS_FALLBACK,
-    OWN_CODE_LAN_ONLY, PORT_FALLBACK, PTT_KEY_UNUSABLE_MAC, PTT_NEEDS_PERMISSION, PTT_UNAVAILABLE,
-    SAVE_FAILED, STUN_FAILED, Text,
+    ADDRESS_FIX_INVALID, ADDRESS_FIX_UNUSABLE, ADDRESS_FORMAT, ADDRESS_IPV6, BLUETOOTH,
+    ELEVATED_PTT, NS_FALLBACK, OWN_CODE_LAN_ONLY, PORT_FALLBACK, PTT_KEY_UNUSABLE_MAC,
+    PTT_NEEDS_PERMISSION, PTT_UNAVAILABLE, SAVE_FAILED, STUN_FAILED, Text,
 };
 
 /// T017 follow-up LOW-2: the banner text for an internet address from Settings → Advanced
@@ -16,7 +18,24 @@ use super::i18n::{
 pub const fn address_input_text(e: AddressInputError) -> Text {
     match e {
         AddressInputError::Invalid => ADDRESS_FIX_INVALID,
-        AddressInputError::Unusable | AddressInputError::PortZero => ADDRESS_FIX_UNUSABLE,
+        AddressInputError::Unusable
+        | AddressInputError::PortZero
+        | AddressInputError::Ipv6Unsupported => ADDRESS_FIX_UNUSABLE,
+    }
+}
+
+/// The other side's address as typed in Settings → Advanced (`IP:port`). Empty = `Ok(None)`.
+/// An IPv6 address (not IPv4-mapped) is refused with [`ADDRESS_IPV6`]: the endpoint listens
+/// on IPv4 only. Anything else that is not `IP:port` is [`ADDRESS_FORMAT`].
+pub fn parse_peer_address(input: &str) -> Result<Option<SocketAddr>, Text> {
+    let text = input.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<SocketAddr>() {
+        Ok(a) if a.ip().to_canonical().is_ipv6() => Err(ADDRESS_IPV6),
+        Ok(a) => Ok(Some(a)),
+        Err(_) => Err(ADDRESS_FORMAT),
     }
 }
 
@@ -341,6 +360,7 @@ mod tests {
             AddressInputError::Invalid,
             AddressInputError::Unusable,
             AddressInputError::PortZero,
+            AddressInputError::Ipv6Unsupported,
         ] {
             let t = address_input_text(e);
             assert!(t.tr.contains("Ayarlar → Gelişmiş"), "{e:?}");
@@ -358,6 +378,43 @@ mod tests {
             address_input_text(AddressInputError::PortZero),
             ADDRESS_FIX_UNUSABLE
         );
+        assert_eq!(
+            address_input_text(AddressInputError::Ipv6Unsupported),
+            ADDRESS_FIX_UNUSABLE
+        );
+    }
+
+    /// A manual IPv6 peer address is refused with a plain text; IPv4 (also IPv4-mapped) passes
+    /// unchanged; empty is no address; anything else is a format error.
+    #[test]
+    fn peer_address_refuses_ipv6() {
+        assert_eq!(parse_peer_address("   "), Ok(None));
+        let v4: SocketAddr = "192.168.1.20:47820".parse().unwrap();
+        assert_eq!(parse_peer_address(" 192.168.1.20:47820 "), Ok(Some(v4)));
+        let mapped: SocketAddr = "[::ffff:203.0.113.7]:47820".parse().unwrap();
+        assert_eq!(
+            parse_peer_address("[::ffff:203.0.113.7]:47820"),
+            Ok(Some(mapped))
+        );
+        for v6 in ["[2001:db8::7]:47820", "[fe80::1]:5000", "[::1]:47820"] {
+            assert_eq!(parse_peer_address(v6), Err(ADDRESS_IPV6), "{v6}");
+        }
+        for bad in ["192.168.1.20", "2001:db8::7", "example.com:47820", "abc"] {
+            assert_eq!(parse_peer_address(bad), Err(ADDRESS_FORMAT), "{bad}");
+        }
+        assert!(
+            ADDRESS_IPV6
+                .tr
+                .starts_with("IPv6 adresleri henüz desteklenmiyor")
+        );
+        assert!(
+            ADDRESS_IPV6
+                .en
+                .starts_with("IPv6 addresses are not supported yet")
+        );
+        for t in [ADDRESS_IPV6, ADDRESS_FORMAT] {
+            assert!(!t.tr.contains("2001") && !t.en.contains("2001"));
+        }
     }
 
     /// T016-A: the connection warnings follow engine/app state only, in a fixed order, and

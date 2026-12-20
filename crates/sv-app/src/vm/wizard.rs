@@ -155,7 +155,7 @@ pub enum StepView {
     InviteCopy,
     /// 2/3 inviting: wait; paste a reply code if one comes.
     InviteWaitReply,
-    /// 2/3 inviting: the sibling used the code, connecting.
+    /// 2/3 inviting: the friend used the code, connecting.
     InviteConnecting,
     /// 1/3 invited: paste the invite code.
     JoinPaste,
@@ -234,7 +234,7 @@ pub const fn step_view(role: Role, state: SessionState, c: Codes) -> StepView {
 /// What the call page shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
-    /// "Kardeşinle eşleş" with the two choices (`repair`: a pairing exists or may exist, so
+    /// "Arkadaşınla eşleş" with the two choices (`repair`: a pairing exists or may exist, so
     /// the choice can be left with "Vazgeç" and warns that a new pairing replaces it).
     Choose { repair: bool },
     /// "Same home or apart?".

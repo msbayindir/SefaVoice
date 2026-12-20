@@ -547,7 +547,7 @@ mod tests {
         use super::super::i18n::{CONSENT_BODY, CONSENT_BODY_MAC, STUN_CONSENT_MAC};
         // T017 follow-up: informal address ("sen"), the invite-code wording and the server
         // named by `{server}` (the Settings line shows the server the box would use).
-        const OLD_TR: &str = "Açarsan davet kodu oluştururken, davete katılırken, kardeşini \
+        const OLD_TR: &str = "Açarsan davet kodu oluştururken, davete katılırken, arkadaşını \
 ararken ya da adres kodu oluştururken {server} sunucusuna tek bir istek gönderilir. Sunucu \
 yalnız dış IP adresini ve zamanı görür; ses oradan geçmez. Seçimin kaydedilir; kutuyu \
 kaldırarak istediğin zaman geri alabilirsin.";

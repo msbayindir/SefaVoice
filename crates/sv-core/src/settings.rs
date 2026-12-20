@@ -243,7 +243,9 @@ impl From<VoiceSettings> for VoiceSettingsRepr {
 pub struct NetworkSettings {
     /// Sabit dinleme portu (manuel port yönlendirme için); `None` = sistem seçer.
     pub listen_port: Option<u16>,
-    /// LAN'da mDNS keşfi (yalnızca etkin davetle hosting sırasında yayın).
+    /// LAN'da mDNS ile otomatik bulma. **Uygulanmadı** (`sv-net::discovery` yalnız örnek adını
+    /// türetir; yayın/sorgu yok): değerin hiçbir etkisi yoktur, arayüzde gösterilmez.
+    /// Varsayılan `false`; eski dosyalardaki `mdns_enabled = true` hatasız okunur.
     pub mdns_enabled: bool,
     /// Kamu adresi için isteğe bağlı STUN (kullanıcı onayı; varsayılan kapalı).
     pub stun_enabled: bool,
@@ -259,11 +261,14 @@ pub struct NetworkSettings {
     pub standby: bool,
 }
 
+// Every default is written out on purpose (consent-gated options must visibly stay off),
+// although they now all equal the derived ones.
+#[allow(clippy::derivable_impls)]
 impl Default for NetworkSettings {
     fn default() -> Self {
         Self {
             listen_port: None,
-            mdns_enabled: true,
+            mdns_enabled: false,
             stun_enabled: false,
             stun_server: None,
             upnp_enabled: false,

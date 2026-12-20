@@ -17,7 +17,7 @@
     2. Starts the exe, waits for its window, moves it to the top-left corner (topmost), and
        captures ONLY that window: PrintWindow(PW_RENDERFULLCONTENT) first, the screen
        rectangle of the window (BitBlt) if that image is blank.
-    3. Screens: 01 Call tab as first opened (not paired: "Pair with your sibling"),
+    3. Screens: 01 Call tab as first opened (not paired: "Pair with your friend"),
        02 the "same home or apart?" question after one of the two big buttons,
        03 the Settings tab, 04..11 Settings scrolled one page-sized step at a time
        (shortcuts / push-to-talk, general / language, connection / stay ready, the collapsed
@@ -75,10 +75,10 @@ $Layout = [ordered]@{
     ChangedShare      = 0.01
 
     # Screen 02: Call tab, not paired (T021 layout, sv-app/src/vm/look.rs): glass tab
-    # selector at the top (0..70), large title "Pair with your sibling" (~78..115), one hint
+    # selector at the top (0..70), large title "Pair with your friend" (~78..115), one hint
     # line (~121..141), then ONE rounded group of two list rows, each ~62 high: "I will
     # invite" (~157..219) and "I got an invite" (~219..281), then the blue link "Already
-    # paired, call my sibling" (~297+, 44 high). Clicks go DOWN the row column and stop at
+    # paired, call my friend" (~297+, 44 high). Clicks go DOWN the row column and stop at
     # the first click that changes the page. Either row only opens the "same home or apart?"
     # question (vm/wizard.rs Wizard::choose: UI state only, no network, no code).
     # ChooseYTo MUST stay above the link (it would start the call flow): 264 leaves ~33 pt

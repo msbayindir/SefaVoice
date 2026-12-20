@@ -83,7 +83,7 @@ impl MeterWatch {
 pub enum Who {
     /// My outgoing (processed) voice.
     Me,
-    /// The sibling's incoming voice.
+    /// The friend's incoming voice.
     Peer,
     /// Microphone test.
     Test,

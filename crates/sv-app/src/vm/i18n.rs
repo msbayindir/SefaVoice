@@ -321,8 +321,8 @@ pub const COPY_ADDRESS_CODE: Text = t("Adres kodunu kopyala", "Copy address code
 pub const USE_ADDRESS_CODE: Text = t("Adres kodunu yapıştır", "Paste address code");
 /// Invite ready.
 pub const INVITE_READY: Text = t(
-    "Davet kodu hazır. Kodu yalnız kardeşine gönder: 5 dakika geçerli ve tek kullanımlık.",
-    "The invite code is ready. Send it only to your sibling: it is valid for 5 minutes and \
+    "Davet kodu hazır. Kodu yalnız arkadaşına gönder: 5 dakika geçerli ve tek kullanımlık.",
+    "The invite code is ready. Send it only to your friend: it is valid for 5 minutes and \
 works once.",
 );
 /// Copy the invite.
@@ -369,8 +369,8 @@ pub const SAS_PREPARING: Text = t(
 pub const SAS_TITLE: Text = t("Güvenlik kelimeleri", "Safety words");
 /// How to compare the safety words.
 pub const SAS_COMPARE: Text = t(
-    "Kardeşinle sesli olarak karşılaştır. Dört kelime de aynı olmalı.",
-    "Compare them with your sibling BY VOICE (read them aloud). All four words must be the \
+    "Arkadaşınla sesli olarak karşılaştır. Dört kelime de aynı olmalı.",
+    "Compare them with your friend BY VOICE (read them aloud). All four words must be the \
 same.",
 );
 /// Confirming replaces the saved pairing.
@@ -385,8 +385,8 @@ pub const SAS_PEER_CONFIRMED: Text = t(
 );
 /// Same words.
 pub const SAS_SAME: Text = t(
-    "Kelimeler aynı, bu benim kardeşim",
-    "Same words, this is my sibling",
+    "Kelimeler aynı, bu benim arkadaşım",
+    "Same words, this is my friend",
 );
 /// Different words.
 pub const SAS_DIFFERENT: Text = t("Kelimeler farklı", "The words are different");
@@ -531,10 +531,10 @@ pub const METER_ME_BLOCKED: Text = t(
 pub const METER_ME_TALKING: Text = t("Sesin: konuşuyorsun", "You: talking");
 /// My meter: silent.
 pub const METER_ME_SILENT: Text = t("Sesin: sessiz", "You: silent");
-/// Sibling's meter: talking.
-pub const METER_PEER_TALKING: Text = t("Kardeşin: konuşuyor", "Your sibling: talking");
-/// Sibling's meter: silent.
-pub const METER_PEER_SILENT: Text = t("Kardeşin: sessiz", "Your sibling: silent");
+/// Friend's meter: talking.
+pub const METER_PEER_TALKING: Text = t("Arkadaşın: konuşuyor", "Your friend: talking");
+/// Friend's meter: silent.
+pub const METER_PEER_SILENT: Text = t("Arkadaşın: sessiz", "Your friend: silent");
 /// Microphone test: sound.
 pub const METER_TEST_SOUND: Text = t("Mikrofon: ses algılanıyor", "Microphone: sound detected");
 /// Microphone test: silent.
@@ -798,25 +798,25 @@ the box removes the entry.",
 /// also names the standby queries (Windows: standby start and network change; macOS:
 /// [`STUN_CONSENT_MAC`], standby start only).
 pub const STUN_CONSENT: Text = t(
-    "Açarsan davet kodu oluştururken, davete katılırken, kardeşini ararken ya da adres kodu \
+    "Açarsan davet kodu oluştururken, davete katılırken, arkadaşını ararken ya da adres kodu \
 oluştururken {server} sunucusuna tek bir istek gönderilir. 'Hazır bekle' de açıksa, hazır beklemeye \
 başlarken ve ağın ya da bağlantın değiştiğinde de birer istek gönderilir. Sunucu yalnız dış IP \
 adresini ve zamanı görür; ses oradan geçmez. Seçimin kaydedilir; kutuyu kaldırarak istediğin zaman \
 geri alabilirsin.",
     "If you turn this on, one request is sent to the server {server} when you create an invite \
-code, join an invite, call your sibling or create an address code. If 'Stay ready for calls' is \
+code, join an invite, call your friend or create an address code. If 'Stay ready for calls' is \
 also on, a request is also sent when standing by starts and when your network or connection \
 changes. The server only sees your outside IP address and the time; no audio goes through it. Your \
 choice is saved; untick the box to take it back at any time.",
 );
 /// macOS variant of [`STUN_CONSENT`]: no network-change query there (T016-C, T016B-D7).
 pub const STUN_CONSENT_MAC: Text = t(
-    "Açarsan davet kodu oluştururken, davete katılırken, kardeşini ararken ya da adres kodu \
+    "Açarsan davet kodu oluştururken, davete katılırken, arkadaşını ararken ya da adres kodu \
 oluştururken {server} sunucusuna tek bir istek gönderilir. 'Hazır bekle' de açıksa, hazır beklemeye \
 başlarken de bir istek gönderilir. Sunucu yalnız dış IP adresini ve zamanı görür; ses oradan \
 geçmez. Seçimin kaydedilir; kutuyu kaldırarak istediğin zaman geri alabilirsin.",
     "If you turn this on, one request is sent to the server {server} when you create an invite \
-code, join an invite, call your sibling or create an address code. If 'Stay ready for calls' is \
+code, join an invite, call your friend or create an address code. If 'Stay ready for calls' is \
 also on, a request is also sent when standing by starts. The server only sees your outside IP \
 address and the time; no audio goes through it. Your choice is saved; untick the box to take it \
 back at any time.",
@@ -1015,8 +1015,8 @@ pub const STATE_RINGING_IN: Text = t("Gelen arama", "Incoming call");
 pub const STATE_RINGING_OUT: Text = t("Çalıyor…", "Ringing…");
 /// T016-B: incoming call view (callee). No audio flows before "Kabul et".
 pub const INCOMING_CALL: Text = t(
-    "Eşleşmiş kardeşin arıyor. Sen kabul etmeden ses başlamaz.",
-    "Your paired sibling is calling. No audio starts until you accept.",
+    "Eşleşmiş arkadaşın arıyor. Sen kabul etmeden ses başlamaz.",
+    "Your paired friend is calling. No audio starts until you accept.",
 );
 /// T016-B: outgoing call view (caller) while the other side rings.
 pub const CALLER_RINGING: Text = t(
@@ -1044,20 +1044,20 @@ seconds.",
 /// button ("Ara"/"Call") in both languages.
 pub const NEW_INVITE_GUIDE_PAIRED: Text = t(
     "Bağlantı yeniden kurulamadı. Önce \"Ara\" ile tekrar dene (ikiniz de basın). Olmazsa yeni bir \
-davet oluşturup kardeşine gönder.",
+davet oluşturup arkadaşına gönder.",
     "The connection could not be restored. First try again with \"Call\" (both of you press \
-it). If that does not work, create a new invite and send it to your sibling.",
+it). If that does not work, create a new invite and send it to your friend.",
 );
 /// Same, without a pairing.
 pub const NEW_INVITE_GUIDE_UNPAIRED: Text = t(
-    "Bağlantı kurulamadı. Yeni bir davet oluşturup kardeşine gönder.",
-    "The connection could not be made. Create a new invite and send it to your sibling.",
+    "Bağlantı kurulamadı. Yeni bir davet oluşturup arkadaşına gönder.",
+    "The connection could not be made. Create a new invite and send it to your friend.",
 );
 /// Warning next to every invite code.
 pub const INVITE_HAS_ADDRESS: Text = t(
-    "Davet kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız kardeşinle paylaş.",
+    "Davet kodu bu bilgisayarın ağ adresini (IP) içerir; yalnız arkadaşınla paylaş.",
     "The invite code contains this computer's network address (IP); share it only with your \
-sibling.",
+friend.",
 );
 /// T016-C: explanation under the address-code controls.
 pub const ADDRESS_CODE_HINT: Text = t(
@@ -1079,7 +1079,7 @@ person you paired with.",
 // ---------------------------------------------------------------------------
 
 /// Not paired: title of the main screen.
-pub const PAIR_TITLE: Text = t("Kardeşinle eşleş", "Pair with your sibling");
+pub const PAIR_TITLE: Text = t("Arkadaşınla eşleş", "Pair with your friend");
 /// Not paired: one line under the title.
 pub const PAIR_HINT: Text = t(
     "Biriniz davet eder, diğeri daveti kullanır. Bunu yalnız bir kez yaparsınız.",
@@ -1091,8 +1091,8 @@ pub const PAIR_I_INVITE: Text = t("Davet edeceğim", "I will invite");
 pub const PAIR_I_WAS_INVITED: Text = t("Bana davet geldi", "I got an invite");
 /// Not paired before any session: a pairing may still exist (the window cannot know yet).
 pub const PAIR_ALREADY: Text = t(
-    "Zaten eşleştik, kardeşimi ara",
-    "We are already paired, call my sibling",
+    "Zaten eşleştik, arkadaşımı ara",
+    "We are already paired, call my friend",
 );
 /// Pairing again while a pairing is saved.
 pub const REPAIR_WARNING: Text = t(
@@ -1115,28 +1115,28 @@ pub const CONSENT_TITLE: Text = t("Dış adresini bulalım mı?", "Find your out
 /// Consent question (Windows): what is sent, to whom, when; audio does not pass; where to turn
 /// it off. `{server}`: the server that will be asked.
 pub const CONSENT_BODY: Text = t(
-    "Ayrı evlerdeyseniz kardeşinin sana ulaşabilmesi için SefaVoice'un internetteki adresini \
-bilmesi gerekir. İzin verirsen davet kodu oluştururken, davete katılırken, kardeşini ararken ya da \
+    "Ayrı evlerdeyseniz arkadaşının sana ulaşabilmesi için SefaVoice'un internetteki adresini \
+bilmesi gerekir. İzin verirsen davet kodu oluştururken, davete katılırken, arkadaşını ararken ya da \
 adres kodu oluştururken {server} sunucusuna tek bir istek gönderilir; 'Hazır bekle' de açıksa hazır \
 beklemeye başlarken ve ağın ya da bağlantın değiştiğinde de. Sunucu yalnız internet adresini ve \
 zamanı görür; ses oradan geçmez. Bu izni sonra Ayarlar → Bağlantı bölümünden kapatabilirsin.",
-    "If you live apart, SefaVoice needs to know your address on the internet so your sibling \
+    "If you live apart, SefaVoice needs to know your address on the internet so your friend \
 can reach you. If you allow it, one request is sent to the server {server} when you create an \
-invite code, join an invite, call your sibling or create an address code; if 'Stay ready for \
+invite code, join an invite, call your friend or create an address code; if 'Stay ready for \
 calls' is also on, also when standing by starts and when your network or connection changes. \
 The server only sees your internet address and the time; no audio goes through it. You can \
 turn this off later in Settings → Connection.",
 );
 /// macOS variant of [`CONSENT_BODY`] (no network-change query on the Mac trial).
 pub const CONSENT_BODY_MAC: Text = t(
-    "Ayrı evlerdeyseniz kardeşinin sana ulaşabilmesi için SefaVoice'un internetteki adresini \
-bilmesi gerekir. İzin verirsen davet kodu oluştururken, davete katılırken, kardeşini ararken ya da \
+    "Ayrı evlerdeyseniz arkadaşının sana ulaşabilmesi için SefaVoice'un internetteki adresini \
+bilmesi gerekir. İzin verirsen davet kodu oluştururken, davete katılırken, arkadaşını ararken ya da \
 adres kodu oluştururken {server} sunucusuna tek bir istek gönderilir; 'Hazır bekle' de açıksa hazır \
 beklemeye başlarken de. Sunucu yalnız internet adresini ve zamanı görür; ses oradan geçmez. Bu izni \
 sonra Ayarlar → Bağlantı bölümünden kapatabilirsin.",
-    "If you live apart, SefaVoice needs to know your address on the internet so your sibling \
+    "If you live apart, SefaVoice needs to know your address on the internet so your friend \
 can reach you. If you allow it, one request is sent to the server {server} when you create an \
-invite code, join an invite, call your sibling or create an address code; if 'Stay ready for \
+invite code, join an invite, call your friend or create an address code; if 'Stay ready for \
 calls' is also on, also when standing by starts. The server only sees your internet address \
 and the time; no audio goes through it. You can turn this off later in Settings → Connection.",
 );
@@ -1146,47 +1146,47 @@ pub const CONSENT_YES: Text = t("Evet, izin veriyorum", "Yes, I allow it");
 pub const CONSENT_NO: Text = t("Hayır, şimdilik değil", "No, not now");
 /// Inviting side, step 1.
 pub const STEP_INVITE_1: Text = t(
-    "Davet kodunu kardeşine gönder",
-    "Send the invite code to your sibling",
+    "Davet kodunu arkadaşına gönder",
+    "Send the invite code to your friend",
 );
 /// Inviting side, step 1 hint.
 pub const STEP_INVITE_1_HINT: Text = t(
-    "Kodu oluştur, kopyala ve kardeşine mesajla gönder.",
-    "Create the code, copy it and send it to your sibling in a message.",
+    "Kodu oluştur, kopyala ve arkadaşına mesajla gönder.",
+    "Create the code, copy it and send it to your friend in a message.",
 );
 /// Inviting side, step 2.
 pub const STEP_INVITE_2: Text = t(
-    "Kardeşinin kodu kullanmasını bekle",
-    "Wait for your sibling to use the code",
+    "Arkadaşının kodu kullanmasını bekle",
+    "Wait for your friend to use the code",
 );
 /// Inviting side, step 2 hint.
 pub const STEP_INVITE_2_HINT: Text = t(
-    "Kardeşin kodu kullanınca bağlantı çoğu zaman kendiliğinden kurulur.",
-    "Once your sibling uses the code, the connection usually starts by itself.",
+    "Arkadaşın kodu kullanınca bağlantı çoğu zaman kendiliğinden kurulur.",
+    "Once your friend uses the code, the connection usually starts by itself.",
 );
 /// Invited side, step 1.
 pub const STEP_JOIN_1: Text = t(
-    "Kardeşinin davet kodunu yapıştır",
-    "Paste your sibling's invite code",
+    "Arkadaşının davet kodunu yapıştır",
+    "Paste your friend's invite code",
 );
 /// Invited side, step 1 hint.
 pub const STEP_JOIN_1_HINT: Text = t(
-    "Kardeşinin gönderdiği kodu kopyala, sonra aşağıdaki düğmeye bas.",
-    "Copy the code your sibling sent, then press the button below.",
+    "Arkadaşının gönderdiği kodu kopyala, sonra aşağıdaki düğmeye bas.",
+    "Copy the code your friend sent, then press the button below.",
 );
 /// Invited side, step 2.
-pub const STEP_JOIN_2: Text = t("Kardeşine bağlanılıyor", "Connecting to your sibling");
+pub const STEP_JOIN_2: Text = t("Arkadaşına bağlanılıyor", "Connecting to your friend");
 /// Invited side, step 2 while no reply code is needed (yet).
 pub const STEP_JOIN_2_WAIT: Text = t(
-    "Doğrudan ulaşılamazsa burada bir yanıt kodu belirir; onu kardeşine gönder.",
-    "If your sibling cannot be reached directly, a reply code appears here; send it to them.",
+    "Doğrudan ulaşılamazsa burada bir yanıt kodu belirir; onu arkadaşına gönder.",
+    "If your friend cannot be reached directly, a reply code appears here; send it to them.",
 );
 /// Paired, idle: the short status under "Ara".
-pub const IDLE_PAIRED: Text = t("Kardeşin kayıtlı.", "Your sibling is saved.");
+pub const IDLE_PAIRED: Text = t("Arkadaşın kayıtlı.", "Your friend is saved.");
 /// Idle before any session: the window cannot know yet whether a pairing is saved.
 pub const IDLE_UNKNOWN: Text = t(
-    "Daha önce eşleştiysen Ara'ya bas; eşleşmediysen önce kardeşinle eşleş.",
-    "If you paired before, press Call; if not, pair with your sibling first.",
+    "Daha önce eşleştiysen Ara'ya bas; eşleşmediysen önce arkadaşınla eşleş.",
+    "If you paired before, press Call; if not, pair with your friend first.",
 );
 /// Paired, idle, standby off.
 pub const IDLE_BOTH_PRESS: Text = t(
@@ -1225,16 +1225,16 @@ pub const FOOTER_PRIVACY: Text = t(
     "No audio server · No account · End-to-end encrypted",
 );
 /// T021: the other side on the call screens (there is no name; a generic person icon).
-pub const PEER_NAME: Text = t("Kardeşin", "Your sibling");
+pub const PEER_NAME: Text = t("Arkadaşın", "Your friend");
 /// T021: subtitle of "Davet edeceğim".
 pub const PAIR_I_INVITE_SUB: Text = t(
-    "Kodu ben oluşturur, kardeşime gönderirim",
-    "I create the code and send it to my sibling",
+    "Kodu ben oluşturur, arkadaşıma gönderirim",
+    "I create the code and send it to my friend",
 );
 /// T021: subtitle of "Bana davet geldi".
 pub const PAIR_I_WAS_INVITED_SUB: Text = t(
-    "Kardeşimin gönderdiği kodu kullanırım",
-    "I use the code my sibling sent",
+    "Arkadaşımın gönderdiği kodu kullanırım",
+    "I use the code my friend sent",
 );
 /// T021: line under the "same home or apart?" question.
 pub const PLACE_HINT: Text = t(
@@ -1308,6 +1308,12 @@ pub const ADDRESS_FORMAT: Text = t(
     "The other side's address was not understood. Correct or clear it in Settings → Advanced; \
 format: 192.168.1.20:47820",
 );
+/// The peer address field holds an IPv6 address: the app listens on IPv4 only.
+pub const ADDRESS_IPV6: Text = t(
+    "IPv6 adresleri henüz desteklenmiyor; Ayarlar → Gelişmiş'te karşı tarafın IPv4 adresini gir.",
+    "IPv6 addresses are not supported yet; enter the other side's IPv4 address in Settings → \
+Advanced.",
+);
 /// Pairing done.
 pub const PAIRED_DONE: Text = t(
     "Eşleşme tamamlandı. Artık davetsiz arayabilirsin.",
@@ -1356,9 +1362,9 @@ does not change these settings itself.",
 );
 /// macOS help: Keychain prompt.
 pub const HELP_MAC_KEYCHAIN: Text = t(
-    "Kimliğin ve eşleşmiş kardeşin Anahtar Zinciri'nde saklanır. macOS SefaVoice'un Anahtar \
+    "Kimliğin ve eşleşmiş arkadaşın Anahtar Zinciri'nde saklanır. macOS SefaVoice'un Anahtar \
 Zinciri'ni kullanmasına izin isterse \"Her Zaman İzin Ver\"i seç; reddedersen eşleşme hatırlanmaz.",
-    "Your identity and your paired sibling are kept in the Keychain. If macOS asks whether \
+    "Your identity and your paired friend are kept in the Keychain. If macOS asks whether \
 SefaVoice may use the Keychain, choose \"Always Allow\"; if you refuse, the pairing is not \
 remembered.",
 );
@@ -1589,15 +1595,15 @@ back to open-microphone mode. For security, SefaVoice never runs as administrato
 pub const FINGERPRINTS_TITLE: Text = t("Parmak izleri", "Fingerprints");
 /// What a fingerprint is.
 pub const FINGERPRINT_HINT: Text = t(
-    "Parmak izi, kimlik anahtarının kısa özetidir. Kardeşinle karşılaştırmak istersen sesli oku; \
+    "Parmak izi, kimlik anahtarının kısa özetidir. Arkadaşınla karşılaştırmak istersen sesli oku; \
 kimseyle paylaşman gerekmez.",
     "A fingerprint is a short summary of the identity key. If you want to compare it with \
-your sibling, read it out loud; you do not need to share it with anyone.",
+your friend, read it out loud; you do not need to share it with anyone.",
 );
 /// Row label.
 pub const THIS_COMPUTER: Text = t("Bu bilgisayar", "This computer");
 /// Row label.
-pub const PAIRED_SIBLING: Text = t("Eşleşmiş kardeş", "Paired sibling");
+pub const PAIRED_SIBLING: Text = t("Eşleşmiş arkadaş", "Paired friend");
 /// No pairing.
 pub const NOT_PAIRED_YET: Text = t("eşleşme yok", "not paired");
 /// Fingerprints before the session starts.
@@ -1616,19 +1622,19 @@ pub const FORGET_TITLE: Text = t("Eşleşme silinsin mi?", "Delete the pairing?"
 pub const RENEW_TITLE: Text = t("Kimliğin yenilensin mi?", "Renew your identity?");
 /// Question body.
 pub const FORGET_BODY: Text = t(
-    "Kayıtlı kardeşin ve bilinen adresi bu bilgisayardan silinir. Yeniden konuşmak için yeni bir \
+    "Kayıtlı arkadaşın ve bilinen adresi bu bilgisayardan silinir. Yeniden konuşmak için yeni bir \
 davetle eşleşmeniz ve güvenlik kelimelerini yeniden karşılaştırmanız gerekir. Bu işlem geri \
 alınamaz.",
-    "Your saved sibling and their known address are deleted from this computer. To talk \
+    "Your saved friend and their known address are deleted from this computer. To talk \
 again, you must pair with a new invite and compare the safety words again. This cannot be \
 undone.",
 );
 /// Question body.
 pub const RENEW_BODY: Text = t(
-    "Bu bilgisayarın SefaVoice kimliği yeniden oluşturulur ve eşleşme silinir. Kardeşin seni \
+    "Bu bilgisayarın SefaVoice kimliği yeniden oluşturulur ve eşleşme silinir. Arkadaşın seni \
 yeniden eşleşene kadar arayamaz. Uygulamayı yeniden başlatman gerekir. Bu işlem geri alınamaz.",
     "This computer's SefaVoice identity is created again and the pairing is deleted. Your \
-sibling cannot call you until you pair again. You need to restart the app. This cannot be \
+friend cannot call you until you pair again. You need to restart the app. This cannot be \
 undone.",
 );
 /// Confirm button.
@@ -1646,8 +1652,8 @@ you restart the app.",
 );
 /// SAS status: buttons open shortly.
 pub const SAS_READ_FIRST: Text = t(
-    "Kelimeleri kardeşinle sesli karşılaştır; düğmeler birazdan açılır.",
-    "Compare the words with your sibling BY VOICE; the buttons turn on in a moment.",
+    "Kelimeleri arkadaşınla sesli karşılaştır; düğmeler birazdan açılır.",
+    "Compare the words with your friend BY VOICE; the buttons turn on in a moment.",
 );
 /// SAS status: local confirmation sent.
 pub const SAS_SENT: Text = t(
@@ -2029,7 +2035,7 @@ for the reply code again.",
     row(
         et::RESPONSE_NO_ROOM,
         "A reply code can only be entered while an invite is open. First create an invite code and \
-send it to your sibling.",
+send it to your friend.",
     ),
     row(
         et::RESPONSE_ACCEPTED,
@@ -2068,7 +2074,11 @@ router's outside IP address.",
     row(
         et::ADDRESS_INVALID,
         "The internet address was not understood. Enter only an IP address, e.g. 203.0.113.7 \
-or 203.0.113.7:47820 (IPv6: [2001:db8::7]:47820). Domain names cannot be used.",
+or 203.0.113.7:47820. Domain names cannot be used.",
+    ),
+    row(
+        et::ADDRESS_IPV6_UNSUPPORTED,
+        "IPv6 addresses are not supported yet; enter an IPv4 address.",
     ),
     row(
         et::ADDRESS_UNUSABLE,
@@ -2485,6 +2495,7 @@ pub const ALL: &[Text] = &[
     ADDRESS_FIX_INVALID,
     ADDRESS_FIX_UNUSABLE,
     ADDRESS_FORMAT,
+    ADDRESS_IPV6,
     PAIRED_DONE,
     CLIPBOARD_UNAVAILABLE,
     CLIPBOARD_EMPTY,
@@ -2907,7 +2918,7 @@ mod tests {
     }
 
     /// Security wording kept in English: the codes carry the network address and go only to
-    /// the sibling, the words are compared by voice, no call starts audio before accepting, and
+    /// the friend, the words are compared by voice, no call starts audio before accepting, and
     /// the STUN consent says what the server sees.
     #[test]
     fn english_security_texts_keep_their_meaning() {
@@ -3555,7 +3566,7 @@ mod tests {
         "İki uygulamanın sürümü uyumsuz. İkiniz de güncel sürümü kullanın.";
 
     /// User decision 2026-12-19 ("hepsi sen olsun"): plural words and phrases that address both
-    /// siblings together (or quote macOS verbatim) stay plural — each only in the texts listed
+    /// friends together (or quote macOS verbatim) stay plural — each only in the texts listed
     /// with it (by their Turkish text). A phrase (with a space) is removed before the scan; a
     /// word is skipped. Anywhere else the same word is reported.
     const SIZ_ALLOWED: &[(&str, &[&str])] = &[
@@ -3692,7 +3703,7 @@ mod tests {
     }
 
     /// Every Turkish text of the window (this table and every engine text it shows) says
-    /// "sen" (user decision 2026-12-19); plurals that address both siblings are listed above,
+    /// "sen" (user decision 2026-12-19); plurals that address both friends are listed above,
     /// each with the texts it belongs to.
     #[test]
     fn turkish_texts_address_the_user_as_sen() {
@@ -3714,15 +3725,15 @@ mod tests {
         }
         // The detector itself: front and back vowels, consonant and vowel stems, negative.
         assert_eq!(
-            siz_markers("Yeni bir davet isteyin. Kardeşinize gönderin; İzni reddettiyseniz."),
-            ["isteyin", "kardeşinize", "gönderin", "reddettiyseniz"]
+            siz_markers("Yeni bir davet isteyin. Arkadaşınıza gönderin; İzni reddettiyseniz."),
+            ["isteyin", "arkadaşınıza", "gönderin", "reddettiyseniz"]
         );
         assert_eq!(
             siz_markers("Kodu okuyun, sonra yapmayın; beklemeyin, uygulamayı kapatmayın."),
             ["okuyun", "yapmayın", "beklemeyin", "kapatmayın"]
         );
         assert!(
-            siz_markers("Yeni bir davet iste. Kardeşine gönder; için izin, oyun, kodun.")
+            siz_markers("Yeni bir davet iste. Arkadaşına gönder; için izin, oyun, kodun.")
                 .is_empty()
         );
         assert_eq!(siz_markers("Siz arayın."), ["siz", "arayın"]);
@@ -3870,7 +3881,7 @@ mod tests {
             let mic = plist_string(&script, "NSMicrophoneUsageDescription").unwrap();
             assert!(mic.contains("sesini karşı tarafa"), "{mic}");
             let lan = plist_string(&script, "NSLocalNetworkUsageDescription").unwrap();
-            assert!(lan.contains("kardeşinin bilgisayarıyla"), "{lan}");
+            assert!(lan.contains("arkadaşının bilgisayarıyla"), "{lan}");
         }
         // The detector catches the old wording.
         assert_eq!(
@@ -3878,8 +3889,8 @@ mod tests {
             ["sesinizi"]
         );
         assert_eq!(
-            siz_markers("aynı evdeki ağda kardeşinizin bilgisayarıyla"),
-            ["kardeşinizin"]
+            siz_markers("aynı evdeki ağda arkadaşınızın bilgisayarıyla"),
+            ["arkadaşınızın"]
         );
         assert_eq!(plist_string("<key>X</key>", "X"), None);
     }
@@ -3942,6 +3953,10 @@ mod tests {
             ),
             (NO_UPNP, "Settings → Advanced only"),
             (
+                ADDRESS_IPV6,
+                "only after an IPv6 address was typed in Settings → Advanced; names what to type",
+            ),
+            (
                 DIAG_PORT_MAPPED_DIFFERS,
                 "Settings → Advanced → Diagnostics only",
             ),
@@ -3956,6 +3971,7 @@ mod tests {
         const ENGINE_ADVANCED_ONLY: &[&str] = &[
             et::INTERNAL_ADDRESS_WARNING,
             et::ADDRESS_INVALID,
+            et::ADDRESS_IPV6_UNSUPPORTED,
             et::ADDRESS_UNUSABLE,
             et::ADDRESS_PORT_ZERO,
         ];
@@ -4006,7 +4022,12 @@ mod tests {
                 .any(|w| w == n)
         };
         let ui_code = non_test_part(&ui);
-        for n in ["ADDRESS_INVALID", "ADDRESS_UNUSABLE", "ADDRESS_PORT_ZERO"] {
+        for n in [
+            "ADDRESS_INVALID",
+            "ADDRESS_IPV6_UNSUPPORTED",
+            "ADDRESS_UNUSABLE",
+            "ADDRESS_PORT_ZERO",
+        ] {
             assert!(!ident(&app, n), "app.rs names {n}");
             assert!(!ident(&ui_code, n), "ui.rs names {n}");
         }
@@ -4014,6 +4035,7 @@ mod tests {
             sv_engine::session::AddressInputError::Invalid,
             sv_engine::session::AddressInputError::Unusable,
             sv_engine::session::AddressInputError::PortZero,
+            sv_engine::session::AddressInputError::Ipv6Unsupported,
         ] {
             let m = sv_engine::session::address_input_error_text(e);
             assert!(ENGINE_ADVANCED_ONLY.contains(&m), "{e:?}");
