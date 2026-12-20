@@ -39,6 +39,12 @@ mod settings_saver;
 mod stream_lost;
 #[cfg(any(windows, target_os = "macos"))]
 mod ui;
+/// T021: shared drawing parts (grouped rows, buttons, glass, icons).
+#[cfg(any(windows, target_os = "macos"))]
+mod ui_kit;
+/// T021: light/dark look following the system theme; system font.
+#[cfg(any(windows, target_os = "macos"))]
+mod ui_theme;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod vm;
 
@@ -316,6 +322,8 @@ mod desktop {
             "SefaVoice",
             options,
             Box::new(move |cc| {
+                // T021: theme preference (follow the system) and the system font.
+                crate::ui_theme::install(&cc.egui_ctx);
                 let bridge = start_platform(&cc.egui_ctx, &settings, &show_slot);
                 Ok(Box::new(app::SefaApp::new(&cc.egui_ctx, startup, bridge)))
             }),
@@ -375,6 +383,8 @@ mod desktop {
             "SefaVoice",
             options,
             Box::new(move |cc| {
+                // T021: theme preference (follow the system) and the system font.
+                crate::ui_theme::install(&cc.egui_ctx);
                 let c = cc.egui_ctx.clone();
                 let bridge = platform::PlatformBridge::start(
                     &startup.settings,

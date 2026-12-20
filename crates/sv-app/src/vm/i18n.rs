@@ -1213,6 +1213,48 @@ pub const QUALITY_FAIR: Text = t("Orta", "Fair");
 pub const QUALITY_POOR: Text = t("Zayıf", "Poor");
 /// Nothing measured yet.
 pub const QUALITY_MEASURING: Text = t("ölçülüyor…", "measuring…");
+
+// ---------------------------------------------------------------------------
+// T021 (Apple-style look): the few new texts of the redesigned screens
+// ---------------------------------------------------------------------------
+
+/// T021: the privacy line at the bottom of every page.
+pub const FOOTER_PRIVACY: Text = t(
+    "Sunucu yok · Hesap yok · Uçtan uca şifreli",
+    "No server · No account · End-to-end encrypted",
+);
+/// T021: the other side on the call screens (there is no name; a generic person icon).
+pub const PEER_NAME: Text = t("Kardeşin", "Your sibling");
+/// T021: subtitle of "Davet edeceğim".
+pub const PAIR_I_INVITE_SUB: Text = t(
+    "Kodu ben oluşturur, kardeşime gönderirim",
+    "I create the code and send it to my sibling",
+);
+/// T021: subtitle of "Bana davet geldi".
+pub const PAIR_I_WAS_INVITED_SUB: Text = t(
+    "Kardeşimin gönderdiği kodu kullanırım",
+    "I use the code my sibling sent",
+);
+/// T021: line under the "same home or apart?" question.
+pub const PLACE_HINT: Text = t(
+    "Buna göre en kolay bağlanma yolunu seçeceğiz.",
+    "We will pick the easiest way to connect based on this.",
+);
+/// T021: subtitle of "Aynı evdeyiz".
+pub const PLACE_SAME_SUB: Text = t(
+    "Aynı modem ya da aynı Wi-Fi",
+    "Same router or the same Wi-Fi",
+);
+/// T021: subtitle of "Ayrı evlerdeyiz".
+pub const PLACE_APART_SUB: Text = t(
+    "Farklı internet bağlantıları",
+    "Different internet connections",
+);
+/// T021: call screen, open microphone mode and the microphone on (push-to-talk off).
+pub const PTT_OFF_LINE: Text = t(
+    "Bas-konuş kapalı · mikrofonun sürekli açık",
+    "Push-to-talk off · your microphone stays on",
+);
 /// macOS trial: one line instead of disabled tray controls.
 pub const MAC_NO_TRAY: Text = t(
     "Tepsi simgesi Mac deneme sürümünde yok; pencereyi kapatınca uygulama kapanır.",
@@ -2426,6 +2468,14 @@ pub const ALL: &[Text] = &[
     QUALITY_FAIR,
     QUALITY_POOR,
     QUALITY_MEASURING,
+    FOOTER_PRIVACY,
+    PEER_NAME,
+    PAIR_I_INVITE_SUB,
+    PAIR_I_WAS_INVITED_SUB,
+    PLACE_HINT,
+    PLACE_SAME_SUB,
+    PLACE_APART_SUB,
+    PTT_OFF_LINE,
     MAC_NO_TRAY,
     MAC_NO_AUTOSTART,
     BUSY,
@@ -3084,10 +3134,13 @@ mod tests {
     }
 
     /// The files the "no literal left" scans read.
-    fn scanned_sources() -> [(&'static str, &'static str); 20] {
+    fn scanned_sources() -> [(&'static str, &'static str); 22] {
         [
             ("ui.rs", include_str!("../ui.rs")),
             ("app.rs", include_str!("../app.rs")),
+            // T021: the shared drawing parts and the theme/font module.
+            ("ui_kit.rs", include_str!("../ui_kit.rs")),
+            ("ui_theme.rs", include_str!("../ui_theme.rs")),
             ("vm/mod.rs", include_str!("mod.rs")),
             ("vm/beep.rs", include_str!("beep.rs")),
             ("vm/caps.rs", include_str!("caps.rs")),
@@ -3176,6 +3229,9 @@ mod tests {
         "app: mic test chain build failed",
         "app: mic test start failed",
         "app: last settings change not saved on exit (writer busy)",
+        // T021 (`ui_theme.rs`): log lines of the system font set-up.
+        "app: system font not used",
+        "app: egui default fonts in use",
     ];
 
     /// `s` with its `format!` placeholders (`{}`, `{n}`, `{m:02}`) removed: a placeholder is
@@ -3217,6 +3273,8 @@ mod tests {
         for (name, src) in [
             ("ui.rs", include_str!("../ui.rs")),
             ("app.rs", include_str!("../app.rs")),
+            ("ui_kit.rs", include_str!("../ui_kit.rs")),
+            ("ui_theme.rs", include_str!("../ui_theme.rs")),
         ] {
             for s in wordy_literals(src) {
                 found.push(format!("{name}: {s}"));
@@ -3232,10 +3290,15 @@ mod tests {
             ["Kapat", "{n} adım"]
         );
         // Every allow-list entry is still used (keeps the list short).
-        let used: Vec<String> = [include_str!("../ui.rs"), include_str!("../app.rs")]
-            .iter()
-            .flat_map(|s| string_literals(&non_test_part(s)))
-            .collect();
+        let used: Vec<String> = [
+            include_str!("../ui.rs"),
+            include_str!("../app.rs"),
+            include_str!("../ui_kit.rs"),
+            include_str!("../ui_theme.rs"),
+        ]
+        .iter()
+        .flat_map(|s| string_literals(&non_test_part(s)))
+        .collect();
         for n in NEUTRAL_LITERALS {
             assert!(used.iter().any(|u| u == n), "unused allow-list entry {n:?}");
         }
@@ -3275,6 +3338,13 @@ mod tests {
         "words",
         "epoch",
         "can_decide",
+        // T021 (`look.rs`): fixed system font paths and the egui font family names.
+        "C:\\\\Windows\\\\Fonts\\\\segoeui.ttf",
+        "C:\\\\Windows\\\\Fonts\\\\seguisb.ttf",
+        "C:\\\\Windows\\\\Fonts\\\\segoeuib.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "sv-regular",
+        "sv-strong",
     ];
 
     /// egui key names the key assignment reads (input, never shown) and the key-cap labels
