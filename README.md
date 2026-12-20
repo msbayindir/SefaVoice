@@ -43,7 +43,11 @@ No sign-up screen, no server list, no friends list. A small window with two tabs
   </tr>
   <tr>
     <td align="center"><img src="docs/assets/screenshots/en-03-settings.png" width="330" alt="Settings: devices and noise reduction"><br><sub>Settings: devices and noise reduction</sub></td>
-    <td align="center"><img src="docs/assets/screenshots/en-04-settings-keys.png" width="330" alt="Settings: push-to-talk, shortcuts, language"><br><sub>Settings: push-to-talk, shortcuts, language</sub></td>
+    <td align="center"><img src="docs/assets/screenshots/en-04-settings-keys.png" width="330" alt="Settings: microphone test, push-to-talk, shortcuts"><br><sub>Settings: microphone test, push-to-talk, shortcuts</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/assets/screenshots/dark-01-call.png" width="330" alt="Dark appearance (Turkish interface)"><br><sub>Dark appearance, follows your system (shown in Turkish)</sub></td>
+    <td align="center"><img src="docs/assets/screenshots/dark-03-settings.png" width="330" alt="Settings in the dark appearance (Turkish interface)"><br><sub>Settings in the dark appearance (shown in Turkish)</sub></td>
   </tr>
 </table>
 

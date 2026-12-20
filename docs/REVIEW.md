@@ -1108,3 +1108,23 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 **CI 50570189551 (`968b32e`): yeşil sayılmaz.** Windows'ta yalnız `sv-engine` `pipeline_quic::quic_loopback_both_directions_with_impairment` kırıldı (T021 `sv-engine`'e dokunmuyor; CI-1 ile aynı test, ikinci kez görüldü); Windows `sv-app` 161/0. macOS işi denetim bittiğinde sürüyordu.
 
 ÇALIŞTIRILMADI: gerçek Windows/Mac cihazda hiçbir şey; koyu tema görüntüsü; yerelde release, deny, audit.
+
+### T021 ek tur ve denetim 2
+
+**Düzeltme turu:** `7b86c05` (birleştirme `1805fed`). Y1, O1, D1, D2, D3, D5 düzeltildi; D6'dan tuş satırları, katlanır satır oku ve çift başlık düzeltildi. Ek: `capture.ps1` koyu geçişi (yalnız CI'da, tek HKCU değeri, `finally` ile geri alınır).
+
+**Gerçek ekran görüntüleri (koşu 50574634012):** 16 görüntü, entegratör baktı. Koyu görünüm ilk kez görüldü, okunaklı. Hâlâ görülmeyenler: hazır/gelen arama/görüşme içi/bağlanıyor/SAS ekranları (iki temada), macOS, küçük pencere düzeni.
+
+**Denetim 2 (aynı bağımsız denetçi): ACCEPT.** Delta davranış değiştirmiyor (tuş satırları, katlanır satırlar aynı kalıcı kimlikler, sabit uyarılar, gelen arama korumaları). Linux fmt/clippy/Windows çapraz clippy temiz, test 1099/0 ×2. 15 mutanttan 10'u yakalandı; denetim 1'den kalanların M21 dışında hepsi artık yakalanıyor.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T021-D7 | DÜŞÜK | Test boşlukları: devre dışı tuş düğmesi koruması yalnız `ui_kit` içinde (M24), katlanır satırların kapalı başlaması (M25), kaplama sırasında uyarıların gizlenmesi (M26), bas-konuş kapalı satırı koşulu (M27) kaynak taramasıyla korunmuyor | Ertelendi — davranış doğru; bir sonraki arayüz turunda `ui_drawing_guards` genişletilir ve çağrı yerine `&& free` eklenir |
+| T021-D8 | DÜŞÜK | Bölüm etiketinde sözcük yinelemesi: "Ses · Ses cihazları" | Ertelendi — kullanıcı dönüşleriyle birlikte |
+| T021-D9 | DÜŞÜK | Açılır kutular hâlâ egui'nin gri kutusu (yalnız ok değişti) | Ertelendi — görmeden değiştirmek açılan listeyi bozabilir; gerçek cihaz dönüşünden sonra |
+| T021-D4 | DÜŞÜK | Yazı tipi kalan riski; SFNS ağırlık ekseni DOĞRULANMADI | Mac denemesinde bakılır |
+| T021-D10 | DÜŞÜK | Yıkama önbelleği testsiz (M21; yalnız başarım) | Kabul |
+
+**CI 50574634014 (`1805fed`): tam yeşil değil.** supply-chain ve Windows yeşil (1116/0, arama adımları 2/2 CLEAN). macOS: testler 1163/0, ama `call --ns strong --expect-clean` adımı 3 denemede 1 CLEAN ile kırıldı — T021'in dokunmadığı ses adımı, T008B-CI ile aynı. CI-1 notu: `pipeline_quic::quic_loopback_both_directions_with_impairment` bilinen 4 Windows koşusunun 2'sinde kırıldı (50525818706, 50570189551).
+
+ÇALIŞTIRILMADI: elle test T021-GC (Windows ve Mac); yerelde release/deny/audit; macOS arayüzü.

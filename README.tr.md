@@ -43,7 +43,11 @@ Hesap yok. Telemetri yok. Ses kaydı yok. Uygulama varsayılan olarak hiçbir d�
   </tr>
   <tr>
     <td align="center"><img src="docs/assets/screenshots/tr-03-settings.png" width="330" alt="Ayarlar: cihazlar ve gürültü azaltma"><br><sub>Ayarlar: cihazlar ve gürültü azaltma</sub></td>
-    <td align="center"><img src="docs/assets/screenshots/tr-04-settings-keys.png" width="330" alt="Ayarlar: bas-konuş, kısayollar, dil"><br><sub>Ayarlar: bas-konuş, kısayollar, dil</sub></td>
+    <td align="center"><img src="docs/assets/screenshots/tr-04-settings-keys.png" width="330" alt="Ayarlar: mikrofon testi, bas-konuş, kısayollar"><br><sub>Ayarlar: mikrofon testi, bas-konuş, kısayollar</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/assets/screenshots/dark-01-call.png" width="330" alt="Koyu görünüm"><br><sub>Koyu görünüm: sistemin temasını izler</sub></td>
+    <td align="center"><img src="docs/assets/screenshots/dark-03-settings.png" width="330" alt="Koyu görünümde Ayarlar"><br><sub>Koyu görünümde Ayarlar</sub></td>
   </tr>
 </table>
 
