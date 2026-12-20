@@ -1,4 +1,4 @@
-//! Ekranlar (yalnız çizim). Sahibi: T006/T012; T017 sadeleştirme.
+//! Ekranlar (yalnız çizim). Sahibi: T006/T012; T017 sadeleştirme; T021 görünüm.
 //!
 //! Bütün kararlar [`crate::vm`] görünüm-modellerindedir (Linux'ta test edilir); burada yalnız
 //! onların çıktısı çizilir ve tıklamalar [`SefaApp`] yöntemlerine iletilir. Yalnız `ui` içinde
@@ -7,15 +7,21 @@
 //!
 //! T017: iki sekme (Görüşme, Ayarlar). Görüşme sayfası duruma göre tek iş gösterir
 //! ([`vm::wizard::screen`]); güven, istatistik ve tanılama Ayarlar → Gelişmiş altındadır.
+//!
+//! T021: Apple-style look. The parts (grouped rows, capsule and circle buttons, the glass tab
+//! selector and call bar) are in [`crate::ui_kit`], colours and fonts in [`crate::ui_theme`],
+//! sizes in [`look`]. Flow, states, texts and actions are the same as before T021.
 
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Align2, Margin, Rect, RichText, pos2, vec2};
 use sv_core::audio::Direction;
 use sv_core::engine::{SessionCommand, SessionState};
 use sv_engine::controller::MediaIndicator;
 
 use crate::app::{Page, SefaApp};
+use crate::ui_kit::{self as kit, Circle, Icon, Notice};
+use crate::ui_theme::{color, regular, strong};
 use crate::vm;
 use crate::vm::caps::{self, CURRENT, Feature, PermissionInput};
 use crate::vm::confirm::Destructive;
@@ -26,36 +32,14 @@ use crate::vm::look;
 use crate::vm::meter::MeterLine;
 use crate::vm::wizard::{Pairing, Place, Role, Screen, StepView};
 
-const fn rgb(c: [u8; 3]) -> Color32 {
-    Color32::from_rgb(c[0], c[1], c[2])
-}
-
-/// Green: connected / go.
-const GREEN: Color32 = rgb(look::GREEN);
-/// Yellow: a warning.
-const YELLOW: Color32 = rgb(look::YELLOW);
-/// Red: end / error.
-const RED: Color32 = rgb(look::RED);
-
 const PAGES: [(Page, tx::Text); 2] = [
     (Page::Call, tx::PAGE_CALL),
     (Page::Settings, tx::PAGE_SETTINGS),
 ];
 
-/// T017: larger text and spacing (egui style only; applied once at start).
+/// Theme sizes, spacing and colours (applied to both the light and the dark style at start).
 pub fn apply_style(s: &mut egui::Style) {
-    use egui::{FontId, TextStyle};
-    for (style, font) in [
-        (TextStyle::Body, FontId::proportional(look::BODY)),
-        (TextStyle::Button, FontId::proportional(look::BUTTON)),
-        (TextStyle::Heading, FontId::proportional(look::HEADING)),
-        (TextStyle::Small, FontId::proportional(look::SMALL)),
-        (TextStyle::Monospace, FontId::monospace(look::MONO)),
-    ] {
-        s.text_styles.insert(style, font);
-    }
-    s.spacing.item_spacing = egui::vec2(look::ITEM_SPACING[0], look::ITEM_SPACING[1]);
-    s.spacing.button_padding = egui::vec2(look::BUTTON_PADDING[0], look::BUTTON_PADDING[1]);
+    crate::ui_theme::apply_style(s);
 }
 
 pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
@@ -64,45 +48,82 @@ pub fn draw(app: &mut SefaApp, ui: &mut egui::Ui) {
         capture_key(app, ui);
     }
     app.live_section_open = false;
-    // T020: `CentralPanel` (same frame: `Frame::central_panel`) grows to the whole window, so
-    // the space below short pages gets the panel colour, not eframe's dark clear colour.
-    egui::CentralPanel::default().show(ui, |ui| {
-        let l = app.lang;
-        let page_before = app.page;
-        ui.horizontal(|ui| {
-            ui.heading("SefaVoice");
-            ui.add_space(16.0);
-            if !app.show_firewall_note && app.confirm.pending().is_none() {
-                for (p, label) in PAGES {
-                    ui.selectable_value(
-                        &mut app.page,
-                        p,
-                        RichText::new(l.t(label)).size(look::TITLE),
-                    );
+    let p = kit::pal(ui);
+    // T020: `CentralPanel` grows to the whole window, so the space below short pages gets the
+    // page colour, not eframe's clear colour. T021: no margin; the parts place themselves.
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(color(p.bg)))
+        .show(ui, |ui| {
+            let l = app.lang;
+            let full = ui.max_rect();
+            let overlay = app.show_firewall_note || app.confirm.pending().is_some();
+            let call_screen =
+                !overlay && app.page == Page::Call && matches!(app.screen(), Screen::InCall);
+            kit::wash(ui, full, call_screen);
+            let page_before = app.page;
+            let top = Rect::from_min_size(full.min, vec2(full.width(), look::TOP_BAR_H));
+            if overlay {
+                // The tabs are hidden while a question waits for an answer (as before T021).
+                ui.painter().text(
+                    top.center(),
+                    Align2::CENTER_CENTER,
+                    "SefaVoice",
+                    strong(look::DURATION),
+                    color(p.text),
+                );
+            } else {
+                let selected = usize::from(app.page == Page::Settings);
+                let labels = PAGES.map(|(_, t)| l.t(t));
+                if let Some((page, _)) =
+                    kit::tab_selector(ui, full, labels, selected).and_then(|i| PAGES.get(i))
+                {
+                    app.page = *page;
                 }
             }
+            let foot =
+                Rect::from_min_max(pos2(full.left(), full.bottom() - look::FOOTER_H), full.max);
+            kit::footer(ui, foot, l.t(tx::FOOTER_PRIVACY));
+            let body = Rect::from_min_max(pos2(full.left(), top.bottom()), foot.right_top());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let x = look::MARGIN_X as i8;
+                        egui::Frame::new()
+                            .inner_margin(Margin {
+                                left: x,
+                                right: x,
+                                top: look::CONTENT_TOP as i8,
+                                bottom: look::CONTENT_BOTTOM as i8,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                page(app, ui, page_before);
+                            });
+                    });
+            });
         });
-        if app.show_firewall_note {
-            ui.separator();
-            firewall_note(app, ui);
-            return;
-        }
-        if let Some(a) = app.confirm.pending() {
-            ui.separator();
-            confirm_dialog(app, ui, a);
-            return;
-        }
-        // T012E-D4: leaving Settings stops the microphone test right away.
-        if app.page != page_before {
-            app.enforce_mic_test();
-        }
-        ui.separator();
-        banners(app, ui);
-        egui::ScrollArea::vertical().show(ui, |ui| match app.page {
-            Page::Call => main_screen(app, ui),
-            Page::Settings => settings_page(app, ui),
-        });
-    });
+}
+
+/// The body under the top bar: a waiting question, or the banners and the selected page.
+fn page(app: &mut SefaApp, ui: &mut egui::Ui, page_before: Page) {
+    if app.show_firewall_note {
+        firewall_note(app, ui);
+        return;
+    }
+    if let Some(a) = app.confirm.pending() {
+        confirm_dialog(app, ui, a);
+        return;
+    }
+    // T012E-D4: leaving Settings stops the microphone test right away.
+    if app.page != page_before {
+        app.enforce_mic_test();
+    }
+    banners(app, ui);
+    match app.page {
+        Page::Call => main_screen(app, ui),
+        Page::Settings => settings_page(app, ui),
+    }
 }
 
 /// Tuş atama: egui olaylarını görünüm-modeli girdisine çevirir (karar `KeyAssign`'da).
@@ -138,84 +159,60 @@ fn capture_key(app: &mut SefaApp, ui: &egui::Ui) {
 
 // --- Small drawing helpers ------------------------------------------------
 
-/// A big button; `fill`: the one primary colour of the screen (`None`: normal).
-fn big_button(ui: &mut egui::Ui, text: &str, fill: Option<Color32>) -> egui::Response {
-    let size = egui::vec2(look::BIG_BUTTON[0], look::BIG_BUTTON[1]);
-    let b = match fill {
-        Some(c) => egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
-            .fill(c)
-            .min_size(size),
-        None => egui::Button::new(RichText::new(text).strong()).min_size(size),
-    };
-    ui.add(b)
+/// Space between blocks of a screen.
+fn gap(ui: &mut egui::Ui) {
+    ui.add_space(look::GROUP_GAP - ui.spacing().item_spacing.y);
 }
 
-/// A screen title (one per screen).
-fn title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(look::TITLE).strong());
+/// A collapsed-by-default section header in the row text style.
+fn collapsing(ui: &egui::Ui, text: &str, id: &str) -> egui::CollapsingHeader<'static> {
+    let c = color(kit::pal(ui).text);
+    egui::CollapsingHeader::new(RichText::new(text).font(regular(look::ROW_TITLE)).color(c))
+        .id_salt(id)
+        .default_open(false)
 }
 
-fn warn(ui: &mut egui::Ui, text: &str) {
-    ui.colored_label(YELLOW, text);
-}
-
-fn error(ui: &mut egui::Ui, text: &str) {
-    ui.colored_label(RED, text);
-}
-
-/// Wizard progress: 1/3 · 2/3 · 3/3, the current step strong.
-fn progress(ui: &mut egui::Ui, current: u8) {
+/// The waiting spinner with a secondary line next to it.
+fn busy(ui: &mut egui::Ui, text: &str) {
     ui.horizontal(|ui| {
-        for n in 1..=vm::wizard::STEPS {
-            if n > 1 {
-                ui.weak("·");
-            }
-            let t = format!("{n}/{}", vm::wizard::STEPS);
-            if n == current {
-                ui.label(RichText::new(t).size(look::TITLE).strong().color(GREEN));
-            } else {
-                ui.weak(t);
-            }
-        }
+        ui.add(egui::Spinner::new());
+        kit::secondary(ui, text);
     });
-}
-
-/// A filled dot (connection quality).
-fn dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 7.0, color);
 }
 
 fn firewall_note(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
-    title(ui, l.t(tx::BEFORE_YOU_START));
-    ui.label(l.t(caps::pick(
-        CURRENT,
-        tx::FIREWALL_NOTE,
-        tx::MAC_FIRST_USE_NOTE,
-    )));
-    ui.horizontal(|ui| {
-        if big_button(ui, l.t(tx::UNDERSTOOD_CONTINUE), Some(GREEN)).clicked() {
-            app.firewall_note_accepted();
-        }
-        if ui.button(l.t(tx::CANCEL)).clicked() {
-            app.firewall_note_declined();
-        }
-    });
+    kit::title(ui, l.t(tx::BEFORE_YOU_START));
+    kit::body(
+        ui,
+        l.t(caps::pick(
+            CURRENT,
+            tx::FIREWALL_NOTE,
+            tx::MAC_FIRST_USE_NOTE,
+        )),
+    );
+    gap(ui);
+    let green = color(kit::pal(ui).green_fill);
+    if kit::capsule(ui, l.t(tx::UNDERSTOOD_CONTINUE), None, green, true).clicked() {
+        app.firewall_note_accepted();
+    }
+    if kit::plain_capsule(ui, l.t(tx::CANCEL), true).clicked() {
+        app.firewall_note_declined();
+    }
 }
 
 fn confirm_dialog(app: &mut SefaApp, ui: &mut egui::Ui, a: Destructive) {
     let l = app.lang;
-    title(ui, l.t(a.title()));
-    ui.label(l.t(a.body()));
-    ui.horizontal(|ui| {
-        if big_button(ui, l.t(a.confirm_label()), Some(RED)).clicked() {
-            app.confirm_destructive(a);
-        }
-        if ui.button(l.t(tx::CANCEL)).clicked() {
-            app.confirm.cancel();
-        }
-    });
+    kit::title(ui, l.t(a.title()));
+    kit::body(ui, l.t(a.body()));
+    gap(ui);
+    let red = color(kit::pal(ui).red);
+    if kit::capsule(ui, l.t(a.confirm_label()), None, red, true).clicked() {
+        app.confirm_destructive(a);
+    }
+    if kit::plain_capsule(ui, l.t(tx::CANCEL), true).clicked() {
+        app.confirm.cancel();
+    }
 }
 
 fn any_hotkey(app: &SefaApp) -> bool {
@@ -226,17 +223,18 @@ fn any_hotkey(app: &SefaApp) -> bool {
 }
 
 /// Uyarılar (en önemlisi önce), açılıştaki ayar dosyası notu, başlatma hatası, son ileti.
-/// Hatalar kırmızı, uyarılar sarı.
+/// Hatalar kırmızı, uyarılar turuncu işaretli; hepsi tek bir grup içinde.
 fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
+    let mut list: Vec<(Notice, &str)> = Vec::new();
     if let Some(e) = app.start_error {
-        error(ui, e.get(l, CURRENT));
+        list.push((Notice::Error, e.get(l, CURRENT)));
     }
     if let Some(w) = vm::settings::load_warning(app.load_note) {
-        warn(ui, l.t(w));
+        list.push((Notice::Warn, l.t(w)));
     }
     if let Some(w) = vm::settings::save_blocked(app.read_only || !app.saver.enabled()) {
-        warn(ui, l.t(w));
+        list.push((Notice::Warn, l.t(w)));
     }
     let input = vm::warnings::WarnInput {
         bluetooth_capture: app.bluetooth_capture,
@@ -261,16 +259,21 @@ fn banners(app: &mut SefaApp, ui: &mut egui::Ui) {
         port_fallback: app.port_fallback,
     };
     for w in vm::warnings::active(&input) {
-        warn(ui, l.t(w));
+        list.push((Notice::Warn, l.t(w)));
     }
     if let Some((m, is_err)) = app.message {
-        let m = m.get(l, CURRENT);
-        if is_err {
-            error(ui, m);
-        } else {
-            ui.colored_label(GREEN, m);
-        }
+        let kind = if is_err { Notice::Error } else { Notice::Ok };
+        list.push((kind, m.get(l, CURRENT)));
     }
+    if list.is_empty() {
+        return;
+    }
+    kit::group(ui, |g| {
+        for (kind, text) in &list {
+            g.notice(*kind, text);
+        }
+    });
+    gap(ui);
 }
 
 fn peer_media(ui: &mut egui::Ui, l: Lang, muted: bool, deafened: bool) {
@@ -279,19 +282,28 @@ fn peer_media(ui: &mut egui::Ui, l: Lang, muted: bool, deafened: bool) {
         (true, false) => tx::PEER_MUTED,
         (false, false) => tx::PEER_MIC_ON,
     };
-    ui.label(l.t(t));
+    kit::status_line(ui, None, None, l.t(t));
 }
 
-/// Push-to-talk held/released (only in push-to-talk mode).
+/// Push-to-talk held/released in push-to-talk mode; otherwise, while the microphone is on,
+/// that it is always on.
 fn ptt_line(app: &SefaApp, ui: &mut egui::Ui) {
-    if app.ptt_mode()
-        && let Some(h) = app.handle.as_ref()
-    {
-        ui.label(app.lang.t(if h.ptt_applied() {
-            tx::PTT_HELD
-        } else {
-            tx::PTT_RELEASED
-        }));
+    let l = app.lang;
+    let text = if app.ptt_mode() {
+        app.handle.as_ref().map(|h| {
+            if h.ptt_applied() {
+                tx::PTT_HELD
+            } else {
+                tx::PTT_RELEASED
+            }
+        })
+    } else if app.status.user_muted {
+        None
+    } else {
+        Some(tx::PTT_OFF_LINE)
+    };
+    if let Some(t) = text {
+        kit::status_line(ui, None, Some(Icon::Keyboard), l.t(t));
     }
 }
 
@@ -302,30 +314,32 @@ fn main_screen(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
     let acts = vm::connection::actions(st.state, st.paired, app.handle.is_some());
     if let Some(g) = acts.guide {
-        warn(ui, l.t(g));
-        ui.add_space(4.0);
+        kit::notice(ui, Notice::Warn, l.t(g));
+        gap(ui);
     }
     match app.screen() {
         Screen::Choose { repair } => choose(app, ui, repair, acts),
         Screen::Place(_) => place(app, ui),
         Screen::Consent(_) => consent(app, ui),
-        Screen::Step(_, v) => {
-            progress(ui, v.number());
-            step(app, ui, v, acts);
-        }
+        Screen::Step(_, v) => step(app, ui, v, acts),
         Screen::Words => {
             words(app, ui);
             cancel_row(app, ui, acts);
         }
         Screen::Idle => idle(app, ui, acts),
         Screen::Connecting => {
-            title(ui, l.t(tx::STATE_CONNECTING));
-            ui.label(l.t(tx::CONNECTING_HINT));
+            kit::title(ui, l.t(tx::STATE_CONNECTING));
+            busy(ui, l.t(tx::CONNECTING_HINT));
             cancel_row(app, ui, acts);
         }
         Screen::Outgoing => {
-            title(ui, l.t(tx::STATE_RINGING_OUT));
-            ui.label(l.t(tx::CALLER_RINGING));
+            ui.vertical_centered(|ui| {
+                ui.add_space(look::GROUP_GAP);
+                kit::avatar(ui, look::AVATAR_CALL);
+                kit::strong_text(ui, l.t(tx::PEER_NAME), look::NAME);
+                kit::strong_text(ui, l.t(tx::STATE_RINGING_OUT), look::DURATION);
+                kit::secondary(ui, l.t(tx::CALLER_RINGING));
+            });
             cancel_row(app, ui, acts);
         }
         Screen::Incoming => incoming_call(app, ui, acts),
@@ -336,8 +350,8 @@ fn main_screen(app: &mut SefaApp, ui: &mut egui::Ui) {
 /// "Vazgeç" / "Odayı kapat" / "Kapat (eşleşmeden çık)" for the state.
 fn cancel_row(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
     let l = app.lang;
-    ui.add_space(8.0);
-    if acts.cancel_invite && ui.button(l.t(tx::CLOSE_ROOM)).clicked() {
+    gap(ui);
+    if acts.cancel_invite && kit::plain_capsule(ui, l.t(tx::CLOSE_ROOM), true).clicked() {
         app.send(SessionCommand::CancelInvite);
     }
     if acts.hang_up {
@@ -346,36 +360,55 @@ fn cancel_row(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
         } else {
             tx::CANCEL
         };
-        if ui.button(l.t(label)).clicked() {
+        if kit::plain_capsule(ui, l.t(label), true).clicked() {
             app.send(SessionCommand::HangUp);
         }
     }
 }
 
-/// Not paired (or pairing again): "Kardeşinle eşleş" + two big choices.
+/// Not paired (or pairing again): "Kardeşinle eşleş" + two choices as list rows.
 fn choose(app: &mut SefaApp, ui: &mut egui::Ui, repair: bool, acts: ConnActions) {
     let l = app.lang;
-    title(ui, l.t(tx::PAIR_TITLE));
-    ui.label(l.t(tx::PAIR_HINT));
+    kit::title(ui, l.t(tx::PAIR_TITLE));
+    kit::lead(ui, l.t(tx::PAIR_HINT));
     if repair {
-        warn(ui, l.t(tx::REPAIR_WARNING));
+        gap(ui);
+        kit::notice(ui, Notice::Warn, l.t(tx::REPAIR_WARNING));
     }
     if !acts.create_or_join {
         return;
     }
-    ui.add_space(8.0);
-    if big_button(ui, l.t(tx::PAIR_I_INVITE), Some(GREEN)).clicked() {
+    gap(ui);
+    let p = kit::pal(ui);
+    let (invite, join) = kit::group(ui, |g| {
+        let invite = g.nav(
+            Icon::Send,
+            color(p.green_fill),
+            l.t(tx::PAIR_I_INVITE),
+            Some(l.t(tx::PAIR_I_INVITE_SUB)),
+        );
+        let join = g.nav(
+            Icon::Inbox,
+            color(p.blue),
+            l.t(tx::PAIR_I_WAS_INVITED),
+            Some(l.t(tx::PAIR_I_WAS_INVITED_SUB)),
+        );
+        (invite.clicked(), join.clicked())
+    });
+    if invite {
         app.wizard.choose(Role::Invite);
-    }
-    if big_button(ui, l.t(tx::PAIR_I_WAS_INVITED), None).clicked() {
+    } else if join {
         app.wizard.choose(Role::Join);
     }
-    ui.add_space(8.0);
+    gap(ui);
     if repair {
-        if ui.link(l.t(tx::CANCEL)).clicked() {
+        if kit::link(ui, l.t(tx::CANCEL)).clicked() {
             app.wizard.close();
         }
-    } else if app.handle.is_none() && acts.call_paired && ui.link(l.t(tx::PAIR_ALREADY)).clicked() {
+    } else if app.handle.is_none()
+        && acts.call_paired
+        && kit::link(ui, l.t(tx::PAIR_ALREADY)).clicked()
+    {
         app.call_paired();
     }
 }
@@ -383,49 +416,67 @@ fn choose(app: &mut SefaApp, ui: &mut egui::Ui, repair: bool, acts: ConnActions)
 /// The one question: same home or apart.
 fn place(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
-    title(ui, l.t(tx::PLACE_QUESTION));
-    ui.add_space(8.0);
-    let consent = app.stun_enabled;
-    if big_button(ui, l.t(tx::PLACE_SAME), None).clicked() {
-        app.wizard.place(Place::SameHome, consent);
-    }
-    if big_button(ui, l.t(tx::PLACE_APART), None).clicked() {
-        app.wizard.place(Place::Apart, consent);
-    }
-    ui.add_space(8.0);
-    if ui.link(l.t(tx::BACK)).clicked() {
+    if kit::back_link(ui, l.t(tx::BACK)).clicked() {
         app.wizard.back();
+    }
+    kit::title(ui, l.t(tx::PLACE_QUESTION));
+    kit::lead(ui, l.t(tx::PLACE_HINT));
+    gap(ui);
+    let consent = app.stun_enabled;
+    let p = kit::pal(ui);
+    let (same, apart) = kit::group(ui, |g| {
+        let same = g.nav(
+            Icon::Home,
+            color(p.orange),
+            l.t(tx::PLACE_SAME),
+            Some(l.t(tx::PLACE_SAME_SUB)),
+        );
+        let apart = g.nav(
+            Icon::Globe,
+            color(p.blue),
+            l.t(tx::PLACE_APART),
+            Some(l.t(tx::PLACE_APART_SUB)),
+        );
+        (same.clicked(), apart.clicked())
+    });
+    if same {
+        app.wizard.place(Place::SameHome, consent);
+    } else if apart {
+        app.wizard.place(Place::Apart, consent);
     }
 }
 
 /// "Apart" without consent: the outside-address question (default off; only "yes" turns it
-/// on, the same action as the Settings checkbox).
+/// on, the same action as the Settings switch). The text is shown in full.
 fn consent(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
-    title(ui, l.t(tx::CONSENT_TITLE));
+    if kit::back_link(ui, l.t(tx::BACK)).clicked() {
+        app.wizard.back();
+    }
+    kit::title(ui, l.t(tx::CONSENT_TITLE));
     let server = vm::settings::consent_server(&app.settings.settings.network, &app.stun_server);
     let body = caps::pick(CURRENT, tx::CONSENT_BODY, tx::CONSENT_BODY_MAC);
-    ui.label(fill(l.t(body), &[("server", server.as_str())]));
-    ui.add_space(8.0);
-    if big_button(ui, l.t(tx::CONSENT_YES), Some(GREEN)).clicked() {
+    kit::body(ui, &fill(l.t(body), &[("server", server.as_str())]));
+    gap(ui);
+    let green = color(kit::pal(ui).green_fill);
+    if kit::capsule(ui, l.t(tx::CONSENT_YES), None, green, true).clicked() {
         app.wizard_consent(true);
     }
-    if big_button(ui, l.t(tx::CONSENT_NO), None).clicked() {
+    if kit::plain_capsule(ui, l.t(tx::CONSENT_NO), true).clicked() {
         app.wizard_consent(false);
-    }
-    ui.add_space(8.0);
-    if ui.link(l.t(tx::BACK)).clicked() {
-        app.wizard.back();
     }
 }
 
-/// A password-style code box.
+/// A password-style code box (the code itself is never shown).
 fn code_box(ui: &mut egui::Ui, text: &mut String, hint: &str) {
+    let w = look::CODE_BOX_W.min(ui.available_width());
     ui.add(
         egui::TextEdit::singleline(text)
             .password(true)
             .hint_text(hint)
-            .desired_width(look::BIG_BUTTON[0]),
+            .desired_width(w)
+            .min_size(vec2(0.0, look::HIT))
+            .align(Align2::LEFT_CENTER),
     );
 }
 
@@ -437,6 +488,12 @@ const fn copied() -> tx::Text {
 /// A numbered wizard step.
 fn step(app: &mut SefaApp, ui: &mut egui::Ui, v: StepView, acts: ConnActions) {
     let l = app.lang;
+    // Before anything was started the wizard can go back; afterwards the state's own cancel.
+    let can_go_back = matches!(v, StepView::InviteCreate | StepView::JoinPaste);
+    if can_go_back && kit::back_link(ui, l.t(tx::BACK)).clicked() {
+        app.wizard.back();
+    }
+    kit::steps(ui, v.number(), vm::wizard::STEPS);
     let (head, hint) = match v {
         StepView::InviteCreate | StepView::InvitePreparing | StepView::InviteCopy => {
             (Some(tx::STEP_INVITE_1), Some(tx::STEP_INVITE_1_HINT))
@@ -450,74 +507,80 @@ fn step(app: &mut SefaApp, ui: &mut egui::Ui, v: StepView, acts: ConnActions) {
         StepView::Words => (None, None),
     };
     if let Some(h) = head {
-        title(ui, l.t(h));
+        kit::title(ui, l.t(h));
     }
     if let Some(h) = hint {
-        ui.label(l.t(h));
+        kit::lead(ui, l.t(h));
     }
-    ui.add_space(4.0);
+    gap(ui);
+    let green = color(kit::pal(ui).green_fill);
     match v {
         StepView::InviteCreate => {
-            if big_button(ui, l.t(tx::CREATE_ROOM), Some(GREEN)).clicked() {
+            if kit::capsule(ui, l.t(tx::CREATE_ROOM), None, green, true).clicked() {
                 app.create_room();
             }
         }
-        StepView::InvitePreparing => {
-            ui.label(l.t(tx::INVITE_PREPARING));
-        }
+        StepView::InvitePreparing => busy(ui, l.t(tx::INVITE_PREPARING)),
         StepView::InviteCopy => {
-            ui.label(l.t(tx::INVITE_READY));
-            if big_button(ui, l.t(tx::COPY_INVITE), Some(GREEN)).clicked() {
+            kit::body(ui, l.t(tx::INVITE_READY));
+            if kit::capsule(ui, l.t(tx::COPY_INVITE), None, green, true).clicked() {
                 app.copy_invite();
             }
-            warn(ui, l.t(tx::INVITE_HAS_ADDRESS));
+            gap(ui);
+            kit::notice(ui, Notice::Warn, l.t(tx::INVITE_HAS_ADDRESS));
         }
         StepView::InviteWaitReply => {
-            ui.horizontal(|ui| {
-                ui.label(l.t(copied()));
-                if ui.button(l.t(tx::COPY_INVITE)).clicked() {
-                    app.copy_invite();
-                }
+            let again = kit::group(ui, |g| {
+                g.custom(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        kit::secondary(ui, l.t(copied()));
+                        kit::small_capsule(ui, l.t(tx::COPY_INVITE), true).clicked()
+                    })
+                    .inner
+                })
             });
-            warn(ui, l.t(tx::INVITE_HAS_ADDRESS));
-            ui.add_space(4.0);
-            ui.label(l.t(tx::RESPONSE_PROMPT));
-            ui.horizontal(|ui| {
-                code_box(ui, &mut app.response_input, "SVR1…");
-                if ui.button(l.t(tx::ENTER_RESPONSE)).clicked() {
-                    app.response_from_box_or_clipboard();
-                }
+            if again {
+                app.copy_invite();
+            }
+            gap(ui);
+            kit::notice(ui, Notice::Warn, l.t(tx::INVITE_HAS_ADDRESS));
+            kit::section(ui, l.t(tx::RESPONSE_PROMPT));
+            let enter = kit::group(ui, |g| {
+                g.custom(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        code_box(ui, &mut app.response_input, "SVR1…");
+                        kit::small_capsule(ui, l.t(tx::ENTER_RESPONSE), true).clicked()
+                    })
+                    .inner
+                })
             });
+            if enter {
+                app.response_from_box_or_clipboard();
+            }
         }
-        StepView::InviteConnecting | StepView::JoinWait => {
-            ui.label(l.t(tx::CONNECTING_HINT));
-        }
+        StepView::InviteConnecting | StepView::JoinWait => busy(ui, l.t(tx::CONNECTING_HINT)),
         StepView::JoinPaste => {
-            code_box(ui, &mut app.invite_input, "SV1…");
-            if big_button(ui, l.t(tx::JOIN), Some(GREEN)).clicked() {
+            kit::group(ui, |g| {
+                g.custom(|ui| code_box(ui, &mut app.invite_input, "SV1…"));
+            });
+            gap(ui);
+            if kit::capsule(ui, l.t(tx::JOIN), None, green, true).clicked() {
                 app.join_from_box_or_clipboard();
             }
         }
         StepView::JoinSendReply => {
-            ui.horizontal(|ui| {
-                if big_button(ui, l.t(tx::COPY_RESPONSE), Some(GREEN)).clicked() {
-                    app.copy_response();
-                }
-                if app.response_copied {
-                    ui.label(l.t(copied()));
-                }
-            });
-            warn(ui, l.t(tx::RESPONSE_HAS_ADDRESS));
+            if kit::capsule(ui, l.t(tx::COPY_RESPONSE), None, green, true).clicked() {
+                app.copy_response();
+            }
+            if app.response_copied {
+                kit::notice(ui, Notice::Ok, l.t(copied()));
+            }
+            gap(ui);
+            kit::notice(ui, Notice::Warn, l.t(tx::RESPONSE_HAS_ADDRESS));
         }
         StepView::Words => words(app, ui),
     }
-    // Before anything was started the wizard can go back; afterwards the state's own cancel.
-    if matches!(v, StepView::InviteCreate | StepView::JoinPaste) {
-        ui.add_space(8.0);
-        if ui.link(l.t(tx::BACK)).clicked() {
-            app.wizard.back();
-        }
-    } else {
+    if !can_go_back {
         cancel_row(app, ui, acts);
     }
 }
@@ -525,54 +588,73 @@ fn step(app: &mut SefaApp, ui: &mut egui::Ui, v: StepView, acts: ConnActions) {
 /// Step 3/3 (and the words outside the wizard): compare by voice, confirm, media controls.
 fn words(app: &mut SefaApp, ui: &mut egui::Ui) {
     sas(app, ui);
-    ui.separator();
+    gap(ui);
+    media_status(app, ui);
+    media_bar(app, ui, false);
     ptt_line(app, ui);
-    media(app, ui);
     // LOW-8: the other side's microphone, as before T017.
     let st = app.status;
     peer_media(ui, app.lang, st.peer_muted, st.peer_deafened);
-    ui.label(app.lang.t(tx::SAS_TIMEOUT_HINT));
+    gap(ui);
+    kit::secondary(ui, app.lang.t(tx::SAS_TIMEOUT_HINT));
 }
 
-/// Paired (or perhaps paired), idle: big "Ara", short status, the standby row, help.
+/// Paired (or perhaps paired), idle: the sibling card with "Ara", short status, the standby
+/// row, help.
 fn idle(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
     let l = app.lang;
     let pairing = app.pairing();
-    ui.add_space(8.0);
-    if acts.call_paired && big_button(ui, l.t(tx::CALL), Some(GREEN)).clicked() {
+    let green = color(kit::pal(ui).green_fill);
+    let call = kit::card(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            kit::avatar(ui, look::AVATAR_READY);
+            kit::strong_text(ui, l.t(tx::PEER_NAME), look::NAME_SMALL);
+            kit::secondary(
+                ui,
+                l.t(if pairing == Pairing::Yes {
+                    tx::IDLE_PAIRED
+                } else {
+                    tx::IDLE_UNKNOWN
+                }),
+            );
+            ui.add_space(look::SECTION_GAP);
+            acts.call_paired
+                && kit::capsule(ui, l.t(tx::CALL), Some(Icon::Phone), green, true).clicked()
+        })
+        .inner
+    });
+    if call {
         app.call_paired();
     }
-    ui.label(l.t(if pairing == Pairing::Yes {
-        tx::IDLE_PAIRED
-    } else {
-        tx::IDLE_UNKNOWN
-    }));
     if app.status.standby {
-        ui.label(l.t(tx::STANDBY_ON));
+        kit::status_line(ui, None, None, l.t(tx::STANDBY_ON));
     } else if !app.settings.settings.network.standby {
-        ui.label(l.t(tx::IDLE_BOTH_PRESS));
+        kit::status_line(ui, None, None, l.t(tx::IDLE_BOTH_PRESS));
     }
-    ui.add_space(8.0);
+    gap(ui);
     standby_switch(app, ui, "sv-standby-main");
-    ui.add_space(4.0);
-    egui::CollapsingHeader::new(l.t(tx::HELP_NOT_REACHING))
-        .id_salt("sv-not-reaching")
-        .default_open(false)
-        .show(ui, |ui| address_code(app, ui));
-    ui.add_space(8.0);
+    gap(ui);
+    kit::group(ui, |g| {
+        g.custom(|ui| {
+            collapsing(ui, l.t(tx::HELP_NOT_REACHING), "sv-not-reaching")
+                .show(ui, |ui| address_code(app, ui));
+        });
+    });
+    gap(ui);
     let forget = vm::confirm::trust_view(None, app.identity_renewed, acts.trust_changes, l)
         .actions_enabled
         && app.status.paired;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let again = if pairing == Pairing::Yes {
             tx::REPAIR_LINK
         } else {
             tx::PAIR_TITLE
         };
-        if ui.link(l.t(again)).clicked() {
+        if kit::link(ui, l.t(again)).clicked() {
             app.wizard.open();
         }
-        if forget && ui.link(l.t(tx::FORGET_LINK)).clicked() {
+        ui.add_space(look::GROUP_GAP);
+        if forget && kit::link(ui, l.t(tx::FORGET_LINK)).clicked() {
             app.request_destructive(Destructive::ForgetPeer);
         }
     });
@@ -594,141 +676,163 @@ fn incoming_call(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
         ui.ctx()
             .request_repaint_after(vm::connection::ACCEPT_ARM_DELAY);
     }
-    title(ui, l.t(tx::STATE_RINGING_IN));
-    ui.label(l.t(tx::INCOMING_CALL));
+    ui.vertical_centered(|ui| {
+        ui.add_space(look::GROUP_GAP);
+        kit::avatar(ui, look::AVATAR_RING);
+        kit::strong_text(ui, l.t(tx::PEER_NAME), look::NAME);
+        kit::strong_text(ui, l.t(tx::STATE_RINGING_IN), look::DURATION);
+        kit::secondary(ui, l.t(tx::INCOMING_CALL));
+    });
     if !acts.answer {
         return;
     }
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        let size = egui::vec2(look::BIG_BUTTON[0] / 1.5, look::BIG_BUTTON[1]);
+    ui.add_space(2.0 * look::GROUP_GAP);
+    let width = 2.0 * look::CIRCLE_SLOT_W + look::RING_BUTTON_GAP;
+    let (accepted, rejected) = kit::centered(ui, width, |ui| {
+        let reject = ui
+            .push_id("sv_ring_reject", |ui| {
+                kit::circle_button(
+                    ui,
+                    Icon::PhoneDown,
+                    l.t(tx::REJECT_LABEL),
+                    Circle::Red,
+                    look::RING_BUTTON,
+                    true,
+                )
+            })
+            .inner;
+        ui.add_space(look::RING_BUTTON_GAP);
         let accept = ui
             .push_id("sv_ring_accept", |ui| {
-                ui.add_enabled(
+                kit::circle_button(
+                    ui,
+                    Icon::Phone,
+                    l.t(tx::ACCEPT_LABEL),
+                    Circle::Green,
+                    look::RING_BUTTON,
                     armed,
-                    egui::Button::new(
-                        RichText::new(l.t(tx::ACCEPT_LABEL))
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(GREEN)
-                    .min_size(size),
                 )
             })
             .inner;
         if accept.has_focus() {
             accept.surrender_focus();
         }
-        if armed && accept.clicked_by(egui::PointerButton::Primary) {
-            app.send(SessionCommand::AcceptCall);
-        }
-        let reject = ui
-            .push_id("sv_ring_reject", |ui| {
-                ui.add(
-                    egui::Button::new(
-                        RichText::new(l.t(tx::REJECT_LABEL))
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(RED)
-                    .min_size(size),
-                )
-            })
-            .inner;
-        if reject.clicked() {
-            app.send(SessionCommand::RejectCall);
-        }
+        (
+            armed && accept.clicked_by(egui::PointerButton::Primary),
+            reject.clicked(),
+        )
     });
+    if rejected {
+        app.send(SessionCommand::RejectCall);
+    } else if accepted {
+        app.send(SessionCommand::AcceptCall);
+    }
 }
 
-/// In a call: big status with the duration, quality word + dot, media buttons, level bars,
-/// the other side's microphone, "Bitir".
+/// In a call: the sibling, the duration, quality word + dot, level bars, the other side's
+/// microphone; at the bottom the glass bar (microphone, sound, end) and the push-to-talk line.
 fn in_call(app: &mut SefaApp, ui: &mut egui::Ui, acts: ConnActions) {
     let st = app.status;
     let l = app.lang;
-    if st.state == SessionState::Reconnecting {
-        title(ui, l.t(tx::STATE_RECONNECTING));
-        warn(ui, l.t(tx::RECONNECTING));
-        if acts.reconnect_now && ui.button(l.t(tx::RETRY_NOW)).clicked() {
-            app.send(SessionCommand::ReconnectNow);
+    let mut retry = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(look::SECTION_GAP);
+        kit::avatar(ui, look::AVATAR_CALL);
+        kit::strong_text(ui, l.t(tx::PEER_NAME), look::NAME);
+        if st.state == SessionState::Reconnecting {
+            kit::strong_text(ui, l.t(tx::STATE_RECONNECTING), look::DURATION);
+            kit::notice(ui, Notice::Warn, l.t(tx::RECONNECTING));
+            retry =
+                acts.reconnect_now && kit::small_capsule(ui, l.t(tx::RETRY_NOW), true).clicked();
+        } else {
+            let secs = app
+                .connected_since
+                .map_or(0, |t| Instant::now().saturating_duration_since(t).as_secs());
+            let time = vm::wizard::duration_text(secs);
+            let line = fill(l.t(tx::IN_CALL_STATUS), &[("time", time.as_str())]);
+            kit::strong_text(ui, &line, look::DURATION);
         }
-    } else {
-        let secs = app
-            .connected_since
-            .map_or(0, |t| Instant::now().saturating_duration_since(t).as_secs());
-        let time = vm::wizard::duration_text(secs);
-        ui.label(
-            RichText::new(fill(l.t(tx::IN_CALL_STATUS), &[("time", time.as_str())]))
-                .size(look::HEADING)
-                .strong()
-                .color(GREEN),
-        );
-    }
-    let q = app.quality();
-    ui.horizontal(|ui| {
-        let color = match q {
-            Some(vm::quality::Quality::Good) => GREEN,
-            Some(vm::quality::Quality::Fair) => YELLOW,
-            Some(vm::quality::Quality::Poor) => RED,
-            None => Color32::GRAY,
-        };
-        let word = q.map_or(tx::QUALITY_MEASURING, vm::quality::Quality::text);
-        dot(ui, color);
-        ui.label(fill(l.t(tx::QUALITY_LINE), &[("quality", l.t(word))]));
     });
-    ptt_line(app, ui);
-    media(app, ui);
-    peer_media(ui, l, st.peer_muted, st.peer_deafened);
-    ui.add_space(8.0);
-    if acts.hang_up && big_button(ui, l.t(tx::HANGUP), Some(RED)).clicked() {
-        app.send(SessionCommand::HangUp);
+    if retry {
+        app.send(SessionCommand::ReconnectNow);
     }
+    let p = kit::pal(ui);
+    let q = app.quality();
+    let dot = match q {
+        Some(vm::quality::Quality::Good) => p.green,
+        Some(vm::quality::Quality::Fair) => p.amber,
+        Some(vm::quality::Quality::Poor) => p.red,
+        None => p.muted,
+    };
+    let word = q.map_or(tx::QUALITY_MEASURING, vm::quality::Quality::text);
+    let quality = fill(l.t(tx::QUALITY_LINE), &[("quality", l.t(word))]);
+    kit::status_line(ui, Some(color(dot)), None, &quality);
+    gap(ui);
+    media_status(app, ui);
+    peer_media(ui, l, st.peer_muted, st.peer_deafened);
+    // The bar floats near the bottom of the window when there is room.
+    let bar_h = look::CALL_BUTTON
+        + look::CIRCLE_LABEL_GAP
+        + 2.0 * look::CALL_BAR_PAD[1]
+        + 3.0 * look::GROUP_GAP
+        + 24.0;
+    let free = ui.clip_rect().bottom() - look::CONTENT_BOTTOM - ui.cursor().top() - bar_h;
+    ui.add_space(free.max(look::GROUP_GAP));
+    media_bar(app, ui, acts.hang_up);
+    ui.add_space(look::SECTION_GAP);
+    ptt_line(app, ui);
 }
 
-/// "Hazır bekle" as one row; its explanation collapsed (T016-B; default off; saved).
+/// "Hazır bekle" as one switch row; its explanation collapsed (T016-B; default off; saved).
 fn standby_switch(app: &mut SefaApp, ui: &mut egui::Ui, id: &str) {
     let l = app.lang;
     let mut on = app.settings.settings.network.standby;
-    if ui.checkbox(&mut on, l.t(tx::STANDBY_LABEL)).changed() {
+    let changed = kit::group(ui, |g| {
+        let changed = g.toggle(l.t(tx::STANDBY_LABEL), &mut on, true);
+        g.custom(|ui| {
+            collapsing(ui, l.t(tx::STANDBY_WHAT), id).show(ui, |ui| {
+                // T016-C (T016B-D7): macOS'ta ağ değişimi/uyanma bildirimi yok.
+                kit::secondary(
+                    ui,
+                    l.t(caps::pick(
+                        CURRENT,
+                        tx::STANDBY_EXPLAIN,
+                        tx::STANDBY_EXPLAIN_MAC,
+                    )),
+                );
+            });
+        });
+        changed
+    });
+    if changed {
         app.set_standby(on);
     }
-    egui::CollapsingHeader::new(l.t(tx::STANDBY_WHAT))
-        .id_salt(id)
-        .default_open(false)
-        .show(ui, |ui| {
-            // T016-C (T016B-D7): macOS'ta ağ değişimi/uyanma bildirimi yok.
-            ui.label(l.t(caps::pick(
-                CURRENT,
-                tx::STANDBY_EXPLAIN,
-                tx::STANDBY_EXPLAIN_MAC,
-            )));
-        });
 }
 
 /// T016-C: adres kodu (eşleşmiş aramanın yedeği). Kendi kodumuzu oluşturup kopyalama ve karşı
 /// tarafın kodunu tek düğmeyle yapıştırma; kodun kendisi gösterilmez (yalnız kopyalanır).
 fn address_code(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
-    ui.label(l.t(tx::ADDRESS_CODE_HINT));
-    ui.horizontal(|ui| {
-        if ui.button(l.t(tx::CREATE_ADDRESS_CODE)).clicked() {
+    kit::secondary(ui, l.t(tx::ADDRESS_CODE_HINT));
+    ui.horizontal_wrapped(|ui| {
+        if kit::small_capsule(ui, l.t(tx::CREATE_ADDRESS_CODE), true).clicked() {
             app.create_address_code();
         }
         if app.address_code.is_some() {
-            if ui.button(l.t(tx::COPY_ADDRESS_CODE)).clicked() {
+            if kit::small_capsule(ui, l.t(tx::COPY_ADDRESS_CODE), true).clicked() {
                 app.copy_address_code();
             }
             if app.address_code_copied {
-                ui.label(l.t(copied()));
+                kit::secondary(ui, l.t(copied()));
             }
         }
     });
     if app.address_code.is_some() {
-        warn(ui, l.t(tx::ADDRESS_CODE_HAS_ADDRESS));
+        kit::notice(ui, Notice::Warn, l.t(tx::ADDRESS_CODE_HAS_ADDRESS));
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         code_box(ui, &mut app.address_code_input, "SVA1…");
-        if ui.button(l.t(tx::USE_ADDRESS_CODE)).clicked() {
+        if kit::small_capsule(ui, l.t(tx::USE_ADDRESS_CODE), true).clicked() {
             app.address_code_from_box_or_clipboard();
         }
     });
@@ -743,83 +847,63 @@ fn sas(app: &mut SefaApp, ui: &mut egui::Ui) {
     let view = h.sas_view();
     let state = app.status.state;
     let Some(s) = app.sas_gate.screen(state, &view, Instant::now()) else {
-        ui.label(l.t(tx::SAS_PREPARING));
+        busy(ui, l.t(tx::SAS_PREPARING));
         return;
     };
-    title(ui, l.t(tx::SAS_TITLE));
-    ui.label(l.t(tx::SAS_COMPARE));
+    kit::title(ui, l.t(tx::SAS_TITLE));
+    kit::lead(ui, l.t(tx::SAS_COMPARE));
+    gap(ui);
     ui.horizontal_wrapped(|ui| {
         for w in &s.words {
-            ui.label(RichText::new(w).size(look::SAS_WORD).strong());
+            kit::word_pill(ui, w);
         }
     });
+    gap(ui);
     if s.replaces_pinned {
-        warn(ui, l.t(tx::SAS_REPLACES));
+        kit::notice(ui, Notice::Warn, l.t(tx::SAS_REPLACES));
     }
     if s.peer_confirmed {
-        ui.label(l.t(tx::SAS_PEER_CONFIRMED));
+        kit::notice(ui, Notice::Ok, l.t(tx::SAS_PEER_CONFIRMED));
     }
     if let Some(t) = s.status {
-        ui.label(l.t(t));
+        kit::body(ui, l.t(t));
     }
     let mut decision = None;
     // LOW-3: a security decision — both answers look the same (no primary highlight).
-    ui.horizontal(|ui| {
-        let size = egui::vec2(look::BIG_BUTTON[0], look::BIG_BUTTON[1]);
-        if ui
-            .add_enabled(
-                s.can_decide,
-                egui::Button::new(l.t(tx::SAS_SAME)).min_size(size),
-            )
-            .clicked()
-        {
-            decision = Some(true);
-        }
-        if ui
-            .add_enabled(
-                s.can_decide,
-                egui::Button::new(l.t(tx::SAS_DIFFERENT)).min_size(size),
-            )
-            .clicked()
-        {
-            decision = Some(false);
-        }
-    });
+    if kit::plain_capsule(ui, l.t(tx::SAS_SAME), s.can_decide).clicked() && s.can_decide {
+        decision = Some(true);
+    }
+    if kit::plain_capsule(ui, l.t(tx::SAS_DIFFERENT), s.can_decide).clicked() && s.can_decide {
+        decision = Some(false);
+    }
     if let Some(ok) = decision {
         app.decide_sas(s.epoch, ok);
     }
 }
 
-fn media(app: &mut SefaApp, ui: &mut egui::Ui) {
+/// The microphone state, the device error and the level bars (only from a real measurement).
+fn media_status(app: &mut SefaApp, ui: &mut egui::Ui) {
     let st = app.status;
     let l = app.lang;
+    let p = kit::pal(ui);
     let ind = app.media_indicator(Instant::now());
-    let mic = match (ind, st.user_muted) {
-        (MediaIndicator::Applied, true) => RichText::new(l.t(tx::MIC_STATE_OFF)).color(YELLOW),
-        (MediaIndicator::Applied, false) => RichText::new(l.t(tx::MIC_STATE_ON)),
-        (MediaIndicator::Applying, _) => RichText::new(l.t(tx::MIC_STATE_APPLYING)),
-        (MediaIndicator::Unconfirmed, _) => RichText::new(l.t(tx::MUTE_UNCONFIRMED)).color(RED),
-    };
-    ui.label(mic);
-    if st.user_deafened && ind == MediaIndicator::Applied {
-        warn(ui, l.t(tx::DEAFENED_STATE));
+    match (ind, st.user_muted) {
+        (MediaIndicator::Applied, true) => kit::notice(ui, Notice::Warn, l.t(tx::MIC_STATE_OFF)),
+        (MediaIndicator::Applied, false) => {
+            kit::status_line(ui, Some(color(p.green)), None, l.t(tx::MIC_STATE_ON));
+        }
+        (MediaIndicator::Applying, _) => {
+            kit::status_line(ui, None, None, l.t(tx::MIC_STATE_APPLYING));
+        }
+        (MediaIndicator::Unconfirmed, _) => {
+            kit::notice(ui, Notice::Error, l.t(tx::MUTE_UNCONFIRMED));
+        }
     }
-    ui.horizontal_wrapped(|ui| {
-        let mute = if st.user_muted { tx::UNMUTE } else { tx::MUTE };
-        if big_button(ui, l.t(mute), None).clicked() {
-            app.toggle_mute(1);
-        }
-        let deaf = if st.user_deafened {
-            tx::UNDEAFEN
-        } else {
-            tx::DEAFEN
-        };
-        if big_button(ui, l.t(deaf), None).clicked() {
-            app.toggle_deafen(1);
-        }
-    });
+    if st.user_deafened && ind == MediaIndicator::Applied {
+        kit::notice(ui, Notice::Warn, l.t(tx::DEAFENED_STATE));
+    }
     if !st.pipeline_running && st.media_on {
-        error(ui, l.t(tx::AUDIO_DEVICE_NOT_RUNNING));
+        kit::notice(ui, Notice::Error, l.t(tx::AUDIO_DEVICE_NOT_RUNNING));
     }
     // T012-E: seviye ve konuşma göstergesi yalnız gerçek ölçümden; ölçüm yoksa satır yok.
     for m in app.call_meters(Instant::now()).iter().flatten() {
@@ -827,336 +911,401 @@ fn media(app: &mut SefaApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The floating glass bar: microphone, sound and (when `hang_up`) end the call.
+fn media_bar(app: &mut SefaApp, ui: &mut egui::Ui, hang_up: bool) {
+    let st = app.status;
+    let l = app.lang;
+    let n = if hang_up { 3 } else { 2 };
+    let (mute, deaf, end) = kit::centered(ui, look::call_bar_width(n), |ui| {
+        kit::call_bar(ui, |ui| {
+            let (ic, label, kind) = if st.user_muted {
+                (Icon::MicOff, tx::UNMUTE, Circle::GlassOn)
+            } else {
+                (Icon::Mic, tx::MUTE, Circle::Glass)
+            };
+            let mute = kit::circle_button(ui, ic, l.t(label), kind, look::CALL_BUTTON, true);
+            let (ic, label, kind) = if st.user_deafened {
+                (Icon::HeadphonesOff, tx::UNDEAFEN, Circle::GlassOn)
+            } else {
+                (Icon::Headphones, tx::DEAFEN, Circle::Glass)
+            };
+            let deaf = kit::circle_button(ui, ic, l.t(label), kind, look::CALL_BUTTON, true);
+            let end = hang_up
+                && kit::circle_button(
+                    ui,
+                    Icon::PhoneDown,
+                    l.t(tx::HANGUP),
+                    Circle::Red,
+                    look::CALL_BUTTON,
+                    true,
+                )
+                .clicked();
+            (mute.clicked(), deaf.clicked(), end)
+        })
+    });
+    if mute {
+        app.toggle_mute(1);
+    }
+    if deaf {
+        app.toggle_deafen(1);
+    }
+    if end {
+        app.send(SessionCommand::HangUp);
+    }
+}
+
 /// Seviye çubuğu (ölçülmüşse) ve açıklaması.
 fn meter_line(ui: &mut egui::Ui, l: Lang, line: &MeterLine) {
-    ui.horizontal(|ui| {
-        if let Some(v) = line.bar {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(200.0, 14.0), egui::Sense::hover());
-            let p = ui.painter();
-            p.rect_filled(rect, 3.0, Color32::from_gray(60));
-            let mut bar = rect;
-            bar.set_width(rect.width() * v.fill);
-            let color = if v.speaking {
-                GREEN
-            } else {
-                Color32::from_gray(150)
-            };
-            p.rect_filled(bar, 3.0, color);
-            let x = rect.left() + rect.width() * v.peak;
-            p.line_segment(
-                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                egui::Stroke::new(1.0, Color32::WHITE),
-            );
-        }
-        ui.label(l.t(line.text));
-    });
+    if let Some(v) = line.bar {
+        kit::meter_bar(ui, look::METER_W, v.fill, v.peak, v.speaking);
+    }
+    kit::status_line(ui, None, None, l.t(line.text));
 }
 
 /// Mikrofon testi (T012-E): ağ yok, kayıt yok, en çok 10 s; yalnız görüşme dışında.
 fn mic_test(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
-    ui.label(RichText::new(l.t(tx::MIC_TEST_TITLE)).strong());
-    ui.label(l.t(tx::PRIVACY_NOTE));
+    kit::section(ui, l.t(tx::MIC_TEST_TITLE));
     let mut loopback = app.mic.loopback;
-    if ui
-        .checkbox(&mut loopback, l.t(tx::LOOPBACK_LABEL))
-        .changed()
-    {
-        app.set_mic_loopback(loopback);
-    }
-    if loopback {
-        ui.label(l.t(tx::LOOPBACK_HINT));
-    }
     let running = app.mic.test.is_some();
     let allowed = vm::mic_test::can_start(app.status.state, app.status.pipeline_running);
-    ui.horizontal(|ui| {
-        if running {
-            if ui.button(l.t(tx::STOP_TEST)).clicked() {
-                app.stop_mic_test();
-            }
-        } else if ui
-            .add_enabled(allowed.is_ok(), egui::Button::new(l.t(tx::START_TEST)))
-            .clicked()
-        {
-            app.start_mic_test();
+    let left = match (app.mic.started, running) {
+        (Some(t0), true) => Some(vm::mic_test::remaining_secs(
+            t0,
+            Instant::now(),
+            sv_engine::mic_test::MAX_DURATION,
+        )),
+        _ => None,
+    };
+    let (loop_changed, start, stop) = kit::group(ui, |g| {
+        g.secondary(l.t(tx::PRIVACY_NOTE));
+        let changed = g.toggle(l.t(tx::LOOPBACK_LABEL), &mut loopback, true);
+        if loopback {
+            g.secondary(l.t(tx::LOOPBACK_HINT));
         }
-        if let (Some(t0), true) = (app.mic.started, running) {
-            let left =
-                vm::mic_test::remaining_secs(t0, Instant::now(), sv_engine::mic_test::MAX_DURATION);
-            let left = left.to_string();
-            ui.label(fill(l.t(tx::TIME_LEFT), &[("secs", left.as_str())]));
-        }
+        g.custom(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (mut start, mut stop) = (false, false);
+                if running {
+                    stop = kit::small_capsule(ui, l.t(tx::STOP_TEST), true).clicked();
+                } else {
+                    let ok = allowed.is_ok();
+                    start = kit::small_capsule(ui, l.t(tx::START_TEST), ok).clicked() && ok;
+                }
+                if let Some(left) = left {
+                    let left = left.to_string();
+                    kit::secondary(ui, &fill(l.t(tx::TIME_LEFT), &[("secs", left.as_str())]));
+                }
+                (changed, start, stop)
+            })
+            .inner
+        })
     });
+    if loop_changed {
+        app.set_mic_loopback(loopback);
+    }
+    if stop {
+        app.stop_mic_test();
+    }
+    if start {
+        app.start_mic_test();
+    }
     if let Err(t) = allowed
         && !running
     {
-        ui.label(l.t(t));
+        kit::note(ui, l.t(t));
     }
     if let Some(t) = app.mic.test.as_ref() {
         let phase = t.phase();
         let no_out = phase == sv_engine::mic_test::MicTestPhase::Running && !t.loopback_available();
-        ui.label(l.t(vm::mic_test::phase_text(phase)));
+        gap(ui);
+        kit::body(ui, l.t(vm::mic_test::phase_text(phase)));
         if no_out {
-            warn(ui, l.t(tx::NO_LOOPBACK));
+            kit::notice(ui, Notice::Warn, l.t(tx::NO_LOOPBACK));
         }
         if let Some(m) = app.mic_meter(Instant::now()) {
             meter_line(ui, l, &m);
         }
-        ui.label(l.t(tx::AB_HINT));
+        kit::section(ui, l.t(tx::AB_HINT));
         let current = app.mic.dsp.mode();
-        ui.horizontal_wrapped(|ui| {
+        let mut pick = None;
+        kit::group(ui, |g| {
             for m in vm::settings::OFFERED_MODES {
-                if ui
-                    .radio(current == m, l.t(vm::settings::mode_label(m)))
+                if g.option(l.t(vm::settings::mode_label(m)), None, current == m)
                     .clicked()
                 {
-                    app.set_mic_mode(m);
+                    pick = Some(m);
                 }
             }
         });
+        if let Some(m) = pick {
+            app.set_mic_mode(m);
+        }
     } else if let Some(p) = app.mic.last {
-        ui.label(l.t(vm::mic_test::phase_text(p)));
+        kit::note(ui, l.t(vm::mic_test::phase_text(p)));
     }
 }
 
 // --- Ayarlar ----------------------------------------------------------------
 
-/// A settings group title.
-fn group(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(8.0);
-    ui.label(RichText::new(text).size(look::TITLE).strong());
+/// The heading of a settings part.
+fn heading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(look::GROUP_GAP);
+    kit::strong_text(ui, text, look::HEADING);
 }
 
 fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
+    kit::title(ui, l.t(tx::PAGE_SETTINGS));
     if app.restart_pending()
         && let Some(n) = vm::settings::restart_note(app.handle.is_some())
     {
-        warn(ui, l.t(n));
+        kit::notice(ui, Notice::Warn, l.t(n));
     }
 
-    group(ui, l.t(tx::SECTION_SOUND));
-    ui.label(RichText::new(l.t(tx::SECTION_DEVICES)).strong());
+    heading(ui, l.t(tx::SECTION_SOUND));
+    kit::section(ui, l.t(tx::SECTION_DEVICES));
     devices(app, ui);
-    ui.add_space(4.0);
-    ui.label(RichText::new(l.t(tx::SECTION_QUALITY)).strong());
+    kit::section(ui, l.t(tx::SECTION_QUALITY));
     let current = vm::settings::effective_mode(app.settings.settings.voice.ns_mode);
     // One plain-language line under each option (T008-B1).
-    for (i, m) in vm::settings::OFFERED_MODES.into_iter().enumerate() {
-        if ui
-            .radio(current == m, l.t(vm::settings::mode_label(m)))
-            .clicked()
-        {
-            app.set_ns_mode(m);
-        }
-        ui.indent(("ns_mode_hint", i), |ui| {
-            ui.weak(l.t(vm::settings::mode_hint(m)));
+    let mut pick = None;
+    ui.push_id("ns_mode_hint", |ui| {
+        kit::group(ui, |g| {
+            for m in vm::settings::OFFERED_MODES {
+                let hint = l.t(vm::settings::mode_hint(m));
+                if g.option(l.t(vm::settings::mode_label(m)), Some(hint), current == m)
+                    .clicked()
+                {
+                    pick = Some(m);
+                }
+            }
         });
+    });
+    if let Some(m) = pick {
+        app.set_ns_mode(m);
     }
     for t in vm::settings::NOT_YET {
-        ui.weak(l.t(t));
+        kit::note(ui, l.t(t));
     }
-    ui.add_space(4.0);
     mic_test(app, ui);
 
-    group(ui, l.t(tx::SECTION_KEYS));
+    heading(ui, l.t(tx::SECTION_KEYS));
     keys(app, ui);
 
-    group(ui, l.t(tx::SECTION_WINDOW));
+    heading(ui, l.t(tx::SECTION_WINDOW));
     language_picker(app, ui);
     general(app, ui);
 
-    group(ui, l.t(tx::SECTION_NETWORK));
+    heading(ui, l.t(tx::SECTION_NETWORK));
     stun_switch(app, ui);
+    gap(ui);
     standby_switch(app, ui, "sv-standby-settings");
 
-    ui.add_space(8.0);
-    egui::CollapsingHeader::new(RichText::new(l.t(tx::SECTION_ADVANCED)).size(look::TITLE))
-        .id_salt("sv-advanced")
-        .default_open(false)
-        .show(ui, |ui| advanced(app, ui));
+    gap(ui);
+    kit::group(ui, |g| {
+        g.custom(|ui| {
+            let c = color(kit::pal(ui).text);
+            egui::CollapsingHeader::new(
+                RichText::new(l.t(tx::SECTION_ADVANCED))
+                    .font(strong(look::ROW_TITLE))
+                    .color(c),
+            )
+            .id_salt("sv-advanced")
+            .default_open(false)
+            .show(ui, |ui| advanced(app, ui));
+        });
+    });
 }
 
 /// Tray and start-with-the-system (one line each where the build does not offer them).
 fn general(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
     if let Some(n) = caps::unavailable_note(CURRENT, Feature::Tray) {
-        ui.weak(l.t(n));
+        kit::note(ui, l.t(n));
     } else {
         let tray_view = caps::tray_view(CURRENT, app.tray_active());
         let tray = tray_view.enabled;
         let mut close_to_tray =
             caps::shown_checked(CURRENT.tray, app.settings.settings.ui.close_to_tray);
-        if ui
-            .add_enabled(
-                tray,
-                egui::Checkbox::new(&mut close_to_tray, l.t(tx::CLOSE_TO_TRAY_LABEL)),
-            )
-            .changed()
-            && tray
-        {
-            app.set_close_to_tray(close_to_tray);
-        }
         let mut start_hidden =
             caps::shown_checked(CURRENT.tray, app.settings.settings.ui.start_hidden);
-        if ui
-            .add_enabled(
-                tray,
-                egui::Checkbox::new(&mut start_hidden, l.t(tx::START_HIDDEN_LABEL)),
-            )
-            .changed()
-            && tray
-        {
+        gap(ui);
+        let (close_changed, hidden_changed, hide) = kit::group(ui, |g| {
+            let a = g.toggle(l.t(tx::CLOSE_TO_TRAY_LABEL), &mut close_to_tray, tray);
+            let b = g.toggle(l.t(tx::START_HIDDEN_LABEL), &mut start_hidden, tray);
+            let hide = tray && g.action(l.t(tx::HIDE_NOW), true).clicked();
+            (a, b, hide)
+        });
+        if close_changed && tray {
+            app.set_close_to_tray(close_to_tray);
+        }
+        if hidden_changed && tray {
             app.set_start_hidden(start_hidden);
         }
-        if tray && ui.button(l.t(tx::HIDE_NOW)).clicked() {
+        if hide {
             let ctx = ui.ctx().clone();
             app.hide_to_tray(&ctx);
         }
         if let Some(n) = tray_view.note {
-            ui.label(l.t(n));
+            kit::note(ui, l.t(n));
         }
     }
     if let Some(n) = caps::unavailable_note(CURRENT, Feature::Autostart) {
-        ui.weak(l.t(n));
+        kit::note(ui, l.t(n));
         return;
     }
-    // T012-E: varsayılan kapalı; yalnız kullanıcı işaretleyince yazılır, kaldırınca silinir.
-    // T012E-D6: after a failed change the box shows the state read back and stays usable.
+    // T012-E: varsayılan kapalı; yalnız kullanıcı açınca yazılır, kapatınca silinir.
+    // T012E-D6: after a failed change the switch shows the state read back and stays usable.
     let view = caps::autostart_view(CURRENT, app.autostart);
     let mut autostart = view.checked;
-    if ui
-        .add_enabled(
+    gap(ui);
+    let changed = kit::group(ui, |g| {
+        g.toggle(
+            l.t(caps::autostart_label(CURRENT)),
+            &mut autostart,
             view.enabled,
-            egui::Checkbox::new(&mut autostart, l.t(caps::autostart_label(CURRENT))),
         )
-        .changed()
-        && view.enabled
-    {
+    });
+    if changed && view.enabled {
         app.set_autostart(autostart);
     }
     if let Some(h) = caps::autostart_hint(CURRENT) {
-        ui.weak(l.t(h));
+        kit::note(ui, l.t(h));
     }
     for n in [view.note, view.change_note].into_iter().flatten() {
-        warn(ui, l.t(n));
+        kit::notice(ui, Notice::Warn, l.t(n));
     }
 }
 
-/// "Dış adresimi otomatik bul": varsayılan kapalı; seçim kaydedilir ve kutuyu kaldırınca geri
-/// alınır (T016-A). The consent text is shown before the box is ticked (T017).
+/// "Dış adresimi otomatik bul": varsayılan kapalı; seçim kaydedilir ve anahtarı kapatınca
+/// geri alınır (T016-A). The consent text is shown in full under the switch (T017).
 fn stun_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
     let mut on = app.stun_enabled;
-    if ui.checkbox(&mut on, l.t(tx::STUN_LABEL)).changed() {
+    if kit::group(ui, |g| g.toggle(l.t(tx::STUN_LABEL), &mut on, true)) {
         app.set_stun_enabled(on);
     }
     // Standby's network-change query exists only on Windows (T016B-D7). The text names the
-    // server the box would use (MEDIUM-1; the field itself is under Advanced).
+    // server the switch would use (MEDIUM-1; the field itself is under Advanced).
     let consent = caps::pick(CURRENT, tx::STUN_CONSENT, tx::STUN_CONSENT_MAC);
     let server = vm::settings::consent_server(&app.settings.settings.network, &app.stun_server);
-    ui.weak(fill(l.t(consent), &[("server", server.as_str())]));
+    kit::note(ui, &fill(l.t(consent), &[("server", server.as_str())]));
 }
 
 /// Settings → Advanced: addresses, port, server, adaptation; trust, statistics, diagnostics.
 fn advanced(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
-    ui.label(RichText::new(l.t(tx::SECTION_ADDRESSES)).strong());
+    kit::section(ui, l.t(tx::SECTION_ADDRESSES));
     addresses(app, ui);
+    gap(ui);
     let mut adaptive = app.settings.platform.adaptive_network;
-    if ui
-        .checkbox(&mut adaptive, l.t(tx::ADAPTIVE_LABEL))
-        .changed()
-    {
+    if kit::group(ui, |g| {
+        g.toggle(l.t(tx::ADAPTIVE_LABEL), &mut adaptive, true)
+    }) {
         app.set_adaptive(adaptive);
     }
-    ui.add_space(4.0);
-    egui::CollapsingHeader::new(l.t(tx::PAGE_TRUST))
-        .id_salt("sv-adv-trust")
-        .default_open(false)
-        .show(ui, |ui| trust_page(app, ui));
-    let stats = egui::CollapsingHeader::new(l.t(tx::PAGE_STATS))
-        .id_salt("sv-adv-stats")
-        .default_open(false)
-        .show(ui, |ui| stats_page(app, ui));
-    let diag = egui::CollapsingHeader::new(l.t(tx::PAGE_DIAG))
-        .id_salt("sv-adv-diag")
-        .default_open(false)
-        .show(ui, |ui| diag_page(app, ui));
+    gap(ui);
+    let (stats_open, diag_open) = kit::group(ui, |g| {
+        g.custom(|ui| {
+            collapsing(ui, l.t(tx::PAGE_TRUST), "sv-adv-trust").show(ui, |ui| trust_page(app, ui));
+        });
+        let stats = g.custom(|ui| {
+            collapsing(ui, l.t(tx::PAGE_STATS), "sv-adv-stats").show(ui, |ui| stats_page(app, ui))
+        });
+        let diag = g.custom(|ui| {
+            collapsing(ui, l.t(tx::PAGE_DIAG), "sv-adv-diag").show(ui, |ui| diag_page(app, ui))
+        });
+        (stats.body_returned.is_some(), diag.body_returned.is_some())
+    });
     // Live repaint only while one of them is really open on screen.
-    app.live_section_open = stats.body_returned.is_some() || diag.body_returned.is_some();
+    app.live_section_open = stats_open || diag_open;
 }
 
 /// Addresses and port (technical; only under Advanced).
 fn addresses(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
-    // Karşı tarafın adresi (isteğe bağlı; "Ara"ya basınca kullanılır).
-    ui.add(
-        egui::TextEdit::singleline(&mut app.peer_addr_input)
-            .hint_text(l.t(tx::PEER_ADDR_HINT))
-            .desired_width(360.0),
-    );
-    // Kayıtlı adresin kendisi gösterilmez; yalnız varlığı.
-    ui.weak(l.t(if app.status.has_stored_peer_address {
-        tx::STORED_ADDRESS_YES
-    } else {
-        tx::STORED_ADDRESS_NO
-    }));
-    if app.handle.is_some() {
-        let ip = app
-            .lan_ip
-            .map_or_else(|| String::from("?"), |ip| ip.to_string());
-        let port = app.status.local_port.to_string();
-        ui.label(fill(
-            l.t(tx::THIS_ADDRESS),
-            &[("ip", ip.as_str()), ("port", port.as_str())],
-        ));
-    }
-    // İsteğe bağlı alan (davet kodu oluştururken eklenir): boşsa bugünkü davranış. Yalnız IP.
-    ui.add(
-        egui::TextEdit::singleline(&mut app.internet_addr_input)
-            .hint_text(l.t(tx::INTERNET_ADDR_HINT))
-            .desired_width(360.0),
-    );
+    let has_handle = app.handle.is_some();
+    let ip = app
+        .lan_ip
+        .map_or_else(|| String::from("?"), |ip| ip.to_string());
+    let port = app.status.local_port.to_string();
+    let stored = app.status.has_stored_peer_address;
     // The detailed engine texts (format, reason) only here, under the field (LOW-2).
-    match sv_engine::session::parse_internet_address(&app.internet_addr_input) {
-        Ok(Some(a)) if a.looks_internal() => warn(
-            ui,
-            tx::engine_text(
-                l,
-                CURRENT,
-                sv_engine::session::text::INTERNAL_ADDRESS_WARNING,
-            ),
-        ),
-        Err(e) => warn(
-            ui,
-            tx::engine_text(l, CURRENT, sv_engine::session::address_input_error_text(e)),
-        ),
-        Ok(_) => {}
+    let field_note = |text: &str| match sv_engine::session::parse_internet_address(text) {
+        Ok(Some(a)) if a.looks_internal() => Some(tx::engine_text(
+            l,
+            CURRENT,
+            sv_engine::session::text::INTERNAL_ADDRESS_WARNING,
+        )),
+        Err(e) => Some(tx::engine_text(
+            l,
+            CURRENT,
+            sv_engine::session::address_input_error_text(e),
+        )),
+        Ok(_) => None,
+    };
+    let mut server_left = false;
+    let mut port_left = false;
+    kit::group(ui, |g| {
+        // Karşı tarafın adresi (isteğe bağlı; "Ara"ya basınca kullanılır).
+        g.custom(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.peer_addr_input)
+                    .hint_text(l.t(tx::PEER_ADDR_HINT))
+                    .desired_width(f32::INFINITY),
+            );
+            // Kayıtlı adresin kendisi gösterilmez; yalnız varlığı.
+            kit::secondary(
+                ui,
+                l.t(if stored {
+                    tx::STORED_ADDRESS_YES
+                } else {
+                    tx::STORED_ADDRESS_NO
+                }),
+            );
+        });
+        if has_handle {
+            g.secondary(&fill(
+                l.t(tx::THIS_ADDRESS),
+                &[("ip", ip.as_str()), ("port", port.as_str())],
+            ));
+        }
+        // İsteğe bağlı alan (davet kodu oluştururken eklenir): boşsa bugünkü davranış. Yalnız IP.
+        g.custom(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.internet_addr_input)
+                    .hint_text(l.t(tx::INTERNET_ADDR_HINT))
+                    .desired_width(f32::INFINITY),
+            );
+            if let Some(n) = field_note(&app.internet_addr_input) {
+                kit::notice(ui, Notice::Warn, n);
+            }
+        });
+        g.labelled(l.t(tx::STUN_SERVER_LABEL), |ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut app.stun_server)
+                    .hint_text(sv_net::discovery::stun::DEFAULT_STUN_SERVER)
+                    .desired_width(220.0),
+            );
+            server_left = r.lost_focus();
+        });
+        g.labelled(l.t(tx::PORT_LABEL), |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut app.port_input).desired_width(80.0));
+            port_left = r.lost_focus();
+        });
+    });
+    // Sunucu değişince onay yeni sunucuyla kaydedilir (geçersizse kayıtlı onay kalır).
+    if server_left && app.stun_enabled {
+        app.set_stun_enabled(true);
     }
-    ui.horizontal(|ui| {
-        ui.label(l.t(tx::STUN_SERVER_LABEL));
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut app.stun_server)
-                .hint_text(sv_net::discovery::stun::DEFAULT_STUN_SERVER)
-                .desired_width(220.0),
-        );
-        // Sunucu değişince onay yeni sunucuyla kaydedilir (geçersizse kayıtlı onay kalır).
-        if r.lost_focus() && app.stun_enabled {
-            app.set_stun_enabled(true);
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(l.t(tx::PORT_LABEL));
-        let r = ui.add(egui::TextEdit::singleline(&mut app.port_input).desired_width(80.0));
-        if r.lost_focus() {
-            app.apply_port_input();
-        }
-    });
+    if port_left {
+        app.apply_port_input();
+    }
     if let Some(e) = app.port_error {
-        error(ui, l.t(e));
+        kit::notice(ui, Notice::Error, l.t(e));
     }
-    ui.weak(l.t(tx::NO_UPNP));
+    kit::note(ui, l.t(tx::NO_UPNP));
 }
 
 /// T019: "Dil / Language" (Otomatik / Türkçe / English). Applies at once, also during a call
@@ -1164,79 +1313,87 @@ fn addresses(app: &mut SefaApp, ui: &mut egui::Ui) {
 fn language_picker(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
     let current = app.settings.settings.ui.language;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(l.t(tx::LANGUAGE_LABEL));
-        for (choice, label) in tx::language_choices(l) {
-            if ui.radio(current == choice, label).clicked() && current != choice {
-                app.set_language(choice);
-            }
-        }
+    let choices = tx::language_choices(l);
+    let items = choices.map(|(choice, label)| (label, current == choice));
+    let clicked = kit::group(ui, |g| {
+        g.labelled(l.t(tx::LANGUAGE_LABEL), |ui| kit::segmented(ui, &items))
     });
+    if let Some((choice, _)) = clicked.and_then(|i| choices.get(i))
+        && current != *choice
+    {
+        app.set_language(*choice);
+    }
 }
 
 fn devices(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
-    for (dir, title, salt) in [
+    let rows = [
         (Direction::Capture, tx::MIC_LABEL, "sv-dev-in"),
         (Direction::Render, tx::SPEAKER_LABEL, "sv-dev-out"),
-    ] {
+    ]
+    .map(|(dir, title, salt)| {
         let stored = match dir {
             Direction::Capture => app.settings.settings.audio.input_device.clone(),
             Direction::Render => app.settings.settings.audio.output_device.clone(),
         };
         let menu = vm::devices::menu(app.devices.as_deref(), dir, stored.as_ref(), l);
-        let mut pick = None;
-        ui.horizontal(|ui| {
-            ui.label(l.t(title));
-            let selected = menu
-                .choices
-                .get(menu.selected)
-                .map_or(l.t(vm::devices::FOLLOW_DEFAULT), |c| c.label.as_str());
-            egui::ComboBox::from_id_salt(salt)
-                .selected_text(selected)
-                .width(300.0)
-                .show_ui(ui, |ui| {
-                    for (i, c) in menu.choices.iter().enumerate() {
-                        if ui.selectable_label(i == menu.selected, &c.label).clicked()
-                            && i != menu.selected
-                        {
-                            pick = Some(c.id.clone());
+        (dir, title, salt, menu)
+    });
+    let listing = app.device_rx.is_some();
+    let label = if app.devices.is_some() {
+        tx::REFRESH_DEVICES
+    } else {
+        tx::LIST_DEVICES
+    };
+    let mut pick = None;
+    let list = kit::group(ui, |g| {
+        for (dir, title, salt, menu) in &rows {
+            g.labelled(l.t(*title), |ui| {
+                let selected = menu
+                    .choices
+                    .get(menu.selected)
+                    .map_or(l.t(vm::devices::FOLLOW_DEFAULT), |c| c.label.as_str());
+                let w = (ui.available_width() - 8.0).clamp(140.0, 300.0);
+                egui::ComboBox::from_id_salt(*salt)
+                    .selected_text(selected)
+                    .width(w)
+                    .show_ui(ui, |ui| {
+                        for (i, c) in menu.choices.iter().enumerate() {
+                            if ui.selectable_label(i == menu.selected, &c.label).clicked()
+                                && i != menu.selected
+                            {
+                                pick = Some((*dir, c.id.clone()));
+                            }
                         }
-                    }
-                });
-        });
+                    });
+            });
+        }
+        let list = g.action(l.t(label), !listing).clicked() && !listing;
+        if listing {
+            g.secondary(l.t(tx::LISTING));
+        }
+        list
+    });
+    for (dir, _, _, menu) in &rows {
         if menu.missing {
-            warn(ui, l.t(vm::devices::MISSING_WARNING));
+            kit::notice(ui, Notice::Warn, l.t(vm::devices::MISSING_WARNING));
         }
         if app
             .devices
             .as_ref()
-            .is_some_and(|l| !l.iter().any(|d| d.direction == dir))
+            .is_some_and(|l| !l.iter().any(|d| d.direction == *dir))
         {
-            ui.label(l.t(vm::devices::none_found(dir)));
-        }
-        if let Some(id) = pick {
-            app.set_device(dir, id);
+            kit::note(ui, l.t(vm::devices::none_found(*dir)));
         }
     }
-    ui.horizontal(|ui| {
-        let label = if app.devices.is_some() {
-            tx::REFRESH_DEVICES
-        } else {
-            tx::LIST_DEVICES
-        };
-        if ui
-            .add_enabled(app.device_rx.is_none(), egui::Button::new(l.t(label)))
-            .clicked()
-        {
-            app.list_devices();
-        }
-        if app.device_rx.is_some() {
-            ui.label(l.t(tx::LISTING));
-        }
-    });
+    if let Some((dir, id)) = pick {
+        app.set_device(dir, id);
+    }
+    if list {
+        app.list_devices();
+    }
     if app.device_error {
-        error(ui, l.t(tx::DEVICES_FAILED));
+        kit::notice(ui, Notice::Error, l.t(tx::DEVICES_FAILED));
     }
 }
 
@@ -1257,15 +1414,16 @@ fn permission(app: &mut SefaApp, ui: &mut egui::Ui) {
     let Some(v) = caps::permission_view(CURRENT, permission_input(app)) else {
         return;
     };
+    gap(ui);
     if v.ok {
-        ui.label(l.t(v.status));
+        kit::body(ui, l.t(v.status));
     } else {
-        warn(ui, l.t(v.status));
+        kit::notice(ui, Notice::Warn, l.t(v.status));
     }
-    if v.ask_button && ui.button(l.t(tx::PERM_ASK)).clicked() {
+    if v.ask_button && kit::small_capsule(ui, l.t(tx::PERM_ASK), true).clicked() {
         app.request_permission();
     }
-    ui.weak(l.t(tx::PERM_NEW_BUILD));
+    kit::note(ui, l.t(tx::PERM_NEW_BUILD));
 }
 
 fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
@@ -1273,65 +1431,77 @@ fn keys(app: &mut SefaApp, ui: &mut egui::Ui) {
     // Platform köprüsü başlamadıysa uyarı; T018 macOS izni ayrı satırda (`permission`).
     let view = caps::hotkeys_view(app.platform.is_some());
     let mut ptt = app.settings.settings.voice.ptt.enabled;
-    if ui
-        .add_enabled(
-            view.enabled,
-            egui::Checkbox::new(&mut ptt, l.t(tx::PTT_LABEL)),
-        )
-        .changed()
-        && view.enabled
-    {
+    let waiting = app.key_assign.waiting();
+    let slots = [KeySlot::Ptt, KeySlot::Mute, KeySlot::Deafen].map(|slot| {
+        let key = vm::hotkey::key_of(&app.settings.settings.voice, slot);
+        let current = key.map_or_else(
+            || String::from(l.t(tx::KEY_UNASSIGNED)),
+            |k| vm::hotkey::hotkey_label(k, l, CURRENT),
+        );
+        let stored_note = key.and_then(|k| vm::hotkey::stored_key_note(CURRENT, k));
+        (slot, current, stored_note, key.is_some())
+    });
+    let mut assign = None;
+    let mut cancel = false;
+    let mut clear = None;
+    let ptt_changed = ui
+        .push_id("sv-keys", |ui| {
+            kit::group(ui, |g| {
+                let changed = g.toggle(l.t(tx::PTT_LABEL), &mut ptt, view.enabled);
+                for (slot, current, stored_note, assigned) in &slots {
+                    let slot = *slot;
+                    g.custom(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            kit::body(ui, l.t(slot.label()));
+                            if waiting == Some(slot) {
+                                kit::strong_text(ui, l.t(tx::PRESS_A_KEY), look::BODY);
+                            } else {
+                                kit::secondary(ui, current);
+                            }
+                            let free = view.enabled && waiting.is_none();
+                            if kit::small_capsule(ui, l.t(tx::ASSIGN_KEY), free).clicked() && free {
+                                assign = Some(slot);
+                            }
+                            if waiting == Some(slot)
+                                && kit::small_capsule(ui, l.t(tx::CANCEL), true).clicked()
+                            {
+                                cancel = true;
+                            }
+                            if free
+                                && *assigned
+                                && kit::small_capsule(ui, l.t(tx::REMOVE_KEY), true).clicked()
+                            {
+                                clear = Some(slot);
+                            }
+                        });
+                        if waiting != Some(slot)
+                            && let Some(n) = stored_note
+                        {
+                            kit::notice(ui, Notice::Warn, l.t(*n));
+                        }
+                    });
+                }
+                changed
+            })
+        })
+        .inner;
+    if ptt_changed && view.enabled {
         app.set_ptt_enabled(ptt);
     }
     if let Some(n) = view.note {
-        warn(ui, l.t(n));
+        kit::notice(ui, Notice::Warn, l.t(n));
     }
-    let waiting = app.key_assign.waiting();
-    egui::Grid::new("sv-keys").num_columns(3).show(ui, |ui| {
-        for slot in [KeySlot::Ptt, KeySlot::Mute, KeySlot::Deafen] {
-            ui.label(l.t(slot.label()));
-            let current = vm::hotkey::key_of(&app.settings.settings.voice, slot).map_or_else(
-                || String::from(l.t(tx::KEY_UNASSIGNED)),
-                |k| vm::hotkey::hotkey_label(k, l, CURRENT),
-            );
-            let stored_note = vm::hotkey::key_of(&app.settings.settings.voice, slot)
-                .and_then(|k| vm::hotkey::stored_key_note(CURRENT, k));
-            if waiting == Some(slot) {
-                ui.label(RichText::new(l.t(tx::PRESS_A_KEY)).strong());
-            } else if let Some(n) = stored_note {
-                ui.vertical(|ui| {
-                    ui.label(current);
-                    warn(ui, l.t(n));
-                });
-            } else {
-                ui.label(current);
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        view.enabled && waiting.is_none(),
-                        egui::Button::new(l.t(tx::ASSIGN_KEY)),
-                    )
-                    .clicked()
-                {
-                    app.start_key_assign(slot);
-                }
-                if waiting == Some(slot) && ui.button(l.t(tx::CANCEL)).clicked() {
-                    app.key_assign.cancel();
-                }
-                if view.enabled
-                    && waiting.is_none()
-                    && vm::hotkey::key_of(&app.settings.settings.voice, slot).is_some()
-                    && ui.button(l.t(tx::REMOVE_KEY)).clicked()
-                {
-                    app.clear_key(slot);
-                }
-            });
-            ui.end_row();
-        }
-    });
+    if let Some(slot) = assign {
+        app.start_key_assign(slot);
+    }
+    if cancel {
+        app.key_assign.cancel();
+    }
+    if let Some(slot) = clear {
+        app.clear_key(slot);
+    }
     if let Some(n) = app.key_note {
-        warn(ui, l.t(n));
+        kit::notice(ui, Notice::Warn, l.t(n));
     }
     permission(app, ui);
 }
@@ -1345,13 +1515,13 @@ fn trust_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     let (mine, peer) = app.fingerprints();
     let view =
         vm::confirm::trust_view(mine.as_deref(), app.identity_renewed, acts.trust_changes, l);
-    ui.label(RichText::new(l.t(tx::FINGERPRINTS_TITLE)).strong());
-    ui.label(l.t(tx::FINGERPRINT_HINT));
+    kit::strong_text(ui, l.t(tx::FINGERPRINTS_TITLE), look::ROW_TITLE);
+    kit::secondary(ui, l.t(tx::FINGERPRINT_HINT));
     egui::Grid::new("sv-fp").num_columns(2).show(ui, |ui| {
-        ui.label(l.t(tx::THIS_COMPUTER));
+        kit::body(ui, l.t(tx::THIS_COMPUTER));
         ui.monospace(view.mine.as_str());
         ui.end_row();
-        ui.label(l.t(tx::PAIRED_SIBLING));
+        kit::body(ui, l.t(tx::PAIRED_SIBLING));
         ui.monospace(peer.as_deref().unwrap_or(if st.paired {
             vm::format::DASH
         } else {
@@ -1360,30 +1530,21 @@ fn trust_page(app: &mut SefaApp, ui: &mut egui::Ui) {
         ui.end_row();
     });
     if app.handle.is_none() {
-        ui.label(l.t(tx::FINGERPRINTS_LATER));
+        kit::secondary(ui, l.t(tx::FINGERPRINTS_LATER));
     }
-    ui.add_space(8.0);
     if let Some(n) = view.note {
-        warn(ui, l.t(n));
+        kit::notice(ui, Notice::Warn, l.t(n));
     } else if !acts.trust_changes && app.handle.is_some() {
-        ui.label(l.t(tx::TRUST_ONLY_OUTSIDE_CALL));
+        kit::secondary(ui, l.t(tx::TRUST_ONLY_OUTSIDE_CALL));
     }
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                view.actions_enabled && st.paired,
-                egui::Button::new(l.t(Destructive::ForgetPeer.title())),
-            )
-            .clicked()
+    ui.horizontal_wrapped(|ui| {
+        let forget = view.actions_enabled && st.paired;
+        if kit::small_capsule(ui, l.t(Destructive::ForgetPeer.title()), forget).clicked() && forget
         {
             app.request_destructive(Destructive::ForgetPeer);
         }
-        if ui
-            .add_enabled(
-                view.actions_enabled,
-                egui::Button::new(l.t(Destructive::RenewIdentity.title())),
-            )
-            .clicked()
+        let renew = view.actions_enabled;
+        if kit::small_capsule(ui, l.t(Destructive::RenewIdentity.title()), renew).clicked() && renew
         {
             app.request_destructive(Destructive::RenewIdentity);
         }
@@ -1396,8 +1557,8 @@ fn rows_grid(ui: &mut egui::Ui, id: &str, rows: &[(&'static str, String)]) {
         .striped(true)
         .show(ui, |ui| {
             for (k, v) in rows {
-                ui.label(*k);
-                ui.label(v);
+                kit::secondary(ui, k);
+                kit::body(ui, v);
                 ui.end_row();
             }
         });
@@ -1419,14 +1580,14 @@ fn stats_page(app: &mut SefaApp, ui: &mut egui::Ui) {
             .unwrap_or_default(),
         dropped_events: app.dropped_events,
     };
-    ui.label(app.lang.t(tx::STATS_HINT));
+    kit::secondary(ui, app.lang.t(tx::STATS_HINT));
     rows_grid(ui, "sv-stats", &vm::format::stats_rows(&input, app.lang));
 }
 
 fn diag_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
     let state = l.t(vm::connection::state_text(app.status.state));
-    ui.label(fill(l.t(tx::STATUS_LINE), &[("state", state)]));
+    kit::body(ui, &fill(l.t(tx::STATUS_LINE), &[("state", state)]));
     let input = vm::diag::DiagInput {
         releases: app.platform.as_ref().map(|p| p.release_counts()),
         hotkey: app.hotkey_status,
@@ -1442,12 +1603,12 @@ fn diag_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     rows_grid(ui, "sv-diag", &vm::diag::rows(&input, l));
     // T016-A: yalnız bilgi (uyarı değil); sayı/adres göstermez.
     if app.status.stun_port_changed {
-        ui.label(l.t(tx::DIAG_PORT_MAPPED_DIFFERS));
+        kit::secondary(ui, l.t(tx::DIAG_PORT_MAPPED_DIFFERS));
     }
-    ui.add_space(8.0);
-    ui.label(RichText::new(l.t(tx::HELP_TITLE)).strong());
+    ui.add_space(look::SECTION_GAP);
+    kit::strong_text(ui, l.t(tx::HELP_TITLE), look::ROW_TITLE);
     for t in caps::help_texts(CURRENT) {
-        ui.label(l.t(*t));
+        kit::body(ui, l.t(*t));
         ui.add_space(4.0);
     }
 }

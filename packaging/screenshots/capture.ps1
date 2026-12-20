@@ -65,35 +65,41 @@ $Layout = [ordered]@{
     # A navigation step counts as done when more than this share of pixels changed.
     ChangedShare      = 0.01
 
-    # Screen 02: Call tab, not paired ("Pair with your sibling", two big buttons 240x44, then
-    # a link "Already paired, call my sibling"). Clicks go DOWN the button column and stop at
-    # the first click that changes the page. Either big button only opens the "same home or
-    # apart?" question (vm/wizard.rs Wizard::choose: UI state only, no network, no code).
-    # ChooseYTo MUST stay above the link (it would start the call flow). Estimated layout:
-    # header 8..40, separator ~52, title ~62..90, hint 1-2 lines, first button ~150..194,
-    # second ~204..248, link ~268+.
-    ChooseX           = 128
-    ChooseYFrom       = 140
-    ChooseYTo         = 236
+    # Screen 02: Call tab, not paired (T021 layout, sv-app/src/vm/look.rs): glass tab
+    # selector at the top (0..70), large title "Pair with your sibling" (~78..115), one hint
+    # line (~121..141), then ONE rounded group of two list rows, each ~62 high: "I will
+    # invite" (~157..219) and "I got an invite" (~219..281), then the blue link "Already
+    # paired, call my sibling" (~297+, 44 high). Clicks go DOWN the row column and stop at
+    # the first click that changes the page. Either row only opens the "same home or apart?"
+    # question (vm/wizard.rs Wizard::choose: UI state only, no network, no code).
+    # ChooseYTo MUST stay above the link (it would start the call flow): 264 leaves ~33 pt
+    # even with the rows ending at ~281; a second hint line (+20) moves the link further down.
+    ChooseX           = 220
+    ChooseYFrom       = 166
+    ChooseYTo         = 264
     ChooseYStep       = 12
 
-    # Screen 03: header row: "SefaVoice" heading (24 pt), then tabs "Call"/"Gorusme" and
-    # "Settings"/"Ayarlar" (20 pt). Clicks go right along the row until the page changes
-    # (clicking the heading, empty space or the already selected Call tab changes nothing).
-    TabY              = 24
-    TabXFrom          = 170
-    TabXTo            = 460
+    # Screen 03: the glass tab selector, centred at the top (vm/look.rs selector_tabs: in a
+    # 600 pt window "Call"/"Gorusme" is x 175..299, "Settings"/"Ayarlar" x 301..425, both
+    # y 16..60). Clicks go right along the row until the page changes (clicking the already
+    # selected Call tab changes nothing). A test in look.rs checks these numbers.
+    TabY              = 38
+    TabXFrom          = 200
+    TabXTo            = 420
     TabXStep          = 18
 
     # Screens 04, 05, ...: Settings scrolled down one page-sized step at a time. Settings
-    # order (ui.rs settings_page): Sound (devices, noise suppression modes, microphone test)
-    # -> Shortcuts (push-to-talk) -> Window (language, tray, autostart) -> Network (stay
-    # ready) -> Advanced (collapsing header, default_open(false); never clicked).
+    # order (ui.rs settings_page): title, Sound (devices, outgoing voice quality, microphone
+    # test) -> Shortcuts (push-to-talk) -> General (language, tray, autostart) -> Connection
+    # (outside address, stay ready) -> Advanced (collapsing row, default_open(false); never
+    # clicked). The page scrolls between the top bar and the privacy line at the bottom; the
+    # scroll bar is at the right window edge.
     # egui turns one wheel notch into 40 points and spreads it over the next frames (~0.1 s);
     # a frame in which the pointer is NOT over the scroll area drops that frame's share. So
     # the cursor is moved into the page with a real mouse move, the notches are sent one by
     # one with a pause, and the cursor stays there ScrollHoldMs before it is parked.
-    # Visible page ~ 680 - 60 (header) = ~600 pt; 12 notches = 480 pt keeps some overlap.
+    # Visible page ~ 680 - 70 (top bar) - 40 (privacy line) = ~570 pt; 12 notches = 480 pt
+    # keeps some overlap.
     ScrollX           = 300
     ScrollY           = 420
     # Second point, tried when a step changed nothing (right edge, over the scroll bar).
