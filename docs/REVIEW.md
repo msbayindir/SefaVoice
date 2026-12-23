@@ -1186,7 +1186,7 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 | T023-D5 | DÜŞÜK | Küçük test boşlukları (89,4'te tampon derinliği testi yalnız yazdırıyor; 12 dk sonra yeniden kilitlenme 10 dk'lık pencerede görünmüyor; bir mutant yaşadı) ve eski yorum satırı | **Ertelendi** |
 | T023-D6 | DÜŞÜK | Yol değişimi + dönemsel büyük kayıp patlaması: 53,4 → 52,0 kbps, en uzun düşük dönem 28 → 151 sn; bir kez ödenir, sonra toparlanır | Kabul (bilinen bedel) |
 
-**CI:** `4c774a8` koşusu iptal (yeni itme); `4abf82d` koşusunda macOS `pipeline_threads::realtime_fake_devices_two_pipelines` düştü (gerçek zaman testi; T023 kodunu içermeyen dal ucu; nedeni incelenmedi). Bu görev için tam yeşil koşu **henüz yok**.
+**CI:** `4c774a8` koşusu iptal (yeni itme); `4abf82d` koşusunda macOS `pipeline_threads::realtime_fake_devices_two_pipelines` düştü (gerçek zaman testi; T023 kodunu içermeyen dal ucu; nedeni incelenmedi). Sonraki dal ucu `bca57b8` (bu görevin son hâlini içerir) koşusu 51310360896: **üç iş de yeşil** (2026-12-23); o macOS testi bu koşuda geçti.
 
 **ÇALIŞTIRILMADI / DOĞRULANMADI:** T023-GC (dar gerçek hat), gerçek Wi-Fi, gerçek quinn RTT/kayıp zamanlaması.
 
@@ -1217,7 +1217,7 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 | T024-D6 | DÜŞÜK | `ADDRESS_CODE_STUN_FAILED` "yalnız yerel adresler" diyor; kodda genel IPv6 (ya da T024'ten önce de: elle yazılmış internet adresi) varsa doğru değil; verdiği öğüt doğru | **Ertelendi** (hafif yol metin düzeltmesi) |
 | T024-D7 | DÜŞÜK | Oturum başlarken yapılan yeniden denetimin (`app.rs`) testi yok; motor süzgeci bağımsız olarak korur | **Ertelendi** |
 
-**CI:** `63f85c5` koşusu 51300088368: Windows kırmızı (T024-D1), macOS ve tedarik zinciri yeşil. `bca57b8` koşusu 51310360896: Windows ve tedarik zinciri **yeşil** (daha önce düşen `ptt_preroll…` geçti; gerçek soketli iki IPv6 testi koştu ve geçti); macOS bu kayıt yazılırken sürüyordu (test adımı geçmişti; iş bitmeden "yeşil" sayılmaz).
+**CI:** `63f85c5` koşusu 51300088368: Windows kırmızı (T024-D1), macOS ve tedarik zinciri yeşil. `bca57b8` koşusu 51310360896: Windows ve tedarik zinciri **yeşil** (daha önce düşen `ptt_preroll…` geçti; gerçek soketli iki IPv6 testi koştu ve geçti); macOS da **yeşil** — üç iş de yeşil (2026-12-23).
 
 **ÇALIŞTIRILMADI / DOĞRULANMADI:** gerçek IPv6 internet yolu, modem ve Windows güvenlik duvarı davranışı, geçici adres değişimi, eski sürümle uyum (T024-GC); anahtar açıkken arayüz.
 
