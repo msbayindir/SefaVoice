@@ -495,11 +495,11 @@ impl SefaApp {
     /// T022: one frame of the words screen's hold-to-talk button (`held`: the primary pointer
     /// button is down on it). Sends `SetProvisionalTalk` only on edges; `true` only while held
     /// in a focused, shown window during the provisional state.
-    pub fn provisional_talk(&mut self, held: bool, focused: bool, shown: bool) {
+    pub fn provisional_talk(&mut self, pointer: vm::sas::TalkPointer, focused: bool, shown: bool) {
         self.talk_drawn = true;
         let input = vm::sas::TalkInput {
             provisional: self.status.state == SessionState::ConnectedProvisional,
-            held,
+            pointer,
             focused,
             visible: shown && !self.hidden,
         };

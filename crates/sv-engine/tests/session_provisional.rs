@@ -414,6 +414,12 @@ fn ptt_on() -> PttConfig {
 fn provisional_sends_no_microphone_audio_without_button() {
     let mut r = Rig::new(store(None));
     let p = to_provisional(&mut r);
+    // Review LOW-4: the pipeline is started already muted (its start config), not muted later.
+    let cfg = r.s.controller().pipeline().map(|p| p.config().media);
+    assert!(
+        cfg.is_some_and(|m| m.muted),
+        "pipeline susturulmuş başlar: {cfg:?}"
+    );
     // Yakalama ve TX çalışıyor (sayaçlar boşuna sıfır değil).
     assert!(r.wait(|r| {
         r.s.controller()
@@ -485,9 +491,16 @@ fn provisional_talk_is_capped_at_thirty_seconds_per_press() {
     assert_eq!(r.s.state(), SessionState::ConnectedProvisional);
     r.settle();
     r.assert_quiet(&p, "30 s sonra");
-    // Basılı tutmaya devam eden arayüzün yinelediği `true` açmaz mı? Açar: motor yeni basışı
-    // ayırt edemez; arayüz yalnız basış kenarında gönderir (vm::sas::TalkLatch). Burada
-    // bırak + yeniden bas yolu sınanır.
+    // Review LOW-1: after the cap, a repeated `true` (no release in between) stays ignored.
+    r.cmd(SessionCommand::SetProvisionalTalk(true));
+    assert_eq!(
+        r.gate(),
+        Some(false),
+        "sınırdan sonra bırakmadan `true` açmaz"
+    );
+    r.settle();
+    r.assert_quiet(&p, "sınırdan sonra yinelenen true");
+    // Release + press again opens it.
     r.cmd(SessionCommand::SetProvisionalTalk(false));
     r.cmd(SessionCommand::SetProvisionalTalk(true));
     let pressed = r.now;
@@ -835,4 +848,32 @@ fn talk_command_is_ignored_outside_provisional() {
     r.advance(PROVISIONAL_TALK_MAX + Duration::from_secs(1));
     assert_eq!(r.gate(), None);
     r.assert_flowing(&p, "Bağlı, 30 s sonra da açık mikrofon");
+}
+
+// ---------------------------------------------------------------------------
+// Review MEDIUM-1: unmute / sound-on while the gate is closed does not open it
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unmute_and_sound_on_do_not_open_the_closed_gate() {
+    let mut r = Rig::new(store(None));
+    let p = to_provisional(&mut r);
+    r.settle();
+    r.assert_quiet(&p, "başlangıç");
+    r.cmd(SessionCommand::SetMuted(true));
+    r.settle();
+    r.cmd(SessionCommand::SetMuted(false));
+    r.settle();
+    r.assert_quiet(&p, "susturma aç-kapa, düğme yok");
+    r.cmd(SessionCommand::SetDeafened(true));
+    r.settle();
+    r.cmd(SessionCommand::SetDeafened(false));
+    r.settle();
+    r.assert_quiet(&p, "ses kapa-aç, düğme yok");
+    assert_eq!(r.gate(), Some(false), "kapı hâlâ kapalı");
+    assert!(!r.s.controller().user_muted() && !r.s.controller().user_deafened());
+    assert!(r.s.controller().media_status().requested_tx_muted);
+    // The button still works afterwards.
+    r.cmd(SessionCommand::SetProvisionalTalk(true));
+    r.assert_flowing(&p, "düğme");
 }

@@ -1045,6 +1045,9 @@ pub struct Session<L: PeerLink> {
     /// T022: pencere düğmesinin açtığı mikrofon kapısının kendiliğinden kapanacağı an
     /// ([`PROVISIONAL_TALK_MAX`]). `None`: kapı kapalı ya da geçici durum yok.
     provisional_talk_until: Option<Instant>,
+    /// T022 (review LOW-1): the 30 s cap closed the gate during this press; a new `true` is
+    /// ignored until a `false` arrives (the button must really be released and pressed again).
+    provisional_talk_capped: bool,
     joining: bool,
     call: Option<CallAttempt>,
     reconnect_deadline: Option<Instant>,
@@ -1239,6 +1242,7 @@ impl<L: PeerLink> Session<L> {
             room_expires: None,
             provisional_deadline: None,
             provisional_talk_until: None,
+            provisional_talk_capped: false,
             joining: false,
             call: None,
             reconnect_deadline: None,
@@ -1568,6 +1572,7 @@ impl<L: PeerLink> Session<L> {
             return;
         }
         self.provisional_talk_until = None;
+        self.provisional_talk_capped = false;
         if !now && self.state != SessionState::Connected {
             self.controller.stop_pipeline();
         }
@@ -1581,6 +1586,12 @@ impl<L: PeerLink> Session<L> {
     /// Açık kapıya yeniden `true` süreyi uzatmaz ([`PROVISIONAL_TALK_MAX`] basıştan sayılır).
     fn set_provisional_talk(&mut self, talk: bool, now: Instant) {
         if self.state != SessionState::ConnectedProvisional {
+            return;
+        }
+        if !talk {
+            self.provisional_talk_capped = false;
+        } else if self.provisional_talk_capped {
+            // The cap fired during this press: not reopened until released.
             return;
         }
         let was_open = self.controller.provisional_gate() == Some(true);
@@ -3948,6 +3959,7 @@ impl<L: PeerLink> Session<L> {
         {
             // T022: tek basışta en çok `PROVISIONAL_TALK_MAX`; yeniden basmak gerekir.
             self.provisional_talk_until = None;
+            self.provisional_talk_capped = true;
             if let Err(e) = self.controller.set_provisional_talk(false) {
                 tracing::debug!(error = %e, "session: provisional talk close pending");
             }

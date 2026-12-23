@@ -3583,15 +3583,36 @@ mod tests {
         }
         assert!(!hold.contains("Sense::click") && !hold.contains("CLICK"));
         assert!(!hold.contains("clicked") && !hold.contains("request_focus"));
+        // Review MEDIUM-2: the reported pointer facts are exactly "pressed on it and still
+        // down" and "primary down"; hovering never counts. The decision itself is the pure
+        // `vm::sas::talk_wanted` (unit-tested behaviourally).
+        let facts = &hold[hold.find("let pointer = TalkPointer {").unwrap()..];
+        let facts = &facts[..facts.find("};").unwrap()];
+        for needle in [
+            "enabled,",
+            "down_on: resp.is_pointer_button_down_on(),",
+            "primary_down: ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary)),",
+        ] {
+            assert!(facts.contains(needle), "{needle}");
+        }
+        assert_eq!(facts.trim_end().lines().count(), 4, "{facts}");
+        assert!(
+            !facts.contains("hovered") && !facts.contains("||"),
+            "{facts}"
+        );
         let talk = fn_body(&ui, "fn talk");
         for needle in [
-            "kit::hold_button(",
-            "i.focused",
-            "minimized",
-            "app.provisional_talk(held, focused, shown)",
+            "let pointer = kit::hold_button(",
+            "let focused = ui.input(|i| i.focused);\n",
+            "let shown = !ui.input(|i| i.viewport().minimized.unwrap_or(false));\n",
+            "app.provisional_talk(pointer, focused, shown);",
         ] {
             assert!(talk.contains(needle), "{needle}");
         }
+        // The raw facts are passed on unchanged (no `|| true`, no other override).
+        assert!(!talk.contains("||"), "{talk}");
+        assert_eq!(talk.matches("focused =").count(), 1, "{talk}");
+        assert_eq!(talk.matches("focused").count(), 3, "{talk}");
         assert!(!talk.contains("clicked") && !talk.contains("key_"));
         assert!(fn_body(&ui, "fn words").contains("talk(app, ui)"));
         let app = non_test_part(include_str!("../app.rs"));

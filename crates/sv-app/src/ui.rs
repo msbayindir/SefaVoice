@@ -613,26 +613,28 @@ fn words(app: &mut SefaApp, ui: &mut egui::Ui) {
 fn talk(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
     let st = app.status;
-    let held = kit::hold_button(ui, l.t(tx::TALK_HOLD), st.provisional_talk, true);
+    let pointer = kit::hold_button(ui, l.t(tx::TALK_HOLD), st.provisional_talk, true);
     let focused = ui.input(|i| i.focused);
     let shown = !ui.input(|i| i.viewport().minimized.unwrap_or(false));
-    app.provisional_talk(held, focused, shown);
+    app.provisional_talk(pointer, focused, shown);
     let facts = vm::sas::TalkFacts {
         gate_open: st.provisional_talk,
         user_muted: st.user_muted,
         user_deafened: st.user_deafened,
+        peer_deafened: st.peer_deafened,
         indicator: app.media_indicator(Instant::now()),
         ptt_mode: app.ptt_mode(),
     };
     let v = vm::sas::talk_view(&facts, &app.talk, Instant::now());
     let p = kit::pal(ui);
     match v.line {
-        vm::sas::TalkLine::On(t) => kit::status_line(ui, Some(color(p.green)), None, l.t(t)),
-        vm::sas::TalkLine::Off(t) | vm::sas::TalkLine::Applying(t) => {
+        None => {}
+        Some(vm::sas::TalkLine::On(t)) => kit::status_line(ui, Some(color(p.green)), None, l.t(t)),
+        Some(vm::sas::TalkLine::Off(t) | vm::sas::TalkLine::Applying(t)) => {
             kit::status_line(ui, None, None, l.t(t));
         }
-        vm::sas::TalkLine::TimeUp(t) => kit::notice(ui, Notice::Warn, l.t(t)),
-        vm::sas::TalkLine::Unconfirmed(t) => kit::notice(ui, Notice::Error, l.t(t)),
+        Some(vm::sas::TalkLine::TimeUp(t)) => kit::notice(ui, Notice::Warn, l.t(t)),
+        Some(vm::sas::TalkLine::Unconfirmed(t)) => kit::notice(ui, Notice::Error, l.t(t)),
     }
     if let Some(t) = v.note {
         kit::notice(ui, Notice::Warn, l.t(t));

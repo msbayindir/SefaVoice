@@ -159,23 +159,41 @@ impl SasGate {
 // T022: hold to talk
 // ---------------------------------------------------------------------------
 
+/// The hold-to-talk button's raw pointer facts of one frame (from `ui_kit::hold_button`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TalkPointer {
+    /// The button is enabled.
+    pub enabled: bool,
+    /// A pointer button went down on the button and is still down (`is_pointer_button_down_on`;
+    /// hovering alone is not enough).
+    pub down_on: bool,
+    /// The primary pointer button is down.
+    pub primary_down: bool,
+}
+
 /// One frame's input of the hold-to-talk button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TalkInput {
     /// The engine state is `ConnectedProvisional` (the button is drawn only then).
     pub provisional: bool,
-    /// The primary pointer button is held down on the button (pointer only; no keyboard).
-    pub held: bool,
+    /// The button's pointer facts (pointer only; no keyboard).
+    pub pointer: TalkPointer,
     /// The native window has focus.
     pub focused: bool,
     /// The window is shown and not minimised.
     pub visible: bool,
 }
 
-/// Should the microphone gate be open: held by the pointer, and the window focused, visible and
+/// The single per-frame decision: should the microphone gate be open. Only when the enabled
+/// button is held down by the primary pointer button, and the window is focused, visible and
 /// still provisional. Any of them false → release.
 pub const fn talk_wanted(i: &TalkInput) -> bool {
-    i.provisional && i.held && i.focused && i.visible
+    i.provisional
+        && i.pointer.enabled
+        && i.pointer.down_on
+        && i.pointer.primary_down
+        && i.focused
+        && i.visible
 }
 
 /// After this long holding without the engine gate open, the engine's cap closed it.
@@ -239,8 +257,9 @@ impl TalkLatch {
 /// What the words screen shows around the button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TalkView {
-    /// Main line under the button.
-    pub line: TalkLine,
+    /// Main line under the button (`None`: only the note or the friend's line explains; review
+    /// LOW-5/LOW-2).
+    pub line: Option<TalkLine>,
     /// Why the button does nothing (muted / sound off), if so.
     pub note: Option<Text>,
     /// The push-to-talk key does not work here (shown in push-to-talk mode).
@@ -271,6 +290,9 @@ pub struct TalkFacts {
     pub user_muted: bool,
     /// User turned the sound off.
     pub user_deafened: bool,
+    /// The friend turned their sound off: sending is cut (`effective_tx_muted`), so "on" would
+    /// be false; the words screen shows the friend's line instead.
+    pub peer_deafened: bool,
     /// The media state indicator (the pipeline applied the requested state).
     pub indicator: MediaIndicator,
     /// Push-to-talk mode is on.
@@ -279,16 +301,17 @@ pub struct TalkFacts {
 
 /// The words-screen lines (only from the engine's real state; "on" only once applied).
 pub fn talk_view(f: &TalkFacts, latch: &TalkLatch, now: Instant) -> TalkView {
+    let blocked = f.user_muted || f.user_deafened || f.peer_deafened;
     let line = match f.indicator {
-        MediaIndicator::Unconfirmed => TalkLine::Unconfirmed(MUTE_UNCONFIRMED),
-        MediaIndicator::Applying => TalkLine::Applying(MIC_STATE_APPLYING),
-        MediaIndicator::Applied if f.gate_open && !f.user_muted && !f.user_deafened => {
-            TalkLine::On(TALK_ON)
-        }
-        MediaIndicator::Applied if !f.gate_open && latch.held_long(now) => {
-            TalkLine::TimeUp(TALK_TIME_UP)
-        }
-        MediaIndicator::Applied => TalkLine::Off(TALK_OFF_HINT),
+        // Fail-safe warnings are always shown.
+        MediaIndicator::Unconfirmed => Some(TalkLine::Unconfirmed(MUTE_UNCONFIRMED)),
+        MediaIndicator::Applying => Some(TalkLine::Applying(MIC_STATE_APPLYING)),
+        // Muted / sound off (either side): the button cannot help; only the note (or the
+        // friend's line) is shown, never "hold the button" or "on".
+        MediaIndicator::Applied if blocked => None,
+        MediaIndicator::Applied if f.gate_open => Some(TalkLine::On(TALK_ON)),
+        MediaIndicator::Applied if latch.held_long(now) => Some(TalkLine::TimeUp(TALK_TIME_UP)),
+        MediaIndicator::Applied => Some(TalkLine::Off(TALK_OFF_HINT)),
     };
     let note = if f.user_muted {
         Some(TALK_MUTED_NOTE)
@@ -421,25 +444,41 @@ mod tests {
     fn input(provisional: bool, held: bool, focused: bool, visible: bool) -> TalkInput {
         TalkInput {
             provisional,
-            held,
+            pointer: TalkPointer {
+                enabled: true,
+                down_on: held,
+                primary_down: held,
+            },
             focused,
             visible,
         }
     }
 
-    /// (j) The button opens the gate only while held by the pointer in a focused, visible
-    /// window during the provisional state; any of them dropping sends `false`.
+    /// (j, review MEDIUM-2) The single per-frame decision, behaviourally: every fact must hold;
+    /// any one false (not focused, not shown, not held, hovering only, secondary button, not
+    /// provisional, disabled) → `false`.
     #[test]
     fn talk_is_wanted_only_while_held_focused_visible_and_provisional() {
-        assert!(talk_wanted(&input(true, true, true, true)));
-        for i in [
-            input(false, true, true, true),
-            input(true, false, true, true),
-            input(true, true, false, true),
-            input(true, true, true, false),
-            TalkInput::default(),
-        ] {
-            assert!(!talk_wanted(&i), "{i:?}");
+        let all = input(true, true, true, true);
+        assert!(talk_wanted(&all));
+        let mut cases = vec![
+            ("not provisional", input(false, true, true, true)),
+            ("not held", input(true, false, true, true)),
+            ("not focused", input(true, true, false, true)),
+            ("not shown", input(true, true, true, false)),
+            ("nothing", TalkInput::default()),
+        ];
+        let mut p = all;
+        p.pointer.enabled = false;
+        cases.push(("disabled", p));
+        let mut p = all;
+        p.pointer.down_on = false;
+        cases.push(("primary down elsewhere / hover only", p));
+        let mut p = all;
+        p.pointer.primary_down = false;
+        cases.push(("another button on it", p));
+        for (what, i) in cases {
+            assert!(!talk_wanted(&i), "{what}: {i:?}");
         }
     }
 
@@ -492,6 +531,7 @@ mod tests {
             gate_open,
             user_muted: muted,
             user_deafened: deafened,
+            peer_deafened: false,
             indicator: ind,
             ptt_mode: false,
         }
@@ -504,28 +544,39 @@ mod tests {
         let idle = TalkLatch::default();
         assert_eq!(
             talk_view(&facts(false, false, false, Applied), &idle, t).line,
-            TalkLine::Off(TALK_OFF_HINT)
+            Some(TalkLine::Off(TALK_OFF_HINT))
         );
         assert_eq!(
             talk_view(&facts(true, false, false, Applied), &idle, t).line,
-            TalkLine::On(TALK_ON)
+            Some(TalkLine::On(TALK_ON))
         );
         assert_eq!(
             talk_view(&facts(true, false, false, Applying), &idle, t).line,
-            TalkLine::Applying(MIC_STATE_APPLYING)
+            Some(TalkLine::Applying(MIC_STATE_APPLYING))
         );
         assert_eq!(
             talk_view(&facts(true, false, false, Unconfirmed), &idle, t).line,
-            TalkLine::Unconfirmed(MUTE_UNCONFIRMED)
+            Some(TalkLine::Unconfirmed(MUTE_UNCONFIRMED))
         );
-        // Muted or sound off: never "on", and a note says why.
-        let v = talk_view(&facts(true, true, false, Applied), &idle, t);
-        assert_eq!(v.line, TalkLine::Off(TALK_OFF_HINT));
-        assert_eq!(v.note, Some(TALK_MUTED_NOTE));
-        let v = talk_view(&facts(true, false, true, Applied), &idle, t);
-        assert_eq!(v.line, TalkLine::Off(TALK_OFF_HINT));
-        assert_eq!(v.note, Some(TALK_DEAFENED_NOTE));
-        assert_eq!(v.ptt_note, None);
+        // Review LOW-5: muted or sound off: no "on" and no "hold the button" line, only the
+        // note that says why (gate open or closed).
+        for gate in [false, true] {
+            let v = talk_view(&facts(gate, true, false, Applied), &idle, t);
+            assert_eq!((v.line, v.note), (None, Some(TALK_MUTED_NOTE)), "{gate}");
+            let v = talk_view(&facts(gate, false, true, Applied), &idle, t);
+            assert_eq!((v.line, v.note), (None, Some(TALK_DEAFENED_NOTE)), "{gate}");
+            assert_eq!(v.ptt_note, None);
+            // Review LOW-2: the friend's sound is off: sending is cut, so never "on".
+            let mut f = facts(gate, false, false, Applied);
+            f.peer_deafened = true;
+            let v = talk_view(&f, &idle, t);
+            assert_eq!((v.line, v.note), (None, None), "{gate}");
+        }
+        // The fail-safe warnings still show while muted.
+        assert_eq!(
+            talk_view(&facts(true, true, false, Unconfirmed), &idle, t).line,
+            Some(TalkLine::Unconfirmed(MUTE_UNCONFIRMED))
+        );
         let mut f = facts(false, false, false, Applied);
         f.ptt_mode = true;
         assert_eq!(talk_view(&f, &idle, t).ptt_note, Some(TALK_PTT_KEY_NOTE));
@@ -534,7 +585,7 @@ mod tests {
         held.sent(true, true, t);
         assert_eq!(
             talk_view(&facts(false, false, false, Applied), &held, t).line,
-            TalkLine::Off(TALK_OFF_HINT),
+            Some(TalkLine::Off(TALK_OFF_HINT)),
             "not yet applied right after the press"
         );
         assert_eq!(
@@ -544,7 +595,7 @@ mod tests {
                 t + TIME_UP_GRACE
             )
             .line,
-            TalkLine::TimeUp(TALK_TIME_UP)
+            Some(TalkLine::TimeUp(TALK_TIME_UP))
         );
         // The text names the engine's cap.
         assert_eq!(

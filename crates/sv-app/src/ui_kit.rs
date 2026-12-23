@@ -15,6 +15,7 @@ use eframe::egui::{
 
 use crate::ui_theme::{color, palette_of, regular, strong};
 use crate::vm::look::{self, Palette, WashSpot};
+use crate::vm::sas::TalkPointer;
 
 /// The palette of the style this `ui` draws with.
 pub fn pal(ui: &Ui) -> &'static Palette {
@@ -956,11 +957,12 @@ pub fn capsule(
 }
 
 /// T022 "hold to talk": a full-width capsule (≥ [`look::HIT`] high) with a microphone icon,
-/// blue at rest and green while `talking`. It reports only whether the **primary pointer
-/// button is held down on it** this frame (`true` from the press frame on, also while the
-/// pointer is dragged off it, `false` once released anywhere). It senses drags only and is not
-/// focusable: no keyboard key can press or latch it, and it has no click semantics.
-pub fn hold_button(ui: &mut Ui, text: &str, talking: bool, enabled: bool) -> bool {
+/// blue at rest and green while `talking`. It reports the raw pointer facts of this frame
+/// ([`TalkPointer`]: a pointer button went down on it and is still down, the primary button is
+/// down); whether that means "talk" is decided by [`crate::vm::sas::talk_wanted`]. It senses
+/// drags only and is not focusable: no keyboard key can press or latch it, and it has no click
+/// semantics.
+pub fn hold_button(ui: &mut Ui, text: &str, talking: bool, enabled: bool) -> TalkPointer {
     let p = pal(ui);
     let sense = if enabled { Sense::DRAG } else { Sense::hover() };
     let width = ui.available_width();
@@ -972,9 +974,13 @@ pub fn hold_button(ui: &mut Ui, text: &str, talking: bool, enabled: bool) -> boo
     );
     let h = (galley.size().y + 16.0).max(look::CAPSULE_H).max(look::HIT);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, h), sense);
-    let held = enabled
-        && resp.is_pointer_button_down_on()
-        && ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+    let pointer = TalkPointer {
+        enabled,
+        down_on: resp.is_pointer_button_down_on(),
+        primary_down: ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary)),
+    };
+    // Colour only; the talk decision is `vm::sas::talk_wanted`.
+    let held = enabled && pointer.down_on && pointer.primary_down;
     let base = if talking || held {
         p.green_fill
     } else {
@@ -996,7 +1002,7 @@ pub fn hold_button(ui: &mut Ui, text: &str, talking: bool, enabled: bool) -> boo
         galley,
         Color32::WHITE,
     );
-    held
+    pointer
 }
 
 /// Secondary action: a full-width grey capsule with normal text.
