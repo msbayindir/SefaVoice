@@ -6,7 +6,7 @@ Tehdit modeli, kimlik doğrulama, gizlilik, NAT/relay riskleri ve güvenlik test
 >
 > **Kullanıcıya verilebilen garantiler ve sınırlar:** ses yalnız iki bilgisayar arasında şifreli gider ve hiçbir sunucudan geçmez; hesap, telemetri, ses kaydı yok. Sınırlar: (1) karşı taraf IP adresini öğrenir (P2P'nin doğası); (2) STUN açıkken sunucu IP adresini ve sorgu zamanını görür — ayrı evler arasında STUN çoğunlukla gerekir; (3) davet/yanıt/adres kodları ağ adreslerini (ev içi adresler dahil) taşır; (4) ilk eşleşmenin güvenliği kullanıcıların dört kelimeyi gerçekten karşılaştırmasına bağlıdır; (5) SHA-256 listesi yayıncı kimliğini kanıtlamaz.
 >
-> **İlk eşleşmede ses:** geçici (SAS onayı bekleyen) bağlantıda ses hattı çalışır. T022'ye kadar mikrofon bu sürede açıktı; T022 ile mikrofon varsayılan kapalıdır ve yalnız penceredeki "basılı tut, konuş" düğmesiyle açılır ([görev](tasks/T022-ilk-eslesmede-mikrofon.md); durumu [STATUS.md](STATUS.md)).
+> **İlk eşleşmede ses:** geçici (SAS onayı bekleyen) bağlantıda ses hattı çalışır. T022'ye kadar mikrofon bu sürede açıktı; T022 ile mikrofon varsayılan kapalıdır ve yalnız penceredeki "basılı tut, konuş" düğmesi basılıyken, pencere öndeyken ve basış başına en çok 30 sn açılır; genel bas-konuş tuşu bu sürede ses göndermez; karşılıklı onaydan sonra kullanıcının kendi sustur/bas-konuş tercihleri geçerli olur ([görev](tasks/T022-ilk-eslesmede-mikrofon.md)). Uygulandı ve bağımsız denetimden geçti ([REVIEW.md](REVIEW.md) T022); gerçek cihazda elle test ÇALIŞTIRILMADI.
 
 ## 1. Güvenlik hedefleri
 - Yalnızca iki yetkili kullanıcı konuşabilir; aynı anda en çok **1 sabitlenmiş eş**.

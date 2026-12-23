@@ -1132,6 +1132,34 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 **CI 50578288617 (`f421bc1`, aynı kod + belgeler/görüntüler): yeşil** — supply-chain, Windows ve macOS işleri başarılı. `main` bu commit'e ileri sarıldı (2026-12-20, kullanıcı isteği).
 
 
+## T022 — İlk eşleşmede mikrofon kapalı ("basılı tut, konuş")
+
+**Uygulama:** `a3c8a70` (birleştirme `a32dd00`, taban `4ad8ba3`); CI düzeltmesi `b83fec9` (yalnız `.github/workflows/ci.yml`: macOS `lo0` takma adlarına 127.0.0.68 ve .69 eklendi; entegratör onayı); ek tur `61e0552`. Kod değişiklikleri yalnız yetkili dosyalarda; `sv-net`, tel biçimi ve ses hattı (`pipeline`) değişmedi.
+
+**Denetim 1 (bağımsız denetçi, `a3c8a70`): FIX_REQUIRED — yalnız CI yüzünden.** Kodda kritik/yüksek bulgu yok: giriş anı, bas-konuş ön kaydı, mikrofon testi, yeniden eşleşme, başarısız oturumdan sonra yeni oturum, sustur/ses komutları, genel bas-konuş tuşu ve 30 sn sınırı yollarında düğme tutulmadan ses gönderen yol bulunmadı. Kuyruk doluyken sıra güvenli tarafta (kapı önce kapanır, susturma yeniden denenir). Ayarlar, `MediaState` duyurusu ve eşleşmiş aramalar etkilenmiyor. Hafif yoldaki Faz 1 temizliğinin motor parçası da (`96302f2..4ad8ba3`) okundu: IPv4 davranışı aynı, tel ayrıştırması değişmedi. Linux: fmt, clippy, Windows çapraz clippy temiz; test 1117/0 ×2; `call --local --backend fake --secs 10 --expect-clean` CLEAN. 13 mutanttan 9'u yakalandı.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T022-Y1 | YÜKSEK | macOS CI: `session_ptt::provisional_quic_no_energy_at_peer_until_button_held` `AddrNotAvailable` (test 127.0.0.68/.69 kullanıyor, takma ad listesinde yoktu; koşu 50662896653) | Düzeltildi (`b83fec9`) |
+| T022-O1 | ORTA | Kapı kapalıyken susturmayı/sesi açma komutu için test yok (mutant yaşadı); kod doğru | Düzeltildi (ek tur) |
+| T022-O2 | ORTA | Odak kaybı ve "yalnız basılıyken" kuralı yalnız kaynak taramasıyla sınanıyor (2 mutant yaşadı); kod doğru | Düzeltildi (ek tur): karar tek saf işlevde (`vm::sas::talk_wanted`), davranış testi var |
+| T022-D1 | DÜŞÜK | 30 sn sınırı dolunca yeni `true` sınırı yeniden başlatıyordu | Düzeltildi (ek tur): bırakma gelmeden yeni basış yok sayılır |
+| T022-D2 | DÜŞÜK | Arkadaşın sesi kapalıyken "Mikrofonun açık" görünebiliyordu | Düzeltildi (ek tur) |
+| T022-D3 | DÜŞÜK | Bırakma reddedilirse 10 ms'de bir yeniden çizim, üst sınır yok (yalnız arıza durumunda sürekli çizim) | **Ertelendi:** yalnız oturum iş parçacığı takılırsa görülür; gizliliği etkilemez |
+| T022-D4 | DÜŞÜK | Girişte "önce sustur, sonra hattı başlat" sırası testle sabitlenmemişti | Düzeltildi (ek tur) |
+| T022-D5 | DÜŞÜK | Susturulmuşken çelişen iki yazı birlikte görünüyordu | Düzeltildi (ek tur) |
+
+**Denetim 2 (aynı denetçi, `61e0552`): ACCEPT.** Kritik/yüksek/orta açık yok. Bırakma yolları (odak kaybı, küçültme, tepsiye gizleme/kapama, düğme çizilmediğinde, geçici durumdan çıkış) ilk sürümle aynı. Sınır bayrağı kapıyı açık bırakamaz, yeni oturumun ilk basışını engelleyemez. Linux: fmt, clippy, Windows çapraz clippy temiz; test 1118/0 (bir kez). 8 mutanttan 5'i yakalandı; önceki turda yaşayan M4, M9b, M11 artık yakalanıyor.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T022-D6 | DÜŞÜK | `app.rs` içinde `focused` değeri sabit `true` yapılırsa (ya da `hold_button` içinde işaretçi bilgisi sonradan ezilirse) hiçbir test düşmüyor; kod doğru | **Ertelendi:** kaynak taramasına iki satır koşul eklenecek; bugünkü davranış doğru |
+| T022-D7 | DÜŞÜK | Sınır bayrağının yeni oturuma girişte sıfırlandığını sınayan test yok; kod doğru, hata olsa kapalı tarafa düşer | **Ertelendi** |
+
+**CI:** `a32dd00` koşusu 50662896653: Windows ve tedarik zinciri yeşil, macOS kırmızı (T022-Y1). `b83fec9` koşusu 51205492948: Windows ve tedarik zinciri yeşil, macOS yeni itme yüzünden iptal. `61e0552` koşusu 51210862927: tedarik zinciri yeşil; Windows ve macOS bu kayıt yazılırken sürüyordu (sonuç bu satıra işlenecek; bitmeden "yeşil" sayılmaz).
+
+**ÇALIŞTIRILMADI / DOĞRULANMADI:** gerçek cihazda elle test T022-GC; gerçek Windows ve macOS'ta odak kaybının bırakmayı anında tetiklediği; düğmenin ekrandaki görünümü ve boyutu; gerçek donanımda karşı tarafın hiçbir şey duymadığı.
+
 ## Faz 1 doğrulama koşuları (2026-12-21; bağımsız doğrulayıcı, `4296919`; **hepsi benzetim** — Linux kapsayıcı, sahte ses cihazı, gerçek ağ ve gerçek ses kartı yok)
 
 **Gecikme aracı (`call --local --latency`):** A'nın gönderdiği sesi 1 ms'lik tıkla değiştirir ve A'nın yakalama girişinde geri dönüşünü arar; yalnız `--local` ile çalışır; ağ dahil değildir; DSP zinciri dahildir. Sahte cihaz + 30 ms sahte kablo (±10 ms belirsizlik), 20 sn, 3'er koşu: DSP yok p50 137,0 ms → hat ≈ 107 ms; `--ns light` 143,8–143,9 → ≈ 114 ms; `--ns strong` 153,8 → ≈ 124 ms; `--ns light --adapt` 134,6–151,4 (koşular arası ≈ 17 ms). Aşama aşama döküm kuramsaldır (çerçeve 20 + jitter 40 + çıkış halkası 20 + iki cihaz periyodu ≈ 20 + Opus birkaç ms). `call.exe` yalnız `sefavoice-dev-windows-x64` çıktısındadır; taşınabilir kullanıcı paketinde yoktur. Gerçek cihazda ÇALIŞTIRILMADI.

@@ -31,7 +31,7 @@ No accounts. No telemetry. No audio recording. By default the app makes no reque
 
 No sign-up screen, no server list, no friends list. A small window with two tabs, **Call** and **Settings**, in English or Turkish.
 
-1. **First start: pair once.** The Call tab asks one question: *"I will invite"* or *"I got an invite"*. Then it asks whether you are in the same home or live apart, and walks you through the steps one screen at a time. You send each other a code over any chat app, and both of you compare four words on screen before the other side is trusted. You only do this once.
+1. **First start: pair once.** The Call tab asks one question: *"I will invite"* or *"I got an invite"*. Then it asks whether you are in the same home or live apart, and walks you through the steps one screen at a time. You send each other a code over any chat app, and both of you compare four words on screen before the other side is trusted. Until both of you have confirmed the words, your microphone stays off; to read the words aloud you hold the *"Hold to talk"* button in the window. You only do this once.
 2. **Every day after that: one button.** Press **Call**. If the other person has *"Stay ready for calls"* switched on, their app beeps and they accept; no code is exchanged again. Audio never starts before the call is accepted.
 3. **In a call.** A status line with the call time, a one-word connection quality (*Good / Fair / Poor*), your microphone level, and two buttons: mute and deafen.
 4. **Settings.** Microphone and headphone choice, a microphone test that works without the other person, noise reduction (light or strong), push-to-talk and shortcut keys, language. Addresses, statistics and diagnostics are folded away under *Advanced*; most people never open it.
