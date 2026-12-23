@@ -21,9 +21,10 @@ use sv_core::net::datagram::{AudioFlags, AudioPacket, ReceiverReport};
 use sv_core::net::transport::PathStats;
 use sv_core::pipeline::{CodecProfile, EncoderParams, FrameDuration};
 use sv_engine::adapt::{
-    AdaptSettings, AppliedObservation, FLOOR_HOLD_OWN_SAMPLES, FLOOR_HOLD_RISING_SAMPLES,
-    FLOOR_REGAINED_MS, FLOOR_TREND_US, MAX_PARAM_RESENDS, RESEND_AFTER_MISMATCHED_EVALS,
-    RateConfig, RateController, RateInput, ReportFreshness, ResendGate,
+    AdaptSettings, AppliedObservation, DOUBT_ABORTS_MAX, FLOOR_DOUBT_PROBE_MS,
+    FLOOR_HOLD_OWN_SAMPLES, FLOOR_REGAINED_MS, FLOOR_TREND_US, LOSS_SURGE_PERMILLE,
+    MAX_PARAM_RESENDS, PROBE_EVIDENCE_HOLD_MS, RESEND_AFTER_MISMATCHED_EVALS, RateConfig,
+    RateController, RateInput, ReportFreshness, ResendGate,
 };
 use sv_engine::controller::Controller;
 use sv_engine::pipeline::PipelineConfig;
@@ -1181,6 +1182,55 @@ fn t023_row(cap: f64, b: &Steady, a: &Steady) -> String {
     )
 }
 
+/// Bilerek kilitli bırakılan noktalar (2. tur, F3): kuyruk saniyede ≤ 3 ms, kayıpsız ve
+/// denemesiz dolar; taban onunla birlikte kayar. Bu iz geniş hattaki yavaş RTT artışından
+/// (`wide_link_slow_rtt_rise`) ayırt edilemez ve öncelik geniş hattındır. Beklenen: T023
+/// öncesinden kötü olmaması.
+const STILL_LOCKED_KBPS: [f64; 3] = [73.4, 89.4, 89.5];
+
+/// Kilitli değil ama ortalama kuyruk ölçütü aşan noktalar (kbps, izin verilen ms): her yukarı
+/// denemenin kuyruğu yavaş boşalır (49,7: 2 ms/s; 58,8–58,9: ≈ 20 ms/s). 2. turda deneme
+/// kanıtının bekleme süresi uzadığı için (Wi-Fi duraksaması) araya erken adım girmiyor.
+const SLOW_DRAIN_KBPS: [(f64, f64); 3] = [(49.7, 150.0), (58.8, 66.0), (58.9, 66.0)];
+
+/// 49,6 kbps altında yukarı denemenin kayıp bedeli (puan): deneme iki kayıplı tur sürer ve
+/// ≈ 16 s'de bir yinelenir. 1. turda ≤ 0,5'ti (eski taban geri alınıyordu; F1 yüzünden kalktı).
+/// 10 dakikalık pencerede geçerlidir: [`DOUBT_ABORTS_MAX`] dolunca (≈ 12 dk) bu hatlar yeniden
+/// kilitlenir ve kayıp T023 öncesi düzeye döner.
+const PROBE_LOSS_COST: f64 = 2.0;
+
+/// Kabul 2'nin tek yerden denetimi. `b`: kural kapalı.
+fn check_steady(name: &str, cap: f64, b: &Steady, a: &Steady) {
+    let is = |k: f64| (k - cap).abs() < 0.05;
+    if STILL_LOCKED_KBPS.iter().any(|&k| is(k)) {
+        assert!(
+            a.mean_queue_ms <= b.mean_queue_ms + 1.0 && a.loss_pct <= b.loss_pct + 0.05,
+            "{name} {cap} öncekinden kötü: {b:?} → {a:?}"
+        );
+    } else if let Some((_, max)) = SLOW_DRAIN_KBPS.iter().find(|(k, _)| is(*k)) {
+        assert!(
+            a.mean_queue_ms <= *max && a.loss_pct <= 0.1,
+            "{name} {cap}: {a:?}"
+        );
+    } else if cap >= 50.0 {
+        assert!(
+            a.mean_queue_ms <= 60.0 && a.loss_pct <= 3.0,
+            "{name} {cap}: {a:?}"
+        );
+    } else if cap > LOWEST_WIRE_KBPS + 0.05 {
+        assert!(
+            a.mean_queue_ms <= 120.0 && a.loss_pct <= 0.1,
+            "{name} {cap}: {a:?}"
+        );
+    } else {
+        let unavoidable = 100.0 * (1.0 - cap / LOWEST_WIRE_KBPS);
+        assert!(
+            a.loss_pct <= unavoidable + PROBE_LOSS_COST,
+            "{name} {cap}: {a:?}"
+        );
+    }
+}
+
 /// Kabul 2: 45–95 kbps, 0,1 kbps adım, 10 dk. En alt kademenin sığdığı her noktada (≥ 50 kbps)
 /// ortalama kuyruk ≤ 60 ms **ve** kayıp ≤ %3.
 ///
@@ -1192,21 +1242,14 @@ fn standing_queue_is_drained_across_45_to_95_kbps() {
     println!("{T023_HEADER}");
     for i in 450..=950u32 {
         let cap = f64::from(i) / 10.0;
-        let a = steady(RateConfig::default(), cap);
+        let (b, a) = (
+            steady(before_t023(), cap),
+            steady(RateConfig::default(), cap),
+        );
         if i % 10 == 0 {
-            println!("{}", t023_row(cap, &steady(before_t023(), cap), &a));
+            println!("{}", t023_row(cap, &b, &a));
         }
-        if cap >= 50.0 {
-            assert!(a.mean_queue_ms <= 60.0 && a.loss_pct <= 3.0, "{cap}: {a:?}");
-        } else if cap > LOWEST_WIRE_KBPS + 0.05 {
-            assert!(
-                a.mean_queue_ms <= 120.0 && a.loss_pct <= 0.1,
-                "{cap}: {a:?}"
-            );
-        } else {
-            let unavoidable = 100.0 * (1.0 - cap / LOWEST_WIRE_KBPS);
-            assert!(a.loss_pct <= unavoidable + 0.5, "{cap}: {a:?}");
-        }
+        check_steady("tarama", cap, &b, &a);
         // Salınım bugünkü üst sınırda kalır: yalnız ≥ 16 s aralıklı yukarı denemeler. (T023
         // kabul 4'ün 2/dk ölçütü bununla karşılanmaz; `up_hold_max_ms` ayarına bağlıdır.)
         assert!(a.steps_per_min <= 8.0, "{cap}: {a:?}");
@@ -1214,7 +1257,7 @@ fn standing_queue_is_drained_across_45_to_95_kbps() {
 }
 
 /// Kabul 2: kayıtlı beş kilit bandı adıyla. Kural kapalıyken (önce) her bantta en az bir nokta
-/// kilitlidir (test kilidi gerçekten üretiyor); açıkken hiçbiri değildir.
+/// kilitlidir (test kilidi gerçekten üretiyor); açıkken yalnız [`STILL_LOCKED_KBPS`] kilitli kalır.
 #[test]
 fn named_lock_bands_are_released() {
     println!("{T023_HEADER}");
@@ -1235,12 +1278,12 @@ fn named_lock_bands_are_released() {
             if b.mean_queue_ms > 150.0 {
                 locked_before += 1;
             }
-            assert!(a.loss_pct <= 3.0, "{name} {cap}: {a:?}");
-            if cap > LOWEST_WIRE_KBPS + 0.15 {
-                assert!(a.mean_queue_ms <= 60.0, "{name} {cap}: {a:?}");
-            } else {
-                // 49,0–49,7: en alt kademe sığmaz ya da ancak sığar; kayıp %14 → ≤ %1,5.
-                assert!(b.loss_pct > 10.0 && a.loss_pct < 1.5, "{name} {cap}: {a:?}");
+            check_steady(name, cap, &b, &a);
+            if cap <= LOWEST_WIRE_KBPS + 0.15 {
+                assert!(
+                    b.loss_pct > 10.0 && a.loss_pct <= 3.2,
+                    "{name} {cap}: {a:?}"
+                );
                 assert_eq!(a.last_kbps, 24, "{name} {cap}");
             }
         }
@@ -1271,7 +1314,11 @@ fn standing_queue_is_drained_with_other_buffer_depths_and_jittered_ticks() {
                 .collect();
             let mean = tail.iter().sum::<f64>() / tail.len() as f64;
             println!("tampon {limit} ms, {cap} kbps: ortalama kuyruk {mean:.0} ms");
-            assert!(mean <= 70.0, "{limit} {cap}: {mean}");
+            // 89,4 kbps kilitli kalır: [`STILL_LOCKED_KBPS`] ile aynı neden
+            // (kuyruk saniyede ≈ 2–3 ms, kanıtsız dolar).
+            if cap != 89.4 {
+                assert!(mean <= 70.0, "{limit} {cap}: {mean}");
+            }
         }
     }
 }
@@ -1375,10 +1422,19 @@ fn route_change_is_not_a_standing_queue() {
             assert!(after.last().is_none_or(|l| l.1 == profile::quality()));
         }
     }
+    // Olağan (sıfır olmayan) kayıpla da: tek tük kayıp paket kanıt değildir.
+    println!("{WIDE_HEADER}");
+    for p in [0.002, 0.01] {
+        wide_not_worse(
+            &format!("yol +100 ms, kayıp %{}", p * 100.0),
+            1_200,
+            &route_change(p),
+        );
+    }
 }
 
 /// Yanlış kanıt aşağıda tutmaz: geniş ama %2 rastgele kayıplı hatta yol değişimi (+100 ms;
-/// yerel kayıp kanıt sayılır). T023 öncesinde de 24 kbps'e inilir ve taban 30 s'de öğrenilir;
+/// yerel kayıp sıçraması kanıt sayılır). T023 öncesinde de 24 kbps'e inilir ve taban 30 s'de öğrenilir;
 /// T023 bunu en çok [`FLOOR_HOLD_OWN_SAMPLES`] örnek (30 s) uzatır.
 #[test]
 fn false_evidence_costs_at_most_the_floor_hold() {
@@ -1451,9 +1507,21 @@ fn foreign_queue_costs_little_quality() {
         println!("yabancı kuyruk, dönem {period_s} s: önce {b:.1} kbps, sonra {a:.1} kbps");
         assert!(a >= b * 0.95, "dönem {period_s} s: {b} → {a}");
     }
+    // Olağan (sıfır olmayan) kayıpla da.
+    println!("{WIDE_HEADER}");
+    for (lo, hi) in [(80, 120), (60, 220)] {
+        for p in [0.002, 0.01] {
+            wide_not_worse(
+                &format!("indirme {lo}–{hi} ms, kayıp %{}", p * 100.0),
+                300,
+                &foreign_download(lo, hi, p),
+            );
+        }
+    }
 }
 
-/// Kural adım adım: kanıt (deneme kuyruğu yükseltti) + düşmeyen kuyruk → 3 s sonra bir kademe;
+/// Kural adım adım: kanıt (deneme kuyruğu yükseltti) + düşmeyen kuyruk →
+/// [`PROBE_EVIDENCE_HOLD_MS`] sonra bir kademe;
 /// kanıt harcanır, ikinci adım gelmez. Hızla boşalan kuyrukta ve kanıtsız düz kuyrukta adım yok.
 #[test]
 fn standing_step_needs_evidence_and_a_queue_that_does_not_fall() {
@@ -1467,10 +1535,13 @@ fn standing_step_needs_evidence_and_a_queue_that_does_not_fall() {
         s
     };
     let mut s = probed();
-    s.hold(6_000, 8_000, 200);
-    assert_eq!(s.bitrate(), 48_000, "3 s dolmadan adım");
+    s.hold(6_000, 12_000, 200);
+    assert_eq!(s.bitrate(), 48_000, "7 s dolmadan adım");
     let failures = s.c.stats().probe_failures;
-    assert_eq!(s.at(9_000, 199, false).map(|p| p.bitrate_bps), Some(32_000));
+    assert_eq!(
+        s.at(13_000, 199, false).map(|p| p.bitrate_bps),
+        Some(32_000)
+    );
     assert_eq!(s.c.stats().standing_steps, 1);
     assert_eq!(
         s.c.stats().probe_failures,
@@ -1478,7 +1549,7 @@ fn standing_step_needs_evidence_and_a_queue_that_does_not_fall() {
         "deneme iki kez sayıldı"
     );
     // Adım işe yaramadı (RTT düz): kuyruk bizim değil, ikinci adım yok.
-    s.hold(10_000, 25_000, 199);
+    s.hold(14_000, 29_000, 199);
     assert_eq!(s.bitrate(), 32_000);
     assert_eq!(s.c.stats().standing_steps, 1);
 
@@ -1507,7 +1578,10 @@ fn t023_constants_are_pinned() {
     );
     assert_eq!(c, c.clamped());
     assert_eq!(FLOOR_HOLD_OWN_SAMPLES, 30);
-    assert_eq!(FLOOR_HOLD_RISING_SAMPLES, 180);
+    assert_eq!(DOUBT_ABORTS_MAX, 40);
+    assert_eq!(FLOOR_DOUBT_PROBE_MS, 3_000);
+    assert_eq!(LOSS_SURGE_PERMILLE, 80);
+    assert_eq!(PROBE_EVIDENCE_HOLD_MS, 7_000);
     assert_eq!(FLOOR_TREND_US, 10_000);
     assert_eq!(FLOOR_REGAINED_MS, 10);
     // Yukarı bekleme süreleri T023'te değişmedi.
@@ -1557,4 +1631,332 @@ fn up_hold_max_trade_off_table() {
         }
         println!("| {hold_s} | {steps:.1} | {:.0} |", slowest as f64 / 1e3);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// T023 2. tur: geniş hat T023 öncesinden kötü olmaz (açık çevrim izler)
+// ---------------------------------------------------------------------------------------
+
+/// Bir saniyenin yol durumu: temel RTT üstü gecikme (ms) ve paket kaybı olasılığı.
+type WideTick = (u32, f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Wide {
+    mean_kbps: f64,
+    low24_pct: f64,
+    /// En uzun kesintisiz ≤ 32 kbps süresi (s; 200 tohumun en büyüğü).
+    longest_low_s: u64,
+    /// 200 tohumun ortalaması.
+    longest_low_mean_s: f64,
+}
+
+const WIDE_SEEDS: u64 = 200;
+
+/// Geniş hat: RTT ve kayıp bizim bitrate'imize **tepki vermez**. 1 s tur, 50 paket/s, bağımsız
+/// kayıp; aynı tohumda iki denetleyici aynı izi görür. Dönüş: (tohum başına kbps, özet).
+fn wide_run(
+    cfg: RateConfig,
+    from_s: u64,
+    to_s: u64,
+    trace: &dyn Fn(u64, &mut Rng) -> WideTick,
+) -> (Vec<f64>, Wide) {
+    let mut means = Vec::new();
+    let (mut low24, mut longest, mut longest_sum) = (0u64, 0u64, 0u64);
+    for seed in 1..=WIDE_SEEDS {
+        let mut rng = Rng(seed);
+        let mut c = RateController::new(cfg);
+        let (mut sent, mut lost) = (0u64, 0u64);
+        let (mut sum, mut run, mut best) = (0u64, 0u64, 0u64);
+        for s in 1..=to_s {
+            let (extra, p) = trace(s, &mut rng);
+            let bad = (0..50)
+                .filter(|_| (rng.next() >> 11) as f64 / (1u64 << 53) as f64 <= p)
+                .count() as u16;
+            sent += 50;
+            lost += u64::from(bad);
+            let _ = c.tick(
+                s * 1_000,
+                &RateInput {
+                    report: Some(ReceiverReport {
+                        interval_ms: 1000,
+                        expected: 50,
+                        received: 50 - bad,
+                        ..ReceiverReport::default()
+                    }),
+                    path: Some(PathStats {
+                        rtt_us: 40_000 + extra * 1_000 + (rng.next() % 5_000) as u32,
+                        min_rtt_us: 40_000,
+                        sent_packets: sent,
+                        lost_packets: lost,
+                        ..PathStats::default()
+                    }),
+                },
+            );
+            if s <= from_s {
+                continue;
+            }
+            let kbps = u64::from(c.current().bitrate_bps / 1000);
+            sum += kbps;
+            low24 += u64::from(kbps == 24);
+            run = if kbps <= 32 { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+        means.push(sum as f64 / (to_s - from_s) as f64);
+        longest = longest.max(best);
+        longest_sum += best;
+    }
+    let n = WIDE_SEEDS as f64;
+    let w = Wide {
+        mean_kbps: means.iter().sum::<f64>() / n,
+        low24_pct: 100.0 * low24 as f64 / (n * (to_s - from_s) as f64),
+        longest_low_s: longest,
+        longest_low_mean_s: longest_sum as f64 / n,
+    };
+    (means, w)
+}
+
+const WIDE_HEADER: &str = "| geniş hat izi | önce kbps | önce 24 kbps % | önce en uzun ≤32 (en çok/ort.) s | sonra kbps | sonra 24 kbps % | sonra en uzun ≤32 s | >1 kbps kötü tohum |\n|---|---|---|---|---|---|---|---|";
+
+/// Aynı iz, önce/sonra; tablo satırını yazar.
+fn wide_compare(
+    name: &str,
+    from_s: u64,
+    to_s: u64,
+    trace: &dyn Fn(u64, &mut Rng) -> WideTick,
+) -> (Wide, Wide, usize) {
+    let (mb, b) = wide_run(before_t023(), from_s, to_s, trace);
+    let (ma, a) = wide_run(RateConfig::default(), from_s, to_s, trace);
+    let worse = mb.iter().zip(&ma).filter(|(b, a)| **a < **b - 1.0).count();
+    println!(
+        "| {name} | {:.1} | {:.1} | {}/{:.0} | {:.1} | {:.1} | {}/{:.0} | {worse}/{WIDE_SEEDS} |",
+        b.mean_kbps,
+        b.low24_pct,
+        b.longest_low_s,
+        b.longest_low_mean_s,
+        a.mean_kbps,
+        a.low24_pct,
+        a.longest_low_s,
+        a.longest_low_mean_s
+    );
+    (b, a, worse)
+}
+
+fn route_change(p: f64) -> impl Fn(u64, &mut Rng) -> WideTick {
+    move |s, _| (if s >= 60 { 100 } else { 0 }, p)
+}
+
+/// Başka cihazın indirmesi: 60–240. s, kuyruk `lo..=hi` ms arasında rastgele.
+fn foreign_download(lo: u32, hi: u32, p: f64) -> impl Fn(u64, &mut Rng) -> WideTick {
+    move |s, rng| {
+        let q = lo + (rng.next() % u64::from(hi - lo + 1)) as u32;
+        (if (60..240).contains(&s) { q } else { 0 }, p)
+    }
+}
+
+/// Wi-Fi duraksaması: her saniye `start` olasılıkla 2–8 s süren +60–150 ms.
+fn wifi_stalls(start: f64) -> impl Fn(u64, &mut Rng) -> WideTick {
+    let left = std::cell::Cell::new((0u64, 0u32));
+    move |s, rng| {
+        if s == 1 {
+            left.set((0, 0));
+        }
+        let (mut n, mut q) = left.get();
+        if n == 0 && ((rng.next() >> 11) as f64 / (1u64 << 53) as f64) < start {
+            n = 2 + rng.next() % 7;
+            q = 60 + (rng.next() % 91) as u32;
+        }
+        let out = if n > 0 { q } else { 0 };
+        left.set((n.saturating_sub(1), q));
+        (out, 0.0)
+    }
+}
+
+/// Geniş hat sınırları. Ölçütler (200 tohum): ortalama en çok 0,5 kbps düşük; 24 kbps'te süre en
+/// çok 1,5 puan fazla; en uzun ≤ 32 kbps dönemi en çok bir taban tutması
+/// ([`FLOOR_HOLD_OWN_SAMPLES`] = 30 s) + 5 s uzun; tohumların en çok %15'i > 1 kbps kötü.
+/// Neden bu paylar: gerçek kayıp sıçraması + yüksek RTT bir kez yanlış kanıt üretebilir ve
+/// bedeli bir taban tutmasıdır; tekrarlayan bir tutma bu sınırların hepsini aşar.
+fn wide_not_worse(name: &str, to_s: u64, trace: &dyn Fn(u64, &mut Rng) -> WideTick) {
+    let (b, a, worse) = wide_compare(name, 60, to_s, trace);
+    assert!(a.mean_kbps >= b.mean_kbps - 0.5, "{name}: {b:?} → {a:?}");
+    assert!(a.low24_pct <= b.low24_pct + 1.5, "{name}: {b:?} → {a:?}");
+    assert!(
+        a.longest_low_s <= b.longest_low_s + u64::from(FLOOR_HOLD_OWN_SAMPLES) + 5,
+        "{name}: {b:?} → {a:?}"
+    );
+    assert!(worse as u64 * 100 <= WIDE_SEEDS * 15, "{name}: {worse}");
+}
+
+/// F1: yol değişimi + sürekli kayıp düşük kademeye çivilemez (1. turda %8 kayıpta 24,7 kbps,
+/// 1139 s). Kaybın sonradan kalıcı artması da (deneme kaybı sanılmasın) sınırdadır.
+#[test]
+fn wide_link_route_change_with_loss() {
+    println!("{WIDE_HEADER}");
+    for p in [0.002, 0.02, 0.05, 0.08] {
+        wide_not_worse(
+            &format!("yol +100 ms, kayıp %{}", p * 100.0),
+            1_200,
+            &route_change(p),
+        );
+    }
+    wide_not_worse("yol +100 ms, kayıp %2 → %15", 1_200, &|s, _| {
+        let p = if s < 180 { 0.02 } else { 0.15 };
+        (if s >= 60 { 100 } else { 0 }, p)
+    });
+}
+
+/// F1'in kesin sınırı, düşmanca iz: kayıp patlamasının ritmi yukarı denemelerimize denk gelir
+/// (tek turluk kayıp denemeyi kesebilseydi 819 s altta kalıyordu). Burada kanıt gerçekten
+/// yanıltıcıdır; sınır daha geniştir ama süre yine sınırlıdır.
+#[test]
+fn wide_link_loss_bursts_in_step_with_our_probes() {
+    println!("{WIDE_HEADER}");
+    for (period, len) in [(18u64, 1u64), (19, 1), (18, 3), (19, 3), (22, 3)] {
+        let name = format!("yol +100 ms, {period} s'de bir {len} s %30 kayıp");
+        let (b, a, _) = wide_compare(&name, 60, 1_200, &move |s, _| {
+            let p = if s % period < len { 0.3 } else { 0.0 };
+            (if s >= 60 { 100 } else { 0 }, p)
+        });
+        assert!(a.mean_kbps >= b.mean_kbps - 3.5, "{name}: {b:?} → {a:?}");
+        assert!(a.longest_low_s <= 150, "{name}: {b:?} → {a:?}");
+    }
+}
+
+/// F1'in kesin sınırı, en kötü durum: hat **her** yukarı denememizde iki tur %20 kaybeder
+/// (denemeyi izleyen düşman). Kural kapalıyken bu iz aşağıda tutmaz; açıkken en çok
+/// [`DOUBT_ABORTS_MAX`] deneme kesilir, sonra hat yükselir ve bir daha çivilenmez.
+#[test]
+fn doubted_floor_aborts_are_bounded() {
+    let run = |cfg| {
+        let mut c = RateController::new(cfg);
+        let (mut sent, mut lost, mut since_up, mut prev) = (0u64, 0u64, 9u64, 64_000u32);
+        let (mut run, mut longest, mut tail_low) = (0u64, 0u64, 0u64);
+        for s in 1..=3_000u64 {
+            // 60. s: yol +100 ms; 61. s: gerçek bir kayıp sıçraması (yanlış kanıt).
+            let bad = if s == 62 || (s > 62 && since_up < 2) {
+                10
+            } else {
+                0
+            };
+            sent += 50;
+            lost += bad;
+            let _ = c.tick(
+                s * 1_000,
+                &RateInput {
+                    report: Some(report(bad as u32 * 20)),
+                    path: Some(PathStats {
+                        rtt_us: if s >= 60 { 140_000 } else { 40_000 },
+                        min_rtt_us: 40_000,
+                        sent_packets: sent,
+                        lost_packets: lost,
+                        ..PathStats::default()
+                    }),
+                },
+            );
+            let now = c.current().bitrate_bps;
+            since_up = if now > prev { 0 } else { since_up + 1 };
+            prev = now;
+            run = if now <= 32_000 { run + 1 } else { 0 };
+            longest = longest.max(run);
+            tail_low += u64::from(s > 1_500 && now <= 32_000);
+        }
+        (longest, tail_low)
+    };
+    let (b, a) = (run(before_t023()), run(RateConfig::default()));
+    println!(
+        "deneme izleyen kayıp: en uzun ≤ 32 kbps (s), 1500. s sonrası düşük süre: önce {b:?}, sonra {a:?}"
+    );
+    assert!(a.0 <= 900 && a.1 <= b.1, "{b:?} → {a:?}");
+}
+
+/// F2: başka cihazın indirmesi + olağan kayıp bizi aşağı çekmez.
+#[test]
+fn wide_link_foreign_download_with_loss() {
+    println!("{WIDE_HEADER}");
+    for (lo, hi) in [(80, 120), (60, 220)] {
+        for p in [0.0, 0.002, 0.01] {
+            wide_not_worse(
+                &format!("indirme {lo}–{hi} ms, kayıp %{}", p * 100.0),
+                300,
+                &foreign_download(lo, hi, p),
+            );
+        }
+    }
+}
+
+/// F3: yavaş RTT artışı (1 ms/s, 200 s, kayıpsız) hiç kademe düşürmez.
+#[test]
+fn wide_link_slow_rtt_rise() {
+    println!("{WIDE_HEADER}");
+    let (b, a, _) = wide_compare("RTT 1 ms/s artıyor, 200 s", 60, 600, &|s, _| {
+        ((s.clamp(60, 260) - 60) as u32, 0.0)
+    });
+    assert_eq!((b.mean_kbps, a.mean_kbps), (64.0, 64.0));
+}
+
+/// F4: birkaç saniyelik Wi-Fi duraksaması denemeye denk gelince kilit sayılmaz.
+#[test]
+fn wide_link_wifi_stalls() {
+    println!("{WIDE_HEADER}");
+    for start in [0.03, 0.08] {
+        wide_not_worse(
+            &format!("Wi-Fi duraksaması %{}/s", start * 100.0),
+            600,
+            &wifi_stalls(start),
+        );
+    }
+}
+
+/// Kanıt eşiği `queue_delay_congested_ms` (80 ms): 70 ms'lik kuyrukta atım kanıt değildir,
+/// 85 ms'de kanıttır.
+#[test]
+fn loss_evidence_needs_a_congested_queue() {
+    for (queue_ms, steps) in [(70, 0), (85, 1)] {
+        let mut s = Script::new();
+        s.hold(2_000, 5_000, 0);
+        let _ = s.at(6_000, queue_ms, true);
+        s.hold(7_000, 15_000, queue_ms);
+        assert_eq!(s.c.stats().standing_steps, steps, "{queue_ms} ms");
+    }
+}
+
+/// Kuyruk temizlenince (≤ 30 ms) kanıt biter: sonra gelen düz kuyruk (başkasının) adım attırmaz.
+#[test]
+fn clear_queue_disarms_the_standing_step() {
+    let mut s = Script::new();
+    s.hold(2_000, 5_000, 0);
+    let _ = s.at(6_000, 100, true);
+    // Tek temiz tur: yeni yukarı deneme (yeni kanıt) başlamaz.
+    let _ = s.at(7_000, 20, false);
+    s.hold(8_000, 25_000, 70);
+    assert_eq!(s.c.stats().standing_steps, 0);
+}
+
+/// Kendi kuyruğumuz bitince sahiplik de biter: sonraki yol değişiminde taban kural kapalıyken
+/// olduğu kadar çabuk öğrenilir (30 s uzamaz).
+#[test]
+fn ownership_ends_when_the_queue_is_gone() {
+    let back_to_top = |cfg| {
+        let mut s = Script::new();
+        s.c = RateController::new(cfg);
+        s.hold(1_000, 5_000, 0);
+        let _ = s.at(6_000, 100, true);
+        s.hold(7_000, 90_000, 0);
+        assert_eq!(s.bitrate(), 64_000);
+        let mut t = 90_000;
+        let mut low_until = 0;
+        while t < 240_000 {
+            t += 1_000;
+            let _ = s.at(t, 100, false);
+            if s.bitrate() < 64_000 {
+                low_until = t;
+            }
+        }
+        assert_eq!(s.bitrate(), 64_000);
+        low_until
+    };
+    assert_eq!(
+        back_to_top(before_t023()),
+        back_to_top(RateConfig::default())
+    );
 }

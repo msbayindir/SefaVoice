@@ -47,11 +47,14 @@
 //! - **Kalıcı kuyruk → bir kademe daha (T023, T009-D3):** hat bir kademenin tel hızının hemen
 //!   altında/üstündeyse o kademede kuyruk ne büyür ne boşalır; yukarıdaki "öncekinden de yüksek"
 //!   koşulu bir daha adım attırmaz. Kuyruğun **bizim gönderimimizden** olduğuna kanıt varsa
-//!   (deneme yükseltti, kuyruk yüksekken yerel yol kaybı/atım) ve kuyruk (≥ [`RateConfig::standing_queue_ms`])
-//!   [`RateConfig::standing_hold_ms`] sonra hâlâ [`RateConfig::standing_drain_ms`] içinde
+//!   (deneme yükseltti, kuyruk yüksekken yerel kayıp sıçraması/atım) ve kuyruk (≥ [`RateConfig::standing_queue_ms`])
+//!   [`RateConfig::standing_hold_ms`] (kanıt yalnız denemeyse önce [`PROBE_EVIDENCE_HOLD_MS`]) sonra hâlâ [`RateConfig::standing_drain_ms`] içinde
 //!   boşalmayacak kadar yavaş düşüyorsa bir kademe inilir; her kanıt en çok bir adım verir. Yol
 //!   değişimi (RTT bir kez sıçrar, düz kalır, yerel kayıp yok) kanıt üretmez. Kendi kuyruğumuz
-//!   sürerken RTT tabanı pencereyle unutulmaz (sınırlı: [`FLOOR_HOLD_OWN_SAMPLES`]).
+//!   sürerken RTT tabanı pencereyle unutulmaz (sınırlı: [`FLOOR_HOLD_OWN_SAMPLES`]); sonra
+//!   unutulursa yukarı denemeler kayıp sıçramasına da bakar (sınırlı: [`DOUBT_ABORTS_MAX`]).
+//!   **Öncelik geniş hattındır:** kanıtsız, kayıpsız ve çok yavaş dolan kuyruk geniş hattaki RTT
+//!   kaymasından ayırt edilemez; o dar bantlar (ölçülen: 89,4–89,5 kbps) kilitli kalır.
 //! - **Asgari bekleme:** iki parametre değişikliği arasında ≥ [`RateConfig::min_dwell_ms`]
 //!   (1 s; T005-D6). Frame süresi hiç değiştirilmez (alıcı şerit geçişi tetiklenmez).
 //!
@@ -273,13 +276,29 @@ pub const RTT_WINDOW_SAMPLES: usize = 30;
 /// yanlış kanıtta (kayıplı geniş hatta yol değişimi) düşük kademede kalma süresi budur.
 pub const FLOOR_HOLD_OWN_SAMPLES: u32 = 30;
 
-/// T023: RTT penceresi sürekli yükselirken (yavaş dolan kuyruk, henüz kanıt yok) tabanın
-/// tutulduğu en çok örnek.
-pub const FLOOR_HOLD_RISING_SAMPLES: u32 = 180;
+/// T023: taban kendi kuyruğumuzken unutulursa **şüphelidir**: sonraki yukarı denemeler kayıp
+/// sıçramasıyla da kesilir. En çok bu kadar kesilir (≈ 16 s'de bir); sonra şüphe biter ve
+/// denetleyici T023 öncesi gibi davranır. Kesin sınır: denemelerimizle aynı ritimde kayıp veren
+/// geniş hat sonsuza dek altta tutulamaz. Bedeli: 49,6 kbps altındaki hat (hiçbir kademe
+/// sığmaz) ≈ 12 dakika sonra yeniden 32 kbps'te kilitlenir (model: kayıp T023 öncesi düzeyde).
+pub const DOUBT_ABORTS_MAX: u8 = 40;
 
-/// T023: RTT penceresinin ilk ve son üçte birlerinin en küçükleri bu kadar (µs) farklıysa
-/// pencere yükseliyor/düşüyor sayılır (yavaş dolan ya da boşalan kuyruk; ≈ 20 s'de 10 ms). Bir
-/// kerelik yol değişimi pencere dolunca düzdür, bu ölçüte girmez.
+/// T023: şüpheli tabanla yapılan denemenin ilk bu kadarında (ms) art arda iki turda kayıp
+/// sıçraması aranır; deneme bu süreyi atlatırsa şüphe biter. Dolu darboğaz her turda kaybeder.
+pub const FLOOR_DOUBT_PROBE_MS: u64 = 3_000;
+
+/// T023: yüksek kuyrukta yerel kayıp olağan düzeyinin bu kadar (binde; 50 pakette 4) üstüne
+/// sıçrarsa kuyruk bizimdir. 100: 65,9 kbps + 500 ms tampon gibi noktalar kilitlenir; 70: %8
+/// kayıplı geniş hatta yanlış kanıt sınırı aşar (ikisi de ölçüldü).
+pub const LOSS_SURGE_PERMILLE: u16 = 80;
+
+/// T023: kanıt yalnız kesilmiş bir yukarı denemeyse kuyruk en az bu kadar (ms) sürmelidir.
+/// Birkaç saniyelik Wi-Fi duraksaması denemeye denk gelince aynı kanıtı üretir; kilitli hat
+/// ise boşalmaz. Bir kez doğrulanınca (adım atıldı) `standing_hold_ms` yeter.
+pub const PROBE_EVIDENCE_HOLD_MS: u32 = 7_000;
+
+/// T023: RTT penceresinin son üçte birinin en küçüğü ilk üçte birinkinden bu kadar (µs) düşükse
+/// kendi kuyruğumuz boşalıyor sayılır (≈ 20 s'de 10 ms).
 pub const FLOOR_TREND_US: u32 = 10_000;
 
 /// T023: kuyruk gecikmesi bu değere (ms) inince taban yeniden görülmüş sayılır ve kendi
@@ -387,6 +406,13 @@ pub struct RateController {
     /// Tutma süresi dolduğu için bırakılan eski taban (µs): yeni taban kendi kuyruğumuz olabilir.
     /// İlk yukarı deneme yerel yolda ağır kayıp üretirse eski taban geri alınır.
     doubted_floor_us: Option<u32>,
+    /// Şüphe sürerken kayıp sıçramasıyla kesilen ardışık deneme sayısı ([`DOUBT_ABORTS_MAX`]).
+    doubt_aborts: u8,
+    /// Süren denemenin önceki turunda kayıp sıçradı.
+    probe_lossy: bool,
+    /// Deneme **dışındaki** yerel kaybın süzgeci (binde × 1000): deneme bunun üstüne
+    /// sıçrıyorsa kayıp bizim denememizdendir. Hattın kaybı kalıcı artarsa bu da artar.
+    path_loss_base_milli: u64,
     /// Bu aralıkta yerel yolun (QUIC) bildirdiği kayıp (binde). Karşının raporu kullanılmaz: yol
     /// değişiminde geç kalan paketler orada kayıp görünür.
     path_loss_permille: u16,
@@ -394,6 +420,11 @@ pub struct RateController {
     own_queue: bool,
     /// Kalıcı kuyruk adımı atılabilir: her yeni kanıt en çok bir adım verir.
     standing_armed: bool,
+    /// Kanıtın istediği kuyruk süresi (ms).
+    standing_need_ms: u32,
+    /// Bu hatta kalıcı kuyruk adımı atıldı: kesilen deneme artık kısa bekleme ister. Başarılı
+    /// yukarı deneme siler.
+    lock_confirmed: bool,
     /// Son kademe değişikliğinden sonraki ilk yüksek örnek (ms, kuyruk ms).
     standing_ref: Option<(u64, u32)>,
     stats: RateStats,
@@ -431,9 +462,14 @@ impl RateController {
             rtt_floor_us: 0,
             floor_held: 0,
             doubted_floor_us: None,
+            doubt_aborts: 0,
+            probe_lossy: false,
+            path_loss_base_milli: 0,
             path_loss_permille: 0,
             own_queue: false,
             standing_armed: false,
+            standing_need_ms: 0,
+            lock_confirmed: false,
             standing_ref: None,
             stats: RateStats::default(),
         }
@@ -528,7 +564,7 @@ impl RateController {
     }
 
     /// RTT'yi pencereye ekler; kuyruk gecikmesi = RTT − taban (ms). Taban penceredeki en
-    /// küçüktür; pencere en küçüğü yükselirken T023 tutma kuralı uygulanır ([`Self::floor_hold`]).
+    /// küçüktür; kuyruk bizimken T023 tutma kuralı uygulanır ([`Self::floor_hold`]).
     fn windowed_queue_ms(&mut self, rtt_us: u32) -> Option<u32> {
         if rtt_us == 0 {
             return None;
@@ -544,12 +580,10 @@ impl RateController {
             .filter(|&r| r > 0)
             .min()
             .unwrap_or(rtt_us);
-        // Şüphe, eski tabana yeniden yaklaşılınca kalkar.
-        let near_old = FLOOR_REGAINED_MS.saturating_mul(1_000);
-        if self
-            .doubted_floor_us
-            .is_some_and(|old| window_min <= old.saturating_add(near_old))
-        {
+        // Eski tabana yeniden yaklaşılınca şüphe biter.
+        let reached =
+            |old: u32| window_min <= old.saturating_add(FLOOR_REGAINED_MS.saturating_mul(1_000));
+        if self.doubted_floor_us.is_some_and(reached) {
             self.doubted_floor_us = None;
         }
         if window_min <= self.rtt_floor_us || self.rtt_floor_us == 0 {
@@ -562,8 +596,9 @@ impl RateController {
                     self.floor_held = self.floor_held.saturating_add(1);
                 }
                 hold => {
-                    if hold != FloorHold::Release && self.own_queue {
+                    if hold != FloorHold::Release {
                         self.doubted_floor_us = Some(self.rtt_floor_us);
+                        self.doubt_aborts = 0;
                     }
                     self.rtt_floor_us = window_min;
                     self.floor_held = 0;
@@ -575,8 +610,8 @@ impl RateController {
 
     /// T023: pencere eski tabanı unutacakken taban tutulsun mu? Kendi kalıcı kuyruğumuz 30 s
     /// sonra taban sayılırsa kuyruk 0 ("temiz") görünür ve kademe çıkar; bu yüzden kuyruğu biz
-    /// yaratıyorsak ([`FLOOR_HOLD_OWN_SAMPLES`]) ya da pencere hâlâ yükseliyorsa
-    /// ([`FLOOR_HOLD_RISING_SAMPLES`]) tutulur; kendi kuyruğumuz yavaşça boşalıyorsa süre işlemez.
+    /// yaratıyorsak ([`FLOOR_HOLD_OWN_SAMPLES`]) tutulur; kendi kuyruğumuz yavaşça boşalıyorsa
+    /// süre işlemez. Kanıtsız yavaş yükselme tutulmaz (geniş hatta RTT kayması kuyruk değildir).
     fn floor_hold(&self) -> FloorHold {
         if self.cfg.standing_hold_ms == 0 {
             return FloorHold::Release;
@@ -595,12 +630,9 @@ impl RateController {
         };
         let (oldest, newest) = (min_of(0), min_of(RTT_WINDOW_SAMPLES - THIRD));
         let known = oldest > 0 && newest > 0;
-        let rising = known && newest >= oldest.saturating_add(FLOOR_TREND_US);
         let falling = known && oldest >= newest.saturating_add(FLOOR_TREND_US);
         if self.own_queue && falling {
             FloorHold::Free
-        } else if rising {
-            FloorHold::UpTo(FLOOR_HOLD_RISING_SAMPLES)
         } else if self.own_queue {
             FloorHold::UpTo(FLOOR_HOLD_OWN_SAMPLES)
         } else {
@@ -612,16 +644,23 @@ impl RateController {
     /// örneğini günceller. `probe_abort`: kuyruk kendi yukarı denememizle yükseldi.
     ///
     /// 1. **Kuyruk bizim mi:** gönderimimizi artırınca yükseldi (deneme kesildi) ya da kuyruk
-    ///    yüksekken yerel yol paket kaybetti/atım oldu. Salt büyüme kanıt sayılmaz: hattı
+    ///    yüksekken yerel kayıp olağan düzeyinin çok üstüne sıçradı (`loss_surge`) ya da atım
+    ///    oldu. Tek tük kayıp kanıt sayılmaz (geniş hattın olağan kaybı). Salt büyüme de: hattı
     ///    dolduran başka trafik de büyütür (ölçüldü: kaliteyi gereksiz düşürüyordu). Yol
     ///    değişiminde RTT bir kez sıçrar, sonra düz kalır ve kayıp olmaz: kural çalışmaz.
-    /// 2. **Düşmüyor mu:** son kademe değişikliğinden sonra `standing_hold_ms` geçti ve bugünkü
-    ///    boşalma hızıyla kuyruk `standing_drain_ms` içinde bitmeyecek (`standing_queue_ms`
+    /// 2. **Düşmüyor mu:** son kademe değişikliğinden sonra `standing_hold_ms` (kanıt yalnız
+    ///    kesilmiş denemeyse [`PROBE_EVIDENCE_HOLD_MS`]) geçti ve bugünkü boşalma hızıyla kuyruk `standing_drain_ms` içinde bitmeyecek (`standing_queue_ms`
     ///    altı önemsenmez).
     ///
     /// Her kanıt en çok bir adım verir: kademeler arası tel hızı farkı (≥ 8 kbps) kilitli hattı
     /// tek adımda ≥ %10 boşa çıkarır; adım işe yaramadıysa kuyruk bizim değildir.
-    fn standing_queue(&mut self, now_ms: u64, s: &Sample, probe_abort: bool) -> bool {
+    fn standing_queue(
+        &mut self,
+        now_ms: u64,
+        s: &Sample,
+        probe_abort: bool,
+        loss_surge: bool,
+    ) -> bool {
         let cfg = self.cfg;
         let Some(q) = s.queue_delay_ms.filter(|_| cfg.standing_hold_ms > 0) else {
             return false;
@@ -631,11 +670,22 @@ impl RateController {
             if q <= FLOOR_REGAINED_MS {
                 self.own_queue = false;
             }
-        } else if probe_abort
-            || (q >= cfg.queue_delay_congested_ms && (self.path_loss_permille > 0 || s.drops))
-        {
-            self.own_queue = true;
-            self.standing_armed = true;
+        } else {
+            let lossy = q >= cfg.queue_delay_congested_ms && (loss_surge || s.drops);
+            if lossy || probe_abort {
+                let need = if lossy || self.lock_confirmed {
+                    cfg.standing_hold_ms
+                } else {
+                    cfg.standing_hold_ms.max(PROBE_EVIDENCE_HOLD_MS)
+                };
+                self.standing_need_ms = if self.standing_armed {
+                    self.standing_need_ms.min(need)
+                } else {
+                    need
+                };
+                self.own_queue = true;
+                self.standing_armed = true;
+            }
         }
         if q < cfg.standing_queue_ms {
             self.standing_ref = None;
@@ -653,12 +703,18 @@ impl RateController {
         let drained = u64::from(from.saturating_sub(q));
         let too_slow = u64::from(q).saturating_mul(elapsed)
             > drained.saturating_mul(u64::from(cfg.standing_drain_ms));
-        self.standing_armed && elapsed >= u64::from(cfg.standing_hold_ms) && too_slow
+        self.standing_armed && elapsed >= u64::from(self.standing_need_ms) && too_slow
     }
 
     fn decide(&mut self, now_ms: u64, s: &Sample) {
         let cfg = self.cfg;
         self.last_loss = s.loss_permille;
+        // T023: yerel kayıp, bu turdan **önceki** süzülmüş kaybın belirgin üstüne sıçradı mı.
+        // Hattın olağan kaybı (tek tük paket, sürekli %8) sıçrama değildir.
+        let loss_surge = self.path_loss_permille
+            >= self
+                .filtered_loss_permille()
+                .saturating_add(LOSS_SURGE_PERMILLE);
         // Süzgeç (binde × 1000).
         let a = u64::from(cfg.loss_ewma_percent);
         let x = u64::from(s.loss_permille).saturating_mul(1_000);
@@ -685,6 +741,7 @@ impl RateController {
             {
                 self.fail_streak_since = None;
                 self.failed_probe_bps = None;
+                self.lock_confirmed = false;
                 self.up_hold_ms = (self.up_hold_ms / 2).max(cfg.up_hold_ms);
                 self.stats.probe_successes = self.stats.probe_successes.saturating_add(1);
             }
@@ -766,24 +823,44 @@ impl RateController {
         };
         // Yoklama bedeli: deneme sürerken kuyruk denemeden önceki düzeyin belirgin üstüne
         // çıktıysa deneme ilk örnekte kesilir (iki ardışık yüksek örnek beklenmez).
-        // T023: şüpheli tabanla (kuyruk 0 görünür) yapılan denemede yerel yol ağır kayıp
-        // veriyorsa taban aslında kendi kuyruğumuzdu: eski taban geri alınır, deneme kesilir.
-        let restored = self.doubted_floor_us.filter(|_| {
-            self.probe_at.is_some() && self.path_loss_permille >= cfg.fec_on_instant_permille
-        });
-        if let Some(floor) = restored {
-            self.rtt_floor_us = floor;
-            self.floor_held = 0;
+        // T023: taban kendi kuyruğumuzken unutulduysa (şüphe) kuyruk 0 görünür ve dolu hat
+        // yalnız kayıpla anlaşılır: denemeyle birlikte **ardışık iki turda** sıçrayan kayıp
+        // denemeyi keser (tek tur yetmez: ritmi denemelerimize denk gelen kısa kayıp patlaması
+        // geniş hattı 819 s altta tuttu, ölçüldü). Eski taban geri **alınmaz**: geniş hatta
+        // yanlış alarm yalnız bir denemeye mal olur.
+        let base = u16::try_from(self.path_loss_base_milli / 1_000).unwrap_or(u16::MAX);
+        let probe_loss =
+            self.path_loss_permille >= base.saturating_add(cfg.fec_on_instant_permille);
+        // Son kademe adımı yukarıysa zamanı. `probe_at` kullanılmaz: eski kayıp kuralı
+        // (süzülmüş ≥ %15) onu ikinci turdan önce siler.
+        let up_at = self
+            .last_up_at
+            .filter(|&t| self.last_down_at.is_none_or(|d| d < t));
+        let probing = up_at.is_some_and(|t| now_ms.saturating_sub(t) <= FLOOR_DOUBT_PROBE_MS);
+        let doubt_abort =
+            self.doubted_floor_us.is_some() && probing && probe_loss && self.probe_lossy;
+        if doubt_abort {
+            self.doubt_aborts = self.doubt_aborts.saturating_add(1);
+        }
+        // Deneme süreyi atlattı ya da kesin sınır doldu: şüphe biter.
+        if self.doubt_aborts >= DOUBT_ABORTS_MAX || (up_at.is_some() && !probing) {
             self.doubted_floor_us = None;
         }
-        let probe_abort = self.probe_at.is_some()
-            && (restored.is_some()
-                || s.queue_delay_ms.is_some_and(|q| {
+        self.probe_lossy = probing && probe_loss && !doubt_abort;
+        if !probing {
+            let a = u64::from(cfg.loss_ewma_percent);
+            let x = u64::from(self.path_loss_permille).saturating_mul(1_000);
+            self.path_loss_base_milli =
+                (self.path_loss_base_milli.saturating_mul(100 - a) + x * a) / 100;
+        }
+        let probe_abort = doubt_abort
+            || (self.probe_at.is_some()
+                && s.queue_delay_ms.is_some_and(|q| {
                     q >= self
                         .probe_base_queue_ms
                         .saturating_add(cfg.probe_abort_queue_ms)
                 }));
-        let standing = self.standing_queue(now_ms, s, probe_abort);
+        let standing = self.standing_queue(now_ms, s, probe_abort, loss_surge);
         let fast_queue = self.congested_streak >= 2 || probe_abort;
         let queue_congested = fast_queue || standing;
         let loss_congested = filtered >= cfg.congestion_loss_permille;
@@ -832,6 +909,7 @@ impl RateController {
                 self.rung = self.rung.saturating_add(1);
                 if standing {
                     self.standing_armed = false;
+                    self.lock_confirmed = true;
                     self.stats.standing_steps = self.stats.standing_steps.saturating_add(1);
                 }
                 self.last_down_at = Some(now_ms);
