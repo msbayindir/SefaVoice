@@ -31,7 +31,7 @@ use sv_dsp::chain::{DspConfig, DspControl, build_rx_chain, build_tx_chain};
 use sv_engine::adapt::AdaptSettings;
 use sv_engine::controller::MediaConfirmWatch;
 use sv_engine::events::{
-    HotkeyStatus, MediaToggle, PttForwarder, may_hide_window, must_reveal_window,
+    GateSend, HotkeyStatus, MediaToggle, PttForwarder, may_hide_window, must_reveal_window,
 };
 use sv_engine::meter::{LevelMeter, NsWatch, attach_rx_meter, attach_tx_meter, watch_ns};
 use sv_engine::mic_test::{MicTest, MicTestConfig, MicTestPhase};
@@ -507,10 +507,10 @@ impl SefaApp {
     }
 
     /// T022: let go of the microphone gate (focus lost, hidden, minimised, screen gone).
-    /// Returns `true` if a refused release is still pending.
-    fn talk_release(&mut self) -> bool {
+    /// Returns when to try again if the release was refused and can still succeed.
+    fn talk_release(&mut self) -> Option<Duration> {
         self.talk_edge(false);
-        self.talk.is_on()
+        self.talk.release_retry(Instant::now())
     }
 
     fn talk_edge(&mut self, wanted: bool) {
@@ -519,8 +519,21 @@ impl SefaApp {
             return;
         };
         if let Some(v) = self.talk.update(wanted) {
-            let ok = h.command(SessionCommand::SetProvisionalTalk(v));
-            self.talk.sent(v, ok, Instant::now());
+            let outcome = if h.command(SessionCommand::SetProvisionalTalk(v)) {
+                GateSend::Accepted
+            } else if v {
+                // A refused press is not retried, whatever the reason.
+                GateSend::Full
+            } else {
+                // `command` does not say why. The global key's release does, and it can only
+                // close (the engine ignores that key while provisional). If there was room for
+                // it by now, our release still has to be sent: `Full`.
+                match h.try_set_ptt_gate(false) {
+                    GateSend::Closed => GateSend::Closed,
+                    GateSend::Accepted | GateSend::Full => GateSend::Full,
+                }
+            };
+            self.talk.sent(v, outcome, Instant::now());
         }
     }
 
@@ -533,8 +546,10 @@ impl SefaApp {
         }
         let (focused, minimized) =
             ctx.input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
-        if (self.hidden || !focused || minimized) && self.talk_release() {
-            ctx.request_repaint_after(Duration::from_millis(10));
+        if (self.hidden || !focused || minimized)
+            && let Some(d) = self.talk_release()
+        {
+            ctx.request_repaint_after(d);
         }
     }
 
@@ -581,8 +596,8 @@ impl SefaApp {
             // self-listen playback) now.
             self.enforce_mic_test();
             // T022: a hidden window does not hold the microphone open.
-            if self.talk_release() {
-                ctx.request_repaint_after(Duration::from_millis(10));
+            if let Some(d) = self.talk_release() {
+                ctx.request_repaint_after(d);
             }
         }
     }
@@ -682,8 +697,8 @@ impl SefaApp {
             // T012E-D4: `close_to_tray` runs after `mic_test_logic` in this pass.
             self.enforce_mic_test();
             // T022: a hidden window does not hold the microphone open.
-            if self.talk_release() {
-                ctx.request_repaint_after(Duration::from_millis(10));
+            if let Some(d) = self.talk_release() {
+                ctx.request_repaint_after(d);
             }
         }
     }
@@ -1798,8 +1813,10 @@ impl eframe::App for SefaApp {
         self.talk_drawn = false;
         ui::draw(self, ui);
         // T022: the button was not drawn in this pass (another page or screen): let go.
-        if !self.talk_drawn && self.talk_release() {
-            ui.ctx().request_repaint_after(Duration::from_millis(10));
+        if !self.talk_drawn
+            && let Some(d) = self.talk_release()
+        {
+            ui.ctx().request_repaint_after(d);
         }
         let now = Instant::now();
         let focused = ui.ctx().input(|i| i.focused);
