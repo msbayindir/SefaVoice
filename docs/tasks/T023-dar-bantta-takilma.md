@@ -23,6 +23,12 @@ Hat sınırı bir bit hızı basamağının tel hızının hemen altındaysa den
 5. Temiz hatta 10 dk benzetim: en üst basamaktan hiç inmez. Mevcut `adapt_controller` testlerinin hepsi geçer; değiştirilen her mevcut beklenti raporda gerekçelendirilir.
 6. Gerçek Opus'lu matris benzetimi önce/sonra tablosu (aynı tohum): hiçbir hücrede kayıp ya da kuyruk kötüleşmez; kötüleşen varsa raporda açıkça yazılır.
 
+## Entegratör kararları (2026-12-23, uygulama raporundan sonra)
+- **Kriter 2:** 49,6 kbps'in altında hiçbir basamak hatta sığmaz (en düşük basamağın tel hızı 49,6 kbps); orada kuyruk hedefi fiziksel olarak karşılanamaz. Kabul ölçütü: 50,0–95 kbps'te ortalama kuyruk ≤ 60 ms ve kayıp ≤ %3; 49,7–49,9'da ≤ 120 ms; altında denetleyici en düşük basamakta kalır ve kayıp kaçınılmaz en aza yakındır.
+- **Kriter 3:** eski kilit bantlarında uzun (≥ 60 sn) darboğazdan sonra toparlanma yavaşlayabilir (eski kod takılı kaldığı için başarısız deneme saymıyordu); T009'da kabul edilen sınırlar (kısa sonrası ≤ 5 sn, uzun sonrası ≤ 19 sn) mevcut testlerde korunur. Kabul.
+- **Kriter 4 gevşetildi:** "dakikada ≤ 2" ölçütü, T009'da kabul edilen yukarı deneme aralığıyla (≥ 16 sn) çelişiyor; kilitli olmayan hatlarda bu değişiklikten önce de dakikada 4–8 değişim vardı. Yeni ölçüt: **dakikada ≤ 8** ve temiz hatta **0**. Yukarı denemenin yeniden tasarımı bu görevin dışında.
+- **Kriter 6:** 90 hücrenin 5'inde kuyruk 1–2 ms artıyor, kayıp hiçbir hücrede artmıyor; kabul (gürültü düzeyinde; denetçi doğrular).
+
 ## Elle test (T023-GC — ÇALIŞTIRILMADI)
 Telefon internet paylaşımı gibi dar bir hatta 10 dk görüşme: ses gecikmesi zamanla büyümüyor, oyun pingi ilk dakikadaki düzeyde kalıyor.
 
