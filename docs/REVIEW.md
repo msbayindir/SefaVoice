@@ -1192,6 +1192,24 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 
 **Hafif yol `c8f3808` (T022-D3/D6/D7) için aynı denetçi: ACCEPT.** Mikrofonu açamaz, kapıyı açık bırakamaz, bırakma denemesinden erken vazgeçmez. İki düşük not (kuyruk dolu + tam zamanlamada genel bas-konuş tuşunun bir kez bırakılmış sayılması; kapalı tarafa düşer) — **ertelendi**.
 
+## T024 — IPv6 desteği (isteğe bağlı ikinci soket)
+
+**Uygulama:** aşama 0–B `d129f09` (birleştirme `4abf82d`), aşama C birleştirme `63f85c5`. `socket2` yalnız kenar olarak eklendi (iki kilit dosyasında tek satır; yeni paket yok). Ayar anahtarı `v6_enabled` (ayar dosyasında "ip" alt dizisini yasaklayan mevcut `sv-platform` testi yüzünden). Gerçek Windows ekran görüntüsünde (koşu 51300110063) yeni anahtar entegratörce görüldü: tasarıma uygun, adres yok.
+
+**Denetim 1 (bağımsız denetçi, `63f85c5`): FIX_REQUIRED (küçük).** Kritik/yüksek yok. Ayar kapalıyken IPv6 soketi hiç denenmiyor; IPv4 başlangıcı, port ve STUN aynı; IPv6 bağlanma hatası IPv4'ü bozamıyor. İki kabul döngüsü aynı kapıyı, bütçeleri ve güveni paylaşıyor; davet iki sokette birlikte tek kullanımlık. IPv6 adresi yazdıran yol bulunmadı; kanarya testleri anlamlı. `cargo deny` temiz. Linux: fmt, clippy, Windows çapraz clippy temiz; test 1169/0 ×2. 23 mutanttan 20'si yakalandı. **Gerçek soketli iki IPv6 testi CI'da Windows'ta ve macOS'ta KOŞTU ve geçti** (koşu 51288145826; Windows ayrıca 51300088368) — yalnız döngü (loopback) adresinde; bu kapsayıcıda IPv6 olmadığı için burada atlandı.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T024-O1 | ORTA | Genel IPv6 adresi taşıyan kod için "yalnız ev içi adres var / bağlanılamaz" yazıları çıkıyor (entegratörün 2 no'lu kararının sonucu); ayar kapalıyken eşin kodu için de yazı değişiyor | Düzeltilecek (ek tur): eski kural geri; yalnız kendi kodumuz için ayrı, doğru bir not |
+| T024-O2 | ORTA | Elle IPv6 girişi sokete değil kayıtlı ayara bakıyor: soket açılamamışken ya da yeniden başlatılmamışken kimsenin dinlemediği adres koda giriyor | Düzeltilecek (ek tur) |
+| T024-D1 | DÜŞÜK | Windows CI (63f85c5): `pipeline_quic::ptt_preroll_reaches_peer_without_sequence_gaps` düştü (zamanlamaya bağlı IPv4 döngü testi; yerelde 2 tam koşu + 3/3 tek başına geçti); nedeni kanıtlanmadı | Yeşil koşu şart; yinelerse ayrı inceleme |
+| T024-D2 | DÜŞÜK | İki test boşluğu (belirli IPv4 arayüzüne bağlıyken IPv6 soketi açılmaması; ayrılmış yer kırpması) | Düzeltilecek (ek tur) |
+| T024-D3 | DÜŞÜK | quinn'in kendi `max_incoming` ve tampon sınırları uç nokta başına: iki soketle iki katı (16 → 32 gelen, 64 → 128 KiB); yine sınırlı | Belgelendi (SECURITY) |
+| T024-D4 | DÜŞÜK | Sınırlar /64 başına; ev kullanıcısı çoğu zaman /56–/48 denetler, yani tek saldırgan birçok önek gibi görünüp bekleyen yuvaları doldurabilir (genel 10/sn kova ve çıkarma sürer); hazır bekle açıkken port NAT'sız bir adreste sürekli dinler | Belgelendi (SECURITY, artık risk) |
+| T024-D5 | DÜŞÜK | İki test bir portu bırakıp yeniden bağlıyor; koşut test araya girebilir (görülmedi) | **Ertelendi** |
+
+**ÇALIŞTIRILMADI / DOĞRULANMADI:** gerçek IPv6 internet yolu, modem ve Windows güvenlik duvarı davranışı, geçici adres değişimi, eski sürümle uyum (T024-GC); anahtar açıkken arayüz.
+
 ## Faz 1 doğrulama koşuları (2026-12-21; bağımsız doğrulayıcı, `4296919`; **hepsi benzetim** — Linux kapsayıcı, sahte ses cihazı, gerçek ağ ve gerçek ses kartı yok)
 
 **Gecikme aracı (`call --local --latency`):** A'nın gönderdiği sesi 1 ms'lik tıkla değiştirir ve A'nın yakalama girişinde geri dönüşünü arar; yalnız `--local` ile çalışır; ağ dahil değildir; DSP zinciri dahildir. Sahte cihaz + 30 ms sahte kablo (±10 ms belirsizlik), 20 sn, 3'er koşu: DSP yok p50 137,0 ms → hat ≈ 107 ms; `--ns light` 143,8–143,9 → ≈ 114 ms; `--ns strong` 153,8 → ≈ 124 ms; `--ns light --adapt` 134,6–151,4 (koşular arası ≈ 17 ms). Aşama aşama döküm kuramsaldır (çerçeve 20 + jitter 40 + çıkış halkası 20 + iki cihaz periyodu ≈ 20 + Opus birkaç ms). `call.exe` yalnız `sefavoice-dev-windows-x64` çıktısındadır; taşınabilir kullanıcı paketinde yoktur. Gerçek cihazda ÇALIŞTIRILMADI.
