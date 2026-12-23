@@ -1160,6 +1160,22 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 
 **ÇALIŞTIRILMADI / DOĞRULANMADI:** gerçek cihazda elle test T022-GC; gerçek Windows ve macOS'ta odak kaybının bırakmayı anında tetiklediği; düğmenin ekrandaki görünümü ve boyutu; gerçek donanımda karşı tarafın hiçbir şey duymadığı.
 
+## T023 — Dar bantta düşük kademede takılma (T009-D3)
+
+**Uygulama:** `32057ee` (birleştirme `9483e09`, taban `023ee93`). Yalnız `sv-engine/src/adapt.rs` ve iki test dosyası. Kural: kuyruk bizimse (kendi yukarı denememiz ya da yerel yol kaybıyla kanıtlı), ≥ 60 ms ise ve boşalmıyorsa bir basamak daha in; RTT tabanı kendi kuyruğumuzu "taban" diye öğrenmesin diye tutulur. Benzetimde (soyut model, hepsi benzetim) kilit bantları çözüldü: 65,0 kbps'te kuyruk 250 → 9 ms; 57,1'de kayıp %12,7 → %0,03. Kabul kriterlerindeki gevşetmeler görev dosyasında ("Entegratör kararları").
+
+**Denetim 1 (bağımsız denetçi, `9483e09`): FIX_REQUIRED.** Yöntem: eski ve yeni denetleyici aynı ikilide, **geniş** hatların sentetik açık döngü izlerinde (RTT ve kayıp bit hızımıza tepki vermez), senaryo başına 200 tohum; gerçek ağ ölçümü değildir. Kuyruksuz kararlı hatta kararlar eskisiyle aynı. Gerçek zaman kuralları tamam (denetleyici oturum iş parçacığında, saniyede bir; sabit 30'luk dizi; panik yok). Linux: fmt, clippy temiz; test koşu 1 denetçinin kendi yükü altında 3 `sv-tools` testi düştü (tek başına 5/5 geçti), koşu 2 1131/0. 15 mutanttan 12'si yakalandı.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T023-Y1 | YÜKSEK | Eski RTT tabanı tekrar tekrar geri yüklenebiliyor: yol değişimi (+100 ms) + %8 rastgele kayıpta geniş hat sürenin %93'ünde 24 kbps'te kalıyor (eski: %2); %5'te 503 sn | Düzeltilecek (ek tur) |
+| T023-O1 | ORTA | Tek kayıp paket "kuyruk bizim" kanıtı sayılıyor: %0,2 kayıpta yol değişimi ya da başka cihazın indirmesi sırasında kalite eskisinden düşük (190/200 tohum) | Düzeltilecek (ek tur) |
+| T023-O2 | ORTA | Kayıpsız, yavaş yükselen RTT (1 ms/sn, 200 sn) kanıt olmadan bit hızını düşürüyor (ortalama 64 → 57,3 kbps) | Düzeltilecek (ek tur); kural: iyi hat eskisinden kötü olmayacak, gerekirse ilgili kilit bandı kilitli bırakılır |
+| T023-D1 | DÜŞÜK | Uzun Wi-Fi takılmalarında biraz kötüleşme (54,5 → 51,3 kbps; T009-D1'e ek) | Ek turdan sonra yeniden ölçülecek |
+| T023-D2 | DÜŞÜK | Üç mutant yaşadı (kanıtın temizlenmesi, kuyruk boşalınca kurulumun bozulması, 80 ms eşiği) | Ek turda test eklenecek |
+
+**Hafif yol `c8f3808` (T022-D3/D6/D7) için aynı denetçi: ACCEPT.** Mikrofonu açamaz, kapıyı açık bırakamaz, bırakma denemesinden erken vazgeçmez. İki düşük not (kuyruk dolu + tam zamanlamada genel bas-konuş tuşunun bir kez bırakılmış sayılması; kapalı tarafa düşer) — **ertelendi**.
+
 ## Faz 1 doğrulama koşuları (2026-12-21; bağımsız doğrulayıcı, `4296919`; **hepsi benzetim** — Linux kapsayıcı, sahte ses cihazı, gerçek ağ ve gerçek ses kartı yok)
 
 **Gecikme aracı (`call --local --latency`):** A'nın gönderdiği sesi 1 ms'lik tıkla değiştirir ve A'nın yakalama girişinde geri dönüşünü arar; yalnız `--local` ile çalışır; ağ dahil değildir; DSP zinciri dahildir. Sahte cihaz + 30 ms sahte kablo (±10 ms belirsizlik), 20 sn, 3'er koşu: DSP yok p50 137,0 ms → hat ≈ 107 ms; `--ns light` 143,8–143,9 → ≈ 114 ms; `--ns strong` 153,8 → ≈ 124 ms; `--ns light --adapt` 134,6–151,4 (koşular arası ≈ 17 ms). Aşama aşama döküm kuramsaldır (çerçeve 20 + jitter 40 + çıkış halkası 20 + iki cihaz periyodu ≈ 20 + Opus birkaç ms). `call.exe` yalnız `sefavoice-dev-windows-x64` çıktısındadır; taşınabilir kullanıcı paketinde yoktur. Gerçek cihazda ÇALIŞTIRILMADI.
