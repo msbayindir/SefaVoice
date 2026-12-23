@@ -21,7 +21,8 @@ use sv_core::net::datagram::{AudioFlags, AudioPacket, ReceiverReport};
 use sv_core::net::transport::PathStats;
 use sv_core::pipeline::{CodecProfile, EncoderParams, FrameDuration};
 use sv_engine::adapt::{
-    AdaptSettings, AppliedObservation, MAX_PARAM_RESENDS, RESEND_AFTER_MISMATCHED_EVALS,
+    AdaptSettings, AppliedObservation, FLOOR_HOLD_OWN_SAMPLES, FLOOR_HOLD_RISING_SAMPLES,
+    FLOOR_REGAINED_MS, FLOOR_TREND_US, MAX_PARAM_RESENDS, RESEND_AFTER_MISMATCHED_EVALS,
     RateConfig, RateController, RateInput, ReportFreshness, ResendGate,
 };
 use sv_engine::controller::Controller;
@@ -140,15 +141,38 @@ struct Bottleneck {
     tail_loss_pct: f64,
     /// 60. saniyeden sonra kuyruğun ≥ 100 ms olduğu süre (%).
     tail_queued_pct: f64,
+    /// Her 100 ms'lik adım: (ms, kuyruk ms, atılan paket). T023 ölçümleri için.
+    trace: Vec<(u64, f64, u64)>,
 }
 
 fn bottleneck_sim(
     end_ms: u64,
     cap_kbps: impl Fn(u64) -> f64,
+    next_tick: impl FnMut() -> u64,
+) -> Bottleneck {
+    bottleneck_sim_with(
+        RateConfig::default(),
+        MODEL_QUEUE_LIMIT_MS,
+        end_ms,
+        cap_kbps,
+        next_tick,
+    )
+}
+
+/// Modeldeki darboğaz tamponu (ms): üstü atılır.
+const MODEL_QUEUE_LIMIT_MS: f64 = 250.0;
+
+/// [`bottleneck_sim`], ayar ve tampon derinliği seçilebilir.
+fn bottleneck_sim_with(
+    cfg: RateConfig,
+    queue_limit_ms: f64,
+    end_ms: u64,
+    cap_kbps: impl Fn(u64) -> f64,
     mut next_tick: impl FnMut() -> u64,
 ) -> Bottleneck {
     const STEP_MS: u64 = 100;
-    let mut c = RateController::new(RateConfig::default());
+    let mut c = RateController::new(cfg);
+    let mut trace = Vec::new();
     let mut queue_ms = 0.0f64;
     let (mut sent, mut lost) = (0u64, 0u64);
     let mut lost_frac = 0.0f64;
@@ -165,12 +189,13 @@ fn bottleneck_sim(
         // 100 ms'de 5 paket; 250 ms'yi aşan kuyruk paket olarak atılır (paket iletim süresi
         // 20 ms · tel / kapasite).
         let mut lost_now = 0u64;
-        if queue_ms > 250.0 {
-            lost_frac += (queue_ms - 250.0) * cap / (wire * 20.0);
-            queue_ms = 250.0;
+        if queue_ms > queue_limit_ms {
+            lost_frac += (queue_ms - queue_limit_ms) * cap / (wire * 20.0);
+            queue_ms = queue_limit_ms;
             lost_now = (lost_frac.floor() as u64).min(5);
             lost_frac -= lost_frac.floor();
         }
+        trace.push((now, queue_ms, lost_now));
         sent += 5;
         lost += lost_now;
         tick_sent += 5;
@@ -213,6 +238,7 @@ fn bottleneck_sim(
         log,
         tail_loss_pct: 100.0 * tail_lost as f64 / tail_sent.max(1) as f64,
         tail_queued_pct: 100.0 * tail_queued as f64 / tail_steps.max(1) as f64,
+        trace,
     }
 }
 
@@ -1083,4 +1109,452 @@ fn resend_gate_detects_fec_only_mismatch() {
         assert!(!h.observe(&obs(0), &off));
     }
     assert_eq!(h.resends(), 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// T023: dar bantta kalıcı kuyruk (T009-D3)
+// ---------------------------------------------------------------------------------------
+
+/// Ölçüm penceresi: darboğaz 5. s'de başlar; yakınsama için sonraki 20 s dışarıda.
+const T023_MEASURE_FROM_MS: u64 = 25_000;
+/// 10 dk'lık darboğaz.
+const T023_END_MS: u64 = 605_000;
+/// En alt kademenin (24 kbps) modeldeki tel hızı (kbps): bunun altındaki hatta hiçbir kademe
+/// sığmaz, kuyruk denetleyiciyle boşaltılamaz (basamak tablosu T023'te değişmez).
+const LOWEST_WIRE_KBPS: f64 = 49.6;
+
+/// Kural kapalı: T023 öncesi davranış ("önce" sütunları).
+fn before_t023() -> RateConfig {
+    RateConfig {
+        standing_hold_ms: 0,
+        ..RateConfig::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Steady {
+    mean_queue_ms: f64,
+    loss_pct: f64,
+    /// Ölçüm penceresinde dakikadaki bitrate değişimi (FEC/plp değişimi sayılmaz).
+    steps_per_min: f64,
+    last_kbps: u32,
+}
+
+fn steady(cfg: RateConfig, cap: f64) -> Steady {
+    let b = bottleneck_sim_with(cfg, MODEL_QUEUE_LIMIT_MS, T023_END_MS, |_| cap, || 1_000);
+    let tail: Vec<_> = b
+        .trace
+        .iter()
+        .filter(|t| t.0 > T023_MEASURE_FROM_MS)
+        .collect();
+    let n = tail.len() as f64;
+    let mut prev = 64_000;
+    let mut steps = 0u32;
+    for (t, p) in &b.log {
+        if p.bitrate_bps != prev && *t > T023_MEASURE_FROM_MS {
+            steps += 1;
+        }
+        prev = p.bitrate_bps;
+    }
+    Steady {
+        mean_queue_ms: tail.iter().map(|t| t.1).sum::<f64>() / n,
+        // 100 ms'de 5 paket.
+        loss_pct: tail.iter().map(|t| t.2).sum::<u64>() as f64 * 20.0 / n,
+        steps_per_min: f64::from(steps) * 60_000.0 / (T023_END_MS - T023_MEASURE_FROM_MS) as f64,
+        last_kbps: b.c.current().bitrate_bps / 1000,
+    }
+}
+
+const T023_HEADER: &str = "| hat kbps | önce kuyruk ms | önce kayıp % | önce basamak/dk | önce kbps | sonra kuyruk ms | sonra kayıp % | sonra basamak/dk | sonra kbps |\n|---|---|---|---|---|---|---|---|---|";
+
+fn t023_row(cap: f64, b: &Steady, a: &Steady) -> String {
+    format!(
+        "| {cap:.1} | {:.0} | {:.2} | {:.1} | {} | {:.0} | {:.2} | {:.1} | {} |",
+        b.mean_queue_ms,
+        b.loss_pct,
+        b.steps_per_min,
+        b.last_kbps,
+        a.mean_queue_ms,
+        a.loss_pct,
+        a.steps_per_min,
+        a.last_kbps
+    )
+}
+
+/// Kabul 2: 45–95 kbps, 0,1 kbps adım, 10 dk. En alt kademenin sığdığı her noktada (≥ 50 kbps)
+/// ortalama kuyruk ≤ 60 ms **ve** kayıp ≤ %3.
+///
+/// **Fiziksel sınır (ölçütten sapma):** 49,6 kbps altında 24 kbps kademesi bile sığmaz; kuyruk
+/// dolu kalır. Orada denetleyiciden beklenen en alt kademede kalıp kaybı kaçınılmaz değere
+/// (1 − hat/49,6) indirmektir. 49,7–49,9 kbps'te kuyruk boşalır ama saniyede yalnız 2–6 ms.
+#[test]
+fn standing_queue_is_drained_across_45_to_95_kbps() {
+    println!("{T023_HEADER}");
+    for i in 450..=950u32 {
+        let cap = f64::from(i) / 10.0;
+        let a = steady(RateConfig::default(), cap);
+        if i % 10 == 0 {
+            println!("{}", t023_row(cap, &steady(before_t023(), cap), &a));
+        }
+        if cap >= 50.0 {
+            assert!(a.mean_queue_ms <= 60.0 && a.loss_pct <= 3.0, "{cap}: {a:?}");
+        } else if cap > LOWEST_WIRE_KBPS + 0.05 {
+            assert!(
+                a.mean_queue_ms <= 120.0 && a.loss_pct <= 0.1,
+                "{cap}: {a:?}"
+            );
+        } else {
+            let unavoidable = 100.0 * (1.0 - cap / LOWEST_WIRE_KBPS);
+            assert!(a.loss_pct <= unavoidable + 0.5, "{cap}: {a:?}");
+        }
+        // Salınım bugünkü üst sınırda kalır: yalnız ≥ 16 s aralıklı yukarı denemeler. (T023
+        // kabul 4'ün 2/dk ölçütü bununla karşılanmaz; `up_hold_max_ms` ayarına bağlıdır.)
+        assert!(a.steps_per_min <= 8.0, "{cap}: {a:?}");
+    }
+}
+
+/// Kabul 2: kayıtlı beş kilit bandı adıyla. Kural kapalıyken (önce) her bantta en az bir nokta
+/// kilitlidir (test kilidi gerçekten üretiyor); açıkken hiçbiri değildir.
+#[test]
+fn named_lock_bands_are_released() {
+    println!("{T023_HEADER}");
+    let bands: [(&str, u32, u32); 5] = [
+        ("65,0–65,8", 650, 658),
+        ("57,1–57,7", 571, 577),
+        ("73,3–73,6", 733, 736),
+        ("89,4", 894, 894),
+        ("49,0–49,7", 490, 497),
+    ];
+    for (name, from, to) in bands {
+        let mut locked_before = 0;
+        for i in from..=to {
+            let cap = f64::from(i) / 10.0;
+            let b = steady(before_t023(), cap);
+            let a = steady(RateConfig::default(), cap);
+            println!("{}", t023_row(cap, &b, &a));
+            if b.mean_queue_ms > 150.0 {
+                locked_before += 1;
+            }
+            assert!(a.loss_pct <= 3.0, "{name} {cap}: {a:?}");
+            if cap > LOWEST_WIRE_KBPS + 0.15 {
+                assert!(a.mean_queue_ms <= 60.0, "{name} {cap}: {a:?}");
+            } else {
+                // 49,0–49,7: en alt kademe sığmaz ya da ancak sığar; kayıp %14 → ≤ %1,5.
+                assert!(b.loss_pct > 10.0 && a.loss_pct < 1.5, "{name} {cap}: {a:?}");
+                assert_eq!(a.last_kbps, 24, "{name} {cap}");
+            }
+        }
+        assert!(locked_before > 0, "{name}: kilit üretilmedi");
+    }
+}
+
+/// Kural başka tampon derinliklerinde ve oynak karar aralığında da çalışır (kayıpsız derin
+/// tampon: kanıt ancak ilk yukarı denemeden gelir, yakınsama uzar).
+#[test]
+fn standing_queue_is_drained_with_other_buffer_depths_and_jittered_ticks() {
+    for limit in [100.0, 500.0, 1_000.0] {
+        for cap in [57.4, 58.0, 65.4, 65.9, 73.5, 73.8, 74.4, 89.4] {
+            let mut rng = Rng(7);
+            let b = bottleneck_sim_with(
+                RateConfig::default(),
+                limit,
+                T023_END_MS,
+                |_| cap,
+                || 1_000 + rng.next() % 101,
+            );
+            // Yakınsama payı 2 dk: kayıpsız derin tamponda ilk kanıt taban unutulunca gelir.
+            let tail: Vec<f64> = b
+                .trace
+                .iter()
+                .filter(|t| t.0 > 125_000)
+                .map(|t| t.1)
+                .collect();
+            let mean = tail.iter().sum::<f64>() / tail.len() as f64;
+            println!("tampon {limit} ms, {cap} kbps: ortalama kuyruk {mean:.0} ms");
+            assert!(mean <= 70.0, "{limit} {cap}: {mean}");
+        }
+    }
+}
+
+/// Kabul 3: sınır kalkınca ilk yukarı adım, kilit bantlarında, önce/sonra. Mevcut sınırlar
+/// (kısa ≤ 5 s, uzun ≤ 19 s) korunur.
+#[test]
+fn recovery_after_lock_band_bottleneck() {
+    println!(
+        "| hat kbps | darboğaz s | önce ilk adım ms | önce 64 kbps ms | sonra ilk adım ms | sonra 64 kbps ms |\n|---|---|---|---|---|---|"
+    );
+    for cap in [49.7, 57.4, 65.0, 65.5, 73.5, 89.4] {
+        for (dur_s, bound) in [(10u64, 5_000u64), (25, 5_000), (60, 19_000), (300, 19_000)] {
+            let end = (5 + dur_s) * 1_000;
+            let measure = |cfg| {
+                let b = bottleneck_sim_with(
+                    cfg,
+                    MODEL_QUEUE_LIMIT_MS,
+                    end + 120_000,
+                    |now| if now <= end { cap } else { 1_000.0 },
+                    || 1_000,
+                );
+                let full = b.log.last().map(|l| l.0.saturating_sub(end));
+                assert_eq!(b.c.current(), profile::quality(), "{cap} {dur_s}");
+                (first_up_after(&b.log, end), full)
+            };
+            let b = measure(before_t023());
+            let a = measure(RateConfig::default());
+            println!(
+                "| {cap} | {dur_s} | {:?} | {:?} | {:?} | {:?} |",
+                b.0, b.1, a.0, a.1
+            );
+            assert!(a.0.is_none_or(|d| d <= bound), "{cap} {dur_s}: {a:?}");
+        }
+    }
+}
+
+/// Kabul 5: temiz hatta (RTT 40 ms, 0–25 ms oynama, tek tük kayıp) 10 dk: hiç değişiklik yok.
+#[test]
+fn clean_link_stays_on_the_top_rung_for_10_minutes() {
+    for seed in 1..=8u64 {
+        let mut rng = Rng(seed);
+        let mut c = RateController::new(RateConfig::default());
+        let (mut sent, mut lost) = (0u64, 0u64);
+        let log = drive(&mut c, 600, |_| {
+            sent += 50;
+            // ≈ %0,2 kayıp.
+            lost += u64::from(rng.next().is_multiple_of(10));
+            RateInput {
+                report: Some(report(0)),
+                path: Some(PathStats {
+                    rtt_us: 40_000 + (rng.next() % 25_000) as u32,
+                    min_rtt_us: 40_000,
+                    sent_packets: sent,
+                    lost_packets: lost,
+                    ..PathStats::default()
+                }),
+            }
+        });
+        assert!(log.is_empty(), "tohum {seed}: {log:?}");
+        assert_eq!(c.current(), profile::quality());
+    }
+    // Aynı şey darboğaz modelinde geniş hatta.
+    for cap in [90.0, 95.0, 200.0, 1_000.0] {
+        let b = bottleneck_sim(T023_END_MS, |_| cap, || 1_000);
+        assert!(b.log.is_empty(), "{cap}: {:?}", b.log);
+    }
+}
+
+/// İyi hatta davranış değişmez: yol değişimi (RTT bir kez sıçrar, sonra düz; geç kalan paketler
+/// karşının raporunda kayıp görünür ama yerel yol kaybı yoktur) kalıcı kuyruk sayılmaz — karar
+/// dizisi kural kapalıyken olanla birebir aynıdır.
+#[test]
+fn route_change_is_not_a_standing_queue() {
+    for jump_ms in [60u32, 80, 120, 200, 400] {
+        for seed in 1..=8u64 {
+            let run = |cfg| {
+                let mut rng = Rng(seed);
+                let mut c = RateController::new(cfg);
+                let log = drive(&mut c, 600, |now| {
+                    let jumped = now >= 60_000;
+                    RateInput {
+                        report: Some(report(if now == 60_000 { 60 } else { 0 })),
+                        path: Some(PathStats {
+                            rtt_us: 40_000
+                                + if jumped { jump_ms * 1_000 } else { 0 }
+                                + (rng.next() % 15_000) as u32,
+                            min_rtt_us: 40_000,
+                            sent_packets: now / 20,
+                            ..PathStats::default()
+                        }),
+                    }
+                });
+                (log, c.stats())
+            };
+            let (before, _) = run(before_t023());
+            let (after, stats) = run(RateConfig::default());
+            assert_eq!(before, after, "+{jump_ms} ms tohum {seed}");
+            assert_eq!(stats.standing_steps, 0);
+            // Küçük sıçramada (60 ms) hiç değişiklik olmaz.
+            assert!(after.last().is_none_or(|l| l.1 == profile::quality()));
+        }
+    }
+}
+
+/// Yanlış kanıt aşağıda tutmaz: geniş ama %2 rastgele kayıplı hatta yol değişimi (+100 ms;
+/// yerel kayıp kanıt sayılır). T023 öncesinde de 24 kbps'e inilir ve taban 30 s'de öğrenilir;
+/// T023 bunu en çok [`FLOOR_HOLD_OWN_SAMPLES`] örnek (30 s) uzatır.
+#[test]
+fn false_evidence_costs_at_most_the_floor_hold() {
+    for seed in 1..=8u64 {
+        let last_low = |cfg| {
+            let mut rng = Rng(seed);
+            let mut c = RateController::new(cfg);
+            let (mut sent, mut lost) = (0u64, 0u64);
+            let log = drive(&mut c, 600, |now| {
+                sent += 50;
+                lost += (0..50).filter(|_| rng.next().is_multiple_of(50)).count() as u64;
+                RateInput {
+                    report: Some(report(0)),
+                    path: Some(PathStats {
+                        rtt_us: if now >= 60_000 { 140_000 } else { 40_000 },
+                        min_rtt_us: 40_000,
+                        sent_packets: sent,
+                        lost_packets: lost,
+                        ..PathStats::default()
+                    }),
+                }
+            });
+            // 40 kbps'in altından son çıkış anı.
+            log.iter()
+                .zip(log.iter().skip(1))
+                .rfind(|(a, b)| a.1.bitrate_bps < 40_000 && b.1.bitrate_bps >= 40_000)
+                .map(|(_, b)| b.0)
+                .unwrap()
+        };
+        let (b, a) = (last_low(before_t023()), last_low(RateConfig::default()));
+        println!("tohum {seed}: düşük kademeden çıkış önce {b} ms, sonra {a} ms");
+        assert!(a <= b + u64::from(FLOOR_HOLD_OWN_SAMPLES) * 1_000 + 2_000);
+    }
+}
+
+/// Hattı başka trafik dolduruyorsa (kuyruk bizim değil; 60–240. s, testere dişi 60–220 ms)
+/// T023 ortalama bitrate'i belirgin düşürmez ve trafik bitince en üst kademeye dönülür.
+#[test]
+fn foreign_queue_costs_little_quality() {
+    for period_s in [4u64, 10, 25] {
+        let run = |cfg| {
+            let mut kbps = 0u64;
+            let mut c = RateController::new(cfg);
+            for s in 1..=400u64 {
+                let foreign = if (60..240).contains(&s) {
+                    60 + (s % period_s) * 160 / period_s
+                } else {
+                    0
+                };
+                let _ = c.tick(
+                    s * 1_000,
+                    &RateInput {
+                        report: Some(report(0)),
+                        path: Some(PathStats {
+                            rtt_us: 40_000 + foreign as u32 * 1_000,
+                            min_rtt_us: 40_000,
+                            sent_packets: s * 50,
+                            ..PathStats::default()
+                        }),
+                    },
+                );
+                if (60..240).contains(&s) {
+                    kbps += u64::from(c.current().bitrate_bps / 1_000);
+                }
+            }
+            assert_eq!(c.current(), profile::quality());
+            kbps as f64 / 180.0
+        };
+        let (b, a) = (run(before_t023()), run(RateConfig::default()));
+        println!("yabancı kuyruk, dönem {period_s} s: önce {b:.1} kbps, sonra {a:.1} kbps");
+        assert!(a >= b * 0.95, "dönem {period_s} s: {b} → {a}");
+    }
+}
+
+/// Kural adım adım: kanıt (deneme kuyruğu yükseltti) + düşmeyen kuyruk → 3 s sonra bir kademe;
+/// kanıt harcanır, ikinci adım gelmez. Hızla boşalan kuyrukta ve kanıtsız düz kuyrukta adım yok.
+#[test]
+fn standing_step_needs_evidence_and_a_queue_that_does_not_fall() {
+    // 64 → 48 (atım), temiz, 64'e deneme, kuyrukla kesilir (48).
+    let probed = || {
+        let mut s = Script::new();
+        assert!(s.at(2_000, 0, true).is_some());
+        s.hold(3_000, 3_000, 0);
+        assert_eq!(s.at(4_000, 0, false).map(|p| p.bitrate_bps), Some(64_000));
+        assert_eq!(s.at(5_000, 200, false).map(|p| p.bitrate_bps), Some(48_000));
+        s
+    };
+    let mut s = probed();
+    s.hold(6_000, 8_000, 200);
+    assert_eq!(s.bitrate(), 48_000, "3 s dolmadan adım");
+    let failures = s.c.stats().probe_failures;
+    assert_eq!(s.at(9_000, 199, false).map(|p| p.bitrate_bps), Some(32_000));
+    assert_eq!(s.c.stats().standing_steps, 1);
+    assert_eq!(
+        s.c.stats().probe_failures,
+        failures,
+        "deneme iki kez sayıldı"
+    );
+    // Adım işe yaramadı (RTT düz): kuyruk bizim değil, ikinci adım yok.
+    s.hold(10_000, 25_000, 199);
+    assert_eq!(s.bitrate(), 32_000);
+    assert_eq!(s.c.stats().standing_steps, 1);
+
+    // Boşalıyor (saniyede 40 ms): adım yok.
+    let mut s = probed();
+    for (k, q) in [200u32, 160, 120, 80, 40, 0].into_iter().enumerate() {
+        let _ = s.at(6_000 + k as u64 * 1_000, q, false);
+    }
+    assert_eq!(s.c.stats().standing_steps, 0);
+
+    // Kanıtsız düz kuyruk (yol değişimi): yalnız eski kuralın tek adımı.
+    let mut s = Script::new();
+    s.hold(2_000, 5_000, 0);
+    s.hold(6_000, 30_000, 150);
+    assert_eq!(s.bitrate(), 48_000);
+    assert_eq!(s.c.stats().standing_steps, 0);
+}
+
+/// T023 sabitleri testle sabitlenir (değiştiren ölçümü yenilesin); kırpma güvenli kalır.
+#[test]
+fn t023_constants_are_pinned() {
+    let c = RateConfig::default();
+    assert_eq!(
+        (c.standing_hold_ms, c.standing_queue_ms, c.standing_drain_ms),
+        (3_000, 60, 6_000)
+    );
+    assert_eq!(c, c.clamped());
+    assert_eq!(FLOOR_HOLD_OWN_SAMPLES, 30);
+    assert_eq!(FLOOR_HOLD_RISING_SAMPLES, 180);
+    assert_eq!(FLOOR_TREND_US, 10_000);
+    assert_eq!(FLOOR_REGAINED_MS, 10);
+    // Yukarı bekleme süreleri T023'te değişmedi.
+    assert_eq!((c.up_hold_ms, c.up_hold_max_ms), (2_000, 16_000));
+    let wild = RateConfig {
+        standing_hold_ms: u32::MAX,
+        standing_queue_ms: 0,
+        standing_drain_ms: 0,
+        ..c
+    }
+    .clamped();
+    assert_eq!(
+        (
+            wild.standing_hold_ms,
+            wild.standing_queue_ms,
+            wild.standing_drain_ms
+        ),
+        (60_000, 5, 1_000)
+    );
+}
+
+/// Karar girdisi (kod değil ölçüm): kabul 4'ün "≤ 2 basamak/dk" ölçütü ile kabul 3'ün
+/// toparlanma süresi aynı ayara (`up_hold_max_ms`) bağlıdır. Tablo iki değeri yan yana verir.
+#[test]
+#[ignore = "ölçüm tablosu: --ignored --nocapture ile elle koşulur"]
+fn up_hold_max_trade_off_table() {
+    println!(
+        "| up_hold_max s | en çok basamak/dk (50–89 kbps) | 300 s darboğazdan sonra en geç ilk adım s |\n|---|---|---|"
+    );
+    for hold_s in [16u32, 32, 60, 90] {
+        let cfg = RateConfig {
+            up_hold_max_ms: hold_s * 1_000,
+            ..RateConfig::default()
+        };
+        let (mut steps, mut slowest) = (0.0f64, 0u64);
+        for cap in 50..=89u32 {
+            let cap = f64::from(cap);
+            steps = steps.max(steady(cfg, cap).steps_per_min);
+            let b = bottleneck_sim_with(
+                cfg,
+                MODEL_QUEUE_LIMIT_MS,
+                500_000,
+                |now| if now <= 305_000 { cap } else { 1_000.0 },
+                || 1_000,
+            );
+            slowest = slowest.max(first_up_after(&b.log, 305_000).unwrap_or(0));
+        }
+        println!("| {hold_s} | {steps:.1} | {:.0} |", slowest as f64 / 1e3);
+    }
 }

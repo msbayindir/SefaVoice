@@ -297,6 +297,11 @@ struct Outcome {
     si_sdr_db: f64,
     /// (s, bitrate) değişim geçmişi.
     bitrate_log: Vec<(f64, u32)>,
+    /// T023: hız sınırının ilk 20 s'sinden sonra (sınır sürerken) frame başına darboğaz kuyruğu
+    /// (ms) toplamı, frame sayısı, gönderilen ve kaybolan paket.
+    limited_queue_sum_ms: f64,
+    limited_frames: u64,
+    limited_lost: u64,
     /// (s, jitter hedefi ms), 0.5 s'de bir.
     target_trace: Vec<(f64, u32)>,
 }
@@ -308,6 +313,12 @@ impl Outcome {
     /// Oynatma sırasında duyulan PLC (kayıp + genişletme) / oynatılan frame.
     fn audible_plc_pct(&self) -> f64 {
         100.0 * self.audible_plc as f64 / self.frames.max(1) as f64
+    }
+    fn limited_queue_ms(&self) -> f64 {
+        self.limited_queue_sum_ms / self.limited_frames.max(1) as f64
+    }
+    fn limited_loss_pct(&self) -> f64 {
+        100.0 * self.limited_lost as f64 / self.limited_frames.max(1) as f64
     }
     fn injected_pct(&self) -> f64 {
         100.0 * self.net_lost as f64 / self.sent.max(1) as f64
@@ -405,7 +416,15 @@ fn run_full(
             }
             o.payload_bytes += e.len as u64;
             arrivals.clear();
+            let lost_before = up.lost;
             up.send(sc, t, e.len + WIRE_OVERHEAD_BYTES, &mut arrivals);
+            if let Some((_, from, to)) = sc.rate_limit
+                && (u64::from(from + 20) * 1_000_000..u64::from(to) * 1_000_000).contains(&t)
+            {
+                o.limited_queue_sum_ms += up.queue_free_at.saturating_sub(t) as f64 / 1_000.0;
+                o.limited_frames += 1;
+                o.limited_lost += up.lost - lost_before;
+            }
             for &a in &arrivals {
                 inflight.push(Pkt {
                     arrival: a,
@@ -866,6 +885,110 @@ fn rate_limit_steps_down_and_recovers_within_5_s() {
         back_after(&pre).1
     );
     assert!(back <= 10.0, "{:?}", on.target_trace);
+}
+
+/// Aynı tohumla önce (T023 kuralı kapalı) / sonra koşuları; hücreler paralel.
+fn t023_before_after(cells: &[(Scenario, u64)]) -> Vec<(Outcome, Outcome)> {
+    let before = RateConfig {
+        standing_hold_ms: 0,
+        ..RateConfig::default()
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((sc, seed)) = cells.get(i) else {
+                        break;
+                    };
+                    let r = (
+                        run_with(sc, true, before, *seed),
+                        run_with(sc, true, RateConfig::default(), *seed),
+                    );
+                    done.lock().unwrap().push((i, r));
+                }
+            });
+        }
+    });
+    let mut v = done.into_inner().unwrap();
+    v.sort_by_key(|x| x.0);
+    v.into_iter().map(|x| x.1).collect()
+}
+
+fn t023_limit(kbps: u32) -> Scenario {
+    Scenario {
+        rate_limit: Some((kbps, 10, 70)),
+        seconds: 90,
+        ..Scenario::base("dar hat")
+    }
+}
+
+fn t023_print(name: &str, seed: u64, b: &Outcome, a: &Outcome) {
+    let c = |o: &Outcome| {
+        format!(
+            "{:.0} | {:.2} | {:.2} | {:.0} | {} | {:.1} | {:.1}",
+            o.limited_queue_ms(),
+            o.limited_loss_pct(),
+            o.audible_plc_pct(),
+            o.target_sum / o.frames.max(1) as f64,
+            o.changes,
+            o.payload_bytes as f64 * 8.0 / 1000.0 / (o.sent.max(1) as f64 * 0.02),
+            o.playout_si_sdr_db
+        )
+    };
+    println!("| {name} | {seed:#x} | {} | {} |", c(b), c(a));
+}
+
+const T023_HEADER: &str = "| senaryo | tohum | önce: kuyruk ms | kayıp % | duyulan PLC % | ort. hedef ms | değişiklik | opus kbps | oynatma SI-SDR | sonra: kuyruk ms | kayıp % | duyulan PLC % | ort. hedef ms | değişiklik | opus kbps | oynatma SI-SDR |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|";
+
+/// T023 kabul 6 (kısa küme): gerçek Opus ile dar hat (10–70 s), aynı tohum, önce/sonra.
+/// Kuyruk ve kayıp kötüleşmez (kuyrukta 3 ms ölçüm payı); 51 ve 61 kbps'te kuyruk azalır.
+#[test]
+fn standing_queue_rule_with_real_opus_on_narrow_links() {
+    let caps = [51u32, 61, 65];
+    let cells: Vec<_> = caps.iter().map(|&k| (t023_limit(k), 0xBEEF)).collect();
+    println!("{T023_HEADER}");
+    for (cap, (b, a)) in caps.iter().zip(t023_before_after(&cells)) {
+        t023_print(&format!("{cap} kbps"), 0xBEEF, &b, &a);
+        let (qb, qa) = (b.limited_queue_ms(), a.limited_queue_ms());
+        assert!(qa <= 60.0 && qa <= qb + 3.0, "{cap}: {qb} → {qa}");
+        assert!(a.limited_loss_pct() <= b.limited_loss_pct(), "{cap}");
+        if *cap != 65 {
+            assert!(qa < qb, "{cap}: {qb} → {qa}");
+        }
+    }
+}
+
+/// T023 kabul 6 (tam tablo; ölçüm): 46–90 kbps, iki tohum ve bütün kayıp/jitter senaryoları.
+/// Hız sınırsız senaryolarda karar dizisi önce/sonra aynı kalmalıdır.
+#[test]
+#[ignore = "uzun ölçüm tablosu: --ignored --nocapture ile elle koşulur"]
+fn standing_queue_rule_full_matrix() {
+    let mut cells = Vec::new();
+    for kbps in (46..=90).step_by(1) {
+        for seed in [0xBEEF, 0x7023] {
+            cells.push((t023_limit(kbps), seed));
+        }
+    }
+    let limited = cells.len();
+    for (i, sc) in loss_scenarios().into_iter().enumerate() {
+        cells.push((sc, 0x1055_0000 + i as u64));
+    }
+    for (i, sc) in jitter_scenarios().into_iter().enumerate() {
+        cells.push((sc, 0x7177_E000 + i as u64));
+    }
+    println!("{T023_HEADER}");
+    for (i, ((sc, seed), (b, a))) in cells.iter().zip(t023_before_after(&cells)).enumerate() {
+        let name = sc
+            .rate_limit
+            .map_or(sc.name.to_owned(), |l| format!("{} kbps", l.0));
+        t023_print(&name, *seed, &b, &a);
+        if i >= limited {
+            assert_eq!(b.bitrate_log, a.bitrate_log, "{name}");
+        }
+    }
 }
 
 /// Her kademe/profil için tel bitrate'i (BENZETİM: aynı sentetik sinyal, opus yükü + paket başına
