@@ -2220,6 +2220,18 @@ impl Transport for QuicTransport {
 mod tests {
     use super::*;
 
+    /// T024: IPv6 soketi istenen IPv4 adresinden geniş dinlemez: belirli bir arayüze bağlanan
+    /// uçta hiç açılmaz.
+    #[test]
+    fn v6_counterpart_never_widens_the_bind() {
+        let v6 = |s: &str| v6_counterpart(SocketAddr::new(s.parse().unwrap(), 47_820));
+        assert_eq!(v6("0.0.0.0"), Some(Ipv6Addr::UNSPECIFIED));
+        assert_eq!(v6("127.0.0.1"), Some(Ipv6Addr::LOCALHOST));
+        for specific in ["192.168.1.5", "10.0.0.1", "100.64.0.9", "203.0.113.7"] {
+            assert_eq!(v6(specific), None, "{specific}");
+        }
+    }
+
     #[test]
     fn tx_policy_depth_and_age() {
         let p = TxQueuePolicy::default();

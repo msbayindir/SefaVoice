@@ -38,7 +38,6 @@ use sv_engine::mic_test::{MicTest, MicTestConfig, MicTestPhase};
 use sv_engine::session::{
     BackendFactory, CallStatsView, ChainFactories, ChainFactoryMaker, InternetAddress,
     RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView,
-    parse_internet_address_with,
 };
 use sv_platform::settings_store::{LoadNote, SettingsFile};
 use sv_secrets::store::SecretStore;
@@ -53,7 +52,7 @@ use crate::vm::hotkey::{AssignInput, AssignOutcome, KeyAssign, KeySlot};
 use crate::vm::i18n::{self as tx, Lang, Message, Text};
 use crate::vm::meter::{MeterLine, MeterWatch, Who};
 use crate::vm::sas::SasGate;
-use crate::vm::warnings::NsFallbackTracker;
+use crate::vm::warnings::{ManualV6, NsFallbackTracker};
 
 /// Komut kuyruğu doluyken gösterilir.
 const BUSY_TEXT: Message = Message::App(tx::BUSY);
@@ -776,6 +775,22 @@ impl SefaApp {
                 self.start_error = None;
                 // PTT kipi ilk komuttan (ve pipeline'dan) önce.
                 self.apply_ptt_config(false);
+                // T024: oturum yokken kabul edilen elle IPv6 girdisi, soketin gerçek durumuyla
+                // yeniden denetlenir; soket açılamadıysa bekleyen komut gönderilmez.
+                let refused = match self.pending {
+                    Some(SessionCommand::CreateRoom) => {
+                        self.manual_v6().socket_refusal(&self.internet_addr_input)
+                    }
+                    Some(SessionCommand::CallPairedPeer) => {
+                        self.manual_v6().socket_refusal(&self.peer_addr_input)
+                    }
+                    _ => None,
+                };
+                if let Some(t) = refused {
+                    self.pending = None;
+                    self.invite_extra.clear();
+                    self.message = Some((Message::App(t), true));
+                }
                 if !self.invite_extra.is_empty()
                     && let Some(h) = self.handle.as_ref()
                     && !h.set_invite_extra_candidates(&self.invite_extra)
@@ -1215,13 +1230,14 @@ impl SefaApp {
     }
 
     pub fn create_room(&mut self) {
-        let extra = match parse_internet_address_with(&self.internet_addr_input, self.ipv6_on()) {
-            Ok(a) => a.into_iter().collect::<Vec<_>>(),
-            Err(e) => {
-                self.message = Some((Message::App(vm::warnings::address_input_text(e)), true));
-                return;
-            }
-        };
+        let extra =
+            match vm::warnings::parse_own_address(&self.internet_addr_input, self.manual_v6()) {
+                Ok(a) => a.into_iter().collect::<Vec<_>>(),
+                Err(t) => {
+                    self.message = Some((Message::App(t), true));
+                    return;
+                }
+            };
         self.message = None;
         self.invite_extra = extra;
         if let Some(h) = self.handle.as_ref()
@@ -1234,7 +1250,7 @@ impl SefaApp {
     }
 
     pub fn apply_peer_address(&mut self) -> bool {
-        match vm::warnings::parse_peer_address(&self.peer_addr_input, self.ipv6_on()) {
+        match vm::warnings::parse_peer_address(&self.peer_addr_input, self.manual_v6()) {
             Ok(None) => true,
             Ok(Some(a)) => match self.handle.as_ref() {
                 Some(h) if !h.set_peer_address(a) => {
@@ -1460,6 +1476,14 @@ impl SefaApp {
     /// T024: IPv6 anahtarı (`settings.network.v6_enabled`).
     pub const fn ipv6_on(&self) -> bool {
         self.settings.settings.network.v6_enabled
+    }
+
+    /// T024: elle IPv6 adresi şu an girilebilir mi (süren oturumun soketine göre).
+    pub fn manual_v6(&self) -> ManualV6 {
+        ManualV6::new(
+            self.ipv6_on(),
+            self.handle.as_ref().map(SessionHandle::ipv6_state),
+        )
     }
 
     /// T024: IPv6 seçimi ayarlara kaydedilir. Soket yalnız oturum başlarken açılır: süren
