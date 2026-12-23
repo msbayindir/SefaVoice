@@ -1174,6 +1174,22 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 | T023-D1 | DÜŞÜK | Uzun Wi-Fi takılmalarında biraz kötüleşme (54,5 → 51,3 kbps; T009-D1'e ek) | Ek turdan sonra yeniden ölçülecek |
 | T023-D2 | DÜŞÜK | Üç mutant yaşadı (kanıtın temizlenmesi, kuyruk boşalınca kurulumun bozulması, 80 ms eşiği) | Ek turda test eklenecek |
 
+**Ek tur `32687e1` (birleştirme `4c774a8`):** eski taban artık geri yüklenmiyor; kanıt = süzülmüş kaybın 80‰ üstünde yerel kayıp ya da düşürme; kanıtsız yükselen taban tutması kaldırıldı; kesin sınır 40 deneme iptali. Bedel ve istisnalar görev dosyasında ("2. tur").
+
+**Denetim 2 (aynı denetçi, `4c774a8`): ACCEPT.** Y1, O1, O2, D1, D2 kapandı (ör. yol +100 ms, %8 kayıp: 24,7 → 39,4 kbps, eski 39,6; en uzun düşük dönem 1138 → 59 sn, eski 29). 45–95 kbps taramasında (0,1 adım; 10 ve 60 dk; 100/250/500 ms tampon) **hiçbir nokta eskisinden kötü değil**; ana bantlar çözülü (57,4: 250 → 32 ms; 65,4: 250 → 8 ms). Linux: fmt, clippy temiz; test 1165/0 ×2; 15 mutanttan 14'ü yakalandı. Hepsi benzetim.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T023-O3 | ORTA (belge) | 2. tur kararları görev dosyasında yoktu | Düzeltildi (görev dosyası "2. tur") |
+| T023-D3 | DÜŞÜK | Kesin sınır deneme sayısını sınırlar, süreyi değil: kayıp her yukarı denemeye denk gelir ve RTT oynaksa düşük dönem 2766–3493 sn sürebilir (eski 80–328 sn) | **Ertelendi:** kaybın denemelerimizi neredeyse her seferinde izlemesi gerekir; bağımsız/dönemsel patlamalarda bedel ≤ 0,7 kbps. Öneri: şüpheye süre sınırı |
+| T023-D4 | DÜŞÜK | "Düşürme" sayacı her zaman kendi tıkanıklığımız değil (tamponda bekleyen datagramlar, meşgul CPU'da ağ iş parçacığı gecikmesi); koddan çıkarım, canlıda üretilmedi | **Ertelendi → `sv-net` sayaç düzeltmesi ayrı iş;** aynı işaret T023'ten önce de basamak düşürüyordu |
+| T023-D5 | DÜŞÜK | Küçük test boşlukları (89,4'te tampon derinliği testi yalnız yazdırıyor; 12 dk sonra yeniden kilitlenme 10 dk'lık pencerede görünmüyor; bir mutant yaşadı) ve eski yorum satırı | **Ertelendi** |
+| T023-D6 | DÜŞÜK | Yol değişimi + dönemsel büyük kayıp patlaması: 53,4 → 52,0 kbps, en uzun düşük dönem 28 → 151 sn; bir kez ödenir, sonra toparlanır | Kabul (bilinen bedel) |
+
+**CI:** `4c774a8` koşusu iptal (yeni itme); `4abf82d` koşusunda macOS `pipeline_threads::realtime_fake_devices_two_pipelines` düştü (gerçek zaman testi; T023 kodunu içermeyen dal ucu; nedeni incelenmedi). Bu görev için tam yeşil koşu **henüz yok**.
+
+**ÇALIŞTIRILMADI / DOĞRULANMADI:** T023-GC (dar gerçek hat), gerçek Wi-Fi, gerçek quinn RTT/kayıp zamanlaması.
+
 **Hafif yol `c8f3808` (T022-D3/D6/D7) için aynı denetçi: ACCEPT.** Mikrofonu açamaz, kapıyı açık bırakamaz, bırakma denemesinden erken vazgeçmez. İki düşük not (kuyruk dolu + tam zamanlamada genel bas-konuş tuşunun bir kez bırakılmış sayılması; kapalı tarafa düşer) — **ertelendi**.
 
 ## Faz 1 doğrulama koşuları (2026-12-21; bağımsız doğrulayıcı, `4296919`; **hepsi benzetim** — Linux kapsayıcı, sahte ses cihazı, gerçek ağ ve gerçek ses kartı yok)

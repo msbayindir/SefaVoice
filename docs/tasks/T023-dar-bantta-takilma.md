@@ -29,6 +29,14 @@ Hat sınırı bir bit hızı basamağının tel hızının hemen altındaysa den
 - **Kriter 4 gevşetildi:** "dakikada ≤ 2" ölçütü, T009'da kabul edilen yukarı deneme aralığıyla (≥ 16 sn) çelişiyor; kilitli olmayan hatlarda bu değişiklikten önce de dakikada 4–8 değişim vardı. Yeni ölçüt: **dakikada ≤ 8** ve temiz hatta **0**. Yukarı denemenin yeniden tasarımı bu görevin dışında.
 - **Kriter 6:** 90 hücrenin 5'inde kuyruk 1–2 ms artıyor, kayıp hiçbir hücrede artmıyor; kabul (gürültü düzeyinde; denetçi doğrular).
 
+## Entegratör kararları — 2. tur (2026-12-23, denetim 1'den sonra)
+**Öncelik kuralı: geniş/iyi hat T023 öncesinden kötü olamaz; bu, bir kilit bandının çözülmesiyle çelişirse o bant kilitli kalır.** Buna göre kabul edilen istisnalar (testlerde adıyla; hepsinde "eskisinden kötü değil" korunur):
+- 89,4–89,5 kbps yeniden kilitli (T023 öncesiyle aynı); 73,4 kbps yalnız kısmen iyileşir (200 → 123 ms).
+- 49,7 kbps'te sınır 150 ms; 58,8–58,9'da 66 ms.
+- 49,7 kbps'in altında (hiçbir basamak sığmaz) kaçınılmaz kaybın üstüne +2 puan; iyileşme yaklaşık 12 dk sürer, sonra kesin sınır (40 deneme iptali) dolunca eskiye döner.
+- Kanıtı yalnız iptal edilen deneme olan kuyruk için bekleme 3 sn yerine 7 sn.
+- Yeni kabul ölçütü: "geniş hat eskisinden kötü değil" test grubu (yol değişimi %0,2–8 kayıp, başka cihazın indirmesi, yavaş RTT yükselişi, Wi-Fi takılmaları): ortalama en çok 0,5 kbps düşük, 24 kbps'te geçen süre en çok +1,5 puan, en uzun düşük dönem en çok +35 sn.
+
 ## Elle test (T023-GC — ÇALIŞTIRILMADI)
 Telefon internet paylaşımı gibi dar bir hatta 10 dk görüşme: ses gecikmesi zamanla büyümüyor, oyun pingi ilk dakikadaki düzeyde kalıyor.
 
