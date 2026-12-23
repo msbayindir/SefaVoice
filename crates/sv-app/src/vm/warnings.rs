@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 
 use sv_engine::events::HotkeyStatus;
-use sv_engine::session::{AddressInputError, OwnCodeWarning};
+use sv_engine::session::{AddressInputError, OwnCodeWarning, parse_internet_address_with};
 
 use super::i18n::{
     ADDRESS_FIX_INVALID, ADDRESS_FIX_UNUSABLE, ADDRESS_FORMAT, ADDRESS_IPV6, BLUETOOTH,
@@ -25,15 +25,25 @@ pub const fn address_input_text(e: AddressInputError) -> Text {
 }
 
 /// The other side's address as typed in Settings → Advanced (`IP:port`). Empty = `Ok(None)`.
-/// An IPv6 address (not IPv4-mapped) is refused with [`ADDRESS_IPV6`]: the endpoint listens
-/// on IPv4 only. Anything else that is not `IP:port` is [`ADDRESS_FORMAT`].
-pub fn parse_peer_address(input: &str) -> Result<Option<SocketAddr>, Text> {
+/// An IPv6 address (`[address]:port`, not IPv4-mapped) is accepted only when the IPv6 setting is
+/// on (`ipv6`; T024), and only if it can be reached from outside this computer (not loopback,
+/// link-local, multicast or port 0: [`ADDRESS_FORMAT`]); otherwise it is refused with
+/// [`ADDRESS_IPV6`]. Anything else that is not `IP:port` is [`ADDRESS_FORMAT`].
+pub fn parse_peer_address(input: &str, ipv6: bool) -> Result<Option<SocketAddr>, Text> {
     let text = input.trim();
     if text.is_empty() {
         return Ok(None);
     }
     match text.parse::<SocketAddr>() {
-        Ok(a) if a.ip().to_canonical().is_ipv6() => Err(ADDRESS_IPV6),
+        Ok(a) if a.ip().to_canonical().is_ipv6() => {
+            if !ipv6 {
+                return Err(ADDRESS_IPV6);
+            }
+            match parse_internet_address_with(text, true) {
+                Ok(Some(_)) => Ok(Some(a)),
+                Ok(None) | Err(_) => Err(ADDRESS_FORMAT),
+            }
+        }
         Ok(a) => Ok(Some(a)),
         Err(_) => Err(ADDRESS_FORMAT),
     }
@@ -384,10 +394,12 @@ mod tests {
         );
     }
 
-    /// A manual IPv6 peer address is refused with a plain text; IPv4 (also IPv4-mapped) passes
-    /// unchanged; empty is no address; anything else is a format error.
+    /// With the IPv6 setting off a manual IPv6 peer address is refused with a plain text that
+    /// says where to turn it on; IPv4 (also IPv4-mapped) passes unchanged; empty is no address;
+    /// anything else is a format error.
     #[test]
-    fn peer_address_refuses_ipv6() {
+    fn peer_address_refuses_ipv6_when_off() {
+        let parse_peer_address = |s: &str| super::parse_peer_address(s, false);
         assert_eq!(parse_peer_address("   "), Ok(None));
         let v4: SocketAddr = "192.168.1.20:47820".parse().unwrap();
         assert_eq!(parse_peer_address(" 192.168.1.20:47820 "), Ok(Some(v4)));
@@ -402,18 +414,43 @@ mod tests {
         for bad in ["192.168.1.20", "2001:db8::7", "example.com:47820", "abc"] {
             assert_eq!(parse_peer_address(bad), Err(ADDRESS_FORMAT), "{bad}");
         }
-        assert!(
-            ADDRESS_IPV6
-                .tr
-                .starts_with("IPv6 adresleri henüz desteklenmiyor")
-        );
-        assert!(
-            ADDRESS_IPV6
-                .en
-                .starts_with("IPv6 addresses are not supported yet")
-        );
+        assert!(ADDRESS_IPV6.tr.starts_with("IPv6 kapalı."));
+        assert!(ADDRESS_IPV6.tr.contains("Ayarlar → Bağlantı"));
+        assert!(ADDRESS_IPV6.en.starts_with("IPv6 is off."));
+        assert!(ADDRESS_IPV6.en.contains("Settings → Connection"));
         for t in [ADDRESS_IPV6, ADDRESS_FORMAT] {
             assert!(!t.tr.contains("2001") && !t.en.contains("2001"));
+        }
+    }
+
+    /// T024: with the setting on, `[address]:port` passes; the port stays required, unusable
+    /// IPv6 addresses are refused, and IPv4 answers do not change.
+    #[test]
+    fn peer_address_accepts_ipv6_when_on() {
+        for v6 in ["[2001:db8::7]:47820", " [fd12::7]:5000 "] {
+            let want: SocketAddr = v6.trim().parse().unwrap();
+            assert_eq!(parse_peer_address(v6, true), Ok(Some(want)), "{v6}");
+            assert_eq!(parse_peer_address(v6, false), Err(ADDRESS_IPV6), "{v6}");
+        }
+        for bad in [
+            "2001:db8::7",
+            "[2001:db8::7]",
+            "[2001:db8::7]:0",
+            "[fe80::1]:5000",
+            "[::1]:47820",
+            "[::]:47820",
+            "[ff02::1]:47820",
+        ] {
+            assert_eq!(parse_peer_address(bad, true), Err(ADDRESS_FORMAT), "{bad}");
+        }
+        for s in [
+            "",
+            "192.168.1.20:47820",
+            "192.168.1.20",
+            "[::ffff:203.0.113.7]:47820",
+            "example.com:1",
+        ] {
+            assert_eq!(parse_peer_address(s, true), parse_peer_address(s, false));
         }
     }
 

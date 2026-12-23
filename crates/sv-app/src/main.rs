@@ -210,13 +210,14 @@ mod desktop {
     }
 
     /// Oturum yapılandırması: port ve ses cihazları ayar dosyasından (T012; boş = Windows
-    /// varsayılanı). Cihaz kimliği loglanmaz.
+    /// varsayılanı), IPv6 anahtarı da (T024). Cihaz kimliği loglanmaz.
     pub fn runtime(port: u16, file: &SettingsFile) -> RuntimeConfig {
         let mut cfg = RuntimeConfig {
             bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
             candidates: CandidateSource::Auto,
             ..RuntimeConfig::default()
         };
+        crate::vm::settings::apply_network(&mut cfg.session, &file.settings.network);
         let audio = &file.settings.audio;
         if let Some(id) = audio.input_device.clone() {
             cfg.session.pipeline.capture.device = DeviceSelector::Id(id);

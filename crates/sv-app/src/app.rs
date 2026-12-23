@@ -37,7 +37,8 @@ use sv_engine::meter::{LevelMeter, NsWatch, attach_rx_meter, attach_tx_meter, wa
 use sv_engine::mic_test::{MicTest, MicTestConfig, MicTestPhase};
 use sv_engine::session::{
     BackendFactory, CallStatsView, ChainFactories, ChainFactoryMaker, InternetAddress,
-    RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView, parse_internet_address,
+    RuntimeConfig, SessionError, SessionEvent, SessionHandle, StatusView,
+    parse_internet_address_with,
 };
 use sv_platform::settings_store::{LoadNote, SettingsFile};
 use sv_secrets::store::SecretStore;
@@ -1214,7 +1215,7 @@ impl SefaApp {
     }
 
     pub fn create_room(&mut self) {
-        let extra = match parse_internet_address(&self.internet_addr_input) {
+        let extra = match parse_internet_address_with(&self.internet_addr_input, self.ipv6_on()) {
             Ok(a) => a.into_iter().collect::<Vec<_>>(),
             Err(e) => {
                 self.message = Some((Message::App(vm::warnings::address_input_text(e)), true));
@@ -1233,7 +1234,7 @@ impl SefaApp {
     }
 
     pub fn apply_peer_address(&mut self) -> bool {
-        match vm::warnings::parse_peer_address(&self.peer_addr_input) {
+        match vm::warnings::parse_peer_address(&self.peer_addr_input, self.ipv6_on()) {
             Ok(None) => true,
             Ok(Some(a)) => match self.handle.as_ref() {
                 Some(h) if !h.set_peer_address(a) => {
@@ -1456,6 +1457,19 @@ impl SefaApp {
         }
     }
 
+    /// T024: IPv6 anahtarı (`settings.network.v6_enabled`).
+    pub const fn ipv6_on(&self) -> bool {
+        self.settings.settings.network.v6_enabled
+    }
+
+    /// T024: IPv6 seçimi ayarlara kaydedilir. Soket yalnız oturum başlarken açılır: süren
+    /// oturum değişmez, "yeniden açılınca geçerli" notu görünür ([`Self::restart_pending`]).
+    pub fn set_ipv6_enabled(&mut self, on: bool) {
+        if vm::settings::record_ipv6(&mut self.settings.settings.network, on) {
+            self.settings_changed();
+        }
+    }
+
     /// T016-B "Hazır bekle" düğmesi: seçim ayarlara kaydedilir ve motora verilir. Açılırken
     /// oturum yoksa başlatılır (güvenlik duvarı ön açıklaması görülmediyse önce o). Kapatmak
     /// dinlemeyi ve yoklamayı hemen durdurur.
@@ -1587,11 +1601,9 @@ impl SefaApp {
 
     /// Ayarlar oturum başladığından beri değişti mi (yeniden açılınca geçerli olanlar).
     pub fn restart_pending(&self) -> bool {
-        self.session_settings.as_ref().is_some_and(|s| {
-            s.settings.audio != self.settings.settings.audio
-                || s.settings.network.listen_port != self.settings.settings.network.listen_port
-                || s.platform.adaptive_network != self.settings.platform.adaptive_network
-        })
+        self.session_settings
+            .as_ref()
+            .is_some_and(|s| vm::settings::needs_restart(s, &self.settings))
     }
 
     // --- T017: main screen ----------------------------------------------

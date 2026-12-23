@@ -12,14 +12,18 @@
 //!   microphone**. The window says so.
 
 use sv_core::pipeline::NsMode;
+use sv_core::settings::NetworkSettings;
+use sv_engine::session::SessionConfig;
+use sv_net::transport::Ipv6State;
 use sv_platform::autostart::AutostartState;
-use sv_platform::settings_store::LoadNote;
+use sv_platform::settings_store::{LoadNote, SettingsFile};
 
 use super::i18n::{
-    AUTOSTART_CHANGE_FAILED, AUTOSTART_OTHER, AUTOSTART_UNREADABLE, LOAD_INVALID, LOAD_NS_RESET,
-    LOAD_SANITIZED, LOAD_TOO_NEW, LOAD_UNREADABLE, MODE_LIGHT_HINT, MODE_LIGHT_LABEL,
-    MODE_RAW_HINT, MODE_RAW_LABEL, MODE_STRONG_HINT, MODE_STRONG_LABEL, NOT_YET_ECHO, NOT_YET_HIGH,
-    NOT_YET_RX, PORT_INVALID, RESTART_NOTE, SAVE_BLOCKED, STUN_SERVER_INVALID, Text,
+    AUTOSTART_CHANGE_FAILED, AUTOSTART_OTHER, AUTOSTART_UNREADABLE, IPV6_STATUS_OFF,
+    IPV6_STATUS_ON, IPV6_STATUS_UNAVAILABLE, LOAD_INVALID, LOAD_NS_RESET, LOAD_SANITIZED,
+    LOAD_TOO_NEW, LOAD_UNREADABLE, MODE_LIGHT_HINT, MODE_LIGHT_LABEL, MODE_RAW_HINT,
+    MODE_RAW_LABEL, MODE_STRONG_HINT, MODE_STRONG_LABEL, NOT_YET_ECHO, NOT_YET_HIGH, NOT_YET_RX,
+    PORT_INVALID, RESTART_NOTE, SAVE_BLOCKED, STUN_SERVER_INVALID, Text,
 };
 
 /// Fixed UDP port used when the settings do not name one (T006 behaviour).
@@ -63,6 +67,43 @@ pub const fn record_standby(net: &mut sv_core::settings::NetworkSettings, on: bo
     }
     net.standby = on;
     true
+}
+
+/// T024: record the IPv6 choice in the settings (`network.v6_enabled`, default off). `true`:
+/// the value changed (the caller saves the file; it applies at the next session start).
+pub const fn record_ipv6(net: &mut NetworkSettings, on: bool) -> bool {
+    if net.v6_enabled == on {
+        return false;
+    }
+    net.v6_enabled = on;
+    true
+}
+
+/// T024: network settings the session reads once, when it starts.
+pub const fn apply_network(session: &mut SessionConfig, net: &NetworkSettings) {
+    session.ipv6_enabled = net.v6_enabled;
+}
+
+/// T024: the line under the IPv6 switch: what the running session has (never an address).
+/// `state`: `None` = no session yet; then only "off" can be said.
+pub const fn ipv6_status(on: bool, state: Option<Ipv6State>) -> Option<Text> {
+    match state {
+        Some(Ipv6State::Active) => Some(IPV6_STATUS_ON),
+        Some(Ipv6State::Unavailable) => Some(IPV6_STATUS_UNAVAILABLE),
+        Some(Ipv6State::Off) => Some(IPV6_STATUS_OFF),
+        None if on => None,
+        None => Some(IPV6_STATUS_OFF),
+    }
+}
+
+/// Whether a setting that is read only at the session start (devices, port, adaptation, IPv6)
+/// changed since the session started.
+pub fn needs_restart(started: &SettingsFile, now: &SettingsFile) -> bool {
+    let (a, b) = (&started.settings, &now.settings);
+    a.audio != b.audio
+        || a.network.listen_port != b.network.listen_port
+        || a.network.v6_enabled != b.network.v6_enabled
+        || started.platform.adaptive_network != now.platform.adaptive_network
 }
 
 /// Features shown as "not yet available" (disabled), never as working.
@@ -301,7 +342,134 @@ mod tests {
     use crate::vm::i18n::{
         AUTOSTART_HINT, AUTOSTART_LABEL, STANDBY_EXPLAIN, STANDBY_EXPLAIN_MAC, STUN_CONSENT,
     };
-    use sv_platform::settings_store::{SettingsFile, parse, to_text};
+    use crate::vm::i18n::{IPV6_EXPLAIN, IPV6_LABEL};
+    use sv_platform::settings_store::{parse, to_text};
+
+    /// T024: off by default, recorded only on change, kept by a save/load round trip; a file
+    /// from an older version (no such field) loads as off.
+    #[test]
+    fn ipv6_switch_default_off_and_persisted() {
+        let mut f = SettingsFile::default();
+        assert!(!f.settings.network.v6_enabled);
+        assert!(!record_ipv6(&mut f.settings.network, false));
+        assert!(record_ipv6(&mut f.settings.network, true));
+        assert!(!record_ipv6(&mut f.settings.network, true));
+        let text = to_text(&f).unwrap();
+        assert!(text.contains("v6_enabled = true"), "{text}");
+        assert_eq!(parse(&text).file, f);
+        let old: String = text
+            .lines()
+            .filter(|l| !l.contains("v6_enabled"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let old = parse(&old);
+        assert_eq!(old.note, LoadNote::Ok);
+        assert!(!old.file.settings.network.v6_enabled);
+        assert!(record_ipv6(&mut f.settings.network, false));
+        assert!(
+            !parse(&to_text(&f).unwrap())
+                .file
+                .settings
+                .network
+                .v6_enabled
+        );
+    }
+
+    /// T024 (i), app level: settings file → session configuration → the socket really asked
+    /// for. Off (also the default file): never tried. On: tried (active, or unavailable where
+    /// the computer has no IPv6). Loopback only.
+    #[test]
+    fn ipv6_socket_follows_the_setting() {
+        use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
+        use sv_engine::session::{CandidateSource, RuntimeConfig, SessionHandle};
+        let lo = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        for on in [false, true] {
+            let mut f = SettingsFile::default();
+            let _ = record_ipv6(&mut f.settings.network, on);
+            let mut cfg = RuntimeConfig {
+                bind: lo,
+                candidates: CandidateSource::Fixed(vec![lo]),
+                ..RuntimeConfig::default()
+            };
+            assert!(!cfg.session.ipv6_enabled, "engine default");
+            apply_network(&mut cfg.session, &f.settings.network);
+            assert_eq!(cfg.session.ipv6_enabled, on);
+            let store = std::sync::Arc::new(sv_secrets::memory::MemoryStore::new());
+            let h = SessionHandle::start(cfg, store, None, None).unwrap();
+            let want = if !on {
+                Ipv6State::Off
+            } else if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+                Ipv6State::Active
+            } else {
+                Ipv6State::Unavailable
+            };
+            assert_eq!(h.ipv6_state(), want, "on = {on}");
+            h.shutdown();
+        }
+        // The window's configuration goes through `apply_network` (main.rs is not compiled on
+        // Linux, so its source is checked).
+        let main = include_str!("../main.rs");
+        assert_eq!(
+            main.matches("RuntimeConfig {\n").count() + main.matches("RuntimeConfig {\r\n").count(),
+            2
+        );
+        assert!(main.contains(
+            "crate::vm::settings::apply_network(&mut cfg.session, &file.settings.network);"
+        ));
+    }
+
+    /// T024: the status line and the restart note follow the state; the texts say what the
+    /// user agrees to and show no address.
+    #[test]
+    fn ipv6_status_restart_note_and_texts() {
+        for on in [false, true] {
+            for (s, t) in [
+                (Ipv6State::Active, IPV6_STATUS_ON),
+                (Ipv6State::Unavailable, IPV6_STATUS_UNAVAILABLE),
+                (Ipv6State::Off, IPV6_STATUS_OFF),
+            ] {
+                assert_eq!(ipv6_status(on, Some(s)), Some(t));
+            }
+        }
+        assert_eq!(ipv6_status(false, None), Some(IPV6_STATUS_OFF));
+        assert_eq!(ipv6_status(true, None), None, "not tried yet");
+
+        let a = SettingsFile::default();
+        let mut b = a.clone();
+        assert!(!needs_restart(&a, &b));
+        b.settings.network.v6_enabled = true;
+        assert!(needs_restart(&a, &b));
+        let mut b = a.clone();
+        b.settings.network.listen_port = Some(5000);
+        assert!(needs_restart(&a, &b));
+        let mut b = a.clone();
+        b.platform.adaptive_network = !b.platform.adaptive_network;
+        assert!(needs_restart(&a, &b));
+        let mut b = a.clone();
+        b.settings.network.standby = true;
+        assert!(!needs_restart(&a, &b), "applies at once");
+
+        for n in [
+            "ikinizin",
+            "IPv6 adresini de",
+            "sunucuya",
+            "yeniden açılınca",
+        ] {
+            assert!(IPV6_EXPLAIN.tr.contains(n), "{n}");
+        }
+        for n in ["both", "IPv6 address", "server", "opened again"] {
+            assert!(IPV6_EXPLAIN.en.contains(n), "{n}");
+        }
+        for t in [
+            IPV6_LABEL,
+            IPV6_EXPLAIN,
+            IPV6_STATUS_ON,
+            IPV6_STATUS_OFF,
+            IPV6_STATUS_UNAVAILABLE,
+        ] {
+            assert!(!t.tr.contains('{') && !t.en.contains('{'), "no value shown");
+        }
+    }
 
     /// T008A-F10: the stored mode is the single source; `High` is not offered and runs as
     /// `Light`; the choice survives a save/load round trip.

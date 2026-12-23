@@ -360,6 +360,29 @@ pub const STUN_LABEL: Text = t(
     "Dış adresimi otomatik bul",
     "Find my outside address automatically",
 );
+/// T024: IPv6 switch (Settings → Connection).
+pub const IPV6_LABEL: Text = t(
+    "IPv6 ile de bağlanmayı dene",
+    "Also try connecting over IPv6",
+);
+/// T024: what the switch does, in full under it.
+pub const IPV6_EXPLAIN: Text = t(
+    "Yalnız ikinizin internetinde de IPv6 varsa işe yarar. Açıkken oluşturduğun kodlar bu \
+bilgisayarın IPv6 adresini de içerir. Bunun için hiçbir sunucuya soru sorulmaz. Değişiklik, \
+uygulama yeniden açılınca geçerli olur.",
+    "It only helps if both of you have IPv6 on your internet connection. While it is on, the \
+codes you create also contain this computer's IPv6 address. No server is asked for this. The \
+change applies when the app is opened again.",
+);
+/// T024 status line: the session has no IPv6 (switch off when it started).
+pub const IPV6_STATUS_OFF: Text = t("IPv6 şu an kapalı.", "IPv6 is off right now.");
+/// T024 status line: wanted, but this computer could not open it.
+pub const IPV6_STATUS_UNAVAILABLE: Text = t(
+    "IPv6 bu bilgisayarda kullanılamıyor; bağlantı eskisi gibi çalışır.",
+    "IPv6 is not available on this computer; connections work as before.",
+);
+/// T024 status line: open (says nothing about whether the internet connection has IPv6).
+pub const IPV6_STATUS_ON: Text = t("IPv6 şu an açık.", "IPv6 is on right now.");
 /// Safety words not ready yet.
 pub const SAS_PREPARING: Text = t(
     "Güvenlik kelimeleri hazırlanıyor…",
@@ -1348,11 +1371,12 @@ pub const ADDRESS_FORMAT: Text = t(
     "The other side's address was not understood. Correct or clear it in Settings → Advanced; \
 format: 192.168.1.20:47820",
 );
-/// The peer address field holds an IPv6 address: the app listens on IPv4 only.
+/// The peer address field holds an IPv6 address while the IPv6 setting is off (T024).
 pub const ADDRESS_IPV6: Text = t(
-    "IPv6 adresleri henüz desteklenmiyor; Ayarlar → Gelişmiş'te karşı tarafın IPv4 adresini gir.",
-    "IPv6 addresses are not supported yet; enter the other side's IPv4 address in Settings → \
-Advanced.",
+    "IPv6 kapalı. Ayarlar → Bağlantı'dan açabilirsin ya da Ayarlar → Gelişmiş'te karşı tarafın \
+IPv4 adresini gir.",
+    "IPv6 is off. You can turn it on in Settings → Connection, or enter the other side's IPv4 \
+address in Settings → Advanced.",
 );
 /// Pairing done.
 pub const PAIRED_DONE: Text = t(
@@ -2118,7 +2142,7 @@ or 203.0.113.7:47820. Domain names cannot be used.",
     ),
     row(
         et::ADDRESS_IPV6_UNSUPPORTED,
-        "IPv6 addresses are not supported yet; enter an IPv4 address.",
+        "IPv6 is off. You can turn it on in Settings, or enter an IPv4 address.",
     ),
     row(
         et::ADDRESS_UNUSABLE,
@@ -2319,6 +2343,11 @@ pub const ALL: &[Text] = &[
     COPY_RESPONSE,
     RESPONSE_HAS_ADDRESS,
     STUN_LABEL,
+    IPV6_LABEL,
+    IPV6_EXPLAIN,
+    IPV6_STATUS_OFF,
+    IPV6_STATUS_UNAVAILABLE,
+    IPV6_STATUS_ON,
     SAS_PREPARING,
     SAS_TITLE,
     SAS_COMPARE,
@@ -3726,7 +3755,10 @@ mod tests {
         ),
         ("ikiniz", &[STORED_ADDRESS_YES.tr]),
         ("basabilirsiniz", &[STORED_ADDRESS_YES.tr]),
-        ("ikinizin", &[STANDBY_EXPLAIN.tr, STANDBY_EXPLAIN_MAC.tr]),
+        (
+            "ikinizin",
+            &[STANDBY_EXPLAIN.tr, STANDBY_EXPLAIN_MAC.tr, IPV6_EXPLAIN.tr],
+        ),
         ("biriniz", &[STORED_ADDRESS_NO.tr, PAIR_HINT.tr]),
         ("yaparsınız", &[PAIR_HINT.tr]),
         ("misiniz", &[PLACE_QUESTION.tr]),
@@ -4103,6 +4135,14 @@ mod tests {
                 ADDRESS_IPV6,
                 "only after an IPv6 address was typed in Settings → Advanced; names what to type",
             ),
+            (IPV6_LABEL, "Settings → Connection only: names the option"),
+            (IPV6_EXPLAIN, "Settings → Connection only: names the option"),
+            (IPV6_STATUS_OFF, "Settings → Connection only: its state"),
+            (
+                IPV6_STATUS_UNAVAILABLE,
+                "Settings → Connection only: its state",
+            ),
+            (IPV6_STATUS_ON, "Settings → Connection only: its state"),
             (
                 DIAG_PORT_MAPPED_DIFFERS,
                 "Settings → Advanced → Diagnostics only",
