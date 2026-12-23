@@ -512,6 +512,28 @@ fn provisional_talk_is_capped_at_thirty_seconds_per_press() {
     assert_eq!(r.gate(), Some(false), "her basış en çok 30 s");
 }
 
+/// T022-D7: the cap closed the gate and the session ended while the button was still held (no
+/// `false`): the "wait for the release" flag does not carry over to a new provisional session.
+#[test]
+fn cap_flag_does_not_carry_over_to_a_new_provisional_session() {
+    let mut r = Rig::new(store(None));
+    let p = to_provisional(&mut r);
+    r.cmd(SessionCommand::SetProvisionalTalk(true));
+    r.assert_flowing(&p, "basılı");
+    r.advance(PROVISIONAL_TALK_MAX);
+    assert_eq!(r.gate(), Some(false), "30 s: motor kapattı");
+    // The flag is really set: another `true` is ignored.
+    r.cmd(SessionCommand::SetProvisionalTalk(true));
+    assert_eq!(r.gate(), Some(false));
+    r.cmd(SessionCommand::HangUp);
+    assert_eq!(r.s.state(), SessionState::Idle);
+
+    let p2 = to_provisional(&mut r);
+    r.cmd(SessionCommand::SetProvisionalTalk(true));
+    assert_eq!(r.gate(), Some(true), "yeni oturumda ilk basış açar");
+    r.assert_flowing(&p2, "yeni oturum, basılı");
+}
+
 // ---------------------------------------------------------------------------
 // (d) kullanıcı susturması / sağırlaştırma kapı açık olsa da kazanır
 // ---------------------------------------------------------------------------

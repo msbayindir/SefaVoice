@@ -3600,6 +3600,12 @@ mod tests {
             !facts.contains("hovered") && !facts.contains("||"),
             "{facts}"
         );
+        // T022-D6: the facts are bound once, immutably, and returned as they are (no later
+        // override, no shadowing).
+        assert_eq!(hold.matches("pointer =").count(), 1, "{hold}");
+        assert_eq!(hold.matches("TalkPointer {").count(), 2, "{hold}");
+        assert!(!hold.contains("mut pointer") && !hold.contains("enabled ="));
+        assert!(hold.contains("\n    pointer\n}"), "{hold}");
         let talk = fn_body(&ui, "fn talk");
         for needle in [
             "let pointer = kit::hold_button(",
@@ -3618,7 +3624,13 @@ mod tests {
         let app = non_test_part(include_str!("../app.rs"));
         let edge = method_body(&app, "pub fn provisional_talk");
         assert!(edge.contains("SessionState::ConnectedProvisional"));
-        assert!(edge.contains("vm::sas::talk_wanted("));
+        assert!(edge.contains("vm::sas::talk_wanted(&input)"));
+        // T022-D6: `focused` goes from the parameter into the input unchanged.
+        let input = &edge[edge.find("let input = vm::sas::TalkInput {").unwrap()..];
+        let input = &input[..input.find("};").unwrap()];
+        assert_eq!(input.matches("focused,").count(), 1, "{input}");
+        assert!(!input.contains("focused:"), "{input}");
+        assert_eq!(edge.matches("focused").count(), 2, "{edge}");
         let logic = method_body(&app, "fn talk_logic");
         assert!(logic.contains("!focused") && logic.contains("minimized"));
         assert!(logic.contains("self.hidden") && logic.contains("self.talk_release()"));
@@ -3626,7 +3638,19 @@ mod tests {
             assert!(method_body(&app, f).contains("self.talk_release()"), "{f}");
         }
         assert!(method_body(&app, "fn logic").contains("self.talk_logic(ctx)"));
-        assert!(method_body(&app, "fn ui").contains("!self.talk_drawn && self.talk_release()"));
+        let pass: String = method_body(&app, "fn ui").split_whitespace().collect();
+        assert!(pass.contains("if!self.talk_drawn&&letSome(d)=self.talk_release(){"));
+        // T022-D3: every release schedules its retry at the latch's (bounded) interval.
+        let flat: String = app.split_whitespace().collect();
+        assert_eq!(flat.matches("self.talk_release()").count(), 4);
+        for (i, call) in flat.match_indices("letSome(d)=self.talk_release(){") {
+            let next = &flat[i + call.len()..];
+            assert!(
+                next.starts_with("ctx.request_repaint_after(d);")
+                    || next.starts_with("ui.ctx().request_repaint_after(d);")
+            );
+        }
+        assert_eq!(flat.matches("letSome(d)=self.talk_release(){").count(), 4);
         assert_eq!(
             app.matches("SessionCommand::SetProvisionalTalk(").count(),
             1,

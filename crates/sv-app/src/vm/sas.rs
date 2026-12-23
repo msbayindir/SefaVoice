@@ -22,12 +22,14 @@
 //! the edges are decided: [`talk_wanted`] (primary button held on it, window focused and
 //! visible, still provisional) and [`TalkLatch`] (send `true` once on the press, `false` once
 //! on any release; a refused press is not retried until released, a refused release is retried
-//! every pass). [`talk_view`] picks the words-screen lines from the engine's real state.
+//! every pass, at first quickly, then slowly ([`TalkLatch::release_retry`]), until the session
+//! is gone). [`talk_view`] picks the words-screen lines from the engine's real state.
 
 use std::time::{Duration, Instant};
 
 use sv_core::engine::SessionState;
 use sv_engine::controller::MediaIndicator;
+use sv_engine::events::GateSend;
 use sv_engine::session::SasView;
 
 use super::i18n::{
@@ -199,6 +201,13 @@ pub const fn talk_wanted(i: &TalkInput) -> bool {
 /// After this long holding without the engine gate open, the engine's cap closed it.
 const TIME_UP_GRACE: Duration = Duration::from_secs(1);
 
+/// Retry interval of a refused release at first (the queue is normally emptied within a tick).
+const RETRY_FAST: Duration = Duration::from_millis(10);
+/// How long a refused release is retried at [`RETRY_FAST`].
+const RETRY_FAST_FOR: Duration = Duration::from_secs(1);
+/// Retry interval afterwards (the session thread is stuck).
+const RETRY_SLOW: Duration = super::repaint::SLOW;
+
 /// Edge latch of the hold-to-talk button (UI thread).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TalkLatch {
@@ -208,13 +217,17 @@ pub struct TalkLatch {
     since: Option<Instant>,
     /// A press was refused (queue full): not retried until the button is released.
     refused: bool,
+    /// When the current release was first refused (queue full); it is still to be sent.
+    release_refused: Option<Instant>,
 }
 
 impl TalkLatch {
     /// The command to send for this frame (`None`: nothing to send). After sending, call
     /// [`Self::sent`].
     pub fn update(&mut self, wanted: bool) -> Option<bool> {
-        if !wanted {
+        if wanted {
+            self.release_refused = None;
+        } else {
             self.refused = false;
         }
         if wanted == self.on || (wanted && self.refused) {
@@ -223,19 +236,40 @@ impl TalkLatch {
         Some(wanted)
     }
 
-    /// The command `v` was offered to the session queue; `accepted`: it was queued.
-    pub fn sent(&mut self, v: bool, accepted: bool, now: Instant) {
-        if accepted {
-            self.on = v;
-            self.since = v.then_some(now);
-        } else if v {
+    /// The command `v` was offered to the session queue with this outcome.
+    pub fn sent(&mut self, v: bool, outcome: GateSend, now: Instant) {
+        match (v, outcome) {
+            (_, GateSend::Accepted) => {
+                self.on = v;
+                self.since = v.then_some(now);
+                self.release_refused = None;
+            }
             // A late-opening microphone is not fail-safe: no retry of the press.
-            self.refused = true;
+            (true, GateSend::Full | GateSend::Closed) => self.refused = true,
+            // Keeps `on`: the next pass sends the release again.
+            (false, GateSend::Full) => {
+                self.release_refused.get_or_insert(now);
+            }
+            // The session thread is gone: nothing transmits, nothing to release.
+            (false, GateSend::Closed) => self.reset(),
         }
-        // A refused release keeps `on`: the next pass sends it again.
+    }
+
+    /// When the caller must run another pass to retry a refused release (`None`: nothing is
+    /// pending). Never gives up while the queue is only full, but slows down after
+    /// [`RETRY_FAST_FOR`] (T022-D3: no endless 100 Hz repaint).
+    pub fn release_retry(&self, now: Instant) -> Option<Duration> {
+        self.release_refused.map(|t| {
+            if now.saturating_duration_since(t) < RETRY_FAST_FOR {
+                RETRY_FAST
+            } else {
+                RETRY_SLOW
+            }
+        })
     }
 
     /// The press was sent and not released yet.
+    #[cfg(test)]
     pub const fn is_on(&self) -> bool {
         self.on
     }
@@ -489,7 +523,7 @@ mod tests {
         let mut l = TalkLatch::default();
         assert_eq!(l.update(false), None, "nothing at rest");
         assert_eq!(l.update(true), Some(true));
-        l.sent(true, true, t);
+        l.sent(true, GateSend::Accepted, t);
         assert!(l.is_on());
         for _ in 0..5 {
             assert_eq!(l.update(true), None, "no repeat while held");
@@ -497,7 +531,7 @@ mod tests {
         // Focus lost while held: `talk_wanted` is false → release.
         let lost = talk_wanted(&input(true, true, false, true));
         assert_eq!(l.update(lost), Some(false));
-        l.sent(false, true, t);
+        l.sent(false, GateSend::Accepted, t);
         assert!(!l.is_on());
         assert_eq!(l.update(false), None);
     }
@@ -508,22 +542,75 @@ mod tests {
         let t = Instant::now();
         let mut l = TalkLatch::default();
         assert_eq!(l.update(true), Some(true));
-        l.sent(true, false, t);
+        l.sent(true, GateSend::Full, t);
         assert!(!l.is_on());
         assert_eq!(l.update(true), None, "no late press");
         assert_eq!(l.update(false), None, "nothing was on");
         assert_eq!(l.update(true), Some(true), "a new press after release");
-        l.sent(true, true, t);
+        l.sent(true, GateSend::Accepted, t);
         assert_eq!(l.update(false), Some(false));
-        l.sent(false, false, t);
+        l.sent(false, GateSend::Full, t);
         assert!(l.is_on());
         assert_eq!(l.update(false), Some(false), "release retried");
-        l.sent(false, true, t);
+        l.sent(false, GateSend::Accepted, t);
         assert!(!l.is_on());
-        l.sent(true, true, t);
+        l.sent(true, GateSend::Accepted, t);
         l.reset();
         assert!(!l.is_on());
         assert_eq!(l.update(false), None);
+    }
+
+    /// T022-D3: a refused release is retried quickly for a bounded time, then slowly, for as
+    /// long as the queue is only full; a session that is gone ends the retry.
+    #[test]
+    fn refused_release_backs_off_and_stops_when_the_session_is_gone() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut l = TalkLatch::default();
+        assert_eq!(l.release_retry(t), None, "at rest");
+        l.sent(true, GateSend::Accepted, t);
+        assert_eq!(l.release_retry(t), None, "held");
+        // Wedged session: passes run exactly when asked for, for one minute.
+        let mut now = t;
+        let mut passes = 0;
+        while now < t + Duration::from_secs(60) {
+            assert_eq!(l.update(false), Some(false), "every pass still sends it");
+            l.sent(false, GateSend::Full, now);
+            let d = l.release_retry(now).expect("never gives up while full");
+            assert_eq!(d, if now < t + ms(1_000) { ms(10) } else { ms(250) });
+            now += d;
+            passes += 1;
+        }
+        assert_eq!(passes, 100 + 59 * 4);
+        // Room again: sent, nothing pending.
+        l.sent(false, GateSend::Accepted, now);
+        assert!(!l.is_on());
+        assert_eq!(l.release_retry(now), None);
+        // The next refused release starts quickly again, also after a press in between.
+        l.sent(true, GateSend::Accepted, now);
+        l.sent(false, GateSend::Full, now);
+        assert_eq!(l.release_retry(now + ms(1_000)), Some(ms(250)));
+        assert_eq!(
+            l.update(true),
+            None,
+            "pressed again before the release got through"
+        );
+        assert_eq!(l.release_retry(now), None);
+        now += ms(5_000);
+        assert_eq!(l.update(false), Some(false));
+        l.sent(false, GateSend::Full, now);
+        assert_eq!(l.release_retry(now), Some(ms(10)));
+        // Session gone: no retry, nothing left to send.
+        l.sent(false, GateSend::Closed, now);
+        assert!(!l.is_on());
+        assert_eq!(l.release_retry(now), None);
+        assert_eq!(l.update(false), None);
+        // A press on a gone session is refused, not retried.
+        assert_eq!(l.update(true), Some(true));
+        l.sent(true, GateSend::Closed, now);
+        assert_eq!(l.update(true), None);
+        assert!(!l.is_on());
+        assert_eq!(l.release_retry(now), None);
     }
 
     fn facts(gate_open: bool, muted: bool, deafened: bool, ind: MediaIndicator) -> TalkFacts {
@@ -582,7 +669,7 @@ mod tests {
         assert_eq!(talk_view(&f, &idle, t).ptt_note, Some(TALK_PTT_KEY_NOTE));
         // Still held but the engine closed the gate (30 s cap): say so after a grace.
         let mut held = TalkLatch::default();
-        held.sent(true, true, t);
+        held.sent(true, GateSend::Accepted, t);
         assert_eq!(
             talk_view(&facts(false, false, false, Applied), &held, t).line,
             Some(TalkLine::Off(TALK_OFF_HINT)),
