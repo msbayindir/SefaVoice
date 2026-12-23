@@ -1,10 +1,12 @@
 # SefaVoice — durum
 
-Son güncelleme: 2026-12-23 · Çalışma dalı `main-ns-ui` (CI `main` ve `main-*` dallarında koşar).
+Son güncelleme: 2026-12-23 · Çalışma dalı `main-rqaht3` (CI `main` ve `main-*` dallarında koşar).
 
 **Özet:** ürün kodu var ve `main` dalında: Windows x64 uygulaması + imzasız macOS Apple Silicon deneme sürümü; ~1100 otomatik test, Windows ve macOS CI yeşil. Gerçek cihaz kanıtı sınırlı: PC-A'da tek bilgisayar yerel döngü koşuları (60 sn ve 30 dk, temiz) ve iki ev arasında bir Mac↔Windows görüşmesi (≈10 dk, kullanıcı bildirimi, ölçüm yok). Elle test listelerinin (`*-GC`) çoğu ÇALIŞTIRILMADI. Aşağıdaki tabloda "kısmi" = kod ve otomatik testler kabul edildi, gerçek cihaz testi açık.
 
 **Faz 1 (kullanıcı kararı 2026-12-21):** yeni özellik yok; belgeler düzeltilir, küçük temizlik yapılır, arayüz metinleri genelleştirilir, T022 (ilk eşleşmede mikrofon kapalı) uygulanır, gerçek cihaz test planı hazırlanır. Kapsam dışı: IPv6, relay, AI gürültü engelleme, çoklu kişi, tampon ayarı, imzalama, yayın.
+
+**Faz 2 (kullanıcı kararı 2026-12-23):** Faz 1 `main`e birleştirildi (`22fd4f6`). Kapsam: bilinen küçük eksikler (hafif yol: README ekran görüntüleri, T022-D3/D6/D7), T023 (dar bantta takılma), T024 (IPv6). Kapsam dışı: aracı sunucu, yapay zekâ gürültü engelleme, birden fazla kişi, imzalama, yayın.
 
 Ortam (PC-A, 2026-12-06 kaydı): Ryzen 7 7800X3D, 31 GB RAM, rustc 1.100.1, cmake 4.4.4, MSVC 14.50 (VS 2026), Windows SDK 10.0.26100. DFN3/tract workspace'ten çıkarıldı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)); `sv-ai` boş iskelettir.
 
@@ -35,6 +37,8 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T020 | README için gerçek ekran görüntüleri + kısa sayfalarda pencere arka planı ([görev](tasks/T020-ekran-goruntuleri.md)) | ACCEPTED (kısmi) (2026-12-19; inceleme ACCEPT, CI 50530293108 yeşil; görüntüler yalnız Windows koşucusunda wgpu ile alındı; görüşme ekranı görüntüsü yok) | — | `main-ns-ui` | — | — | Kullanıcı |
 | T021 | Arayüzü baştan tasarlama — Apple tarzı, açık + koyu ([görev](tasks/T021-arayuz-yeniden-tasarim.md)) | ACCEPTED (kısmi; 2026-12-20; denetim 2 ACCEPT, kritik/yüksek açık yok; gerçek cihazda elle test T021-GC ÇALIŞTIRILMADI) | — | `main-ns-ui` | — | — | Kullanıcı |
 | T022 | İlk eşleşmede mikrofon kapalı, pencere içi "basılı tut, konuş" ([görev](tasks/T022-ilk-eslesmede-mikrofon.md)) | ACCEPTED (kısmi; 2026-12-23; denetim 2 ACCEPT, kritik/yüksek/orta açık yok; CI 51210862927 yeşil; gerçek cihazda elle test T022-GC ÇALIŞTIRILMADI) | — | `main-ns-ui` | — | — | Kullanıcı |
+| T023 | Dar bantta düşük kademede takılma (T009-D3) ([görev](tasks/T023-dar-bantta-takilma.md)) | IN_PROGRESS (2026-12-23; kullanıcı Faz 2 onayı) | — | `main-rqaht3` | — | — | Kullanıcı |
+| T024 | IPv6 desteği (görev dosyası kapsam incelemesinden sonra yazılacak) | PLANNED (2026-12-23; kullanıcı Faz 2 onayı) | — | `main-rqaht3` | — | — | Kullanıcı |
 | T019 | İngilizce arayüz (dil seçimi: Türkçe / English) — kullanıcı kararı 2026-12-14 | adım 1 (metin tablosu) ACCEPTED (kısmi) (2026-12-15; inceleme 2 ACCEPT, `a8a9c86`, CI 49508486386 Windows+macOS yeşil; gerçek cihazda dil seçimi ÇALIŞTIRILMADI); sonra T017 görünümü | — | `main-ns-ui` | — | — | Kullanıcı |
 | T014 | İki PC kabul testi + soak | PLANNED | — | — | — | T013 | — |
 
