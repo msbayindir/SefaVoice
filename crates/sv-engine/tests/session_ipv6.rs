@@ -270,6 +270,43 @@ fn peer_without_ipv6_still_connects_over_ipv4() {
     assert_no_address_logged();
 }
 
+/// Kendi kodumuzun notu (davet ve adres kodu): tek dış adres IPv6 ise bunu söyleyen not çıkar,
+/// "yalnız ev içi adres var" değil; IPv6 soketi yokken bugünkü not aynen kalır.
+#[test]
+fn own_code_note_tells_ipv6_only_from_lan_only() {
+    use sv_engine::session::{OwnCodeWarning, text};
+    let net = SimNet::new();
+    let (sa, sb) = (Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()));
+    let six = start(&net, 1, Some(1), &sa);
+    let four = start(&net, 2, None, &sb);
+    pair(&six, &four);
+    hang_up(&six, &four);
+    for (h, want) in [
+        (&six, OwnCodeWarning::V6OnlyStunOff),
+        (&four, OwnCodeWarning::LanOnlyStunOff),
+    ] {
+        assert!(h.command(SessionCommand::CreateRoom));
+        wait("davet notu", || h.status().own_code_warning == Some(want));
+        assert!(h.command(SessionCommand::HangUp));
+        wait("boşta", || h.status().state == SessionState::Idle);
+    }
+    for (h, want) in [
+        (&six, text::OWN_CODE_V6_ONLY),
+        (&four, text::ADDRESS_CODE_LAN_ONLY),
+    ] {
+        assert!(h.command(SessionCommand::CreateAddressCode));
+        wait_event(h, |e| matches!(e, SessionEvent::AddressCodeReady(_)));
+        let SessionEvent::Notice(got) = wait_event(h, |e| matches!(e, SessionEvent::Notice(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(got, want);
+    }
+    six.shutdown();
+    four.shutdown();
+    assert_no_address_logged();
+}
+
 /// (b) Çapraz bacaklar: A, B'yi yalnız IPv4'ten; B, A'yı yalnız IPv6'dan **aynı anda** arar.
 /// İki uç tek bacakta yakınsar (aynı bağlantı modu), `KeepLeg` penceresinden (3 s) uzun kararlı
 /// kalır.

@@ -4,12 +4,16 @@
 use std::net::SocketAddr;
 
 use sv_engine::events::HotkeyStatus;
-use sv_engine::session::{AddressInputError, OwnCodeWarning, parse_internet_address_with};
+use sv_engine::session::{
+    AddressInputError, InternetAddress, OwnCodeWarning, parse_internet_address_with,
+};
+use sv_net::transport::Ipv6State;
 
 use super::i18n::{
     ADDRESS_FIX_INVALID, ADDRESS_FIX_UNUSABLE, ADDRESS_FORMAT, ADDRESS_IPV6, BLUETOOTH,
-    ELEVATED_PTT, NS_FALLBACK, OWN_CODE_LAN_ONLY, PORT_FALLBACK, PTT_KEY_UNUSABLE_MAC,
-    PTT_NEEDS_PERMISSION, PTT_UNAVAILABLE, SAVE_FAILED, STUN_FAILED, Text,
+    ELEVATED_PTT, IPV6_AFTER_RESTART, IPV6_STATUS_UNAVAILABLE, NS_FALLBACK, OWN_CODE_LAN_ONLY,
+    OWN_CODE_V6_ONLY, PORT_FALLBACK, PTT_KEY_UNUSABLE_MAC, PTT_NEEDS_PERMISSION, PTT_UNAVAILABLE,
+    SAVE_FAILED, STUN_FAILED, Text,
 };
 
 /// T017 follow-up LOW-2: the banner text for an internet address from Settings → Advanced
@@ -24,20 +28,79 @@ pub const fn address_input_text(e: AddressInputError) -> Text {
     }
 }
 
+/// T024: whether an IPv6 address may be typed by hand now. It needs a running IPv6 socket;
+/// otherwise the code would carry an address nobody listens on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualV6 {
+    /// The setting is on and the session's IPv6 socket is open.
+    Allowed,
+    /// The setting is off.
+    SettingOff,
+    /// Just turned on: the running session started without IPv6.
+    AfterRestart,
+    /// The session could not open the IPv6 socket.
+    Unavailable,
+    /// The setting is on and no session runs yet: the socket is opened when it starts. The
+    /// input is accepted for now and checked again then (`SefaApp::start_session`).
+    NotStarted,
+}
+
+impl ManualV6 {
+    /// `on`: the saved setting; `state`: the running session's socket (`None` = no session).
+    pub const fn new(on: bool, state: Option<Ipv6State>) -> Self {
+        match state {
+            _ if !on => Self::SettingOff,
+            Some(Ipv6State::Active) => Self::Allowed,
+            Some(Ipv6State::Off) => Self::AfterRestart,
+            Some(Ipv6State::Unavailable) => Self::Unavailable,
+            None => Self::NotStarted,
+        }
+    }
+
+    /// Why an IPv6 address is refused (`None`: it is not).
+    pub const fn refusal(self) -> Option<Text> {
+        match self {
+            Self::Allowed | Self::NotStarted => None,
+            Self::SettingOff => Some(ADDRESS_IPV6),
+            Self::AfterRestart => Some(IPV6_AFTER_RESTART),
+            Self::Unavailable => Some(IPV6_STATUS_UNAVAILABLE),
+        }
+    }
+
+    /// The reason to show for `input` when only the missing socket refuses it: a usable IPv6
+    /// address while the setting is on. With the setting off the engine's own text is shown.
+    pub fn socket_refusal(self, input: &str) -> Option<Text> {
+        if self == Self::SettingOff {
+            return None;
+        }
+        match parse_internet_address_with(input, true) {
+            Ok(Some(a)) if a.peer_addr().expose().ip().to_canonical().is_ipv6() => self.refusal(),
+            _ => None,
+        }
+    }
+}
+
+/// My own internet address as typed in Settings → Advanced (goes into my codes).
+pub fn parse_own_address(input: &str, v6: ManualV6) -> Result<Option<InternetAddress>, Text> {
+    if let Some(t) = v6.socket_refusal(input) {
+        return Err(t);
+    }
+    parse_internet_address_with(input, v6 != ManualV6::SettingOff).map_err(address_input_text)
+}
+
 /// The other side's address as typed in Settings → Advanced (`IP:port`). Empty = `Ok(None)`.
-/// An IPv6 address (`[address]:port`, not IPv4-mapped) is accepted only when the IPv6 setting is
-/// on (`ipv6`; T024), and only if it can be reached from outside this computer (not loopback,
-/// link-local, multicast or port 0: [`ADDRESS_FORMAT`]); otherwise it is refused with
-/// [`ADDRESS_IPV6`]. Anything else that is not `IP:port` is [`ADDRESS_FORMAT`].
-pub fn parse_peer_address(input: &str, ipv6: bool) -> Result<Option<SocketAddr>, Text> {
+/// An IPv6 address (`[address]:port`, not IPv4-mapped) is accepted only as `v6` allows
+/// (T024; else its [`ManualV6::refusal`]), and only if it can be reached from outside this
+/// computer (not loopback, link-local, multicast or port 0: [`ADDRESS_FORMAT`]). Anything else that is not `IP:port` is [`ADDRESS_FORMAT`].
+pub fn parse_peer_address(input: &str, v6: ManualV6) -> Result<Option<SocketAddr>, Text> {
     let text = input.trim();
     if text.is_empty() {
         return Ok(None);
     }
     match text.parse::<SocketAddr>() {
         Ok(a) if a.ip().to_canonical().is_ipv6() => {
-            if !ipv6 {
-                return Err(ADDRESS_IPV6);
+            if let Some(t) = v6.refusal() {
+                return Err(t);
             }
             match parse_internet_address_with(text, true) {
                 Ok(Some(_)) => Ok(Some(a)),
@@ -61,6 +124,7 @@ pub const fn own_code_text(w: OwnCodeWarning) -> Text {
     match w {
         OwnCodeWarning::LanOnlyStunOff => OWN_CODE_LAN_ONLY,
         OwnCodeWarning::StunFailed => STUN_FAILED,
+        OwnCodeWarning::V6OnlyStunOff => OWN_CODE_V6_ONLY,
     }
 }
 
@@ -399,7 +463,7 @@ mod tests {
     /// anything else is a format error.
     #[test]
     fn peer_address_refuses_ipv6_when_off() {
-        let parse_peer_address = |s: &str| super::parse_peer_address(s, false);
+        let parse_peer_address = |s: &str| super::parse_peer_address(s, ManualV6::SettingOff);
         assert_eq!(parse_peer_address("   "), Ok(None));
         let v4: SocketAddr = "192.168.1.20:47820".parse().unwrap();
         assert_eq!(parse_peer_address(" 192.168.1.20:47820 "), Ok(Some(v4)));
@@ -423,14 +487,87 @@ mod tests {
         }
     }
 
+    /// T024 M-2: IPv6 by hand needs the running session's IPv6 socket, not just the setting;
+    /// each refusal says the true reason, in both address fields. IPv4 never depends on it.
+    #[test]
+    fn manual_ipv6_follows_the_socket() {
+        use Ipv6State::{Active, Off, Unavailable};
+        const V6: &str = "[2a02:e0::9]:57980";
+        for (on, state, refusal) in [
+            (true, Some(Active), None),
+            (true, None, None),
+            (true, Some(Off), Some(IPV6_AFTER_RESTART)),
+            (true, Some(Unavailable), Some(IPV6_STATUS_UNAVAILABLE)),
+            (false, Some(Off), Some(ADDRESS_IPV6)),
+            (false, Some(Active), Some(ADDRESS_IPV6)),
+            (false, None, Some(ADDRESS_IPV6)),
+        ] {
+            let g = ManualV6::new(on, state);
+            assert_eq!(g.refusal(), refusal, "{on} {state:?}");
+            let peer = parse_peer_address(V6, g);
+            let own = parse_own_address(V6, g);
+            match refusal {
+                None => {
+                    assert_eq!(peer, Ok(Some(V6.parse().unwrap())));
+                    let own = own.unwrap().unwrap();
+                    assert_eq!(own.peer_addr().expose(), V6.parse().unwrap());
+                    assert_eq!(g.socket_refusal(V6), None);
+                }
+                Some(t) => {
+                    assert_eq!(peer, Err(t), "{on} {state:?}");
+                    // Setting off: the banner points to the field, where the engine's text says
+                    // it can be turned on.
+                    let banner = if on { t } else { ADDRESS_FIX_UNUSABLE };
+                    assert_eq!(own, Err(banner), "{on} {state:?}");
+                    assert_eq!(g.socket_refusal(V6), on.then_some(t));
+                }
+            }
+            // IPv4 and mistakes: the same answer in every state.
+            for s in ["", "203.0.113.7", "203.0.113.7:0", "abc", "[::1]:5"] {
+                assert_eq!(
+                    parse_own_address(s, g),
+                    parse_internet_address_with(s, false).map_err(address_input_text),
+                    "{s}"
+                );
+                assert_eq!(g.socket_refusal(s), None, "{s}");
+            }
+        }
+        assert!(IPV6_AFTER_RESTART.tr.contains("yeniden aç"));
+        assert!(IPV6_AFTER_RESTART.en.contains("open the app again"));
+        // Another program may hold the port: the text must not blame the computer.
+        assert!(IPV6_STATUS_UNAVAILABLE.tr.contains("açılamadı"));
+        assert!(IPV6_STATUS_UNAVAILABLE.en.contains("could not be opened"));
+        // The window asks the socket, not only the setting (app.rs and ui.rs are not compiled
+        // on Linux, so their source is checked).
+        for (name, src) in [
+            ("app.rs", include_str!("../app.rs")),
+            ("ui.rs", include_str!("../ui.rs")),
+        ] {
+            assert!(!src.contains("parse_internet_address_with(&"), "{name}");
+            assert!(!src.contains("ManualV6::Allowed"), "{name}");
+        }
+        let app: String = include_str!("../app.rs").split_whitespace().collect();
+        assert!(app.contains(
+            "ManualV6::new(self.ipv6_on(),self.handle.as_ref().map(SessionHandle::ipv6_state),)"
+        ));
+    }
+
     /// T024: with the setting on, `[address]:port` passes; the port stays required, unusable
     /// IPv6 addresses are refused, and IPv4 answers do not change.
     #[test]
     fn peer_address_accepts_ipv6_when_on() {
         for v6 in ["[2001:db8::7]:47820", " [fd12::7]:5000 "] {
             let want: SocketAddr = v6.trim().parse().unwrap();
-            assert_eq!(parse_peer_address(v6, true), Ok(Some(want)), "{v6}");
-            assert_eq!(parse_peer_address(v6, false), Err(ADDRESS_IPV6), "{v6}");
+            assert_eq!(
+                parse_peer_address(v6, ManualV6::Allowed),
+                Ok(Some(want)),
+                "{v6}"
+            );
+            assert_eq!(
+                parse_peer_address(v6, ManualV6::SettingOff),
+                Err(ADDRESS_IPV6),
+                "{v6}"
+            );
         }
         for bad in [
             "2001:db8::7",
@@ -441,7 +578,11 @@ mod tests {
             "[::]:47820",
             "[ff02::1]:47820",
         ] {
-            assert_eq!(parse_peer_address(bad, true), Err(ADDRESS_FORMAT), "{bad}");
+            assert_eq!(
+                parse_peer_address(bad, ManualV6::Allowed),
+                Err(ADDRESS_FORMAT),
+                "{bad}"
+            );
         }
         for s in [
             "",
@@ -450,7 +591,10 @@ mod tests {
             "[::ffff:203.0.113.7]:47820",
             "example.com:1",
         ] {
-            assert_eq!(parse_peer_address(s, true), parse_peer_address(s, false));
+            assert_eq!(
+                parse_peer_address(s, ManualV6::Allowed),
+                parse_peer_address(s, ManualV6::SettingOff)
+            );
         }
     }
 
@@ -465,6 +609,9 @@ mod tests {
         assert_eq!(active(&i), [OWN_CODE_LAN_ONLY]);
         i.own_code = Some(OwnCodeWarning::StunFailed);
         assert_eq!(active(&i), [STUN_FAILED]);
+        i.own_code = Some(OwnCodeWarning::V6OnlyStunOff);
+        assert_eq!(active(&i), [OWN_CODE_V6_ONLY]);
+        i.own_code = Some(OwnCodeWarning::StunFailed);
         i.port_fallback = true;
         i.audio_lost = true;
         i.bluetooth_capture = true;

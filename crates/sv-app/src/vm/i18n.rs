@@ -376,10 +376,16 @@ change applies when the app is opened again.",
 );
 /// T024 status line: the session has no IPv6 (switch off when it started).
 pub const IPV6_STATUS_OFF: Text = t("IPv6 şu an kapalı.", "IPv6 is off right now.");
-/// T024 status line: wanted, but this computer could not open it.
+/// T024 status line and address refusal: wanted, but the socket could not be opened (no IPv6, or
+/// for example the port is taken).
 pub const IPV6_STATUS_UNAVAILABLE: Text = t(
-    "IPv6 bu bilgisayarda kullanılamıyor; bağlantı eskisi gibi çalışır.",
-    "IPv6 is not available on this computer; connections work as before.",
+    "IPv6 bu bilgisayarda açılamadı; bağlantı eskisi gibi çalışır.",
+    "IPv6 could not be opened on this computer; connections work as before.",
+);
+/// T024: an IPv6 address was typed after turning IPv6 on, before the app was opened again.
+pub const IPV6_AFTER_RESTART: Text = t(
+    "IPv6'yı açtın ama henüz geçerli değil. IPv6 adresi girebilmek için uygulamayı kapatıp yeniden aç.",
+    "You turned IPv6 on, but it does not apply yet. To enter an IPv6 address, close and open the app again.",
 );
 /// T024 status line: open (says nothing about whether the internet connection has IPv6).
 pub const IPV6_STATUS_ON: Text = t("IPv6 şu an açık.", "IPv6 is on right now.");
@@ -1598,6 +1604,14 @@ connect. The easiest fix: turn on \"Find my outside address automatically\" in S
 Connection and create the code again. (Advanced: you can also type your internet address by hand in \
 Settings → Advanced.)",
 );
+/// T024: the only outside address in my code is an IPv6 one and STUN was not used. Also the
+/// engine's notice for an address code (same text).
+pub const OWN_CODE_V6_ONLY: Text = t(
+    et::OWN_CODE_V6_ONLY,
+    "The only outside address in your code is your IPv6 address. If your friend's internet has no \
+IPv6 and you live apart, it cannot connect. In that case turn on \"Find my outside address \
+automatically\" in Settings → Connection and create the code again.",
+);
 /// T016-A: STUN is on but the server did not answer.
 pub const STUN_FAILED: Text = t(
     "Dış adres bulunamadı: adres bulma sunucusu yanıt vermedi. İnternet bağlantını (ve Ayarlar → \
@@ -2214,6 +2228,7 @@ this call (within 10 minutes).",
 Turn on \"Find my outside address automatically\" in Settings → Connection and create the code \
 again.",
     ),
+    row(et::OWN_CODE_V6_ONLY, OWN_CODE_V6_ONLY.en),
     row(
         et::ADDRESS_CODE_STUN_FAILED,
         "Your outside address was not found; the address code only has this computer's local \
@@ -2347,6 +2362,7 @@ pub const ALL: &[Text] = &[
     IPV6_EXPLAIN,
     IPV6_STATUS_OFF,
     IPV6_STATUS_UNAVAILABLE,
+    IPV6_AFTER_RESTART,
     IPV6_STATUS_ON,
     SAS_PREPARING,
     SAS_TITLE,
@@ -2604,6 +2620,7 @@ pub const ALL: &[Text] = &[
     NS_FALLBACK,
     SAVE_FAILED,
     OWN_CODE_LAN_ONLY,
+    OWN_CODE_V6_ONLY,
     STUN_FAILED,
     PORT_FALLBACK,
     DIAG_PORT_MAPPED_DIFFERS,
@@ -3778,6 +3795,7 @@ mod tests {
                 CONSENT_BODY.tr,
                 CONSENT_BODY_MAC.tr,
                 OWN_CODE_LAN_ONLY.tr,
+                et::OWN_CODE_V6_ONLY,
                 STUN_FAILED.tr,
                 et::PEER_INVITE_LAN_ONLY_WAIT,
                 et::PEER_INVITE_LAN_ONLY,
@@ -4144,6 +4162,14 @@ mod tests {
             ),
             (IPV6_STATUS_ON, "Settings → Connection only: its state"),
             (
+                IPV6_AFTER_RESTART,
+                "only after an IPv6 address was typed in Settings → Advanced",
+            ),
+            (
+                OWN_CODE_V6_ONLY,
+                "only with the IPv6 option on: names the option it is about",
+            ),
+            (
                 DIAG_PORT_MAPPED_DIFFERS,
                 "Settings → Advanced → Diagnostics only",
             ),
@@ -4172,7 +4198,8 @@ mod tests {
             }
         }
         for r in ENGINE {
-            if ENGINE_ADVANCED_ONLY.contains(&r.text.tr) {
+            // The same text as the exempt `OWN_CODE_V6_ONLY` (address code notice).
+            if ENGINE_ADVANCED_ONLY.contains(&r.text.tr) || r.text == OWN_CODE_V6_ONLY {
                 continue;
             }
             for x in std::iter::once(&r.text).chain(r.mac.as_ref()) {

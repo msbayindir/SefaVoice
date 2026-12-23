@@ -525,6 +525,8 @@ pub mod text {
     pub const ADDRESS_CODE_ACCEPTED: &str = "Adres kodu alındı. Şimdi \"Ara\"ya bas: koddaki adresler yalnız bu aramada (10 dakika içinde) denenir.";
     /// T016-C: kendi adres kodumuzda yalnız ev içi adres var ve STUN kullanılmadı.
     pub const ADDRESS_CODE_LAN_ONLY: &str = "Adres kodunda yalnız ev içi adres var; ayrı evlerdeyseniz işe yaramaz. Ayarlar → Bağlantı'da \"Dış adresimi otomatik bul\"u açıp kodu yeniden oluştur.";
+    /// T024: kendi kodumuzdaki (davet, yanıt, adres kodu) tek dış adres IPv6 ve STUN kullanılmadı.
+    pub const OWN_CODE_V6_ONLY: &str = "Kodunda dış adres olarak yalnız IPv6 adresin var. Arkadaşının internetinde IPv6 yoksa ve ayrı evlerdeyseniz bağlantı kurulamaz. O durumda Ayarlar → Bağlantı'da \"Dış adresimi otomatik bul\"u açıp kodu yeniden oluştur.";
     /// T016-C: STUN açık ama dış adres bulunamadı.
     pub const ADDRESS_CODE_STUN_FAILED: &str = "Dış adresin bulunamadı; adres kodunda yalnız bu bilgisayarın yerel adresleri var. Biraz sonra kodu yeniden oluşturmayı dene.";
     /// T016-C: adres kodu üretilemedi.
@@ -591,6 +593,7 @@ pub mod text {
         ADDRESS_CODE_NO_USABLE,
         ADDRESS_CODE_ACCEPTED,
         ADDRESS_CODE_LAN_ONLY,
+        OWN_CODE_V6_ONLY,
         ADDRESS_CODE_STUN_FAILED,
         ADDRESS_CODE_FAILED,
         RESPONSE_LAN_ONLY,
@@ -613,12 +616,15 @@ pub enum StunOutcome {
     Failed,
     /// Sorgu sürerken onay geri alındı (iptal; sonuç kullanılmadı).
     Cancelled,
+    /// T024: sonuç kullanılmadı (kapalı ya da iptal) ve kendi kodumuzdaki tek dış adres türü
+    /// IPv6 ([`v6_only_external`]).
+    UnusedV6Only,
 }
 
 /// Kendi kodumuzun (davet ya da yanıt) adres notu: adres içermez.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CodeNote {
-    /// Koddaki adreslerin (genel IPv6 dışında) hepsi ev içi (özel ya da bağlantı-yerel; [`lan_only`]).
+    /// Koddaki adreslerin hepsi ev içi (özel ya da bağlantı-yerel; [`lan_only`]).
     pub lan_only: bool,
     /// Bu kod için STUN sorgusunun sonucu.
     pub stun: StunOutcome,
@@ -631,6 +637,9 @@ pub enum OwnCodeWarning {
     LanOnlyStunOff,
     /// STUN açık ama dış adres bulunamadı.
     StunFailed,
+    /// T024: STUN kullanılmadı ve kodun tek dış adresi IPv6: karşı tarafta IPv6 yoksa ve ayrı
+    /// evlerdelerse bağlanılamaz.
+    V6OnlyStunOff,
 }
 
 impl CodeNote {
@@ -642,26 +651,44 @@ impl CodeNote {
             StunOutcome::Off | StunOutcome::Cancelled if self.lan_only => {
                 Some(OwnCodeWarning::LanOnlyStunOff)
             }
+            StunOutcome::UnusedV6Only => Some(OwnCodeWarning::V6OnlyStunOff),
             _ => None,
         }
     }
 }
 
 /// Adreslerin **hepsi** ev içi mi: boş olmayan liste ve her adres özel (RFC 1918, ULA) ya da
-/// bağlantı-yerel. Genel IPv4, paylaşılan/overlay (100.64/10) ve geri döngü adresi bulunan liste
-/// `false` (geri döngü yalnız testlerde aday olur; uyarı üretmez). Genel IPv6 adresi yok sayılır
-/// (T024): karşı tarafta IPv6 olmayabilir, tek başına uyarıyı susturmaz.
+/// bağlantı-yerel. Genel, paylaşılan/overlay (100.64/10) ve geri döngü adresi bulunan liste
+/// `false` (geri döngü yalnız testlerde aday olur; uyarı üretmez).
 pub fn lan_only(addrs: impl IntoIterator<Item = SocketAddr>) -> bool {
     use sv_net::discovery::candidates::{AddrClass, classify_ip};
     let mut any = false;
     for a in addrs {
-        match classify_ip(a.ip()) {
-            AddrClass::PublicV6 => {}
-            AddrClass::Private | AddrClass::LinkLocal => any = true,
-            _ => return false,
+        any = true;
+        if !matches!(
+            classify_ip(a.ip()),
+            AddrClass::Private | AddrClass::LinkLocal
+        ) {
+            return false;
         }
     }
     any
+}
+
+/// Listedeki tek dış adres türü genel IPv6 mı (T024): en az bir genel IPv6 var, öbürlerinin
+/// hepsi ev içi. Yalnız **kendi** kodumuz için kullanılır (karşı tarafta IPv6 yoksa ve ayrı
+/// evlerdelerse kod işe yaramaz); IPv6 soketi yokken kendi kodumuzda genel IPv6 bulunmaz.
+pub fn v6_only_external(addrs: impl IntoIterator<Item = SocketAddr>) -> bool {
+    use sv_net::discovery::candidates::{AddrClass, classify_ip};
+    let mut v6 = false;
+    for a in addrs {
+        match classify_ip(a.ip()) {
+            AddrClass::PublicV6 => v6 = true,
+            AddrClass::Private | AddrClass::LinkLocal => {}
+            _ => return false,
+        }
+    }
+    v6
 }
 
 /// Gerçek IPv6 adresi mi (IPv4-eşlemeli değil).
@@ -2054,6 +2081,9 @@ impl<L: PeerLink> Session<L> {
             }
             Some(OwnCodeWarning::StunFailed) => {
                 self.emit(SessionEvent::Notice(text::ADDRESS_CODE_STUN_FAILED));
+            }
+            Some(OwnCodeWarning::V6OnlyStunOff) => {
+                self.emit(SessionEvent::Notice(text::OWN_CODE_V6_ONLY));
             }
             None => {}
         }
@@ -4368,6 +4398,7 @@ impl SharedStatus {
             own_code_warning: match self.own_code_warning.load(Ordering::Acquire) {
                 1 => Some(OwnCodeWarning::LanOnlyStunOff),
                 2 => Some(OwnCodeWarning::StunFailed),
+                3 => Some(OwnCodeWarning::V6OnlyStunOff),
                 _ => None,
             },
             stun_port_changed: r(&self.stun_port_changed),
@@ -4418,6 +4449,7 @@ impl SharedStatus {
                 None => 0,
                 Some(OwnCodeWarning::LanOnlyStunOff) => 1,
                 Some(OwnCodeWarning::StunFailed) => 2,
+                Some(OwnCodeWarning::V6OnlyStunOff) => 3,
             },
             Ordering::Release,
         );
@@ -5094,7 +5126,7 @@ pub fn invite_candidates(
 /// Sıra: IPv4 dış adresleri (elle girilenler, STUN, genel/paylaşılan yerel) → IPv6 (elle
 /// girilenler, sonra en çok **bir** yerel genel adres) → ev içi IPv4. Eski sürüm eşler IPv6'yı
 /// arayamaz; IPv4 dış adresini yine önce görür. IPv6'nın yeri ayrılmıştır: [`MAX_CANDIDATES`]
-/// aşılırsa en sondaki ev içi IPv4 adayı düşer. Port 0 → ailesinin soketinin portu. Adresler
+/// aşılırsa en sondaki ev içi IPv4 adayı, ev içi yoksa en sondaki IPv4 dış adresi düşer. Port 0 → ailesinin soketinin portu. Adresler
 /// loglanmaz.
 pub fn invite_candidates_with_v6(
     src: &CandidateSource,
@@ -5168,7 +5200,8 @@ pub fn invite_candidates_with_v6(
 }
 
 /// Uç noktanın adayları: IPv6 soketi yoksa (kapalı ya da açılamadı) [`invite_candidates`]'ın
-/// aynısı.
+/// aynısı; elle girilmiş IPv6 adresi o zaman düşer (dinleyen soket yok, kod yanlış adres
+/// taşımasın).
 fn endpoint_candidates(
     ep: &SvEndpoint,
     src: &CandidateSource,
@@ -5177,7 +5210,10 @@ fn endpoint_candidates(
     let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
     match ep.ipv6_port() {
         Some(v6_port) => invite_candidates_with_v6(src, extra, port, v6_port),
-        None => invite_candidates(src, extra, port),
+        None => {
+            let v4: Vec<PeerAddr> = extra.iter().filter(|a| !is_v6(a)).copied().collect();
+            invite_candidates(src, &v4, port)
+        }
     }
 }
 
@@ -5433,10 +5469,18 @@ async fn gather_candidates(
 
 /// Kodun adres notu (adres taşımaz).
 fn code_note(list: &Result<CandidateList, NetError>, stun: StunOutcome) -> CodeNote {
+    let addrs = || {
+        list.iter()
+            .flat_map(|l| l.as_slice().iter().map(Candidate::socket_addr))
+    };
+    let stun = match stun {
+        StunOutcome::Off | StunOutcome::Cancelled if v6_only_external(addrs()) => {
+            StunOutcome::UnusedV6Only
+        }
+        other => other,
+    };
     CodeNote {
-        lan_only: list
-            .as_ref()
-            .is_ok_and(|l| lan_only(l.as_slice().iter().map(Candidate::socket_addr))),
+        lan_only: lan_only(addrs()),
         stun,
     }
 }
@@ -6825,18 +6869,45 @@ mod tests {
         assert!(!lan_only([lo]));
         assert!(!lan_only([lan, lo]));
         assert!(!lan_only(core::iter::empty()));
-        // T024: genel IPv6 uyarıyı susturmaz; karar öbür adreslerden.
+        // T024: genel IPv6 dış adrestir; "yalnız ev içi" denmez.
         let public6: SocketAddr = "[2a02:e0::5]:47820".parse().unwrap();
-        assert!(lan_only([public6, lan]));
-        assert!(!lan_only([public, public6, lan]));
+        assert!(!lan_only([public6, lan]));
         assert!(!lan_only([public6]));
-        let mut l = CandidateList::new();
-        l.push(Candidate::new(public6).unwrap()).unwrap();
-        l.push(Candidate::new(lan).unwrap()).unwrap();
+        // Tek dış adres türü IPv6 mı (kendi kodumuz).
+        assert!(v6_only_external([public6, lan, ll, ula]));
+        assert!(v6_only_external([public6]));
+        for l in [
+            vec![],
+            vec![lan],
+            vec![public],
+            vec![public6, public],
+            vec![public6, cgnat],
+            vec![public6, lo],
+        ] {
+            assert!(!v6_only_external(l.iter().copied()), "{l:?}");
+        }
+        // Üretilen koddan uyarıya.
+        let warn = |addrs: &[SocketAddr], stun| {
+            let mut l = CandidateList::new();
+            for a in addrs {
+                l.push(Candidate::new(*a).unwrap()).unwrap();
+            }
+            code_note(&Ok(l), stun).warning()
+        };
+        for stun in [StunOutcome::Off, StunOutcome::Cancelled] {
+            let v6 = Some(OwnCodeWarning::V6OnlyStunOff);
+            assert_eq!(warn(&[public6, lan], stun), v6);
+            assert_eq!(warn(&[lan], stun), Some(OwnCodeWarning::LanOnlyStunOff));
+            assert_eq!(warn(&[public, public6, lan], stun), None);
+            assert_eq!(warn(&[public, lan], stun), None);
+        }
+        assert_eq!(warn(&[public, public6, lan], StunOutcome::Found), None);
         assert_eq!(
-            code_note(&Ok(l), StunOutcome::Off).warning(),
-            Some(OwnCodeWarning::LanOnlyStunOff)
+            warn(&[public6, lan], StunOutcome::Failed),
+            Some(OwnCodeWarning::StunFailed)
         );
+        let none = Err(NetError::Io(std::io::ErrorKind::AddrNotAvailable));
+        assert_eq!(code_note(&none, StunOutcome::Off).warning(), None);
         let n = |lan_only, stun| CodeNote { lan_only, stun };
         assert_eq!(
             n(true, StunOutcome::Off).warning(),
@@ -6862,6 +6933,7 @@ mod tests {
             (0, None),
             (1, Some(OwnCodeWarning::LanOnlyStunOff)),
             (2, Some(OwnCodeWarning::StunFailed)),
+            (3, Some(OwnCodeWarning::V6OnlyStunOff)),
             (9, None),
         ] {
             st.own_code_warning.store(code, Ordering::Release);
@@ -7201,6 +7273,29 @@ mod tests {
         .collect();
         let only_v4: Vec<SocketAddr> = got.iter().copied().filter(SocketAddr::is_ipv4).collect();
         assert_eq!(only_v4, today[..MAX_CANDIDATES - 1]);
+        // 8 IPv4 dış adresi: düşürülecek ev içi aday yok; IPv6'nın yeri yine ayrılır ve **en
+        // sondaki IPv4 dış adresi** düşer (bilinçli davranış).
+        let public_local = [
+            "203.0.113.5:0",
+            "203.0.113.6:0",
+            "203.0.113.7:0",
+            "203.0.113.8:0",
+            "[2a02:e0::5]:0",
+        ];
+        assert_eq!(
+            with_v6(&public_local, &extra),
+            [
+                "203.0.113.1:1",
+                "203.0.113.2:1",
+                "203.0.113.3:1",
+                "203.0.113.4:1",
+                "203.0.113.5:47820",
+                "203.0.113.6:47820",
+                "203.0.113.7:47820",
+                "[2a02:e0::5]:47821"
+            ]
+            .map(sa)
+        );
         // IPv6 yoksa liste bugünkünün aynısı; hiç IPv4 yoksa yalnız IPv6.
         assert_eq!(with_v6(&v4_local, &extra), today);
         assert_eq!(
@@ -7211,6 +7306,44 @@ mod tests {
         let none =
             invite_candidates_with_v6(&CandidateSource::Fixed(vec![sa("[fe80::1]:0")]), &[], 1, 1);
         assert!(none.is_err());
+    }
+
+    /// T024 M-2: elle girilmiş IPv6 adresi yalnız IPv6 soketi olan uçta koda girer; soket
+    /// kapalıyken (yeniden başlatılmadı) ya da açılamadıysa düşer, IPv4 girdileri kalır.
+    #[tokio::test]
+    async fn manual_v6_needs_a_v6_socket() {
+        use sv_net::limits::HandshakeGate;
+        let net = sv_net::impair::simnet::SimNet::new();
+        let id = || Identity::generate().unwrap();
+        let (opts, gate) = (EndpointOptions::default(), || {
+            HandshakeGate::new(Instant::now())
+        });
+        let s4 = |h: u8| net.bind(SocketAddr::from(([10, 0, 0, h], 47820)));
+        let off = SvEndpoint::with_abstract_socket(s4(1), id(), opts, gate()).unwrap();
+        let failed = SvEndpoint::with_abstract_sockets(s4(2), None, id(), opts, gate()).unwrap();
+        let s6 = net.bind(sa("[2a02:e0::3]:47820"));
+        let active =
+            SvEndpoint::with_abstract_sockets(s4(3), Some(s6), id(), opts, gate()).unwrap();
+        let src = CandidateSource::Fixed(vec![sa("192.168.1.5:47820")]);
+        let extra = ["[2a02:e0::9]:57980", "203.0.113.7:6000"].map(|s| PeerAddr::new(sa(s)));
+        let got = |ep: &SvEndpoint, extra: &[PeerAddr]| -> Vec<SocketAddr> {
+            let l = endpoint_candidates(ep, &src, extra).unwrap();
+            l.as_slice().iter().map(Candidate::socket_addr).collect()
+        };
+        for (ep, state) in [(&off, Ipv6State::Off), (&failed, Ipv6State::Unavailable)] {
+            assert_eq!(ep.ipv6_state(), state);
+            assert_eq!(got(ep, &extra[..1]), [sa("192.168.1.5:47820")], "{state:?}");
+            assert_eq!(
+                got(ep, &extra),
+                ["203.0.113.7:6000", "192.168.1.5:47820"].map(sa),
+                "{state:?}"
+            );
+        }
+        assert_eq!(active.ipv6_state(), Ipv6State::Active);
+        assert_eq!(
+            got(&active, &extra[..1]),
+            ["[2a02:e0::9]:57980", "192.168.1.5:47820"].map(sa)
+        );
     }
 
     /// T024 (i): IPv6 kapalıyken yerel arayüzlerden toplanan liste hiç IPv6 taşımaz.

@@ -1316,9 +1316,12 @@ fn addresses(app: &mut SefaApp, ui: &mut egui::Ui) {
     let port = app.status.local_port.to_string();
     let stored = app.status.has_stored_peer_address;
     // The detailed engine texts (format, reason) only here, under the field (LOW-2).
+    // T024: a usable IPv6 address is refused while the session has no IPv6 socket.
+    let v6 = app.manual_v6();
     let ipv6 = app.ipv6_on();
     let field_note = |text: &str| match sv_engine::session::parse_internet_address_with(text, ipv6)
     {
+        Ok(Some(_)) if v6.socket_refusal(text).is_some() => v6.refusal().map(|t| l.t(t)),
         Ok(Some(a)) if a.looks_internal() => Some(tx::engine_text(
             l,
             CURRENT,
