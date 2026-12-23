@@ -6,7 +6,7 @@ Son güncelleme: 2026-12-23 · Çalışma dalı `main-rqaht3` (CI `main` ve `mai
 
 **Faz 1 (kullanıcı kararı 2026-12-21):** yeni özellik yok; belgeler düzeltilir, küçük temizlik yapılır, arayüz metinleri genelleştirilir, T022 (ilk eşleşmede mikrofon kapalı) uygulanır, gerçek cihaz test planı hazırlanır. Kapsam dışı: IPv6, relay, AI gürültü engelleme, çoklu kişi, tampon ayarı, imzalama, yayın.
 
-**Faz 2 (kullanıcı kararı 2026-12-23):** Faz 1 `main`e birleştirildi (`22fd4f6`). Kapsam: bilinen küçük eksikler (hafif yol: README ekran görüntüleri, T022-D3/D6/D7), T023 (dar bantta takılma), T024 (IPv6). Kapsam dışı: aracı sunucu, yapay zekâ gürültü engelleme, birden fazla kişi, imzalama, yayın.
+**Faz 2 (kullanıcı kararı 2026-12-23):** tamamlandı ve kullanıcının isteğiyle `main`e birleştirildi (2026-12-23). Faz 1 `main`e `22fd4f6` ile girmişti. Kapsam: bilinen küçük eksikler (hafif yol: README ekran görüntüleri, T022-D3/D6/D7), T023 (dar bantta takılma), T024 (IPv6). Kapsam dışı: aracı sunucu, yapay zekâ gürültü engelleme, birden fazla kişi, imzalama, yayın.
 
 Ortam (PC-A, 2026-12-06 kaydı): Ryzen 7 7800X3D, 31 GB RAM, rustc 1.100.1, cmake 4.4.4, MSVC 14.50 (VS 2026), Windows SDK 10.0.26100. DFN3/tract workspace'ten çıkarıldı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)); `sv-ai` boş iskelettir.
 
