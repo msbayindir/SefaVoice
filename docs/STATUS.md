@@ -1,6 +1,6 @@
 # SefaVoice — durum
 
-Son güncelleme: 2026-12-21 · Çalışma dalı `main-ns-ui` (CI `main` ve `main-*` dallarında koşar).
+Son güncelleme: 2026-12-23 · Çalışma dalı `main-ns-ui` (CI `main` ve `main-*` dallarında koşar).
 
 **Özet:** ürün kodu var ve `main` dalında: Windows x64 uygulaması + imzasız macOS Apple Silicon deneme sürümü; ~1100 otomatik test, Windows ve macOS CI yeşil. Gerçek cihaz kanıtı sınırlı: PC-A'da tek bilgisayar yerel döngü koşuları (60 sn ve 30 dk, temiz) ve iki ev arasında bir Mac↔Windows görüşmesi (≈10 dk, kullanıcı bildirimi, ölçüm yok). Elle test listelerinin (`*-GC`) çoğu ÇALIŞTIRILMADI. Aşağıdaki tabloda "kısmi" = kod ve otomatik testler kabul edildi, gerçek cihaz testi açık.
 
