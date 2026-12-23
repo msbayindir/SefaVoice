@@ -55,7 +55,9 @@ use sv_net::invite::{
     AddressCode, AddressCodeError, CodeKind, InviteCode, ResponseCode, code_kind,
 };
 use sv_net::punch::{LegInfo, select_leg, select_leg_invite};
-use sv_net::transport::{ConnMode, EndpointOptions, QuicTransport, SvEndpoint, unix_now};
+use sv_net::transport::{
+    ConnMode, EndpointOptions, Ipv6State, QuicTransport, SvEndpoint, unix_now,
+};
 use sv_net::verifier::keys_equal;
 use sv_secrets::store::{MAX_PEER_ADDRS, PinPolicy, SecretRecord, SecretStore, SecretsError};
 
@@ -483,9 +485,9 @@ pub mod text {
     pub const INTERNAL_ADDRESS_WARNING: &str = "Bu bir iç ağ adresi gibi görünüyor; internet üzerinden çalışmaz. Modeminin dış IP adresini gir.";
     /// Adres çözümlenemedi.
     pub const ADDRESS_INVALID: &str = "İnternet adresi anlaşılamadı. Yalnız IP adresi gir, ör. 203.0.113.7 ya da 203.0.113.7:47820. Alan adı kullanılamaz.";
-    /// Elle girilen IPv6 adresi: uç nokta yalnız IPv4 dinler, bu yüzden reddedilir.
+    /// IPv6 ayarı kapalıyken elle girilen IPv6 adresi (T024).
     pub const ADDRESS_IPV6_UNSUPPORTED: &str =
-        "IPv6 adresleri henüz desteklenmiyor; IPv4 adresi gir.";
+        "IPv6 kapalı. Ayarlar'dan açabilirsin ya da IPv4 adresi gir.";
     /// Kullanılamayan adres türü.
     pub const ADDRESS_UNUSABLE: &str = "Bu adres kullanılamaz (yerel döngü, 0.0.0.0, yayın ya da çok noktaya yayın adresi). Modeminin dış IP adresini gir.";
     /// Port 0.
@@ -663,6 +665,11 @@ pub fn lan_only(addrs: impl IntoIterator<Item = SocketAddr>) -> bool {
     any
 }
 
+/// Gerçek IPv6 adresi mi (IPv4-eşlemeli değil).
+fn is_v6(a: &PeerAddr) -> bool {
+    a.expose().ip().to_canonical().is_ipv6()
+}
+
 /// Kayıt sırası için dış adres sınıfı mı (genel IPv4/IPv6 ya da paylaşılan/overlay).
 fn is_external(a: &PeerAddr) -> bool {
     use sv_net::discovery::candidates::{AddrClass, classify_ip};
@@ -676,8 +683,7 @@ fn is_external(a: &PeerAddr) -> bool {
 // Elle girilen internet adresi (davetin ek adayı; T007 hazırlığı)
 // ---------------------------------------------------------------------------
 
-/// Elle girilen adres metninin üst sınırı (girdi denetimi; en uzun IPv6 + port sığar, IPv6
-/// sonra [`AddressInputError::Ipv6Unsupported`] ile reddedilir).
+/// Elle girilen adres metninin üst sınırı (girdi denetimi; en uzun IPv6 + port sığar).
 pub const INTERNET_ADDRESS_MAX_LEN: usize = 64;
 
 /// Davete eklenebilecek en çok elle aday (kalan yer LAN adaylarınındır).
@@ -706,7 +712,7 @@ impl InternetAddress {
         self.addr
     }
 
-    /// İç ağ aralığında mı (192.168/16, 10/8, 172.16/12, 100.64/10, bağlantı-yerel).
+    /// İç ağ aralığında mı (192.168/16, 10/8, 172.16/12, 100.64/10, bağlantı-yerel, IPv6 ULA).
     /// Reddedilmez; UI uyarı gösterir.
     pub const fn looks_internal(&self) -> bool {
         self.internal
@@ -722,9 +728,9 @@ pub enum AddressInputError {
     Unusable,
     /// Açıkça port 0.
     PortZero,
-    /// Geçerli ama IPv6 (IPv4-eşlemeli değil): uç nokta yalnız IPv4 dinlediği için elle
-    /// girilen IPv6 adresi kabul edilmez. Eşten gelen kodlardaki IPv6 adayları bundan
-    /// etkilenmez (yalnız bu elle girdi ayrıştırıcısı).
+    /// Geçerli ama IPv6 (IPv4-eşlemeli değil) ve IPv6 ayarı kapalı (T024): uç nokta yalnız
+    /// IPv4 dinler. Eşten gelen kodlardaki IPv6 adayları bundan etkilenmez (yalnız bu elle
+    /// girdi ayrıştırıcısı).
     Ipv6Unsupported,
 }
 
@@ -738,11 +744,21 @@ pub const fn address_input_error_text(e: AddressInputError) -> &'static str {
     }
 }
 
-/// Elle girilen internet adresini ayrıştırır: `IPv4`, `IPv4:port` (IPv4-eşlemeli IPv6 da).
-/// `IPv6`, `[IPv6]`, `[IPv6]:port` tanınır ama [`AddressInputError::Ipv6Unsupported`] ile
-/// reddedilir (uç nokta yalnız IPv4). Alan adı çözümlenmez (dış ağ isteği yok). Boş metin
-/// `Ok(None)`.
+/// IPv6 ayarı kapalıyken [`parse_internet_address_with`]: IPv6 her biçimde
+/// [`AddressInputError::Ipv6Unsupported`]'tır.
 pub fn parse_internet_address(input: &str) -> Result<Option<InternetAddress>, AddressInputError> {
+    parse_internet_address_with(input, false)
+}
+
+/// Elle girilen internet adresini ayrıştırır: `IPv4`, `IPv4:port` (IPv4-eşlemeli IPv6 da) ve
+/// `ipv6` (ayar açık; T024) ise `[IPv6]:port`, `[IPv6]`, `IPv6`. Ayar kapalıyken IPv6 tanınır ama
+/// [`AddressInputError::Ipv6Unsupported`] ile reddedilir. IPv6 bağlantı-yerel adres başka
+/// cihazda anlamsızdır: [`AddressInputError::Unusable`]. Alan adı çözümlenmez (dış ağ isteği
+/// yok). Boş metin `Ok(None)`.
+pub fn parse_internet_address_with(
+    input: &str,
+    ipv6: bool,
+) -> Result<Option<InternetAddress>, AddressInputError> {
     let t = input.trim();
     if t.is_empty() {
         return Ok(None);
@@ -773,11 +789,15 @@ pub fn parse_internet_address(input: &str) -> Result<Option<InternetAddress>, Ad
     if unusable {
         return Err(AddressInputError::Unusable);
     }
-    let IpAddr::V4(v4) = ip else {
-        return Err(AddressInputError::Ipv6Unsupported);
+    let internal = match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_private() || v4.is_link_local() || (a == 100 && (b & 0xC0) == 64)
+        }
+        IpAddr::V6(_) if !ipv6 => return Err(AddressInputError::Ipv6Unsupported),
+        IpAddr::V6(v6) if v6.is_unicast_link_local() => return Err(AddressInputError::Unusable),
+        IpAddr::V6(v6) => v6.is_unique_local(),
     };
-    let [a, b, _, _] = v4.octets();
-    let internal = v4.is_private() || v4.is_link_local() || (a == 100 && (b & 0xC0) == 64);
     Ok(Some(InternetAddress {
         addr: PeerAddr::new(SocketAddr::new(ip, sa.port())),
         internal,
@@ -863,6 +883,9 @@ pub struct SessionConfig {
     /// etkisizdir** (her zaman sistem saati, [`unix_now`]).
     #[doc(hidden)]
     pub wall_clock: fn() -> u64,
+    /// T024: IPv6 soketi istensin mi (ayar `network.v6_enabled`; varsayılan kapalı). Kapalıyken
+    /// IPv6 soketi hiç açılmaz ve hiçbir koda yerel IPv6 adayı girmez. Oturum başlarken okunur.
+    pub ipv6_enabled: bool,
     /// Pipeline yapılandırması (`for_transport` ile kuyruk politikası uç noktadan alınmış).
     pub pipeline: PipelineConfig,
     /// Uç nokta seçenekleri (kuyruk politikasının tek kaynağı; `check_transport`).
@@ -891,6 +914,7 @@ impl Default for SessionConfig {
             ring_timeout: RING_TIMEOUT,
             learned_persist_interval: LEARNED_PERSIST_MIN_INTERVAL,
             wall_clock: unix_now,
+            ipv6_enabled: false,
             pipeline: PipelineConfig::default().for_transport(&endpoint),
             endpoint,
         }
@@ -982,6 +1006,9 @@ pub const MAX_LEARNED_ADDRS: usize = MAX_CANDIDATES;
 /// T016-A ORTA-2: kalıcı kayıtta (en çok [`MAX_PEER_ADDRS`]) eşin bildirdiği adreslerin
 /// alabileceği en çok yuva; kalan yuvalar bağlı olunan ve önceden kayıtlı adreslere kalır.
 pub const MAX_PERSISTED_LEARNED: usize = 2;
+/// T024: kalıcı kayıtta en çok bu kadar IPv6 adresi. IPv6 geçici adresleri sık değişir; eskileri
+/// IPv4 yuvalarını doldurmasın diye yeni adres öncekinin yerini alır.
+pub const MAX_STORED_V6: usize = 1;
 /// T016-A DÜŞÜK-2: eşin bildirdiği adreslerin kalıcı kayda yazımı görüşme sırasında en çok bu
 /// aralıkla bir (eşin güdümündeki DPAPI yazımı sınırlı); görüşme bağlantısı kapanırken
 /// (değişiklik varsa) bir son yazım.
@@ -3245,14 +3272,18 @@ impl<L: PeerLink> Session<L> {
     }
 
     /// Adres listesi: verilen sırayla, politika süzgecinden geçen, yinelenmeyen, en çok
-    /// [`MAX_PEER_ADDRS`] adres (IPv6 akış etiketi atılır; kayıt biçimiyle aynı).
+    /// [`MAX_PEER_ADDRS`] adres (IPv6 akış etiketi atılır; kayıt biçimiyle aynı) ve en çok
+    /// [`MAX_STORED_V6`] IPv6 adresi (T024: sırada ilk gelen kalır).
     fn merged_addrs<'a>(&self, it: impl Iterator<Item = &'a PeerAddr>) -> Vec<PeerAddr> {
-        let mut out = Vec::with_capacity(MAX_PEER_ADDRS);
+        let mut out: Vec<PeerAddr> = Vec::with_capacity(MAX_PEER_ADDRS);
         for a in it {
             if out.len() >= MAX_PEER_ADDRS {
                 break;
             }
             let a = normalized(a);
+            if is_v6(&a) && out.iter().filter(|o| is_v6(o)).count() >= MAX_STORED_V6 {
+                continue;
+            }
             if storable_addr(&self.cfg, &a) && !out.contains(&a) {
                 out.push(a);
             }
@@ -3280,7 +3311,15 @@ impl<L: PeerLink> Session<L> {
         let list = if dialed {
             self.merged_addrs(core::iter::once(&addr).chain(self.stored_addrs.iter()))
         } else {
-            self.merged_addrs(self.stored_addrs.iter().chain(core::iter::once(&addr)))
+            // T024: IPv6'da NAT eşlemesi yoktur, gelen kaynak adresi eşin şu anki adresidir;
+            // eskimiş (geçici) IPv6 kaydının yerini alır.
+            let fresh = is_v6(&addr) && storable_addr(&self.cfg, &addr);
+            self.merged_addrs(
+                self.stored_addrs
+                    .iter()
+                    .filter(|a| !(fresh && is_v6(a)))
+                    .chain(core::iter::once(&addr)),
+            )
         };
         self.store_peer_addrs(list, peer);
     }
@@ -3700,7 +3739,9 @@ impl<L: PeerLink> Session<L> {
     /// (genel IPv4/IPv6, paylaşılan/overlay), sonra depodaki öteki adresler, en son eşin
     /// bildirdiği ev içi adresler. Eşin bildirdikleri toplam **en çok
     /// [`MAX_PERSISTED_LEARNED`]** yuva alır; böylece eşin bildirimi çalışan adresi ve (varsa)
-    /// önceden kayıtlı bir adresi kayıttan atamaz. En çok
+    /// önceden kayıtlı bir adresi kayıttan atamaz. T024: IPv6'dan en çok [`MAX_STORED_V6`]
+    /// tutulur; şu an bağlı olunan, yoksa eşin şimdi bildirdiği IPv6 adresi kayıttaki eski IPv6
+    /// adresinin yerini alır (IPv4 kayıtlarına dokunmaz). En çok
     /// [`MAX_PEER_ADDRS`], politika süzgeci ve "yanlış anahtar sona" kuralı
     /// [`Self::merged_addrs`]'tan. Yansıtma süzgeci girişte uygulandı. Liste değişmediyse
     /// depoya dokunulmaz.
@@ -3733,17 +3774,22 @@ impl<L: PeerLink> Session<L> {
                 break;
             }
             let a = normalized(a);
+            if is_v6(&a) && current.iter().chain(&announced).any(is_v6) {
+                continue;
+            }
             if storable_addr(&self.cfg, &a) && Some(a) != current && !announced.contains(&a) {
                 announced.push(a);
             }
         }
+        let fresh_v6 = current.iter().chain(&announced).any(is_v6);
         // Dış bildirilenler kayıttaki adreslerin önüne, ev içi bildirilenler arkasına.
         let (ext, lan): (Vec<PeerAddr>, Vec<PeerAddr>) =
             announced.into_iter().partition(is_external);
-        let base = self
+        let mut base = self
             .learned_base
             .get_or_insert_with(|| self.stored_addrs.clone())
             .clone();
+        base.retain(|a| !(fresh_v6 && is_v6(a)));
         let list = if dialed {
             self.merged_addrs(
                 current
@@ -4929,6 +4975,8 @@ pub struct SessionHandle {
     /// T012: yerel kimliğin açık anahtarı (parmak izi gösterimi; oturum boyunca sabit —
     /// kimlik yenileme yeniden başlatınca geçerli olur). Loglanmaz.
     local_key: PublicKey,
+    /// T024: IPv6 soketinin durumu (oturum boyunca sabit; adres taşımaz).
+    ipv6_state: Ipv6State,
     /// T012 (T006-D3): dolu olay kuyruğu yüzünden atılan son kullanıcı iletisi (hata, bitiş,
     /// bilgi). UI bir kez gösterir.
     dropped_notice: Arc<std::sync::Mutex<Option<DroppedNotice>>>,
@@ -5040,6 +5088,98 @@ pub fn invite_candidates(
         return Err(NetError::Io(std::io::ErrorKind::AddrNotAvailable));
     }
     Ok(list)
+}
+
+/// IPv6 soketi açıkken [`invite_candidates`] (T024): aynı IPv4 listesi, artı IPv6 adresleri.
+///
+/// Sıra: IPv4 dış adresleri (elle girilenler, STUN, genel/paylaşılan yerel) → IPv6 (elle
+/// girilenler, sonra en çok **bir** yerel genel adres) → ev içi IPv4. Eski sürüm eşler IPv6'yı
+/// arayamaz; IPv4 dış adresini yine önce görür. IPv6'nın yeri ayrılmıştır: [`MAX_CANDIDATES`]
+/// aşılırsa en sondaki ev içi IPv4 adayı düşer. Port 0 → ailesinin soketinin portu. Adresler
+/// loglanmaz.
+pub fn invite_candidates_with_v6(
+    src: &CandidateSource,
+    extra: &[PeerAddr],
+    port: u16,
+    v6_port: u16,
+) -> Result<CandidateList, NetError> {
+    let local: Vec<SocketAddr> = match src {
+        CandidateSource::Fixed(v) => v.clone(),
+        CandidateSource::Auto => sv_net::discovery::candidates::local_interface_ips(true)
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, 0))
+            .collect(),
+    };
+    // (adres, düşürülemez/önde mi)
+    let mut v4: Vec<(SocketAddr, bool)> = Vec::with_capacity(MAX_CANDIDATES);
+    let mut v6: Vec<SocketAddr> = Vec::with_capacity(MAX_EXTRA_CANDIDATES + 1);
+    let mut have_local_v6 = false;
+    let all = extra
+        .iter()
+        .take(MAX_EXTRA_CANDIDATES)
+        .map(|a| (a.expose(), true))
+        .chain(local.into_iter().map(|a| (a, false)));
+    for (a, manual) in all {
+        let Some(mut a) = sv_net::discovery::candidates::canonical(a) else {
+            continue;
+        };
+        if a.port() == 0 {
+            a.set_port(if a.is_ipv6() { v6_port } else { port });
+        }
+        if a.ip().is_unspecified() || a.ip().is_multicast() || a.port() == 0 {
+            continue;
+        }
+        if a.is_ipv6() {
+            if !manual && core::mem::replace(&mut have_local_v6, true) {
+                continue;
+            }
+            if !v6.contains(&a) {
+                v6.push(a);
+            }
+        } else if v4.len() < MAX_CANDIDATES && !v4.iter().any(|(b, _)| *b == a) {
+            v4.push((a, manual || is_external(&PeerAddr::new(a))));
+        }
+    }
+    while v4.len() + v6.len() > MAX_CANDIDATES {
+        match v4.iter().rposition(|(_, keep)| !keep) {
+            Some(i) => {
+                v4.remove(i);
+            }
+            None if v4.pop().is_none() => break,
+            None => {}
+        }
+    }
+    let at = v4.iter().rposition(|(_, keep)| *keep).map_or(0, |i| i + 1);
+    let (front, back) = v4.split_at(at);
+    let mut list = CandidateList::new();
+    for a in front
+        .iter()
+        .map(|(a, _)| *a)
+        .chain(v6)
+        .chain(back.iter().map(|(a, _)| *a))
+    {
+        if let Ok(c) = Candidate::new(a) {
+            let _ = list.push(c);
+        }
+    }
+    if list.as_slice().is_empty() {
+        return Err(NetError::Io(std::io::ErrorKind::AddrNotAvailable));
+    }
+    Ok(list)
+}
+
+/// Uç noktanın adayları: IPv6 soketi yoksa (kapalı ya da açılamadı) [`invite_candidates`]'ın
+/// aynısı.
+fn endpoint_candidates(
+    ep: &SvEndpoint,
+    src: &CandidateSource,
+    extra: &[PeerAddr],
+) -> Result<CandidateList, NetError> {
+    let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
+    match ep.ipv6_port() {
+        Some(v6_port) => invite_candidates_with_v6(src, extra, port, v6_port),
+        None => invite_candidates(src, extra, port),
+    }
 }
 
 /// Davetle katılmada ve sabitlenmiş aramada bir arama turunun toplam süre sınırı. Adaylar
@@ -5279,7 +5419,6 @@ async fn gather_candidates(
     stun: &StunConfig,
     epoch: StunEpoch,
 ) -> (Result<CandidateList, NetError>, CodeNote, Option<StunHit>) {
-    let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
     let mut all: Vec<PeerAddr> = extra.iter().take(MAX_EXTRA_CANDIDATES).copied().collect();
     let (outcome, hit) = query_stun(ep, stun, epoch).await;
     if let Some(h) = &hit {
@@ -5288,7 +5427,7 @@ async fn gather_candidates(
             all.push(a);
         }
     }
-    let list = invite_candidates(src, &all, port);
+    let list = endpoint_candidates(ep, src, &all);
     let note = code_note(&list, outcome);
     (list, note, hit)
 }
@@ -5357,7 +5496,6 @@ impl Driver {
     /// Yerel adaylar (elle girilenler + son STUN'un bulduğu dış adres + yerel arayüzler; STUN
     /// sorgusu **yapılmaz**). Adresler loglanmaz.
     fn local_candidates(&self) -> Vec<SocketAddr> {
-        let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
         let mut extra: Vec<PeerAddr> = self
             .extra
             .iter()
@@ -5370,7 +5508,7 @@ impl Driver {
         {
             extra.push(a);
         }
-        invite_candidates(&self.candidates, &extra, port)
+        endpoint_candidates(&self.ep, &self.candidates, &extra)
             .map(|l| l.as_slice().iter().map(Candidate::socket_addr).collect())
             .unwrap_or_default()
     }
@@ -5461,8 +5599,7 @@ impl Driver {
                         send_net(&tx, &wake, Net::Invite(r, note, hit)).await;
                     }));
                 } else {
-                    let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
-                    let c = invite_candidates(&self.candidates, &self.extra, port);
+                    let c = endpoint_candidates(&self.ep, &self.candidates, &self.extra);
                     let note = code_note(&c, StunOutcome::Off);
                     let r = c
                         .and_then(|c| self.ep.host_invite(c, ttl))
@@ -5510,8 +5647,7 @@ impl Driver {
                         send_net(&tx, &wake, Net::AddressCode(finish(c), note, hit)).await;
                     }));
                 } else {
-                    let port = self.ep.local_addr().map(|a| a.port()).unwrap_or(0);
-                    let c = invite_candidates(&self.candidates, &self.extra, port);
+                    let c = endpoint_candidates(&self.ep, &self.candidates, &self.extra);
                     let note = code_note(&c, StunOutcome::Off);
                     self.local
                         .push_back(Net::AddressCode(finish(c), note, None));
@@ -5635,6 +5771,38 @@ impl SessionHandle {
         notify: Option<Notifier>,
         chains: Option<ChainFactoryMaker>,
     ) -> Result<Self, SessionError> {
+        let (bind, ipv6) = (cfg.bind, cfg.session.ipv6_enabled);
+        Self::start_on(cfg, store, backend, notify, chains, |identity, opts| {
+            // T024: ayar kapalıyken bugünkü tek soketli yol; IPv6 soketi hiç denenmez.
+            if ipv6 {
+                SvEndpoint::bind_with_ipv6(bind, identity, opts)
+            } else {
+                SvEndpoint::bind(bind, identity, opts)
+            }
+        })
+    }
+
+    /// Yalnız testler (T024): uç noktayı çağıran kurar (süreç içi sanal ağ; IPv6'sız makinede
+    /// IPv6 yolları böyle sınanır). `cfg.bind` ve `cfg.session.ipv6_enabled` kullanılmaz. Ürün
+    /// (release) derlemesinde yoktur.
+    #[cfg(any(debug_assertions, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn start_with_endpoint_for_tests(
+        cfg: RuntimeConfig,
+        store: Arc<dyn SecretStore>,
+        make: impl FnOnce(Identity, EndpointOptions) -> Result<SvEndpoint, NetError>,
+    ) -> Result<Self, SessionError> {
+        Self::start_on(cfg, store, None, None, None, make)
+    }
+
+    fn start_on(
+        cfg: RuntimeConfig,
+        store: Arc<dyn SecretStore>,
+        backend: Option<BackendFactory>,
+        notify: Option<Notifier>,
+        chains: Option<ChainFactoryMaker>,
+        make: impl FnOnce(Identity, EndpointOptions) -> Result<SvEndpoint, NetError>,
+    ) -> Result<Self, SessionError> {
         cfg.session
             .pipeline
             .check_transport(&cfg.session.endpoint)
@@ -5649,8 +5817,9 @@ impl SessionHandle {
             .map_err(|_| SessionError::Runtime)?;
         let ep = {
             let _g = rt.enter();
-            SvEndpoint::bind(cfg.bind, identity, cfg.session.endpoint).map_err(SessionError::Net)?
+            make(identity, cfg.session.endpoint).map_err(SessionError::Net)?
         };
+        let ipv6_state = ep.ipv6_state();
         ep.set_listening(false);
         // Yalnız testler (geri döngü adayları açık yapılandırma, hata ayıklama derlemesi):
         // yerel sahte STUN sunucusunun geri döngü eşlemesi kabul edilir (T016-A testleri).
@@ -5772,6 +5941,7 @@ impl SessionHandle {
             dropped_events,
             thread: Some(thread),
             local_key,
+            ipv6_state,
             dropped_notice,
             dropped_code,
         };
@@ -5946,6 +6116,11 @@ impl SessionHandle {
     /// Sıradaki UI olayı (bloke etmez).
     pub fn try_event(&self) -> Option<SessionEvent> {
         self.events.try_recv().ok()
+    }
+
+    /// T024: IPv6 soketinin durumu (kapalı / açılamadı / açık; adres taşımaz).
+    pub const fn ipv6_state(&self) -> Ipv6State {
+        self.ipv6_state
     }
 
     /// Atomik durum.
@@ -6778,7 +6953,7 @@ mod tests {
             sa("203.0.113.7:47820")
         );
         // IPv6 (çıplak, köşeli parantezli, köşeli parantez + port, genel ya da iç ağ):
-        // tanınır ama reddedilir — uç nokta yalnız IPv4 dinler.
+        // tanınır ama IPv6 ayarı kapalıyken reddedilir — uç nokta yalnız IPv4 dinler.
         for v6 in [
             "2001:db8::7",
             "[2001:db8::7]",
@@ -6874,10 +7049,165 @@ mod tests {
         }
         assert_eq!(
             address_input_error_text(AddressInputError::Ipv6Unsupported),
-            "IPv6 adresleri henüz desteklenmiyor; IPv4 adresi gir."
+            "IPv6 kapalı. Ayarlar'dan açabilirsin ya da IPv4 adresi gir."
         );
         // İpucu metni artık IPv6 örneği vermez.
         assert!(!text::ADDRESS_INVALID.contains("IPv6"));
+    }
+
+    /// T024: ayar açıkken elle IPv6 kabul edilir; IPv4 ve hata sonuçları ayardan bağımsızdır.
+    #[test]
+    fn internet_address_parsing_with_ipv6_enabled() {
+        let ok = |s: &str| parse_internet_address_with(s, true).unwrap().unwrap();
+        for (s, want, internal) in [
+            ("[2001:db8::7]:47820", "[2001:db8::7]:47820", false),
+            (" [2001:db8::7] ", "[2001:db8::7]:0", false),
+            ("2001:db8::7", "[2001:db8::7]:0", false),
+            ("[fd12:3456::1]:5000", "[fd12:3456::1]:5000", true),
+        ] {
+            assert_eq!(ok(s).peer_addr().expose(), sa(want), "{s}");
+            assert_eq!(ok(s).looks_internal(), internal, "{s}");
+        }
+        for (s, e) in [
+            ("[2001:db8::7]:0", AddressInputError::PortZero),
+            ("[fe80::1]:47820", AddressInputError::Unusable),
+            ("[fe80::1%3]:47820", AddressInputError::Unusable),
+            ("fe80::1", AddressInputError::Unusable),
+            ("[::1]:5000", AddressInputError::Unusable),
+            ("[::]:5000", AddressInputError::Unusable),
+            ("ff02::1", AddressInputError::Unusable),
+            ("[2001:db8::7", AddressInputError::Invalid),
+            ("[2001:db8::7]:70000", AddressInputError::Invalid),
+            ("[example.com]:5000", AddressInputError::Invalid),
+        ] {
+            assert_eq!(parse_internet_address_with(s, true), Err(e), "{s}");
+        }
+        for s in [
+            "",
+            "203.0.113.7",
+            "203.0.113.7:47820",
+            "203.0.113.7:0",
+            "192.168.1.20",
+            "[::ffff:203.0.113.9]:5",
+            "modem.example.com",
+            "::1",
+        ] {
+            assert_eq!(
+                parse_internet_address_with(s, true),
+                parse_internet_address(s),
+                "{s}"
+            );
+        }
+    }
+
+    fn with_v6(local: &[&str], extra: &[&str]) -> Vec<SocketAddr> {
+        let src = CandidateSource::Fixed(local.iter().map(|s| sa(s)).collect());
+        let extra: Vec<PeerAddr> = extra.iter().map(|s| PeerAddr::new(sa(s))).collect();
+        invite_candidates_with_v6(&src, &extra, 47820, 47821)
+            .unwrap()
+            .as_slice()
+            .iter()
+            .map(Candidate::socket_addr)
+            .collect()
+    }
+
+    /// T024 (f): sıra (IPv4 dış → IPv6 → ev içi IPv4), ayrılmış yer, 8 sınırı, tek yerel IPv6,
+    /// aileye göre port.
+    #[test]
+    fn v6_candidate_order_reserved_slot_and_cap() {
+        // STUN/elle IPv4, IPv6, LAN. Port 0 → ailesinin portu.
+        assert_eq!(
+            with_v6(
+                &["192.168.1.5:0", "10.8.0.2:0", "[2a02:e0::5]:0"],
+                &["203.0.113.7:0"]
+            ),
+            [
+                "203.0.113.7:47820",
+                "[2a02:e0::5]:47821",
+                "192.168.1.5:47820",
+                "10.8.0.2:47820"
+            ]
+            .map(sa)
+        );
+        // Dış adres yokken IPv6 başta; yerel genel IPv4 ve overlay da dış sayılır, IPv4'lerin
+        // kendi sırası korunur.
+        assert_eq!(
+            with_v6(&["192.168.1.5:0", "[2a02:e0::5]:0"], &[]),
+            ["[2a02:e0::5]:47821", "192.168.1.5:47820"].map(sa)
+        );
+        assert_eq!(
+            with_v6(&["192.168.1.5:0", "100.64.0.9:0", "[2a02:e0::5]:0"], &[]),
+            [
+                "192.168.1.5:47820",
+                "100.64.0.9:47820",
+                "[2a02:e0::5]:47821"
+            ]
+            .map(sa)
+        );
+        // Elle IPv6 önce, yerel IPv6'dan en çok bir; IPv4 dış adresi hepsinden önce.
+        assert_eq!(
+            with_v6(
+                &["[2a02:e0::5]:0", "[2a02:e0::6]:0", "192.168.1.5:0"],
+                &["[2a02:e0::9]:5000", "203.0.113.7:6000"]
+            ),
+            [
+                "203.0.113.7:6000",
+                "[2a02:e0::9]:5000",
+                "[2a02:e0::5]:47821",
+                "192.168.1.5:47820"
+            ]
+            .map(sa)
+        );
+        // Dolu liste (4 elle + 5 yerel IPv4): IPv6 kesilmez, en sondaki ev içi IPv4 düşer;
+        // IPv4 dış adresleri ve kalan sıra bugünkü listeyle aynıdır.
+        let extra = [
+            "203.0.113.1:1",
+            "203.0.113.2:1",
+            "203.0.113.3:1",
+            "203.0.113.4:1",
+        ];
+        let v4_local = [
+            "192.168.1.5:0",
+            "10.8.0.2:0",
+            "172.16.0.2:0",
+            "192.168.9.9:0",
+            "192.168.9.10:0",
+        ];
+        let mut local = v4_local.to_vec();
+        local.push("[2a02:e0::5]:0");
+        let got = with_v6(&local, &extra);
+        assert_eq!(got.len(), MAX_CANDIDATES);
+        assert_eq!(got[4], sa("[2a02:e0::5]:47821"));
+        let today: Vec<SocketAddr> = invite_candidates(
+            &CandidateSource::Fixed(v4_local.map(sa).to_vec()),
+            &extra.map(|s| PeerAddr::new(sa(s))),
+            47820,
+        )
+        .unwrap()
+        .as_slice()
+        .iter()
+        .map(Candidate::socket_addr)
+        .collect();
+        let only_v4: Vec<SocketAddr> = got.iter().copied().filter(SocketAddr::is_ipv4).collect();
+        assert_eq!(only_v4, today[..MAX_CANDIDATES - 1]);
+        // IPv6 yoksa liste bugünkünün aynısı; hiç IPv4 yoksa yalnız IPv6.
+        assert_eq!(with_v6(&v4_local, &extra), today);
+        assert_eq!(
+            with_v6(&["[2a02:e0::5]:0"], &[]),
+            [sa("[2a02:e0::5]:47821")]
+        );
+        // Kapsam gerektiren IPv6 adresi hiç girmez.
+        let none =
+            invite_candidates_with_v6(&CandidateSource::Fixed(vec![sa("[fe80::1]:0")]), &[], 1, 1);
+        assert!(none.is_err());
+    }
+
+    /// T024 (i): IPv6 kapalıyken yerel arayüzlerden toplanan liste hiç IPv6 taşımaz.
+    #[test]
+    fn auto_candidates_without_v6_socket_are_v4_only() {
+        if let Ok(l) = invite_candidates(&CandidateSource::Auto, &[], 47820) {
+            assert!(l.as_slice().iter().all(|c| c.socket_addr().is_ipv4()));
+        }
     }
 
     #[test]

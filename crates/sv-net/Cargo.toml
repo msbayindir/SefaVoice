@@ -15,6 +15,7 @@ rustls-webpki.workspace = true
 ring.workspace = true
 subtle.workspace = true
 tokio.workspace = true
+socket2.workspace = true
 bytes.workspace = true
 rtrb.workspace = true
 data-encoding.workspace = true

@@ -259,6 +259,13 @@ pub struct NetworkSettings {
     /// gelen arama çalar, elle kabul edilmeden ses başlamaz. Eski dosyalarda alan yoktur
     /// (`false` okunur); eski sürümler bilinmeyen alanı yok sayar.
     pub standby: bool,
+    /// T024 IPv6 (kullanıcı kararı 2026-12-23; **varsayılan kapalı**): açıkken IPv4 soketinin
+    /// yanında aynı port numarasında yalnız-IPv6 bir soket açılmaya çalışılır ve kodlar bu
+    /// cihazın genel IPv6 adresini de taşır; soket açılamazsa IPv4 ile sürer. Eski dosyalarda
+    /// alan yoktur (`false` okunur); eski sürümler bilinmeyen alanı yok sayar.
+    /// Anahtar adında bilerek "ip" geçmez: ayar dosyasının adres taşımadığını denetleyen test
+    /// (`sv-platform`) bu parçayı arar.
+    pub v6_enabled: bool,
 }
 
 // Every default is written out on purpose (consent-gated options must visibly stay off),
@@ -273,6 +280,7 @@ impl Default for NetworkSettings {
             stun_server: None,
             upnp_enabled: false,
             standby: false,
+            v6_enabled: false,
         }
     }
 }
@@ -383,6 +391,7 @@ mod tests {
             !s.network.standby,
             "hazır bekleme varsayılan kapalı (T016-B)"
         );
+        assert!(!s.network.v6_enabled, "IPv6 varsayılan kapalı (T024)");
         assert!(!s.audio.speaker_mode);
         assert_eq!(
             s.ui.language,

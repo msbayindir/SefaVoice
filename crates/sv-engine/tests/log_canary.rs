@@ -146,3 +146,96 @@ fn quinn_udp_sendmsg_warning_never_reaches_log() {
     assert!(!fixed.contains("sendmsg"), "{fixed}");
     assert!(find_ip(&fixed).is_none(), "logda IP: {:?}", find_ip(&fixed));
 }
+
+// --- T024: IPv6 -------------------------------------------------------------
+
+const MODE_ENV_V6: &str = "SV_ENGINE_LOG_CANARY_MODE_V6";
+/// Belgeleme öneki (2001:db8::/32); metinde tanınabilir.
+const TARGET_V6: SocketAddr = SocketAddr::new(
+    IpAddr::V6(std::net::Ipv6Addr::new(
+        0x2001, 0xdb8, 0xca, 0xfe, 0, 0, 0, 9,
+    )),
+    9,
+);
+const TARGET_V6_TEXT: &str = "2001:db8:ca:fe";
+
+/// Alt süreç gövdesi (IPv6): `MODE_ENV_V6` yoksa hiçbir şey yapmaz. Tetikleyici: yalnız IPv4
+/// soketi olan uçtan IPv6 hedefine yoklama. Çekirdek `sendmsg`'i `EAFNOSUPPORT` ile reddeder
+/// (paket çıkmaz, IPv6 gerekmez); quinn-udp hedefi WARN düzeyinde loglar. Ardından IPv6 soketi
+/// istenmiş uçtan (varsa `::1`'den) aynı hedef aranır ve yoklanır.
+#[test]
+fn canary_child_v6() {
+    let Some(mode) = std::env::var_os(MODE_ENV_V6) else {
+        return;
+    };
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_ansi(false);
+    let reg = tracing_subscriber::registry().with(fmt);
+    match mode.to_str() {
+        Some("control") => {
+            tracing::subscriber::set_global_default(reg.with(pre_fix_filter(LevelFilter::TRACE)))
+        }
+        Some("fixed") => tracing::subscriber::set_global_default(
+            reg.with(sv_engine::logging::targets(LevelFilter::TRACE)),
+        ),
+        _ => panic!("bilinmeyen kip"),
+    }
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use sv_net::identity::Identity;
+        use sv_net::transport::{EndpointOptions, SvEndpoint};
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let id = || Identity::generate().unwrap();
+        let v4 = SvEndpoint::bind(lo, id(), EndpointOptions::default()).unwrap();
+        let _ = v4.probe(TARGET_V6).await;
+        // `::1`'e bağlı soketten belgeleme adresine gönderim makineden çıkamaz.
+        let dual = SvEndpoint::bind_with_ipv6(lo, id(), EndpointOptions::default()).unwrap();
+        let _ = dual.probe(TARGET_V6).await;
+        let dial = dual.dial_pinned(TARGET_V6, id().public_key());
+        let _ = tokio::time::timeout(Duration::from_millis(500), dial).await;
+        eprintln!("CANARY-DIAL-DONE ipv6={:?}", dual.ipv6_state());
+    });
+}
+
+/// T024 (j): IPv6 adresi de ürün süzgecinden hiçbir düzeyde geçmez.
+#[test]
+fn ipv6_address_never_reaches_log() {
+    let run = |mode: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "canary_child_v6",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(MODE_ENV_V6, mode)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{mode}: {stderr}");
+        assert!(stderr.contains("CANARY-DIAL-DONE"), "{mode}: {stderr}");
+        stderr
+    };
+    let control = run("control");
+    let leaked = control.contains("quinn_udp") && control.contains(TARGET_V6_TEXT);
+    if cfg!(target_os = "linux") {
+        assert!(
+            leaked,
+            "tetikleyici IPv6 adresli uyarı üretmedi (kanarya geçersiz):\n{control}"
+        );
+    } else {
+        eprintln!(
+            "UYARI: bu platformda IPv6 kanaryası tetiklenemeyebilir (uyarı: {leaked}); ürün \
+             süzgeci yine denetleniyor"
+        );
+    }
+    let fixed = run("fixed");
+    assert!(!fixed.contains("quinn_udp"), "{fixed}");
+    assert!(!fixed.contains(TARGET_V6_TEXT), "{fixed}");
+    assert!(find_ip(&fixed).is_none(), "logda IP: {:?}", find_ip(&fixed));
+}
