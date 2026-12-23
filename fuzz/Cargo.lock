@@ -468,6 +468,7 @@ dependencies = [
  "rtrb",
  "rustls",
  "rustls-webpki",
+ "socket2",
  "subtle",
  "sv-core",
  "thiserror",

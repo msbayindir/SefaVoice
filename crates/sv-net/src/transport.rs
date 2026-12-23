@@ -2,6 +2,9 @@
 //!
 //! ## Yapı
 //! - [`SvEndpoint`]: tek UDP soketi; aynı anda sunucu (dinleme isteğe bağlı) ve istemci.
+//!   T024: istenirse ([`SvEndpoint::bind_with_ipv6`]) yanında **yalnız-IPv6** ikinci soket ve
+//!   ikinci `quinn` uç noktası; güven durumu, davet, kapı ve sayaçlar iki sokette ortaktır.
+//!   İkinci soket yoksa her yol tek soketli davranışın aynısıdır.
 //!   Dinlerken her `Incoming` [`HandshakeGate`]'ten geçer (doğrulanmamış adres → durumsuz
 //!   Retry, kovadan bağımsız; doğrulanmış adres → token bucket, ≤4 bekleyen, kaynak öneki
 //!   başına 1), TLS [`HANDSHAKE_DEADLINE`] içinde bitmelidir.
@@ -41,7 +44,7 @@
 //! - RX: tokio görevi `read_datagram` → boyut/biçim denetimi → **medya kapısı kapalıysa at**
 //!   (Auth/`Bağlı` öncesi) → `rtrb` SPSC (dolu → yeni datagram atılır, sayılır).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -359,14 +362,39 @@ struct EndpointShared {
     stats: AcceptStats,
 }
 
-/// Tek UDP soketli QUIC uç noktası.
+/// IPv6 soketinin durumu (T024; adres taşımaz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Ipv6State {
+    /// İstenmedi: IPv6 soketi açılmaya çalışılmadı.
+    #[default]
+    Off,
+    /// İstendi ama açılamadı; IPv4 etkilenmeden sürer.
+    Unavailable,
+    /// Açık.
+    Active,
+}
+
+/// Yalnız-IPv6 ikinci bacak (T024): kendi soketi, `quinn` uç noktası ve kabul döngüsü.
+struct V6Leg {
+    endpoint: quinn::Endpoint,
+    demux: Arc<socket::DemuxSocket>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+/// QUIC uç noktası: bir UDP soketi ve isteğe bağlı yalnız-IPv6 ikinci soket (T024).
 pub struct SvEndpoint {
     endpoint: quinn::Endpoint,
     shared: Arc<EndpointShared>,
     server_config: quinn::ServerConfig,
     accepted: tokio::sync::Mutex<mpsc::Receiver<QuicTransport>>,
     accept_task: tokio::task::JoinHandle<()>,
+    /// IPv6 bacağı eklenirken kullanılır; zayıf olduğu için kabul döngüleri bitince kuyruk
+    /// eskisi gibi kapanır ([`NetError::EndpointClosed`]).
+    accept_tx: mpsc::WeakSender<QuicTransport>,
     demux: Arc<socket::DemuxSocket>,
+    /// T024: isteğe bağlı IPv6 bacağı.
+    v6: Option<V6Leg>,
+    ipv6_state: Ipv6State,
     /// Yalnız testler: STUN eşlemesi olarak geri döngü adresini kabul et (yerel sahte
     /// sunucu). Ürün yolunda her zaman `false`; ayarlayıcı yalnız `debug_assertions` ile
     /// derlenir.
@@ -384,11 +412,56 @@ impl Drop for SvEndpoint {
         self.accept_task.abort();
         self.endpoint
             .close(quinn::VarInt::from_u32(CloseCode::Normal.code()), b"");
+        if let Some(v6) = &self.v6 {
+            v6.accept_task.abort();
+            v6.endpoint
+                .close(quinn::VarInt::from_u32(CloseCode::Normal.code()), b"");
+        }
     }
 }
 
 fn io_err(e: &std::io::Error) -> NetError {
     NetError::Io(e.kind())
+}
+
+/// Yalnız-IPv6 (`IPV6_V6ONLY = 1`) UDP soketi: IPv4 trafiği hiç bu sokete düşmez ve aynı port
+/// numarası IPv4 soketiyle çakışmaz (T024).
+fn bind_v6_only(ip: Ipv6Addr, port: u16) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_only_v6(true)?;
+    s.bind(&SocketAddr::new(IpAddr::V6(ip), port).into())?;
+    Ok(s.into())
+}
+
+/// IPv4 bağlama adresinin IPv6 karşılığı: belirtilmemiş → `::`, geri döngü → `::1`. Belirli bir
+/// IPv4 arayüzüne bağlanıldıysa karşılığı yoktur (`None`): istenenden geniş dinlenmez.
+fn v6_counterpart(v4: SocketAddr) -> Option<Ipv6Addr> {
+    match v4.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Some(Ipv6Addr::UNSPECIFIED),
+        IpAddr::V4(ip) if ip.is_loopback() => Some(Ipv6Addr::LOCALHOST),
+        _ => None,
+    }
+}
+
+/// Hedef gerçekten IPv6 mı (IPv4-eşlemeli değil).
+fn is_native_v6(addr: SocketAddr) -> bool {
+    matches!(addr, SocketAddr::V6(a) if a.ip().to_ipv4_mapped().is_none())
+}
+
+/// Soyut soketi [`socket::DemuxSocket`] ile sarıp `quinn` uç noktası kurar (dinlemez).
+fn quinn_endpoint(
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+) -> Result<(quinn::Endpoint, Arc<socket::DemuxSocket>), NetError> {
+    let demux = Arc::new(socket::DemuxSocket::new(inner));
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        demux.clone(),
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| io_err(&e))?;
+    Ok((endpoint, demux))
 }
 
 fn varint(code: CloseCode) -> quinn::VarInt {
@@ -414,6 +487,25 @@ impl SvEndpoint {
         Self::with_socket(socket, identity, opts, HandshakeGate::new(Instant::now()))
     }
 
+    /// [`Self::bind`] + isteğe bağlı yalnız-IPv6 ikinci soket (T024). `addr` IPv4'tür ve
+    /// [`Self::bind`] gibi bağlanır (hatası aynen döner). IPv6 soketi IPv4'ün aldığı **aynı port
+    /// numarasında** açılmaya çalışılır; açılamazsa hata dönmez, IPv4 olduğu gibi sürer
+    /// ([`Self::ipv6_state`] = [`Ipv6State::Unavailable`]).
+    pub fn bind_with_ipv6(
+        addr: SocketAddr,
+        identity: Identity,
+        opts: EndpointOptions,
+    ) -> Result<Self, NetError> {
+        let _ = tokio::runtime::Handle::try_current().map_err(|_| NetError::Config)?;
+        let socket = std::net::UdpSocket::bind(addr).map_err(|e| io_err(&e))?;
+        let local = socket.local_addr().map_err(|e| io_err(&e))?;
+        let wrap = |s| quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, s);
+        let v4 = wrap(socket).map_err(|e| io_err(&e))?;
+        let v6 =
+            v6_counterpart(local).and_then(|ip| bind_v6_only(ip, local.port()).and_then(wrap).ok());
+        Self::with_abstract_sockets(v4, v6, identity, opts, HandshakeGate::new(Instant::now()))
+    }
+
     /// Verilen soket ve kapıyla (testler: farklı kapı hızı).
     pub fn with_socket(
         socket: std::net::UdpSocket,
@@ -437,6 +529,53 @@ impl SvEndpoint {
         opts: EndpointOptions,
         gate: HandshakeGate,
     ) -> Result<Self, NetError> {
+        Self::build(inner, identity, opts, gate)
+    }
+
+    /// [`Self::with_abstract_socket`] + IPv6 bacağı istenmiş uç nokta (T024). `v6 = None`: soket
+    /// açılamadı ([`Ipv6State::Unavailable`]). IPv6 bacağının kurulamaması hata değildir.
+    pub fn with_abstract_sockets(
+        v4: Arc<dyn quinn::AsyncUdpSocket>,
+        v6: Option<Arc<dyn quinn::AsyncUdpSocket>>,
+        identity: Identity,
+        opts: EndpointOptions,
+        gate: HandshakeGate,
+    ) -> Result<Self, NetError> {
+        let mut ep = Self::build(v4, identity, opts, gate)?;
+        ep.ipv6_state = Ipv6State::Unavailable;
+        if let Some(s) = v6 {
+            ep.attach_ipv6(s);
+        }
+        Ok(ep)
+    }
+
+    /// IPv6 bacağını ekler: aynı [`EndpointShared`] (güven, davet, kapı, sayaçlar) ve aynı kabul
+    /// kuyruğu. Kurulamazsa uç nokta tek soketli kalır.
+    fn attach_ipv6(&mut self, inner: Arc<dyn quinn::AsyncUdpSocket>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(tx) = self.accept_tx.upgrade() else {
+            return;
+        };
+        let Ok((endpoint, demux)) = quinn_endpoint(inner) else {
+            return;
+        };
+        let accept_task = handle.spawn(accept_loop(endpoint.clone(), self.shared.clone(), tx));
+        self.v6 = Some(V6Leg {
+            endpoint,
+            demux,
+            accept_task,
+        });
+        self.ipv6_state = Ipv6State::Active;
+    }
+
+    fn build(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        identity: Identity,
+        opts: EndpointOptions,
+        gate: HandshakeGate,
+    ) -> Result<Self, NetError> {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| NetError::Config)?;
         let trust = Arc::new(ServerTrust::new());
         let transport_cfg = Arc::new(tls::transport_config_with(
@@ -446,14 +585,7 @@ impl SvEndpoint {
         )?);
         let server_crypto = tls::server_crypto(&identity, trust.clone())?;
         let server_config = tls::quinn_server(server_crypto, transport_cfg.clone())?;
-        let demux = Arc::new(socket::DemuxSocket::new(inner));
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            None,
-            demux.clone(),
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(|e| io_err(&e))?;
+        let (endpoint, demux) = quinn_endpoint(inner)?;
         let shared = Arc::new(EndpointShared {
             identity,
             trust,
@@ -463,6 +595,7 @@ impl SvEndpoint {
             stats: AcceptStats::default(),
         });
         let (tx, rx) = mpsc::channel(4);
+        let accept_tx = tx.downgrade();
         let accept_task = handle.spawn(accept_loop(endpoint.clone(), shared.clone(), tx));
         Ok(Self {
             endpoint,
@@ -470,7 +603,10 @@ impl SvEndpoint {
             server_config,
             accepted: tokio::sync::Mutex::new(rx),
             accept_task,
+            accept_tx,
             demux,
+            v6: None,
+            ipv6_state: Ipv6State::Off,
             stun_allow_loopback: AtomicBool::new(false),
         })
     }
@@ -483,9 +619,35 @@ impl SvEndpoint {
         self.stun_allow_loopback.store(true, Ordering::Relaxed);
     }
 
-    /// Yerel adres (yalnızca yerel kullanım; loglanmaz).
+    /// Yerel adres (yalnızca yerel kullanım; loglanmaz). IPv6 bacağı olsa da birincil (IPv4)
+    /// soketinki; STUN bu sokette kalır.
     pub fn local_addr(&self) -> Result<SocketAddr, NetError> {
         self.endpoint.local_addr().map_err(|e| io_err(&e))
+    }
+
+    /// IPv6 soketinin durumu (T024).
+    pub const fn ipv6_state(&self) -> Ipv6State {
+        self.ipv6_state
+    }
+
+    /// IPv6 soketi açık mı.
+    pub const fn has_ipv6(&self) -> bool {
+        self.v6.is_some()
+    }
+
+    /// IPv6 soketinin portu (soket yoksa `None`).
+    pub fn ipv6_port(&self) -> Option<u16> {
+        let v6 = self.v6.as_ref()?;
+        v6.endpoint.local_addr().ok().map(|a| a.port())
+    }
+
+    /// `addr`'in gideceği uç nokta ve soket: gerçek IPv6 hedefi, bacak varsa IPv6 bacağından;
+    /// kalan her şey birincil soketten (bacak yokken IPv6 hedefi `quinn` reddeder).
+    fn route(&self, addr: SocketAddr) -> (&quinn::Endpoint, &socket::DemuxSocket) {
+        match &self.v6 {
+            Some(v6) if is_native_v6(addr) => (&v6.endpoint, &v6.demux),
+            _ => (&self.endpoint, &self.demux),
+        }
     }
 
     /// Yerel açık anahtar.
@@ -510,13 +672,21 @@ impl SvEndpoint {
 
     /// Açık QUIC bağlantısı sayısı (el sıkışmadakiler dahil).
     pub fn open_connections(&self) -> usize {
-        self.endpoint.open_connections()
+        let v6 = self
+            .v6
+            .as_ref()
+            .map_or(0, |l| l.endpoint.open_connections());
+        self.endpoint.open_connections().saturating_add(v6)
     }
 
     /// Dinlemeyi açar/kapatır (oda açıkken, görüşmede ya da yeniden bağlanma penceresinde).
     pub fn set_listening(&self, on: bool) {
         self.endpoint
             .set_server_config(on.then(|| self.server_config.clone()));
+        if let Some(v6) = &self.v6 {
+            v6.endpoint
+                .set_server_config(on.then(|| self.server_config.clone()));
+        }
     }
 
     /// Sabitlenmiş eşi ayarlar ("eşi unut" → `None`). Etkin görüşmeyi sonlandırmak oturum
@@ -566,7 +736,8 @@ impl SvEndpoint {
         let crypto = tls::client_crypto(&self.shared.identity, expected)?;
         let cfg = tls::quinn_client(crypto, self.shared.transport_cfg.clone())?;
         let connecting = self
-            .endpoint
+            .route(addr)
+            .0
             .connect_with(cfg, addr, tls::SERVER_NAME)
             .map_err(|_| NetError::ConnectFailed)?;
         let conn = match tokio::time::timeout(
@@ -734,7 +905,8 @@ impl SvEndpoint {
     /// QUIC dışı gönderilen datagram sayısı: STUN istekleri ve hazır bekleme yoklamaları
     /// (T016-B). STUN ve hazır bekleme kapalıyken 0 kalır (test kanıtı).
     pub fn raw_datagrams_sent(&self) -> u64 {
-        self.demux.raw_sent()
+        let v6 = self.v6.as_ref().map_or(0, |l| l.demux.raw_sent());
+        self.demux.raw_sent().saturating_add(v6)
     }
 
     /// T016-B hazır bekleme yoklaması: QUIC ile **aynı UDP soketinden** `addr`'e tek, 20 baytlık
@@ -752,7 +924,10 @@ impl SvEndpoint {
             .fill(&mut txid)
             .map_err(|_| NetError::Crypto)?;
         let req = encode_binding_request(&txid);
-        self.demux.send_raw(addr, &req).map_err(|e| io_err(&e))
+        self.route(addr)
+            .1
+            .send_raw(addr, &req)
+            .map_err(|e| io_err(&e))
     }
 
     /// [`Self::send_probe`], soket o an yazılamıyorsa (`WouldBlock`: tokio soketin yazılabilir

@@ -89,6 +89,9 @@ ring = "0.17"
 subtle = { version = "2", default-features = false, features = ["std"] }
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
 bytes = "1"
+# T024: yalnız-IPv6 (`IPV6_V6ONLY`) ikinci soket. Cargo.lock'ta zaten vardı (quinn/tokio
+# üzerinden); yeni paket eklemez, yalnız sv-net kenarı.
+socket2 = { version = "0.6.5", default-features = false }
 
 # --- arayüz ve platform (ADR-007) ---
 eframe = { version = "=0.38.0", default-features = false, features = ["glow", "wgpu", "default_fonts"] }

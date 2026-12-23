@@ -139,6 +139,20 @@ const V4_PROBES: [Ipv4Addr; 5] = [
 /// IPv6 varsayılan rota yoklaması (belgelendirme öneki).
 const V6_PROBE: Ipv6Addr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
 
+/// Yerel IPv6 aday olabilir mi (T024): yalnız genel tekil yayın (2000::/3); belgeleme
+/// 2001:db8::/32 ve 3fff::/20, Teredo 2001::/32 ve 6to4 2002::/16 hariç. Döngü, bağlantı-yerel,
+/// ULA, çok noktaya yayın ve IPv4-eşlemeli adresler zaten 2000::/3 dışındadır.
+///
+/// Yalnız **kendi** adresimiz içindir; eşten gelen adayların süzgeci [`acceptable_remote`]'tur.
+pub const fn local_v6_usable(ip: Ipv6Addr) -> bool {
+    let [s0, s1, ..] = ip.segments();
+    let global_unicast = (s0 & 0xE000) == 0x2000;
+    let teredo_or_doc = s0 == 0x2001 && (s1 == 0 || s1 == 0x0DB8);
+    let six_to_four = s0 == 0x2002;
+    let doc2 = s0 == 0x3FFF && (s1 & 0xF000) == 0;
+    global_unicast && !teredo_or_doc && !six_to_four && !doc2
+}
+
 fn route_source(target: SocketAddr) -> Option<IpAddr> {
     let bind = match target {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -155,7 +169,8 @@ fn route_source(target: SocketAddr) -> Option<IpAddr> {
 }
 
 /// Yerel arayüz adresleri (varsayılan rotanınki önce; yinelenmeyen). `ipv6`: IPv6 varsayılan
-/// rota adresi de istensin mi (uç noktanın IPv6 soketi varsa).
+/// rota adresi de istensin mi (uç noktanın IPv6 soketi varsa); en çok **bir** IPv6 adresi, en
+/// sonda ve yalnız [`local_v6_usable`] ise.
 pub fn local_interface_ips(ipv6: bool) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = Vec::new();
     for t in V4_PROBES {
@@ -166,11 +181,10 @@ pub fn local_interface_ips(ipv6: bool) -> Vec<IpAddr> {
         }
     }
     if ipv6
-        && let Some(ip) = route_source(SocketAddr::new(IpAddr::V6(V6_PROBE), 9))
-        && classify_ip(ip) == AddrClass::PublicV6
-        && !out.contains(&ip)
+        && let Some(IpAddr::V6(ip)) = route_source(SocketAddr::new(IpAddr::V6(V6_PROBE), 9))
+        && local_v6_usable(ip)
     {
-        out.push(ip);
+        out.push(IpAddr::V6(ip));
     }
     out
 }
@@ -306,6 +320,65 @@ mod tests {
         );
         let l = build_list(&[], None, &["2001:db8::5".parse().unwrap()], 1, Some(2));
         assert_eq!(l.as_slice()[0].socket_addr(), sa("[2001:db8::5]:2"));
+    }
+
+    /// T024 (h): hariç tutulan her aralık (sınırlarıyla) ve kabul edilen genel adresler.
+    #[test]
+    fn local_v6_class() {
+        let ok = |s: &str| local_v6_usable(s.parse().unwrap());
+        for good in [
+            "2000::1",
+            "2001:1::1",
+            "2001:db7:ffff::1",
+            "2001:db9::1",
+            "2003:e1::5",
+            "2a02:e0::1",
+            "2606:4700::1111",
+            "3ffe::1",
+            "3fff:1000::1",
+        ] {
+            assert!(ok(good), "{good}");
+        }
+        for (bad, why) in [
+            ("2001:db8::1", "belgeleme"),
+            ("2001:db8:ffff:ffff::1", "belgeleme"),
+            ("2001::1", "Teredo"),
+            ("2001:0:ffff::1", "Teredo"),
+            ("2002::1", "6to4"),
+            ("2002:cb00:7107::1", "6to4"),
+            ("3fff::1", "belgeleme 3fff::/20"),
+            ("3fff:fff:ffff::1", "belgeleme 3fff::/20"),
+            ("fe80::1", "bağlantı-yerel"),
+            ("febf::1", "bağlantı-yerel"),
+            ("fc00::1", "ULA"),
+            ("fd12:3456::1", "ULA"),
+            ("::1", "döngü"),
+            ("::", "belirtilmemiş"),
+            ("ff02::1", "çok noktaya yayın"),
+            ("ff0e::1", "çok noktaya yayın"),
+            ("::ffff:203.0.113.7", "IPv4-eşlemeli"),
+            ("64:ff9b::1", "2000::/3 dışı"),
+            ("1fff::1", "2000::/3 dışı"),
+            ("4000::1", "2000::/3 dışı"),
+        ] {
+            assert!(!ok(bad), "{bad} ({why})");
+        }
+    }
+
+    /// T024: `ipv6 = false` hiç IPv6 döndürmez; `true` en çok bir tane, uygun ve sonda; IPv4
+    /// kısmı iki çağrıda aynıdır.
+    #[test]
+    fn local_ips_carry_at_most_one_usable_v6() {
+        let off = local_interface_ips(false);
+        assert!(off.iter().all(IpAddr::is_ipv4));
+        let on = local_interface_ips(true);
+        let v6: Vec<&IpAddr> = on.iter().filter(|a| a.is_ipv6()).collect();
+        assert!(v6.len() <= 1);
+        assert_eq!(on.get(..off.len()), Some(off.as_slice()));
+        for ip in v6 {
+            let IpAddr::V6(ip) = ip else { unreachable!() };
+            assert!(local_v6_usable(*ip));
+        }
     }
 
     #[test]
