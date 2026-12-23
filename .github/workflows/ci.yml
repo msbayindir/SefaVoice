@@ -397,7 +397,7 @@ jobs:
         if: success() || failure()
         run: |
           addrs=()
-          for n in $(seq 2 22) 31 32 33 34 41 51 52 53 54 $(seq 61 67) 71 72 73 \
+          for n in $(seq 2 22) 31 32 33 34 41 51 52 53 54 $(seq 61 69) 71 72 73 \
                    81 82 83 84 $(seq 91 96) 250; do
             addrs+=("127.0.0.$n")
           done
