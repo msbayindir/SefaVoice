@@ -292,7 +292,7 @@ pub fn init(secrets_dir: Option<&Path>) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
+    use std::net::{IpAddr, SocketAddr};
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -400,6 +400,7 @@ mod tests {
         let peer4 = PeerAddr::new(v4);
         let peer6 = PeerAddr::new(v6);
         let raw_ip = Redacted::new(v4);
+        let raw_ip6 = Redacted::new(v6);
 
         c.needles
             .push(("davet metni", invite_text.expose().to_owned()));
@@ -434,6 +435,14 @@ mod tests {
         c.needles.push(("IPv4", IP4.to_owned()));
         c.needles.push(("IPv4 port", PORT4.to_string()));
         c.needles.push(("IPv6", IP6.to_owned()));
+        // T024: kısmi, açılmış, büyük harfli ve bayt biçimleri de aranır.
+        c.needles.push(("IPv6 parçası", "5eed".to_owned()));
+        c.needles.push(("IPv6 parçası (büyük)", "5EED".to_owned()));
+        if let IpAddr::V6(ip) = v6.ip() {
+            for f in byte_forms(&ip.octets()) {
+                c.needles.push(("IPv6 baytları", f));
+            }
+        }
         c.needles.push(("IPv6 port", PORT6.to_string()));
 
         macro_rules! at_every_level {
@@ -469,13 +478,20 @@ mod tests {
             raw_ip
         );
         at_every_level!(peer4 = ?peer4, peer6 = ?peer6, raw_ip = ?raw_ip, "canary: Debug");
+        // T024: IPv6 durumu loglanabilir (adres taşımaz); adresin kendisi redaktedir.
+        at_every_level!(
+            raw_ip6 = ?raw_ip6,
+            manual = ?sv_engine::session::parse_internet_address_with(&v6.to_string(), true),
+            state = ?sv_net::transport::Ipv6State::Active,
+            "canary: ipv6"
+        );
         // Span alanları da aynı katmandan geçer.
         let span = tracing::info_span!(target: "sv_app", "canary_span", peer = %peer4, k = ?pk);
         span.in_scope(|| tracing::info!(target: "sv_app", "canary: in span"));
 
         // Üçüncü taraf hedefler ham değer yazsa bile (ör. quinn_udp sendmsg uyarısı) süzgeçte
         // düşer.
-        for target_line in [IP4, SECRET_TEXT, invite_text.expose()] {
+        for target_line in [IP4, IP6, SECRET_TEXT, invite_text.expose()] {
             tracing::error!(target: "quinn_udp", "sendmsg error: dst {target_line}");
             tracing::warn!(target: "quinn_proto::connection", "{target_line}");
             tracing::info!(target: "rustls::client", "{target_line}");
@@ -527,7 +543,9 @@ mod tests {
         }
         // Dişler: denetleyici gerçekten yakalar.
         assert!(c.first_hit(&format!("x {IP4} y")).is_some());
+        assert!(c.first_hit(&format!("x [{IP6}]:1 y")).is_some());
         assert!(c.first_hit(SECRET_TEXT).is_some());
+        assert!(log.contains("canary: ipv6"), "IPv6 olayı yazılmadı:\n{log}");
         println!(
             "log kanaryası: {} B log, {} kanarya biçimi, sızıntı yok",
             log.len(),

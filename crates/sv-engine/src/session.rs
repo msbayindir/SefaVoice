@@ -618,7 +618,7 @@ pub enum StunOutcome {
 /// Kendi kodumuzun (davet ya da yanıt) adres notu: adres içermez.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CodeNote {
-    /// Koddaki adreslerin hepsi ev içi (özel ya da bağlantı-yerel; [`lan_only`]).
+    /// Koddaki adreslerin (genel IPv6 dışında) hepsi ev içi (özel ya da bağlantı-yerel; [`lan_only`]).
     pub lan_only: bool,
     /// Bu kod için STUN sorgusunun sonucu.
     pub stun: StunOutcome,
@@ -648,18 +648,17 @@ impl CodeNote {
 }
 
 /// Adreslerin **hepsi** ev içi mi: boş olmayan liste ve her adres özel (RFC 1918, ULA) ya da
-/// bağlantı-yerel. Genel, paylaşılan/overlay (100.64/10) ve geri döngü adresi bulunan liste
-/// `false` (geri döngü yalnız testlerde aday olur; uyarı üretmez).
+/// bağlantı-yerel. Genel IPv4, paylaşılan/overlay (100.64/10) ve geri döngü adresi bulunan liste
+/// `false` (geri döngü yalnız testlerde aday olur; uyarı üretmez). Genel IPv6 adresi yok sayılır
+/// (T024): karşı tarafta IPv6 olmayabilir, tek başına uyarıyı susturmaz.
 pub fn lan_only(addrs: impl IntoIterator<Item = SocketAddr>) -> bool {
     use sv_net::discovery::candidates::{AddrClass, classify_ip};
     let mut any = false;
     for a in addrs {
-        any = true;
-        if !matches!(
-            classify_ip(a.ip()),
-            AddrClass::Private | AddrClass::LinkLocal
-        ) {
-            return false;
+        match classify_ip(a.ip()) {
+            AddrClass::PublicV6 => {}
+            AddrClass::Private | AddrClass::LinkLocal => any = true,
+            _ => return false,
         }
     }
     any
@@ -6826,6 +6825,18 @@ mod tests {
         assert!(!lan_only([lo]));
         assert!(!lan_only([lan, lo]));
         assert!(!lan_only(core::iter::empty()));
+        // T024: genel IPv6 uyarıyı susturmaz; karar öbür adreslerden.
+        let public6: SocketAddr = "[2a02:e0::5]:47820".parse().unwrap();
+        assert!(lan_only([public6, lan]));
+        assert!(!lan_only([public, public6, lan]));
+        assert!(!lan_only([public6]));
+        let mut l = CandidateList::new();
+        l.push(Candidate::new(public6).unwrap()).unwrap();
+        l.push(Candidate::new(lan).unwrap()).unwrap();
+        assert_eq!(
+            code_note(&Ok(l), StunOutcome::Off).warning(),
+            Some(OwnCodeWarning::LanOnlyStunOff)
+        );
         let n = |lan_only, stun| CodeNote { lan_only, stun };
         assert_eq!(
             n(true, StunOutcome::Off).warning(),

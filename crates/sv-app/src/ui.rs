@@ -1160,6 +1160,8 @@ fn settings_page(app: &mut SefaApp, ui: &mut egui::Ui) {
     kit::section(ui, l.t(tx::SECTION_NETWORK));
     stun_switch(app, ui);
     gap(ui);
+    ipv6_switch(app, ui);
+    gap(ui);
     standby_switch(app, ui, "sv-standby-settings");
 
     gap(ui);
@@ -1247,6 +1249,28 @@ fn stun_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
     kit::note(ui, &fill(l.t(consent), &[("server", server.as_str())]));
 }
 
+/// T024: "IPv6 ile de bağlanmayı dene" (default off; saved; applies when the session starts).
+/// The line under it is the running session's socket state; no address is ever shown.
+fn ipv6_switch(app: &mut SefaApp, ui: &mut egui::Ui) {
+    let l = app.lang;
+    let mut on = app.ipv6_on();
+    let state = app
+        .handle
+        .as_ref()
+        .map(sv_engine::session::SessionHandle::ipv6_state);
+    let status = vm::settings::ipv6_status(on, state);
+    if kit::group(ui, |g| {
+        let changed = g.toggle(l.t(tx::IPV6_LABEL), &mut on, true);
+        if let Some(s) = status {
+            g.secondary(l.t(s));
+        }
+        changed
+    }) {
+        app.set_ipv6_enabled(on);
+    }
+    kit::note(ui, l.t(tx::IPV6_EXPLAIN));
+}
+
 /// Settings → Advanced: addresses, port, server, adaptation; trust, statistics, diagnostics.
 fn advanced(app: &mut SefaApp, ui: &mut egui::Ui) {
     let l = app.lang;
@@ -1292,7 +1316,9 @@ fn addresses(app: &mut SefaApp, ui: &mut egui::Ui) {
     let port = app.status.local_port.to_string();
     let stored = app.status.has_stored_peer_address;
     // The detailed engine texts (format, reason) only here, under the field (LOW-2).
-    let field_note = |text: &str| match sv_engine::session::parse_internet_address(text) {
+    let ipv6 = app.ipv6_on();
+    let field_note = |text: &str| match sv_engine::session::parse_internet_address_with(text, ipv6)
+    {
         Ok(Some(a)) if a.looks_internal() => Some(tx::engine_text(
             l,
             CURRENT,

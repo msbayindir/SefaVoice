@@ -80,6 +80,12 @@ jobs:
         if: success() || failure()
         run: cargo test --workspace --locked --offline --no-fail-fast
 
+      # T024: gercek IPv6 soketli iki test bu makinede kostu mu, atladi mi ("ATLANDI: neden")
+      # logda gorunsun diye ayri, --nocapture ile. Atlanan test hata degildir ama "gecti" de sayilmaz.
+      - name: Gercek IPv6 soket raporu (sv-net tests/ipv6.rs real_ --nocapture)
+        if: success() || failure()
+        run: cargo test -p sv-net --test ipv6 --locked --offline -- --nocapture real_
+
       - name: cargo build --release --locked (--offline)
         id: release
         if: success() || failure()
@@ -415,6 +421,12 @@ jobs:
       - name: cargo test --workspace --locked --no-fail-fast (--offline)
         if: success() || failure()
         run: cargo test --workspace --locked --offline --no-fail-fast
+
+      # T024: gercek IPv6 soketli iki test bu makinede kostu mu, atladi mi ("ATLANDI: neden")
+      # logda gorunsun diye ayri, --nocapture ile. Atlanan test hata degildir ama "gecti" de sayilmaz.
+      - name: Gercek IPv6 soket raporu (sv-net tests/ipv6.rs real_ --nocapture)
+        if: success() || failure()
+        run: cargo test -p sv-net --test ipv6 --locked --offline -- --nocapture real_
 
       # T015-D15: pipeline thread onceligi (QoS + time-constraint) durumu ve hata kodu logda
       # gorunsun diye ayri, --nocapture ile (test `cargo test` adiminda da kosar). Bilgi amacli.
