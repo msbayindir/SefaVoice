@@ -1145,7 +1145,7 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 | T022-O2 | ORTA | Odak kaybı ve "yalnız basılıyken" kuralı yalnız kaynak taramasıyla sınanıyor (2 mutant yaşadı); kod doğru | Düzeltildi (ek tur): karar tek saf işlevde (`vm::sas::talk_wanted`), davranış testi var |
 | T022-D1 | DÜŞÜK | 30 sn sınırı dolunca yeni `true` sınırı yeniden başlatıyordu | Düzeltildi (ek tur): bırakma gelmeden yeni basış yok sayılır |
 | T022-D2 | DÜŞÜK | Arkadaşın sesi kapalıyken "Mikrofonun açık" görünebiliyordu | Düzeltildi (ek tur) |
-| T022-D3 | DÜŞÜK | Bırakma reddedilirse 10 ms'de bir yeniden çizim, üst sınır yok (yalnız arıza durumunda sürekli çizim) | **Ertelendi:** yalnız oturum iş parçacığı takılırsa görülür; gizliliği etkilemez |
+| T022-D3 | DÜŞÜK | Bırakma reddedilirse 10 ms'de bir yeniden çizim, üst sınır yok (yalnız arıza durumunda sürekli çizim) | Önce ertelendi; **düzeltildi** (Faz 2 hafif yol, `c8f3808`, 2026-12-23; CI sonucu ayrıca) |
 | T022-D4 | DÜŞÜK | Girişte "önce sustur, sonra hattı başlat" sırası testle sabitlenmemişti | Düzeltildi (ek tur) |
 | T022-D5 | DÜŞÜK | Susturulmuşken çelişen iki yazı birlikte görünüyordu | Düzeltildi (ek tur) |
 
@@ -1153,8 +1153,8 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 
 | No | Önem | Bulgu | Karar |
 |---|---|---|---|
-| T022-D6 | DÜŞÜK | `app.rs` içinde `focused` değeri sabit `true` yapılırsa (ya da `hold_button` içinde işaretçi bilgisi sonradan ezilirse) hiçbir test düşmüyor; kod doğru | **Ertelendi:** kaynak taramasına iki satır koşul eklenecek; bugünkü davranış doğru |
-| T022-D7 | DÜŞÜK | Sınır bayrağının yeni oturuma girişte sıfırlandığını sınayan test yok; kod doğru, hata olsa kapalı tarafa düşer | **Ertelendi** |
+| T022-D6 | DÜŞÜK | `app.rs` içinde `focused` değeri sabit `true` yapılırsa (ya da `hold_button` içinde işaretçi bilgisi sonradan ezilirse) hiçbir test düşmüyor; kod doğru | Önce ertelendi; **düzeltildi** (Faz 2 hafif yol, `c8f3808`, 2026-12-23; CI sonucu ayrıca) |
+| T022-D7 | DÜŞÜK | Sınır bayrağının yeni oturuma girişte sıfırlandığını sınayan test yok; kod doğru, hata olsa kapalı tarafa düşer | Önce ertelendi; **düzeltildi** (Faz 2 hafif yol, `c8f3808`, 2026-12-23; CI sonucu ayrıca) |
 
 **CI:** `a32dd00` koşusu 50662896653: Windows ve tedarik zinciri yeşil, macOS kırmızı (T022-Y1). `b83fec9` koşusu 51205492948: Windows ve tedarik zinciri yeşil, macOS yeni itme yüzünden iptal. `61e0552` koşusu 51210862927: **üç iş de yeşil** (Windows, macOS arm64, tedarik zinciri; 2026-12-23).
 
