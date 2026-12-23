@@ -38,7 +38,7 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T021 | Arayüzü baştan tasarlama — Apple tarzı, açık + koyu ([görev](tasks/T021-arayuz-yeniden-tasarim.md)) | ACCEPTED (kısmi; 2026-12-20; denetim 2 ACCEPT, kritik/yüksek açık yok; gerçek cihazda elle test T021-GC ÇALIŞTIRILMADI) | — | `main-ns-ui` | — | — | Kullanıcı |
 | T022 | İlk eşleşmede mikrofon kapalı, pencere içi "basılı tut, konuş" ([görev](tasks/T022-ilk-eslesmede-mikrofon.md)) | ACCEPTED (kısmi; 2026-12-23; denetim 2 ACCEPT, kritik/yüksek/orta açık yok; CI 51210862927 yeşil; gerçek cihazda elle test T022-GC ÇALIŞTIRILMADI) | — | `main-ns-ui` | — | — | Kullanıcı |
 | T023 | Dar bantta düşük kademede takılma (T009-D3) ([görev](tasks/T023-dar-bantta-takilma.md)) | IN_PROGRESS (2026-12-23; kullanıcı Faz 2 onayı) | — | `main-rqaht3` | — | — | Kullanıcı |
-| T024 | IPv6 desteği (görev dosyası kapsam incelemesinden sonra yazılacak) | PLANNED (2026-12-23; kullanıcı Faz 2 onayı) | — | `main-rqaht3` | — | — | Kullanıcı |
+| T024 | IPv6 desteği — isteğe bağlı ikinci soket, varsayılan kapalı ([görev](tasks/T024-ipv6.md)) | IN_PROGRESS (2026-12-23; kullanıcı Faz 2 onayı; aşama 0+A+B) | — | `main-rqaht3` | — | — | Kullanıcı |
 | T019 | İngilizce arayüz (dil seçimi: Türkçe / English) — kullanıcı kararı 2026-12-14 | adım 1 (metin tablosu) ACCEPTED (kısmi) (2026-12-15; inceleme 2 ACCEPT, `a8a9c86`, CI 49508486386 Windows+macOS yeşil; gerçek cihazda dil seçimi ÇALIŞTIRILMADI); sonra T017 görünümü | — | `main-ns-ui` | — | — | Kullanıcı |
 | T014 | İki PC kabul testi + soak | PLANNED | — | — | — | T013 | — |
 
