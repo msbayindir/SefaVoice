@@ -1156,7 +1156,7 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 | T022-D6 | DÜŞÜK | `app.rs` içinde `focused` değeri sabit `true` yapılırsa (ya da `hold_button` içinde işaretçi bilgisi sonradan ezilirse) hiçbir test düşmüyor; kod doğru | **Ertelendi:** kaynak taramasına iki satır koşul eklenecek; bugünkü davranış doğru |
 | T022-D7 | DÜŞÜK | Sınır bayrağının yeni oturuma girişte sıfırlandığını sınayan test yok; kod doğru, hata olsa kapalı tarafa düşer | **Ertelendi** |
 
-**CI:** `a32dd00` koşusu 50662896653: Windows ve tedarik zinciri yeşil, macOS kırmızı (T022-Y1). `b83fec9` koşusu 51205492948: Windows ve tedarik zinciri yeşil, macOS yeni itme yüzünden iptal. `61e0552` koşusu 51210862927: tedarik zinciri yeşil; Windows ve macOS bu kayıt yazılırken sürüyordu (sonuç bu satıra işlenecek; bitmeden "yeşil" sayılmaz).
+**CI:** `a32dd00` koşusu 50662896653: Windows ve tedarik zinciri yeşil, macOS kırmızı (T022-Y1). `b83fec9` koşusu 51205492948: Windows ve tedarik zinciri yeşil, macOS yeni itme yüzünden iptal. `61e0552` koşusu 51210862927: **üç iş de yeşil** (Windows, macOS arm64, tedarik zinciri; 2026-12-23).
 
 **ÇALIŞTIRILMADI / DOĞRULANMADI:** gerçek cihazda elle test T022-GC; gerçek Windows ve macOS'ta odak kaybının bırakmayı anında tetiklediği; düğmenin ekrandaki görünümü ve boyutu; gerçek donanımda karşı tarafın hiçbir şey duymadığı.
 
