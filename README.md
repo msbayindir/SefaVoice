@@ -110,7 +110,7 @@ What the design guarantees, and what it cannot:
 
 - Windows 10/11 x64 is the main target. macOS (Apple Silicon, 14.2+) is an unsigned trial build.
 - Exactly two people, and one saved contact. No group calls.
-- IPv6 connections are not supported yet. Networks that block UDP (some school and company networks) do not work.
+- IPv6 is optional and off by default (Settings → Connection; it only helps if both sides have IPv6, and it has not yet been tested over a real IPv6 internet connection). Networks that block UDP (some school and company networks) do not work.
 - Hole punching does not work between some NAT types (for example when both sides are behind carrier-grade NAT). There is **no relay server**; that is a deliberate choice, not an oversight. See [ADR-002](docs/adr/ADR-002-baglanti-ve-davet.md), Appendix B.
 - Binaries are not code-signed. Windows Smart App Control may block them.
 - No independent security audit has been performed. Do not rely on this for sensitive communication.

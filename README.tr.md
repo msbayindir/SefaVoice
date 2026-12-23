@@ -110,7 +110,7 @@ Tasarımın garanti ettikleri ve edemedikleri:
 
 - Ana hedef Windows 10/11 x64. macOS (Apple Silicon, 14.2+) imzasız bir deneme sürümüdür.
 - Tam iki kişi ve tek kayıtlı kişi. Grup görüşmesi yok.
-- IPv6 bağlantısı henüz desteklenmiyor. UDP'yi engelleyen ağlarda (bazı okul ve şirket ağları) çalışmaz.
+- IPv6 isteğe bağlıdır ve varsayılan kapalıdır (Ayarlar → Bağlantı; yalnız iki tarafta da IPv6 varsa işe yarar ve gerçek bir IPv6 internet bağlantısında henüz denenmedi). UDP'yi engelleyen ağlarda (bazı okul ve şirket ağları) çalışmaz.
 - Delik açma bazı NAT türleri arasında çalışmaz (örneğin iki taraf da operatör düzeyinde NAT arkasındaysa). **Aktarma (relay) sunucusu yok**; bu bilinçli bir tercih. Bkz. [ADR-002](docs/adr/ADR-002-baglanti-ve-davet.md), Ek B.
 - İkililer kod imzalı değil. Windows Akıllı Uygulama Denetimi engelleyebilir.
 - Bağımsız bir güvenlik denetimi yapılmadı. Hassas iletişim için buna güvenmeyin.

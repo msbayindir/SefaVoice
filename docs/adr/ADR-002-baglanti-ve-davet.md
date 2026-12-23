@@ -13,7 +13,7 @@
 |---|---|---|
 | Aynı LAN | mDNS + manuel IP | MVP — **durum 2026-12-21: mDNS uygulanmadı** (yalnız etiket türetimi var); aynı ağda bağlantı kodlardaki ev içi adreslerle kurulur |
 | Genel IPv4 + manuel port yönlendirme | Evet | MVP |
-| İki tarafta global IPv6 | Evet; güvenlik duvarı kuralı gerekebilir | MVP (aday), punch T010 |
+| İki tarafta global IPv6 | Evet; güvenlik duvarı kuralı gerekebilir | T024 ile uygulandı (isteğe bağlı, varsayılan kapalı; gerçek ağda ÇALIŞTIRILMADI) |
 | Cone NAT ↔ cone NAT | İki yönlü kopyala-yapıştır davet+yanıt; kamu adresi için **isteğe bağlı, varsayılan kapalı** STUN | T010 |
 | UPnP/NAT-PMP | Yalnızca her seferinde açık onayla; tek UDP portu, sınırlı kira, çıkışta silinir | T010 — **durum 2026-12-21: uygulanmadı**; kullanıcı kararıyla ("modeme dokunmayalım") ertelendi |
 | Tek taraf simetrik NAT/CGNAT | Bazen | T010 |

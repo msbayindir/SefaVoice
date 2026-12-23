@@ -58,7 +58,7 @@ Bu dosya plan ve (ileride) kod incelemelerinin kaydıdır: önem, kanıt, Fable 
 | T008A-D1…6 | DÜŞÜK | 2. inceleme düşükleri: (1) AGC2 sessiz konuşanda duraklama gürültüsünü ≈−46 dBFS'e çıkarır (sentetik; SNR korunur; koddaki "≤ −50 dBFS" beyanı tutmuyor); (2) `dsp_eval` SI-SDR'si hizalamaya duyarlı (sonora'da 2,3–5,5 dB ceza; sıralamayı ters çevirebilir) — **kademe B bake-off'undan önce düzeltilmeli**; (3) `call --ns raw`'ın gerçekten `Ham` zincir kurduğunu sınayan test yok; (4) nnnoiseless'ın ürüne geri sızmasını engelleyen CI denetimi yok; (5) `cfg` kapılı enum varyantı özelliği toplamsal olmaktan çıkarıyor (`#[non_exhaustive]`); (6) soğuk-çocuk testi her hatayı kabul ediyor | T008 kademe B'nin ilk işi (aynı dosyalar); (1) dinlemeden sonra karar | AÇIK (ertelendi) |
 | T008A-F10 | DÜŞÜK | Kip için iki doğruluk kaynağı (`DspControl` ↔ denetleyici `ns_mode`); kutu kalıcı değil | T012 | AÇIK (ertelendi) |
 | T008A-S | Süreç | Görev içinde entegratör onayıyla yetkili liste dışı düzenlemeler: `sv-dsp`/`sv-tools`/`sv-engine` `Cargo.toml` + `Cargo.lock` (yalnız iç kenarlar), `sv-dsp/src/lib.rs`, `sv-engine/src/session.rs` (dar ekleme), `ci.yml` (bir adım), `pipeline/tx.rs` (**yalnız yorum**), `licenses/third-party/` | Kayıt | KAPALI |
-| T010-D-IPv6 | DÜŞÜK | Çift yığın (IPv6) soket yok — `socket2` bağımlılığı ister | M1 sonrası entegratör kararı (gerçek ağda IPv6 gerekip gerekmediğine göre) | AÇIK (ertelendi) |
+| T010-D-IPv6 | DÜŞÜK | Çift yığın (IPv6) soket yok — `socket2` bağımlılığı ister | M1 sonrası entegratör kararı (gerçek ağda IPv6 gerekip gerekmediğine göre) | KAPANDI → T024 (ayrı yalnız-IPv6 soket; çift yığın değil) |
 | T010-U | — | UPnP uygulanmadı | Kullanıcı kararı "modeme dokunmayalım" (2026-12-12); kullanıcı isterse yeniden açılır | ERTELENDİ |
 | T006-D1 | DÜŞÜK | Çapraz bacak kuralı ADR-002 Ek A'nın basitleştirilmişi (`leg_id`/`KeepLeg` yok): bayat bacakta 15 s'ye kadar bağla-kapat çalkalanması; asılı arama yeni aramayı 15 s'ye kadar bekletebilir; kapatma sırasında iptal edilen arama eşte "kapattı" görünebilir; bayat sabit-kip bacak `Listening`'de kabul edilebilir (kuramsal) | T010 (Ek A kural 1/2; gecikme/kayıp vekilli gerçek QUIC yakınsama testi CI'a) | ERTELENDİ |
 | T006-D2 | DÜŞÜK | WASAPI `timestamp_error` bayrağı iletilmiyor; damgası 0 olan paket yalnız 5 ms sezgiseline kalıyor | T011 (`sv-audio-io`): hatalı damga 0 sayılıp tutma penceresinde atılır | ERTELENDİ |
@@ -1207,6 +1207,17 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 | T024-D3 | DÜŞÜK | quinn'in kendi `max_incoming` ve tampon sınırları uç nokta başına: iki soketle iki katı (16 → 32 gelen, 64 → 128 KiB); yine sınırlı | Belgelendi (SECURITY) |
 | T024-D4 | DÜŞÜK | Sınırlar /64 başına; ev kullanıcısı çoğu zaman /56–/48 denetler, yani tek saldırgan birçok önek gibi görünüp bekleyen yuvaları doldurabilir (genel 10/sn kova ve çıkarma sürer); hazır bekle açıkken port NAT'sız bir adreste sürekli dinler | Belgelendi (SECURITY, artık risk) |
 | T024-D5 | DÜŞÜK | İki test bir portu bırakıp yeniden bağlıyor; koşut test araya girebilir (görülmedi) | **Ertelendi** |
+
+**Ek tur (birleştirme `bca57b8`):** `lan_only` T024 öncesiyle birebir aynı; yalnız kendi kodumuz için ayrı not (`v6_only_external`); elle IPv6 yalnız soket `Active` iken kabul; iki test boşluğu kapandı.
+
+**Denetim 2 (aynı denetçi, `bca57b8`): ACCEPT.** Kritik/yüksek/orta açık yok. O1, O2, D2 düzeltildi; D3, D4 belgelendi. Linux: fmt, clippy, Windows çapraz clippy, `cargo deny` temiz; test 1173/0 ×2. 10 mutanttan 9'u yakalandı.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T024-D6 | DÜŞÜK | `ADDRESS_CODE_STUN_FAILED` "yalnız yerel adresler" diyor; kodda genel IPv6 (ya da T024'ten önce de: elle yazılmış internet adresi) varsa doğru değil; verdiği öğüt doğru | **Ertelendi** (hafif yol metin düzeltmesi) |
+| T024-D7 | DÜŞÜK | Oturum başlarken yapılan yeniden denetimin (`app.rs`) testi yok; motor süzgeci bağımsız olarak korur | **Ertelendi** |
+
+**CI:** `63f85c5` koşusu 51300088368: Windows kırmızı (T024-D1), macOS ve tedarik zinciri yeşil. `bca57b8` koşusu 51310360896: Windows ve tedarik zinciri **yeşil** (daha önce düşen `ptt_preroll…` geçti; gerçek soketli iki IPv6 testi koştu ve geçti); macOS bu kayıt yazılırken sürüyordu (test adımı geçmişti; iş bitmeden "yeşil" sayılmaz).
 
 **ÇALIŞTIRILMADI / DOĞRULANMADI:** gerçek IPv6 internet yolu, modem ve Windows güvenlik duvarı davranışı, geçici adres değişimi, eski sürümle uyum (T024-GC); anahtar açıkken arayüz.
 

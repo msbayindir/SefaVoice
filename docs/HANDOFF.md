@@ -19,7 +19,7 @@ Son güncelleme: 2026-12-21
 | Konu | Karar | ADR |
 |---|---|---|
 | Transport | QUIC datagram: quinn 0.11 + rustls + ring; TLS 1.3, ALPN `sefavoice/1`, 0-RTT ve biletler kapalı | [001](adr/ADR-001-transport.md) |
-| Bağlantı | LAN (manuel/kod içindeki ev içi adresler; **mDNS uygulanmadı**), doğrudan host, eşzamanlı arama ile hole punch, isteğe bağlı STUN; **yalnız IPv4**; UPnP ve relay yok; çift CGNAT garanti değil | [002](adr/ADR-002-baglanti-ve-davet.md) |
+| Bağlantı | LAN (manuel/kod içindeki ev içi adresler; **mDNS uygulanmadı**), doğrudan host, eşzamanlı arama ile hole punch, isteğe bağlı STUN; IPv4 + **isteğe bağlı IPv6** (T024; ikinci, yalnız-IPv6 soket; varsayılan kapalı; gerçek IPv6 ağında denenmedi); UPnP ve relay yok; çift CGNAT garanti değil | [002](adr/ADR-002-baglanti-ve-davet.md) |
 | Ses G/Ç | `wasapi` crate, event-driven shared mode; fallback cpal | [003](adr/ADR-003-windows-ses.md) |
 | Codec | libopus 1.6 (`opus` + `opusic-sys`), 48 kHz mono 20 ms; Kalite / Dayanıklı profilleri | [004](adr/ADR-004-codec.md) |
 | DSP/AI | `sonora` klasik zincir; AI modeli T008 bake-off'unda; varsayılan `Hafif`; `Güçlü` klasik kip eklendi; **AI modeli üründe yok** (`sv-ai` boş iskelet, `tract` workspace'ten çıkarıldı) | [005](adr/ADR-005-dsp-ve-ai.md) |

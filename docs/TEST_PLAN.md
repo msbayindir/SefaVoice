@@ -135,7 +135,7 @@ Bu bölüm sade dille yazılmıştır; iki kullanıcı kendi başına uygular. H
 | 12 | Uyku sonrası | Görüşme yokken bilgisayarı 5 dk uyutup uyandırın, sonra arayın. Bir de görüşme sırasında uyutun. | Uyandıktan sonra arama yapılabilir; görüşme koptuysa uygulama bunu söyler |
 | 13 | İnternet kesintisi | Görüşmede modemi/Wi-Fi'ı 20 sn kapatıp açın. | "Yeniden bağlanıyor" yazar, 60 sn içinde ses geri gelir ya da yeni kod ister |
 | 14 | Telefon interneti | Bir taraf telefonun internet paylaşımına bağlanıp eşleşmeyi ve aramayı dener. Mümkünse o sırada telefonda başka yükleme yapın. | Bağlanırsa: gecikme ve oyun pingi artıyor mu not edin (dar bağlantı bulgusu T009-D3). Bağlanmazsa: hangi adımda kaldığını yazın — bu da geçerli bir sonuçtur |
-| 15 | IPv6 var mı | İki taraf da tarayıcıdan bir "IPv6 test" sayfası açar (ör. test-ipv6.com) ve yalnız **"IPv6 var / yok"** sonucunu yazar. | Yalnız bilgi; Faz 2'de IPv6 kararına girdi |
+| 15 | IPv6 var mı | İki taraf da tarayıcıdan bir "IPv6 test" sayfası açar (ör. test-ipv6.com) ve yalnız **"IPv6 var / yok"** sonucunu yazar. | İkinizde de varsa: ikiniz de Ayarlar → Bağlantı'dan "IPv6 ile de bağlanmayı dene"yi açıp uygulamayı yeniden başlatın, "Dış adresimi otomatik bul" kapalıyken yeni kodla bağlanmayı deneyin; ertesi gün tek tuşla aramayı deneyin (T024-GC) |
 
 **Sonuç tablosu (kullanıcı doldurur):**
 
