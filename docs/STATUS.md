@@ -39,6 +39,7 @@ Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.githu
 | T022 | İlk eşleşmede mikrofon kapalı, pencere içi "basılı tut, konuş" ([görev](tasks/T022-ilk-eslesmede-mikrofon.md)) | ACCEPTED (kısmi; 2026-12-23; denetim 2 ACCEPT, kritik/yüksek/orta açık yok; CI 51210862927 yeşil; gerçek cihazda elle test T022-GC ÇALIŞTIRILMADI) | — | `main-ns-ui` | — | — | Kullanıcı |
 | T023 | Dar bantta düşük kademede takılma (T009-D3) ([görev](tasks/T023-dar-bantta-takilma.md)) | ACCEPTED (kısmi; 2026-12-23; denetim 2 ACCEPT, kritik/yüksek açık yok; CI 51310360896 yeşil; yalnız benzetimle doğrulandı, T023-GC ÇALIŞTIRILMADI) | — | `main-rqaht3` | — | — | Kullanıcı |
 | T024 | IPv6 desteği — isteğe bağlı ikinci soket, varsayılan kapalı ([görev](tasks/T024-ipv6.md)) | ACCEPTED (kısmi; 2026-12-23; denetim 2 ACCEPT, kritik/yüksek/orta açık yok; CI 51310360896 yeşil; gerçek IPv6 ağında T024-GC ÇALIŞTIRILMADI) | — | `main-rqaht3` | — | — | Kullanıcı |
+| T025 | Yapay zekâ gürültü engelleme — isteğe bağlı "Yüksek" kademesi ([görev](tasks/T025-yapay-zeka-gurultu-engelleme.md)) | IN_PROGRESS (2026-12-24; aşama 0: karşılaştırma, ürün kodu değişmez) |
 | T019 | İngilizce arayüz (dil seçimi: Türkçe / English) — kullanıcı kararı 2026-12-14 | adım 1 (metin tablosu) ACCEPTED (kısmi) (2026-12-15; inceleme 2 ACCEPT, `a8a9c86`, CI 49508486386 Windows+macOS yeşil; gerçek cihazda dil seçimi ÇALIŞTIRILMADI); sonra T017 görünümü | — | `main-ns-ui` | — | — | Kullanıcı |
 | T014 | İki PC kabul testi + soak | PLANNED | — | — | — | T013 | — |
 
