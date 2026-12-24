@@ -700,3 +700,152 @@ pub fn event_scene(
     }
     (x, ev)
 }
+
+// --- Device-like events for real-speech scenes (T025 stage 0) ----------------------------
+//
+// Synthetic, NOT recordings. Unlike [`add_click`] (white, 8 ms) these have resonances, a
+// separate press and release, and a tonal stick-slip creak, so an engine cannot remove them
+// just because they are white.
+
+/// A device-like non-speech sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSound {
+    /// The project's older white 8 ms click ([`add_click`]), for comparison with T008-B1.
+    Click,
+    /// Mouse click: press and (weaker) release 60–100 ms later; 2.4/4.3/7.1 kHz resonances
+    /// with τ ≈ 1–2 ms plus a noise tick.
+    Mouse,
+    /// Keyboard stroke: low "thock" (≈ 280 Hz, τ 9 ms) with 1.7/3.9 kHz case resonances,
+    /// release 70–110 ms later.
+    Key,
+    /// Keyboard stroke without the low "thock" (headset boom away from the desk): 1.7/3.9/6.2
+    /// kHz, τ ≈ 1.5–3 ms, stronger noise tick; release 70–110 ms later.
+    KeyLight,
+    /// Chair creak: 450 ms irregular stick-slip pulse train (35 → 110 Hz) exciting
+    /// 430/910/1750/2650 Hz resonances (voice-like pitch range on purpose).
+    Creak,
+}
+
+impl DeviceSound {
+    /// All sounds, in table order.
+    pub const ALL: [Self; 5] = [
+        Self::Click,
+        Self::Mouse,
+        Self::Key,
+        Self::KeyLight,
+        Self::Creak,
+    ];
+
+    /// Table name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Click => "click",
+            Self::Mouse => "mouse",
+            Self::Key => "key",
+            Self::KeyLight => "keylight",
+            Self::Creak => "creak",
+        }
+    }
+
+    /// Longest possible length (samples).
+    pub fn max_len(self) -> usize {
+        match self {
+            Self::Click => 960,
+            Self::Mouse => 5_760,
+            Self::Key | Self::KeyLight => 7_680,
+            Self::Creak => 24_000,
+        }
+    }
+
+    /// Renders the sound with absolute peak `peak` (linear), `max_len` samples long.
+    pub fn render(self, peak: f32, rng: &mut Rng) -> Vec<f32> {
+        let mut v = vec![0.0f32; self.max_len()];
+        match self {
+            Self::Click => add_click(&mut v, 0, 1.0, 1 + (rng.next_f32() * 1.0e6) as u64),
+            Self::KeyLight => {
+                let parts = [
+                    (1_700.0, 0.4, 140.0),
+                    (3_900.0, 0.6, 90.0),
+                    (6_200.0, 0.4, 70.0),
+                ];
+                mix_at(&mut v, 0, &resonant_hit(rng, &parts, (0.9, 90.0), 1.0));
+                let up = 3_360 + (rng.next_f32() * 1_920.0) as usize;
+                mix_at(&mut v, up, &resonant_hit(rng, &parts, (0.7, 60.0), 0.5));
+            }
+            Self::Mouse => {
+                let parts = [
+                    (2_400.0, 0.7, 90.0),
+                    (4_300.0, 0.6, 60.0),
+                    (7_100.0, 0.4, 45.0),
+                ];
+                mix_at(&mut v, 0, &resonant_hit(rng, &parts, (0.6, 40.0), 1.0));
+                let up = 2_880 + (rng.next_f32() * 1_920.0) as usize;
+                mix_at(&mut v, up, &resonant_hit(rng, &parts, (0.5, 35.0), 0.6));
+            }
+            Self::Key => {
+                let parts = [
+                    (280.0, 0.9, 430.0),
+                    (1_700.0, 0.6, 180.0),
+                    (3_900.0, 0.5, 110.0),
+                ];
+                mix_at(&mut v, 0, &resonant_hit(rng, &parts, (0.7, 90.0), 1.0));
+                let up = 3_360 + (rng.next_f32() * 1_920.0) as usize;
+                mix_at(&mut v, up, &resonant_hit(rng, &parts, (0.5, 60.0), 0.4));
+            }
+            Self::Creak => {
+                let len = 21_600usize;
+                let parts = [
+                    (430.0, 0.7, 260.0),
+                    (910.0, 1.0, 220.0),
+                    (1_750.0, 0.7, 150.0),
+                    (2_650.0, 0.5, 100.0),
+                ];
+                let mut at = 0.0f32;
+                while (at as usize) < len {
+                    let p = at / len as f32;
+                    // Raised-sine envelope, irregular strength.
+                    let env = (core::f32::consts::PI * p).sin() * (0.6 + 0.4 * rng.next_f32());
+                    let h = resonant_hit(rng, &parts, (0.15, 60.0), env);
+                    mix_at(&mut v, at as usize, &h);
+                    let rate = (35.0 + 75.0 * p) * (0.85 + 0.3 * rng.next_f32());
+                    at += SR / rate;
+                }
+            }
+        }
+        // 5 ms fade at the very end, then peak scaling.
+        let n = v.len();
+        for (i, s) in v.iter_mut().rev().take(240.min(n)).enumerate() {
+            *s *= i as f32 / 240.0;
+        }
+        let m = v.iter().fold(1e-9f32, |m, s| m.max(s.abs()));
+        for s in &mut v {
+            *s *= peak / m;
+        }
+        v
+    }
+}
+
+/// One damped resonant hit (60 ms): `(frequency Hz, amplitude, τ samples)` partials (common
+/// ±6 % detune), noise `(amplitude, τ samples)`, 0.2 ms attack, gain `g`.
+fn resonant_hit(rng: &mut Rng, parts: &[(f32, f32, f32)], noise: (f32, f32), g: f32) -> Vec<f32> {
+    let detune = 0.94 + 0.12 * rng.next_f32();
+    (0..2_880)
+        .map(|i| {
+            let t = i as f32;
+            let mut x = noise.0 * rng.bipolar() * (-t / noise.1).exp();
+            for (f, a, tau) in parts {
+                x += a
+                    * (2.0 * core::f32::consts::PI * f * detune * t / SR).sin()
+                    * (-t / tau).exp();
+            }
+            g * (t / 10.0).min(1.0) * x
+        })
+        .collect()
+}
+
+/// Adds `src` into `dst` at `at` (clipped to `dst`).
+pub fn mix_at(dst: &mut [f32], at: usize, src: &[f32]) {
+    for (d, s) in dst.iter_mut().skip(at).zip(src) {
+        *d += *s;
+    }
+}
