@@ -22,7 +22,7 @@
 //!
 //! ```text
 //! dsp_eval --speech a.wav,b.wav --out DIR [--external NAME=DIR:DELAY]... [--seeds N] [--seed S]
-//!          [--background DBFS]
+//!          [--background DBFS] [--sounds KIND:PEAK_DBFS=x.wav,y.wav]... [--gate NAME]
 //! dsp_eval --speech a.wav --alloc-check        (debug build only)
 //! ```
 //! nnnoiseless varyantları yalnız `sv-dsp/eval-engines` feature'ı ile derlenir (RT güvenli
@@ -69,7 +69,8 @@ use synth::{
 const USAGE: &str = "KULLANIM: dsp_eval [--secs N (5..=600, varsayilan 20)] [--seed S] \
                      [--strong-only (yalniz Guclu degisken tablolari)]\n\
                      T025: --speech a.wav,b.wav (48 kHz mono 16 bit) --out DIR \
-                     [--external AD=DIZIN:GECIKME]... [--seeds N (1..=20)] [--background DBFS] | --alloc-check";
+                     [--external AD=DIZIN:GECIKME]... [--seeds N (1..=20)] [--background DBFS] \
+                     [--sounds TUR:TEPE_DBFS=x.wav,y.wav]... [--gate AD] | --alloc-check";
 
 struct Args {
     secs: u32,
@@ -1585,6 +1586,12 @@ mod strong_round2 {
 /// that is ducked because of it. **AGC2 is off in every path** (its adaptation would hide
 /// suppression differences), limiter on.
 ///
+/// Sounds: synthetic [`synth::DeviceSound`]s, or with `--sounds` events cut out of recordings
+/// (stage 0b; one option per kind, 48 kHz mono files).
+///
+/// `--gate NAME` adds a path: external engine NAME followed by the `Güçlü` gate
+/// ([`strong_gate`]).
+///
 /// External engines (the spike) read `DIR/work/s<k>_{full,bg}.f32` (high-passed input, raw
 /// little-endian f32) and write files with the same names to their own directory.
 mod real_speech {
@@ -1592,7 +1599,9 @@ mod real_speech {
     use std::path::{Path, PathBuf};
 
     use sv_core::pipeline::{NsMode, TxChain};
-    use sv_dsp::chain::{LimiterStage, NsEngineKind};
+    use sv_dsp::chain::{BlockProcessor, LimiterStage, NsEngineKind};
+    use sv_dsp::sonora_stage::SonoraHpf;
+    use sv_dsp::strong::{Expander, OnsetDetector, STRONG_NS_LATENCY, StrongNs, StrongParams};
     use sv_dsp_core::limiter::LimiterConfig;
 
     use super::synth::{
@@ -1624,6 +1633,9 @@ mod real_speech {
         external: Vec<External>,
         seeds: Option<u64>,
         background: Option<f32>,
+        /// `(kind, peak dBFS, files)`; empty = synthetic sounds.
+        sounds: Vec<(String, f32, Vec<PathBuf>)>,
+        gate: Option<String>,
         alloc_check: bool,
     }
 
@@ -1666,6 +1678,19 @@ mod real_speech {
                         delay: d.parse().map_err(|_| "--external: DELAY")?,
                     });
                 }
+                "--sounds" => {
+                    let e = "--sounds KIND:PEAK_DBFS=x.wav,y.wav";
+                    let v = it.next().ok_or(e)?;
+                    let (head, files) = v.split_once('=').ok_or(e)?;
+                    let (kind, peak) = head.split_once(':').ok_or(e)?;
+                    let peak: f32 = peak.parse().map_err(|_| e)?;
+                    if !(-60.0..=-6.0).contains(&peak) {
+                        return Err("--sounds: peak -60..=-6 dBFS".into());
+                    }
+                    let files = files.split(',').map(PathBuf::from).collect();
+                    self.sounds.push((kind.into(), peak, files));
+                }
+                "--gate" => self.gate = Some(it.next().ok_or("--gate NAME")?),
                 "--alloc-check" => self.alloc_check = true,
                 _ => return Ok(false),
             }
@@ -1678,9 +1703,145 @@ mod real_speech {
         }
     }
 
+    /// Where a kind's waveforms come from.
+    enum Source {
+        Synth(DeviceSound),
+        /// Events cut out of recordings ([`cut_events`]).
+        Real(Vec<Vec<f32>>),
+    }
+
+    /// One kind of sound.
+    struct Kind {
+        name: String,
+        /// Nominal peak (dBFS); each sound is varied by ±3 dB.
+        peak_db: f32,
+        /// Most sounds of this kind placed in one gap.
+        per_gap: usize,
+        source: Source,
+    }
+
+    impl Kind {
+        /// Picks a waveform for the plan: `(clip index, length)`.
+        fn pick(&self, rng: &mut Rng) -> (usize, usize) {
+            match &self.source {
+                Source::Synth(d) => (0, d.max_len()),
+                Source::Real(c) => {
+                    let i = ((rng.next_f32() * c.len() as f32) as usize).min(c.len() - 1);
+                    (i, c[i].len())
+                }
+            }
+        }
+
+        /// The waveform with absolute peak `peak`.
+        fn render(&self, clip: usize, peak: f32, rng: &mut Rng) -> Vec<f32> {
+            match &self.source {
+                Source::Synth(d) => d.render(peak, rng),
+                Source::Real(c) => c[clip].iter().map(|s| s * peak).collect(),
+            }
+        }
+    }
+
+    fn synthetic_kinds() -> Vec<Kind> {
+        DeviceSound::ALL
+            .into_iter()
+            .map(|d| Kind {
+                name: d.name().into(),
+                peak_db: match d {
+                    DeviceSound::Click | DeviceSound::Mouse | DeviceSound::Creak => -24.0,
+                    DeviceSound::Key | DeviceSound::KeyLight => -18.0,
+                },
+                per_gap: match d {
+                    DeviceSound::Click | DeviceSound::Mouse => 2,
+                    DeviceSound::Key | DeviceSound::KeyLight => 3,
+                    DeviceSound::Creak => 1,
+                },
+                source: Source::Synth(d),
+            })
+            .collect()
+    }
+
+    /// Longest event cut from a recording (600 ms) and the most taken from one file.
+    const CUT_MAX: usize = 28_800;
+    const CUT_PER_FILE: usize = 6;
+
+    /// Cuts events out of a (high-passed) recording: an event starts 5 ms before a 5 ms frame
+    /// that is ≥ 20 dB above the file's floor (5th percentile of its non-silent frames) and
+    /// within 15 dB of its loudest frame, and ends after 120 ms below the start condition (a
+    /// click's press and release stay together) or after 600 ms. Faded (2 ms / 20 ms), peak
+    /// normalised to 1.
+    fn cut_events(x: &[f32]) -> Vec<Vec<f32>> {
+        const F: usize = 240;
+        const QUIET: usize = 24;
+        let lv: Vec<f32> = x.as_chunks::<F>().0.iter().map(|c| win_db(c)).collect();
+        let heard: Vec<f64> = lv
+            .iter()
+            .filter(|v| **v > -95.0)
+            .map(|v| f64::from(*v))
+            .collect();
+        let floor = percentile(&heard, 5.0) as f32;
+        let top = lv.iter().copied().fold(f32::MIN, f32::max);
+        let on = (floor + 20.0).max(top - 15.0);
+        let mut out = Vec::new();
+        let mut f = 1usize;
+        while f < lv.len() && out.len() < CUT_PER_FILE {
+            if lv[f] < on {
+                f += 1;
+                continue;
+            }
+            let a = (f - 1) * F;
+            let mut last = f;
+            let mut g = f;
+            while g < lv.len() && g - last <= QUIET && (g + 1) * F - a <= CUT_MAX {
+                if lv[g] >= on {
+                    last = g;
+                }
+                g += 1;
+            }
+            // Keep up to 60 ms of decay after the last loud frame.
+            let b = ((last + 13) * F).min(a + CUT_MAX).min(x.len());
+            let mut v = x[a..b].to_vec();
+            let n = v.len();
+            for (i, s) in v.iter_mut().enumerate() {
+                let fade = (i as f32 / 96.0).min((n - 1 - i) as f32 / 960.0).min(1.0);
+                *s *= fade;
+            }
+            let m = v.iter().fold(1e-9f32, |m, s| m.max(s.abs()));
+            for s in &mut v {
+                *s /= m;
+            }
+            out.push(v);
+            f = g.max(f + 1);
+        }
+        out
+    }
+
+    fn real_kinds(opt: &Options) -> Result<Vec<Kind>, String> {
+        let mut kinds = Vec::new();
+        for (name, peak_db, files) in &opt.sounds {
+            let mut clips = Vec::new();
+            for f in files {
+                let c = cut_events(&hpf(&read_clip(f)?));
+                let ms: Vec<usize> = c.iter().map(|v| v.len() / 48).collect();
+                println!("cut {name}: {} -> {ms:?} ms", f.display());
+                clips.extend(c);
+            }
+            if clips.is_empty() {
+                return Err(format!("--sounds {name}: no event found"));
+            }
+            kinds.push(Kind {
+                name: name.clone(),
+                peak_db: *peak_db,
+                per_gap: 2,
+                source: Source::Real(clips),
+            });
+        }
+        Ok(kinds)
+    }
+
     #[derive(Debug, Clone, Copy)]
     struct Placed {
-        kind: DeviceSound,
+        /// Index into the kinds.
+        kind: usize,
         at: usize,
         end: usize,
         over_speech: bool,
@@ -1697,14 +1858,6 @@ mod real_speech {
         events: Vec<Placed>,
         /// 20 ms frames of `clean` holding active speech.
         active: Vec<bool>,
-    }
-
-    /// Nominal peak (dBFS) of a sound; each one is varied by ±3 dB.
-    fn nominal_peak(k: DeviceSound) -> f32 {
-        match k {
-            DeviceSound::Click | DeviceSound::Mouse | DeviceSound::Creak => -24.0,
-            DeviceSound::Key | DeviceSound::KeyLight => -18.0,
-        }
     }
 
     fn read_clip(p: &Path) -> Result<Vec<f32>, String> {
@@ -1744,7 +1897,7 @@ mod real_speech {
         x
     }
 
-    fn scene(clips: &[Vec<f32>], seed: u64, background: f32) -> Scene {
+    fn scene(clips: &[Vec<f32>], kinds: &[Kind], seed: u64, background: f32) -> Scene {
         let n = LEAD + clips.iter().map(|c| c.len() + GAP).sum::<usize>();
         let n = n.next_multiple_of(FRAME);
         let mut rng = Rng::new(seed.wrapping_mul(7_919) + 1);
@@ -1760,36 +1913,36 @@ mod real_speech {
             let lv: Vec<f32> = clean.chunks(FRAME).map(win_db).collect();
             lv.iter().map(|v| *v > SPEECH_DBFS - 15.0).collect()
         };
-        let mut plan: Vec<(DeviceSound, usize, bool)> = Vec::new();
+        let mut plan: Vec<(usize, usize, usize, bool)> = Vec::new();
         let ms = |v: f32| (v * 48.0) as usize;
         let mut k = seed as usize;
         for (_, end) in &spans {
             // Gap: 100-450 ms after the last word (partly inside the `Strong` gate's hold).
             let first = end + ms(100.0 + 350.0 * rng.next_f32());
-            let kind = DeviceSound::ALL[k % DeviceSound::ALL.len()];
+            let kind = k % kinds.len();
             k += 1;
-            let count = match kind {
-                DeviceSound::Click | DeviceSound::Mouse => 2,
-                DeviceSound::Key | DeviceSound::KeyLight => 3,
-                DeviceSound::Creak => 1,
-            };
             let mut t = first;
-            for _ in 0..count {
-                plan.push((kind, t, false));
-                t += kind.max_len() + TAIL + ms(10.0 + 60.0 * rng.next_f32());
+            for _ in 0..kinds[kind].per_gap {
+                let (clip, len) = kinds[kind].pick(&mut rng);
+                if t + len + TAIL > end + GAP {
+                    break;
+                }
+                plan.push((kind, clip, t, false));
+                t += len + TAIL + ms(10.0 + 60.0 * rng.next_f32());
             }
         }
         for (start, end) in &spans {
             let mut t = start + ms(200.0 + 200.0 * rng.next_f32());
             while t < *end {
-                let kind = DeviceSound::ALL[k % DeviceSound::ALL.len()];
+                let kind = k % kinds.len();
+                let (clip, len) = kinds[kind].pick(&mut rng);
                 // The whole window must lie in the clip; the first 100 ms on active speech.
-                let len = kind.max_len() + TAIL;
+                let len = len + TAIL;
                 let spot = (t..end.saturating_sub(len))
                     .step_by(97)
                     .find(|p| (0..5).all(|f| active[p / FRAME + f]));
                 let Some(p) = spot else { break };
-                plan.push((kind, p, true));
+                plan.push((kind, clip, p, true));
                 k += 1;
                 t = p + len + ms(250.0 + 300.0 * rng.next_f32());
             }
@@ -1801,9 +1954,9 @@ mod real_speech {
             .collect();
         let mut full = bg.clone();
         let mut events = Vec::new();
-        for (kind, at, over_speech) in plan {
-            let peak_db = nominal_peak(kind) - 3.0 + 6.0 * rng.next_f32();
-            let v = kind.render(10f32.powf(peak_db / 20.0), &mut rng);
+        for (kind, clip, at, over_speech) in plan {
+            let peak_db = kinds[kind].peak_db - 3.0 + 6.0 * rng.next_f32();
+            let v = kinds[kind].render(clip, 10f32.powf(peak_db / 20.0), &mut rng);
             mix_at(&mut full, at, &v);
             events.push(Placed {
                 kind,
@@ -2048,6 +2201,43 @@ mod real_speech {
         Ok(())
     }
 
+    /// The shipped `Güçlü` gate (same VAD, onset detector and expander, all driven by the
+    /// chain input `x`) applied to another engine's output `y` of latency `delay`. The gain
+    /// is applied at the same position relative to the audio as in `StrongNs`; `delay` is at
+    /// least its latency, so a real implementation delays the decisions and adds no latency.
+    /// Errors if the gate's gain ever differs from the one inside `StrongNs`.
+    fn strong_gate(x: &[f32], y: &[f32], delay: usize) -> Result<Vec<f32>, String> {
+        let shift = delay
+            .checked_sub(STRONG_NS_LATENCY as usize)
+            .ok_or("gate: engine latency below the gate's look-ahead")?;
+        let params = StrongParams::SHIPPED;
+        let v = params.provisional.ok_or("gate: no provisional opening")?;
+        let mut strong = StrongNs::new();
+        let mut h = SonoraHpf::new();
+        let mut onset = OnsetDetector::new(v.rise_db, v.sustain, v.rule);
+        let mut gate = Expander::with_params(&params);
+        let mut out = y.to_vec();
+        let (mut unused, mut hp) = ([0.0f32; 480], [0.0f32; 480]);
+        for (k, b) in x.as_chunks::<480>().0.iter().enumerate() {
+            let clamped = b.map(|s| s.clamp(-1.0, 1.0));
+            if !strong.process(b, &mut unused) || !h.process(&clamped, &mut hp) {
+                return Err("gate: engine failed".into());
+            }
+            gate.update_with_onset(strong.last_probability(), onset.feed(&hp));
+            let a = k * 480 + shift;
+            // Past the end of the file the gate still has to run (state), on scratch.
+            let mut scratch = [0.0f32; 480];
+            match out.get_mut(a..a + 480) {
+                Some(o) => gate.apply(o),
+                None => gate.apply(&mut scratch),
+            }
+            if gate.gain().to_bits() != strong.expander().gain().to_bits() {
+                return Err(format!("gate: differs from StrongNs at block {k}"));
+            }
+        }
+        Ok(out)
+    }
+
     /// Runs the comparison.
     pub fn report(opt: &Options, seed: u64) -> Result<(), String> {
         let clips: Vec<Vec<f32>> = opt
@@ -2056,14 +2246,19 @@ mod real_speech {
             .map(|p| read_clip(p).map(normalise))
             .collect::<Result<_, _>>()?;
         let background = opt.background.unwrap_or(DEFAULT_BACKGROUND_DBFS);
+        let kinds = if opt.sounds.is_empty() {
+            synthetic_kinds()
+        } else {
+            real_kinds(opt)?
+        };
         if opt.alloc_check {
-            return alloc_check(&scene(&clips, seed, background));
+            return alloc_check(&scene(&clips, &kinds, seed, background));
         }
         let out = opt.out.as_deref().ok_or("--out DIR")?;
         let work = out.join("work");
         fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
         let scenes: Vec<Scene> = (0..opt.seeds.unwrap_or(5))
-            .map(|k| scene(&clips, seed + k, background))
+            .map(|k| scene(&clips, &kinds, seed + k, background))
             .collect();
         // The same HPF the chains apply: reference and engine input.
         let refs: Vec<Vec<f32>> = scenes.iter().map(|s| hpf(&s.clean)).collect();
@@ -2145,6 +2340,31 @@ mod real_speech {
             });
         }
 
+        if let Some(name) = &opt.gate {
+            let src = all
+                .iter()
+                .position(|p| p.name == *name)
+                .ok_or("--gate: no such --external")?;
+            let outs: Result<Vec<Out>, String> = scenes
+                .iter()
+                .zip(&all[src].outs)
+                .map(|(s, o)| {
+                    Ok(Out {
+                        full: strong_gate(&s.full, &o.full, all[src].declared)?,
+                        bg: strong_gate(&s.bg, &o.bg, all[src].declared)?,
+                    })
+                })
+                .collect();
+            let gated = PathRun {
+                name: format!("{name}+gate"),
+                slug: format!("{}-gate", all[src].slug),
+                declared: all[src].declared,
+                outs: outs?,
+                times: Vec::new(),
+            };
+            all.push(gated);
+        }
+
         // The listening files: seed 0, untouched gain, aligned by the declared delay.
         write_wav(&out.join("input.wav"), &scenes[0].full, 0)?;
         for p in all.iter().skip(1) {
@@ -2162,18 +2382,28 @@ mod real_speech {
                 .filter(|e| e.over_speech == over)
                 .count()
         };
-        println!("# T025 stage 0: real speech + synthetic device sounds\n");
+        println!(
+            "# T025: real speech + {} device sounds\n",
+            if opt.sounds.is_empty() {
+                "synthetic"
+            } else {
+                "recorded"
+            }
+        );
+        let peaks: Vec<String> = kinds
+            .iter()
+            .map(|k| format!("{} {}", k.name, k.peak_db))
+            .collect();
         println!(
             "{} seeds from {seed}, {:.1} s each; {} sounds in gaps, {} over speech; speech \
              {SPEECH_DBFS} dBFS active RMS, background pink {background} dBFS RMS; peaks \
-             (+-3 dB) click, mouse, creak {} / keys {} dBFS; AGC off, limiter on; input peak |y| \
+             (+-3 dB) {} dBFS; AGC off, limiter on; input peak |y| \
              {:.3}\n",
             scenes.len(),
             scenes[0].full.len() as f64 / 48_000.0,
             count(false),
             count(true),
-            nominal_peak(DeviceSound::Mouse),
-            nominal_peak(DeviceSound::Key),
+            peaks.join(" / "),
             scenes[0].full.iter().fold(0.0f32, |m, s| m.max(s.abs())),
         );
         println!("Sounds of the listening file (seed {seed}):");
@@ -2181,7 +2411,7 @@ mod real_speech {
             println!(
                 "- {:6.2} s {:5} {} peak {:.1} dBFS",
                 e.at as f32 / 48_000.0,
-                e.kind.name(),
+                kinds[e.kind].name,
                 if e.over_speech { "speech" } else { "gap   " },
                 e.peak_db
             );
@@ -2191,8 +2421,8 @@ mod real_speech {
         let mut hdr = String::from("| path |");
         for place in ["gap", "speech"] {
             hdr.push_str(&format!(" {place} all | {place} worst |"));
-            for k in DeviceSound::ALL {
-                hdr.push_str(&format!(" {place} {} |", k.name()));
+            for k in &kinds {
+                hdr.push_str(&format!(" {place} {} |", k.name));
             }
         }
         println!(
@@ -2202,7 +2432,7 @@ mod real_speech {
         );
         for p in &all {
             let r = residuals(p, &scenes, &inputs);
-            let sel = |over: bool, k: Option<DeviceSound>| -> Vec<f64> {
+            let sel = |over: bool, k: Option<usize>| -> Vec<f64> {
                 r.iter()
                     .filter(|(e, _)| e.over_speech == over && k.is_none_or(|k| k == e.kind))
                     .map(|(_, v)| *v)
@@ -2212,7 +2442,7 @@ mod real_speech {
             for over in [false, true] {
                 let v = sel(over, None);
                 line.push_str(&format!(" {:.1} | {:.1} |", med(&v), percentile(&v, 95.0)));
-                for k in DeviceSound::ALL {
+                for k in 0..kinds.len() {
                     line.push_str(&format!(" {:.1} |", med(&sel(over, Some(k)))));
                 }
             }
@@ -2289,7 +2519,12 @@ mod real_speech {
                         .collect(),
                 )
             };
-            scene(&[clip(200.0), clip(300.0), clip(400.0)], 3, -58.0)
+            scene(
+                &[clip(200.0), clip(300.0), clip(400.0)],
+                &synthetic_kinds(),
+                3,
+                -58.0,
+            )
         }
 
         fn path(sc: &Scene, declared: usize, gain: f32) -> PathRun {
@@ -2357,6 +2592,37 @@ mod real_speech {
                     assert!((r - want).abs() < 0.1, "{e:?}: {r} (want {want})");
                 }
             }
+        }
+
+        /// Two clicks 80 ms apart (press/release) stay one event; one 500 ms later is another.
+        #[test]
+        fn cutting_keeps_press_and_release_together() {
+            let mut x = pink(96_000, 3, -80.0);
+            for at in [24_000, 27_840, 51_840] {
+                super::super::synth::add_click(&mut x, at, 0.3, 9);
+            }
+            let c = cut_events(&x);
+            assert_eq!(c.len(), 2);
+            assert!(
+                c[0].len() > 3_840 + 384 && c[0].len() < 9_600,
+                "{}",
+                c[0].len()
+            );
+            assert!(c[1].len() < 5_760, "{}", c[1].len());
+            for v in &c {
+                let m = v.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                assert!((m - 1.0).abs() < 1e-6);
+            }
+        }
+
+        /// The gate mirrors `StrongNs` (checked inside) and closes on noise.
+        #[test]
+        fn gate_matches_strong_and_attenuates_noise() {
+            let x = pink(96_000, 4, -45.0);
+            let y = vec![1.0f32; x.len()];
+            let z = strong_gate(&x, &y, 1_440).unwrap();
+            assert!((z[90_000] - 0.063_095_73).abs() < 1e-4, "{}", z[90_000]);
+            assert!(strong_gate(&x, &y, 480).is_err());
         }
     }
 }
