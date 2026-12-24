@@ -18,6 +18,13 @@
 //! dsp_eval [--secs N] [--seed S]
 //! cargo run --release -p sv-tools --features sv-dsp/eval-engines --bin dsp_eval
 //! ```
+//! T025 stage 0 (real speech; module [`real_speech`]):
+//!
+//! ```text
+//! dsp_eval --speech a.wav,b.wav --out DIR [--external NAME=DIR:DELAY]... [--seeds N] [--seed S]
+//!          [--background DBFS]
+//! dsp_eval --speech a.wav --alloc-check        (debug build only)
+//! ```
 //! nnnoiseless varyantları yalnız `sv-dsp/eval-engines` feature'ı ile derlenir (RT güvenli
 //! olmadığından ürün derlemelerinde yoktur; T008-A F1); feature'sız yalnız sonora
 //! varyantları çıkar.
@@ -48,18 +55,27 @@ use sv_core::pipeline::{NsMode, TxChain, TxContext};
 use sv_dsp::chain::{BlockProcessor, DspConfig, DspControl, NsEngineKind, build_tx_chain};
 use sv_dsp::sonora_stage::SonoraHpf;
 
+/// Debug builds: `--alloc-check` aborts on any allocation in the checked region. In release
+/// `assert_no_alloc` is a no-op (its default `disable_release` feature).
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
 use synth::{
     Rng, add, agc_settle, best_lag, count_above, gap_dbfs, gaps, hum, masked_dbfs, percentile,
     pink, pumping, si_sdr, speech_like, white,
 };
 
 const USAGE: &str = "KULLANIM: dsp_eval [--secs N (5..=600, varsayilan 20)] [--seed S] \
-                     [--strong-only (yalniz Guclu degisken tablolari)]";
+                     [--strong-only (yalniz Guclu degisken tablolari)]\n\
+                     T025: --speech a.wav,b.wav (48 kHz mono 16 bit) --out DIR \
+                     [--external AD=DIZIN:GECIKME]... [--seeds N (1..=20)] [--background DBFS] | --alloc-check";
 
 struct Args {
     secs: u32,
     seed: u64,
     strong_only: bool,
+    real: real_speech::Options,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -67,6 +83,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         secs: 20,
         seed: 7,
         strong_only: false,
+        real: real_speech::Options::default(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -86,7 +103,11 @@ fn parse_args() -> Result<Option<Args>, String> {
                     .and_then(|v| v.parse().ok())
                     .ok_or("--seed: sayi")?;
             }
-            other => return Err(format!("bilinmeyen secenek: {other}")),
+            other => {
+                if !a.real.parse(other, &mut it)? {
+                    return Err(format!("bilinmeyen secenek: {other}"));
+                }
+            }
         }
     }
     Ok(Some(a))
@@ -342,6 +363,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if a.real.requested() {
+        return match real_speech::report(&a.real, a.seed) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("dsp_eval: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if a.strong_only {
         strong_round2::report(a.seed);
         strong_variants::report(a.secs, a.seed);
@@ -1539,5 +1569,794 @@ mod strong_round2 {
             println!("{line}");
         }
         println!();
+    }
+}
+
+/// T025 stage 0: the noise-suppression paths on REAL speech with synthetic device sounds.
+///
+/// Scene: 2.5 s lead, then each clip (scaled to −23 dBFS active RMS) followed by a 1.4 s gap;
+/// pink background; mouse/key/creak sounds in the gaps and on top of active speech. Every
+/// path runs twice per seed: with the sounds (`full`) and without them (`bg`), otherwise
+/// identical input.
+///
+/// **Residual** = energy of `out(full) − out(bg)` over the event window, relative to the same
+/// difference at the (high-passed) input, in dB: 0 = the sound passed unchanged, more
+/// negative = better. It charges the path for everything the sound causes, including speech
+/// that is ducked because of it. **AGC2 is off in every path** (its adaptation would hide
+/// suppression differences), limiter on.
+///
+/// External engines (the spike) read `DIR/work/s<k>_{full,bg}.f32` (high-passed input, raw
+/// little-endian f32) and write files with the same names to their own directory.
+mod real_speech {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use sv_core::pipeline::{NsMode, TxChain};
+    use sv_dsp::chain::{LimiterStage, NsEngineKind};
+    use sv_dsp_core::limiter::LimiterConfig;
+
+    use super::synth::{
+        DeviceSound, Rng, best_lag, count_above, dbfs, mix_at, percentile, pink, si_sdr,
+    };
+    use super::{Variant, chain_for, hpf, run, win_db};
+
+    const SPEECH_DBFS: f32 = -23.0;
+    const DEFAULT_BACKGROUND_DBFS: f32 = -58.0;
+    const LEAD: usize = 120_000;
+    const GAP: usize = 67_200;
+    /// Tail after a sound's end that still counts as its window.
+    const TAIL: usize = 1_440;
+    const FRAME: usize = 960;
+
+    /// One external engine: name, output directory, declared delay (samples).
+    #[derive(Debug, Clone)]
+    struct External {
+        name: String,
+        dir: PathBuf,
+        delay: usize,
+    }
+
+    /// Command-line options of this mode.
+    #[derive(Debug, Default)]
+    pub struct Options {
+        speech: Vec<PathBuf>,
+        out: Option<PathBuf>,
+        external: Vec<External>,
+        seeds: Option<u64>,
+        background: Option<f32>,
+        alloc_check: bool,
+    }
+
+    impl Options {
+        /// Consumes option `k`; `Ok(false)` if it is not one of ours.
+        pub fn parse(
+            &mut self,
+            k: &str,
+            it: &mut impl Iterator<Item = String>,
+        ) -> Result<bool, String> {
+            match k {
+                "--speech" => {
+                    let v = it.next().ok_or("--speech a.wav,b.wav")?;
+                    self.speech = v.split(',').map(PathBuf::from).collect();
+                }
+                "--out" => self.out = Some(it.next().ok_or("--out DIR")?.into()),
+                "--seeds" => {
+                    self.seeds = Some(
+                        it.next()
+                            .and_then(|v| v.parse().ok())
+                            .filter(|v| (1..=20).contains(v))
+                            .ok_or("--seeds 1..=20")?,
+                    );
+                }
+                "--background" => {
+                    self.background = Some(
+                        it.next()
+                            .and_then(|v| v.parse().ok())
+                            .filter(|v| (-90.0..=-20.0).contains(v))
+                            .ok_or("--background -90..=-20 (dBFS RMS)")?,
+                    );
+                }
+                "--external" => {
+                    let v = it.next().ok_or("--external NAME=DIR:DELAY")?;
+                    let (name, rest) = v.split_once('=').ok_or("--external NAME=DIR:DELAY")?;
+                    let (dir, d) = rest.rsplit_once(':').ok_or("--external NAME=DIR:DELAY")?;
+                    self.external.push(External {
+                        name: name.into(),
+                        dir: dir.into(),
+                        delay: d.parse().map_err(|_| "--external: DELAY")?,
+                    });
+                }
+                "--alloc-check" => self.alloc_check = true,
+                _ => return Ok(false),
+            }
+            Ok(true)
+        }
+
+        /// Is this mode selected?
+        pub fn requested(&self) -> bool {
+            !self.speech.is_empty()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Placed {
+        kind: DeviceSound,
+        at: usize,
+        end: usize,
+        over_speech: bool,
+        peak_db: f32,
+    }
+
+    struct Scene {
+        /// Speech only.
+        clean: Vec<f32>,
+        /// Speech + background.
+        bg: Vec<f32>,
+        /// Speech + background + sounds.
+        full: Vec<f32>,
+        events: Vec<Placed>,
+        /// 20 ms frames of `clean` holding active speech.
+        active: Vec<bool>,
+    }
+
+    /// Nominal peak (dBFS) of a sound; each one is varied by ±3 dB.
+    fn nominal_peak(k: DeviceSound) -> f32 {
+        match k {
+            DeviceSound::Click | DeviceSound::Mouse | DeviceSound::Creak => -24.0,
+            DeviceSound::Key | DeviceSound::KeyLight => -18.0,
+        }
+    }
+
+    fn read_clip(p: &Path) -> Result<Vec<f32>, String> {
+        let e = |m: String| format!("{}: {m}", p.display());
+        let mut r = hound::WavReader::open(p).map_err(|x| e(x.to_string()))?;
+        let s = r.spec();
+        if s.sample_rate != 48_000 || s.channels != 1 || s.bits_per_sample != 16 {
+            return Err(e("48 kHz mono 16-bit PCM required".into()));
+        }
+        let v: Result<Vec<f32>, _> = r
+            .samples::<i16>()
+            .map(|s| s.map(|s| f32::from(s) / 32_768.0))
+            .collect();
+        v.map_err(|x| e(x.to_string()))
+    }
+
+    /// 20 ms frames within 25 dB of the loudest-5 % frame level.
+    fn active_frames(x: &[f32]) -> Vec<bool> {
+        let lv: Vec<f32> = x.chunks(FRAME).map(win_db).collect();
+        let top = percentile(&lv.iter().map(|v| f64::from(*v)).collect::<Vec<_>>(), 95.0) as f32;
+        lv.iter().map(|v| *v > top - 25.0).collect()
+    }
+
+    /// Scales so that active frames have RMS `SPEECH_DBFS`.
+    fn normalise(mut x: Vec<f32>) -> Vec<f32> {
+        let act = active_frames(&x);
+        let sel: Vec<f32> = x
+            .chunks(FRAME)
+            .zip(&act)
+            .filter(|(_, a)| **a)
+            .flat_map(|(c, _)| c.iter().copied())
+            .collect();
+        let g = 10f32.powf((SPEECH_DBFS - dbfs(&sel)) / 20.0);
+        for s in &mut x {
+            *s *= g;
+        }
+        x
+    }
+
+    fn scene(clips: &[Vec<f32>], seed: u64, background: f32) -> Scene {
+        let n = LEAD + clips.iter().map(|c| c.len() + GAP).sum::<usize>();
+        let n = n.next_multiple_of(FRAME);
+        let mut rng = Rng::new(seed.wrapping_mul(7_919) + 1);
+        let mut clean = vec![0.0f32; n];
+        let mut spans = Vec::new();
+        let mut at = LEAD;
+        for c in clips {
+            mix_at(&mut clean, at, c);
+            spans.push((at, at + c.len()));
+            at += c.len() + GAP;
+        }
+        let active: Vec<bool> = {
+            let lv: Vec<f32> = clean.chunks(FRAME).map(win_db).collect();
+            lv.iter().map(|v| *v > SPEECH_DBFS - 15.0).collect()
+        };
+        let mut plan: Vec<(DeviceSound, usize, bool)> = Vec::new();
+        let ms = |v: f32| (v * 48.0) as usize;
+        let mut k = seed as usize;
+        for (_, end) in &spans {
+            // Gap: 100-450 ms after the last word (partly inside the `Strong` gate's hold).
+            let first = end + ms(100.0 + 350.0 * rng.next_f32());
+            let kind = DeviceSound::ALL[k % DeviceSound::ALL.len()];
+            k += 1;
+            let count = match kind {
+                DeviceSound::Click | DeviceSound::Mouse => 2,
+                DeviceSound::Key | DeviceSound::KeyLight => 3,
+                DeviceSound::Creak => 1,
+            };
+            let mut t = first;
+            for _ in 0..count {
+                plan.push((kind, t, false));
+                t += kind.max_len() + TAIL + ms(10.0 + 60.0 * rng.next_f32());
+            }
+        }
+        for (start, end) in &spans {
+            let mut t = start + ms(200.0 + 200.0 * rng.next_f32());
+            while t < *end {
+                let kind = DeviceSound::ALL[k % DeviceSound::ALL.len()];
+                // The whole window must lie in the clip; the first 100 ms on active speech.
+                let len = kind.max_len() + TAIL;
+                let spot = (t..end.saturating_sub(len))
+                    .step_by(97)
+                    .find(|p| (0..5).all(|f| active[p / FRAME + f]));
+                let Some(p) = spot else { break };
+                plan.push((kind, p, true));
+                k += 1;
+                t = p + len + ms(250.0 + 300.0 * rng.next_f32());
+            }
+        }
+        let bg: Vec<f32> = clean
+            .iter()
+            .zip(pink(n, seed + 77, background))
+            .map(|(a, b)| a + b)
+            .collect();
+        let mut full = bg.clone();
+        let mut events = Vec::new();
+        for (kind, at, over_speech) in plan {
+            let peak_db = nominal_peak(kind) - 3.0 + 6.0 * rng.next_f32();
+            let v = kind.render(10f32.powf(peak_db / 20.0), &mut rng);
+            mix_at(&mut full, at, &v);
+            events.push(Placed {
+                kind,
+                at,
+                end: (at + v.len() + TAIL).min(n),
+                over_speech,
+                peak_db,
+            });
+        }
+        Scene {
+            clean,
+            bg,
+            full,
+            events,
+            active,
+        }
+    }
+
+    fn write_f32(p: &Path, x: &[f32]) -> Result<(), String> {
+        let b: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::write(p, b).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    fn read_f32(p: &Path) -> Result<Vec<f32>, String> {
+        let b = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        Ok(b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    }
+
+    /// 16-bit mono WAV of `x` from `delay` on (paths are time-aligned; gain untouched).
+    fn write_wav(p: &Path, x: &[f32], delay: usize) -> Result<(), String> {
+        let e = |x: hound::Error| format!("{}: {x}", p.display());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(p, spec).map_err(e)?;
+        for i in 0..x.len() {
+            let v = x.get(i + delay).copied().unwrap_or(0.0);
+            w.write_sample((v * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16)
+                .map_err(e)?;
+        }
+        w.finalize().map_err(e)
+    }
+
+    /// Output of one path for one seed.
+    struct Out {
+        full: Vec<f32>,
+        bg: Vec<f32>,
+    }
+
+    struct PathRun {
+        name: String,
+        slug: String,
+        declared: usize,
+        outs: Vec<Out>,
+        /// Block times (µs), blocks 200.. of each run; empty for external engines.
+        times: Vec<f64>,
+    }
+
+    fn paths() -> Vec<Variant> {
+        let v = |name: &str, mode, engine| Variant {
+            name: name.into(),
+            mode,
+            engine,
+            agc: false,
+        };
+        let mut all = vec![
+            v("Hafif", NsMode::Light, NsEngineKind::Sonora),
+            v("Guclu", NsMode::Strong, NsEngineKind::Sonora),
+        ];
+        // RNNoise only with `sv-dsp/eval-engines`.
+        for &e in NsEngineKind::AVAILABLE {
+            if !matches!(e, NsEngineKind::Sonora | NsEngineKind::SonoraStrong) {
+                all.push(v("RNNoise", NsMode::Light, e));
+            }
+        }
+        all
+    }
+
+    fn diff_energy(a: &[f32], b: &[f32], from: usize, to: usize) -> f64 {
+        (from..to)
+            .filter_map(|i| Some(f64::from(a.get(i)? - b.get(i)?)))
+            .map(|d| d * d)
+            .sum()
+    }
+
+    fn med(v: &[f64]) -> f64 {
+        if v.is_empty() {
+            f64::NAN
+        } else {
+            percentile(v, 50.0)
+        }
+    }
+
+    /// Residual (dB) of every event of one path.
+    fn residuals(p: &PathRun, scenes: &[Scene], inputs: &[Out]) -> Vec<(Placed, f64)> {
+        let mut r = Vec::new();
+        for ((sc, inp), o) in scenes.iter().zip(inputs).zip(&p.outs) {
+            for e in &sc.events {
+                let i = diff_energy(&inp.full, &inp.bg, e.at, e.end);
+                let d = p.declared;
+                let y = diff_energy(&o.full, &o.bg, e.at + d, e.end + d);
+                r.push((*e, 10.0 * (y.max(1e-20) / i.max(1e-20)).log10()));
+            }
+        }
+        r
+    }
+
+    /// Speech measures on the runs WITHOUT sounds, pooled over seeds.
+    struct Speech {
+        /// Level change of active speech (dB).
+        level: f64,
+        /// % of active 20 ms frames more than 10 dB below the reference.
+        lost: f64,
+        /// Level change of active speech above 8 kHz (dB).
+        high: f64,
+        /// Background change in the lead (dB), last second before the first word.
+        background: f64,
+    }
+
+    /// Fourth-order 8 kHz high-pass (two cascaded RBJ biquads).
+    fn highpass_8k(x: &[f32]) -> Vec<f32> {
+        let w = 2.0 * std::f64::consts::PI * 8_000.0 / 48_000.0;
+        let (c, alpha) = (w.cos(), w.sin() / std::f64::consts::SQRT_2);
+        let a0 = 1.0 + alpha;
+        let (b0, b1) = ((1.0 + c) / 2.0 / a0, -(1.0 + c) / a0);
+        let (a1, a2) = (-2.0 * c / a0, (1.0 - alpha) / a0);
+        let mut y: Vec<f64> = x.iter().map(|v| f64::from(*v)).collect();
+        for _ in 0..2 {
+            let (mut z1, mut z2) = (0.0f64, 0.0f64);
+            for s in &mut y {
+                let o = b0 * *s + z1;
+                z1 = b1 * *s - a1 * o + z2;
+                z2 = b0 * *s - a2 * o;
+                *s = o;
+            }
+        }
+        y.into_iter().map(|v| v as f32).collect()
+    }
+
+    fn speech_measures(p: &PathRun, scenes: &[Scene], refs: &[Vec<f32>], inputs: &[Out]) -> Speech {
+        let (mut er, mut ey, mut hr, mut hy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut lost, mut count) = (0usize, 0usize);
+        let (mut bi, mut bo) = (0.0f64, 0.0f64);
+        let sq = |v: &[f32]| v.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>();
+        for (((sc, r), inp), o) in scenes.iter().zip(refs).zip(inputs).zip(&p.outs) {
+            let (rh, yh) = (highpass_8k(r), highpass_8k(&o.bg));
+            let d = p.declared;
+            for (f, _) in sc.active.iter().enumerate().filter(|(_, a)| **a) {
+                let a = f * FRAME;
+                let (Some(rs), Some(ys)) = (r.get(a..a + FRAME), o.bg.get(a + d..a + d + FRAME))
+                else {
+                    continue;
+                };
+                let (x, y) = (sq(rs), sq(ys));
+                er += x;
+                ey += y;
+                hr += sq(&rh[a..a + FRAME]);
+                hy += sq(&yh[a + d..a + d + FRAME]);
+                count += 1;
+                lost += usize::from(y < 0.1 * x);
+            }
+            bi += sq(&inp.bg[LEAD - 48_000..LEAD]);
+            bo += sq(&o.bg[LEAD - 48_000 + d..LEAD + d]);
+        }
+        let db = |a: f64, b: f64| 10.0 * (a.max(1e-20) / b.max(1e-20)).log10();
+        Speech {
+            level: db(ey, er),
+            lost: 100.0 * lost as f64 / count.max(1) as f64,
+            high: db(hy, hr),
+            background: db(bo, bi),
+        }
+    }
+
+    /// SI-SDR restricted to the windows of sounds placed over speech, pooled over seeds.
+    fn event_window_sdr(p: &PathRun, scenes: &[Scene], refs: &[Vec<f32>]) -> f32 {
+        let (mut r, mut y) = (Vec::new(), Vec::new());
+        for ((sc, rf), o) in scenes.iter().zip(refs).zip(&p.outs) {
+            for e in sc.events.iter().filter(|e| e.over_speech) {
+                let d = p.declared;
+                if let (Some(a), Some(b)) = (rf.get(e.at..e.end), o.full.get(e.at + d..e.end + d)) {
+                    r.extend_from_slice(a);
+                    y.extend_from_slice(b);
+                }
+            }
+        }
+        si_sdr(&r, &y, 0, 0)
+    }
+
+    fn mean(v: impl Iterator<Item = f32>) -> f32 {
+        let v: Vec<f32> = v.collect();
+        v.iter().sum::<f32>() / v.len().max(1) as f32
+    }
+
+    /// Debug builds: every chain is built on this thread and processed on another one; the
+    /// first 200 blocks (warm-up on the processing thread) are unchecked, any allocation
+    /// after that aborts the process.
+    fn alloc_check(sc: &Scene) -> Result<(), String> {
+        if !cfg!(debug_assertions) {
+            return Err("--alloc-check needs a debug build".into());
+        }
+        for v in paths() {
+            let (mut chain, _) = chain_for(&v)?;
+            let blocks = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let Ok(mut b) = sv_core::audio::AudioFrame::silence(480) else {
+                        return 0usize;
+                    };
+                    let mut checked = 0usize;
+                    for (k, c) in sc.full.as_chunks::<480>().0.iter().enumerate() {
+                        b.as_mut_slice().copy_from_slice(c);
+                        let ctx = sv_core::pipeline::TxContext {
+                            timestamp: (k * 480) as u32,
+                            muted: false,
+                        };
+                        if k < 200 {
+                            let _ = chain.process(&mut b, &ctx);
+                        } else {
+                            assert_no_alloc::assert_no_alloc(|| {
+                                let _ = chain.process(&mut b, &ctx);
+                            });
+                            checked += 1;
+                        }
+                    }
+                    checked
+                })
+                .join()
+                .map_err(|_| "thread panicked".to_owned())
+            })?;
+            println!(
+                "alloc-check {}: 0 allocations in {blocks} blocks (built on main, warmed up \
+                 and processed on another thread)",
+                v.name
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs the comparison.
+    pub fn report(opt: &Options, seed: u64) -> Result<(), String> {
+        let clips: Vec<Vec<f32>> = opt
+            .speech
+            .iter()
+            .map(|p| read_clip(p).map(normalise))
+            .collect::<Result<_, _>>()?;
+        let background = opt.background.unwrap_or(DEFAULT_BACKGROUND_DBFS);
+        if opt.alloc_check {
+            return alloc_check(&scene(&clips, seed, background));
+        }
+        let out = opt.out.as_deref().ok_or("--out DIR")?;
+        let work = out.join("work");
+        fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+        let scenes: Vec<Scene> = (0..opt.seeds.unwrap_or(5))
+            .map(|k| scene(&clips, seed + k, background))
+            .collect();
+        // The same HPF the chains apply: reference and engine input.
+        let refs: Vec<Vec<f32>> = scenes.iter().map(|s| hpf(&s.clean)).collect();
+        let inputs: Vec<Out> = scenes
+            .iter()
+            .map(|s| Out {
+                full: hpf(&s.full),
+                bg: hpf(&s.bg),
+            })
+            .collect();
+        for (k, i) in inputs.iter().enumerate() {
+            write_f32(&work.join(format!("s{k}_full.f32")), &i.full)?;
+            write_f32(&work.join(format!("s{k}_bg.f32")), &i.bg)?;
+        }
+
+        let mut all = vec![PathRun {
+            name: "input (HPF only)".into(),
+            slug: "input".into(),
+            declared: 0,
+            outs: inputs
+                .iter()
+                .map(|i| Out {
+                    full: i.full.clone(),
+                    bg: i.bg.clone(),
+                })
+                .collect(),
+            times: Vec::new(),
+        }];
+        for v in paths() {
+            let mut p = PathRun {
+                name: v.name.clone(),
+                slug: v.name.to_lowercase(),
+                declared: 0,
+                outs: Vec::new(),
+                times: Vec::new(),
+            };
+            for s in &scenes {
+                let mut one = |x: &[f32]| -> Result<Vec<f32>, String> {
+                    let (mut chain, _) = chain_for(&v)?;
+                    p.declared = chain.latency_samples() as usize;
+                    let (y, t) = run(&mut chain, x);
+                    p.times.extend_from_slice(&t[t.len().min(200)..]);
+                    Ok(y)
+                };
+                let full = one(&s.full)?;
+                let bg = one(&s.bg)?;
+                p.outs.push(Out { full, bg });
+            }
+            all.push(p);
+        }
+        for e in &opt.external {
+            let load = |k: usize, w: &str| -> Result<Vec<f32>, String> {
+                let y = read_f32(&e.dir.join(format!("s{k}_{w}.f32")))?;
+                if y.len() != scenes[k].full.len() {
+                    return Err(format!("{}: length mismatch", e.name));
+                }
+                // Same final stage as the product chain (zero latency).
+                let mut c = TxChain::new();
+                let lim = LimiterStage::new(LimiterConfig::default()).map_err(|e| e.to_string())?;
+                if c.post_ns.push(Box::new(lim)).is_err() {
+                    return Err("chain full".into());
+                }
+                Ok(run(&mut c, &y).0)
+            };
+            let outs: Result<Vec<Out>, String> = (0..scenes.len())
+                .map(|k| {
+                    Ok(Out {
+                        full: load(k, "full")?,
+                        bg: load(k, "bg")?,
+                    })
+                })
+                .collect();
+            all.push(PathRun {
+                name: e.name.clone(),
+                slug: e.name.to_lowercase(),
+                declared: e.delay,
+                outs: outs?,
+                times: Vec::new(),
+            });
+        }
+
+        // The listening files: seed 0, untouched gain, aligned by the declared delay.
+        write_wav(&out.join("input.wav"), &scenes[0].full, 0)?;
+        for p in all.iter().skip(1) {
+            write_wav(
+                &out.join(format!("{}.wav", p.slug)),
+                &p.outs[0].full,
+                p.declared,
+            )?;
+        }
+
+        let count = |over: bool| {
+            scenes
+                .iter()
+                .flat_map(|s| &s.events)
+                .filter(|e| e.over_speech == over)
+                .count()
+        };
+        println!("# T025 stage 0: real speech + synthetic device sounds\n");
+        println!(
+            "{} seeds from {seed}, {:.1} s each; {} sounds in gaps, {} over speech; speech \
+             {SPEECH_DBFS} dBFS active RMS, background pink {background} dBFS RMS; peaks \
+             (+-3 dB) click, mouse, creak {} / keys {} dBFS; AGC off, limiter on; input peak |y| \
+             {:.3}\n",
+            scenes.len(),
+            scenes[0].full.len() as f64 / 48_000.0,
+            count(false),
+            count(true),
+            nominal_peak(DeviceSound::Mouse),
+            nominal_peak(DeviceSound::Key),
+            scenes[0].full.iter().fold(0.0f32, |m, s| m.max(s.abs())),
+        );
+        println!("Sounds of the listening file (seed {seed}):");
+        for e in &scenes[0].events {
+            println!(
+                "- {:6.2} s {:5} {} peak {:.1} dBFS",
+                e.at as f32 / 48_000.0,
+                e.kind.name(),
+                if e.over_speech { "speech" } else { "gap   " },
+                e.peak_db
+            );
+        }
+
+        println!("\n## Residual of the sounds, dB re input (median; worst = 95th percentile)\n");
+        let mut hdr = String::from("| path |");
+        for place in ["gap", "speech"] {
+            hdr.push_str(&format!(" {place} all | {place} worst |"));
+            for k in DeviceSound::ALL {
+                hdr.push_str(&format!(" {place} {} |", k.name()));
+            }
+        }
+        println!(
+            "{hdr}
+|{}",
+            "---|".repeat(hdr.matches('|').count() - 1)
+        );
+        for p in &all {
+            let r = residuals(p, &scenes, &inputs);
+            let sel = |over: bool, k: Option<DeviceSound>| -> Vec<f64> {
+                r.iter()
+                    .filter(|(e, _)| e.over_speech == over && k.is_none_or(|k| k == e.kind))
+                    .map(|(_, v)| *v)
+                    .collect()
+            };
+            let mut line = format!("| {} |", p.name);
+            for over in [false, true] {
+                let v = sel(over, None);
+                line.push_str(&format!(" {:.1} | {:.1} |", med(&v), percentile(&v, 95.0)));
+                for k in DeviceSound::ALL {
+                    line.push_str(&format!(" {:.1} |", med(&sel(over, Some(k)))));
+                }
+            }
+            println!("{line}");
+        }
+
+        println!("\n## Speech (reference: high-passed clean speech)\n");
+        println!(
+            "| path | SI-SDR no sounds | SI-SDR with sounds | SI-SDR in sound windows over \
+             speech | speech level dB | speech >8 kHz dB | active frames >10 dB down % | \
+             background dB | limiter-level samples |"
+        );
+        println!("|---|---|---|---|---|---|---|---|---|");
+        for p in &all {
+            let sdr = |f: fn(&Out) -> &Vec<f32>| {
+                mean(
+                    p.outs
+                        .iter()
+                        .zip(&refs)
+                        .map(|(o, r)| si_sdr(r, f(o), p.declared, 96_000)),
+                )
+            };
+            let s = speech_measures(p, &scenes, &refs, &inputs);
+            println!(
+                "| {} | {:.1} | {:.1} | {:.1} | {:.2} | {:.1} | {:.2} | {:.1} | {} |",
+                p.name,
+                sdr(|o| &o.bg),
+                sdr(|o| &o.full),
+                event_window_sdr(p, &scenes, &refs),
+                s.level,
+                s.high,
+                s.lost,
+                s.background,
+                p.outs
+                    .iter()
+                    .map(|o| count_above(&o.full, 0.89))
+                    .sum::<usize>(),
+            );
+        }
+
+        println!("\n## Latency (48 kHz samples; block collection of 480 not included) and time\n");
+        println!("| path | declared | measured | r | p50 / p99 / max us | blocks |");
+        println!("|---|---|---|---|---|---|");
+        for p in all.iter().skip(1) {
+            let m = 480_000.min(inputs[0].bg.len());
+            let (lag, r) = best_lag(&inputs[0].bg[..m], &p.outs[0].bg[..m], 2_400, LEAD);
+            let t = if p.times.is_empty() {
+                "external | -".into()
+            } else {
+                format!(
+                    "{:.0} / {:.0} / {:.0} | {}",
+                    percentile(&p.times, 50.0),
+                    percentile(&p.times, 99.0),
+                    p.times.iter().copied().fold(0.0, f64::max),
+                    p.times.len()
+                )
+            };
+            println!("| {} | {} | {lag} | {r:.3} | {t} |", p.name, p.declared);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    mod tests {
+        use super::*;
+
+        /// Tone bursts stand in for clips here: only placement and arithmetic are tested.
+        fn test_scene() -> Scene {
+            let clip = |f: f32| -> Vec<f32> {
+                normalise(
+                    (0..96_000)
+                        .map(|i| (2.0 * std::f32::consts::PI * f * i as f32 / 48_000.0).sin())
+                        .collect(),
+                )
+            };
+            scene(&[clip(200.0), clip(300.0), clip(400.0)], 3, -58.0)
+        }
+
+        fn path(sc: &Scene, declared: usize, gain: f32) -> PathRun {
+            // Sounds scaled by `gain`, speech + background untouched, `declared` late.
+            let late = |x: Vec<f32>| {
+                let mut y = vec![0.0; declared];
+                y.extend(x);
+                y
+            };
+            let full = sc.bg.iter().zip(&sc.full).map(|(b, f)| b + gain * (f - b));
+            PathRun {
+                name: "t".into(),
+                slug: "t".into(),
+                declared,
+                outs: vec![Out {
+                    full: late(full.collect()),
+                    bg: late(sc.bg.clone()),
+                }],
+                times: Vec::new(),
+            }
+        }
+
+        #[test]
+        fn device_sounds_are_deterministic_and_hit_their_peak() {
+            for k in DeviceSound::ALL {
+                let a = k.render(0.1, &mut Rng::new(5));
+                assert_eq!(a, k.render(0.1, &mut Rng::new(5)), "{}", k.name());
+                assert_eq!(a.len(), k.max_len());
+                let m = a.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                assert!((m - 0.1).abs() < 1e-5, "{}: {m}", k.name());
+            }
+        }
+
+        #[test]
+        fn sounds_land_where_their_label_says() {
+            let sc = test_scene();
+            let (gap, over): (Vec<&Placed>, Vec<&Placed>) =
+                sc.events.iter().partition(|e| !e.over_speech);
+            assert!(!gap.is_empty() && !over.is_empty());
+            for e in gap {
+                assert!(sc.clean[e.at..e.end].iter().all(|s| *s == 0.0), "{e:?}");
+            }
+            for e in over {
+                assert!(
+                    sc.active[e.at / FRAME] && sc.active[e.at / FRAME + 4],
+                    "{e:?}"
+                );
+            }
+            // No two windows overlap: the difference in a window belongs to one sound.
+            let mut w: Vec<_> = sc.events.iter().map(|e| (e.at, e.end)).collect();
+            w.sort_unstable();
+            assert!(w.windows(2).all(|p| p[0].1 <= p[1].0));
+        }
+
+        #[test]
+        fn residual_measures_known_attenuation_at_known_delay() {
+            let sc = test_scene();
+            let input = [Out {
+                full: sc.full.clone(),
+                bg: sc.bg.clone(),
+            }];
+            for (gain, want) in [(1.0, 0.0), (0.1, -20.0)] {
+                let p = path(&sc, 814, gain);
+                for (e, r) in residuals(&p, std::slice::from_ref(&sc), &input) {
+                    assert!((r - want).abs() < 0.1, "{e:?}: {r} (want {want})");
+                }
+            }
+        }
     }
 }
