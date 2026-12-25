@@ -1245,7 +1245,7 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 
 **Ek tur (`7d6e595`, birleştirme `56b3692`):** `third_party/tract-linalg-0.23.12/` — crates.io paketinin kopyası (SHA-256 eski kilit satırıyla eşit), tek fark Windows `detect()` gövdesi; `[patch.crates-io]`. Windows CI'da paketlenen exe içinde `wmic` araması ve özellik kapalı derleme adımı.
 
-**Denetim 2 (aynı denetçi, `7d6e595`): ACCEPT.** Kritik/yüksek/orta açık yok. Kopya özgün paketle karşılaştırıldı (iki fark: `src/cache.rs`, yama notu); yamalı gövde CPUID'den çekirdeğin bildirdiği önbellek boyutlarının aynısını veriyor. 61 paketin bağımsız taraması: çalışma zamanında süreç başlatma, ağ, kayıt defteri yok. Linux: fmt, clippy, Windows çapraz clippy, deny, audit temiz; test 1204/0 ×2; 12/12 mutant yakalandı; `Ham/Hafif/Güçlü` tabanla aynı. CI 51722818669 (`56b3692`): CI_T025_YERI
+**Denetim 2 (aynı denetçi, `7d6e595`): ACCEPT.** Kritik/yüksek/orta açık yok. Kopya özgün paketle karşılaştırıldı (iki fark: `src/cache.rs`, yama notu); yamalı gövde CPUID'den çekirdeğin bildirdiği önbellek boyutlarının aynısını veriyor. 61 paketin bağımsız taraması: çalışma zamanında süreç başlatma, ağ, kayıt defteri yok. Linux: fmt, clippy, Windows çapraz clippy, deny, audit temiz; test 1204/0 ×2; 12/12 mutant yakalandı; `Ham/Hafif/Güçlü` tabanla aynı. CI 51722818669 (`56b3692`): Windows (1223 test; iki yeni adım yeşil, `wmic` yok) ve tedarik zinciri **yeşil**; macOS bu kayıt yazılırken sürüyordu (test ve paketleme adımları geçmişti; iş bitmeden "yeşil" sayılmaz). `SefaVoice.exe` 57,8 MB, taşınabilir paket 25,8 MB.
 
 | No | Önem | Bulgu | Karar |
 |---|---|---|---|
