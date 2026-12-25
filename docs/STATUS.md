@@ -8,6 +8,8 @@ Son güncelleme: 2026-12-23 · Çalışma dalı `main-rqaht3` (CI `main` ve `mai
 
 **Faz 2 (kullanıcı kararı 2026-12-23):** tamamlandı ve kullanıcının isteğiyle `main`e birleştirildi (2026-12-23). Faz 1 `main`e `22fd4f6` ile girmişti. Kapsam: bilinen küçük eksikler (hafif yol: README ekran görüntüleri, T022-D3/D6/D7), T023 (dar bantta takılma), T024 (IPv6). Kapsam dışı: aracı sunucu, yapay zekâ gürültü engelleme, birden fazla kişi, imzalama, yayın.
 
+**T025 (kullanıcı kararı 2026-12-25):** yapay zekâ gürültü engelleme (`Yüksek`) kullanıcının isteğiyle `main`e birleştirildi; gerçek cihazda denenmeden (T025-GC ÇALIŞTIRILMADI).
+
 Ortam (PC-A, 2026-12-06 kaydı): Ryzen 7 7800X3D, 31 GB RAM, rustc 1.100.1, cmake 4.4.4, MSVC 14.50 (VS 2026), Windows SDK 10.0.26100. DFN3/tract workspace'ten çıkarıldı ([ADR-005 Ek B](adr/ADR-005-dsp-ve-ai.md)); `sv-ai` boş iskelettir.
 
 Süreç sapmaları: (1) T000 yetkili dosyalarına entegratör kararıyla `.github/workflows/spikes-{net,dsp,win}.yml` ve kök `.gitignore` eklendi; ajanlara yalnızca kendi `t000/*` dallarına commit/push izni verildi (kullanıcının GitHub/CI talebi üzerine). (2) Spike sonuçları ortak `spikes/README.md` yerine her spike'ın kendi `RESULT.md` dosyasına yazılır (paralel ajanların aynı dosyaya yazmaması için); özet Fable tarafından derlenir.
