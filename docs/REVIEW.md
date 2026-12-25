@@ -1237,11 +1237,21 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 
 | No | Önem | Bulgu | Karar |
 |---|---|---|---|
-| T025-Y1 | YÜKSEK | `tract-linalg` Windows'ta ilk model yüklemesinde `wmic` süreci başlatıyor (kaynaktan ve Linux'ta çağrı yolundan kanıt; gerçek Windows'ta gözlenmedi): pencere parlaması/odak kaybı, antivirüs sezgisi, çıplak adla süreç arama | **Düzeltilecek** (ek tur; görev dosyası) |
-| T025-D1 | DÜŞÜK | İş parçacığı açılamazsa yeniden denenemiyor; "yeniden seç" yazısı o durumda doğru değil | Düzeltilecek |
-| T025-D2 | DÜŞÜK | Test boşlukları (5 mutant) | Düzeltilecek |
-| T025-D3 | DÜŞÜK | CI'da özellik kapalı derleme yok | Düzeltilecek |
-| T025-D4 | DÜŞÜK | Mikrofon testinde `Yüksek` düşünce not yok | Düzeltilecek |
+| T025-Y1 | YÜKSEK | `tract-linalg` Windows'ta ilk model yüklemesinde `wmic` süreci başlatıyor (kaynaktan ve Linux'ta çağrı yolundan kanıt; gerçek Windows'ta gözlenmedi): pencere parlaması/odak kaybı, antivirüs sezgisi, çıplak adla süreç arama | **Düzeltildi** (`7d6e595`) |
+| T025-D1 | DÜŞÜK | İş parçacığı açılamazsa yeniden denenemiyor; "yeniden seç" yazısı o durumda doğru değil | Düzeltildi (`7d6e595`) |
+| T025-D2 | DÜŞÜK | Test boşlukları (5 mutant) | Düzeltildi (`7d6e595`) |
+| T025-D3 | DÜŞÜK | CI'da özellik kapalı derleme yok | Düzeltildi (`7d6e595`) |
+| T025-D4 | DÜŞÜK | Mikrofon testinde `Yüksek` düşünce not yok | Düzeltildi (`7d6e595`) |
+
+**Ek tur (`7d6e595`, birleştirme `56b3692`):** `third_party/tract-linalg-0.23.12/` — crates.io paketinin kopyası (SHA-256 eski kilit satırıyla eşit), tek fark Windows `detect()` gövdesi; `[patch.crates-io]`. Windows CI'da paketlenen exe içinde `wmic` araması ve özellik kapalı derleme adımı.
+
+**Denetim 2 (aynı denetçi, `7d6e595`): ACCEPT.** Kritik/yüksek/orta açık yok. Kopya özgün paketle karşılaştırıldı (iki fark: `src/cache.rs`, yama notu); yamalı gövde CPUID'den çekirdeğin bildirdiği önbellek boyutlarının aynısını veriyor. 61 paketin bağımsız taraması: çalışma zamanında süreç başlatma, ağ, kayıt defteri yok. Linux: fmt, clippy, Windows çapraz clippy, deny, audit temiz; test 1204/0 ×2; 12/12 mutant yakalandı; `Ham/Hafif/Güçlü` tabanla aynı. CI 51722818669 (`56b3692`): CI_T025_YERI
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T025-D5 | DÜŞÜK | Motor bozulup yeniden seçilince düzelirse, görüşmenin/testin kalanında "bilgisayar yetişemedi" notu görünür (neden motor hatasıydı) | **Ertelendi** (yanıltıcı ama zararsız; hafif yol düzeltmesi) |
+| T025-D6 | DÜŞÜK | Görüşme içi not artık "Ayarlar'dan" demiyor | **Ertelendi** (metin) |
+| T025-D7 | BİLGİ | `cargo audit` yol yamalı crate'i denetlemez: `tract-linalg` güvenlik kayıtları **elle** izlenir (kopya durdukça); üst akıma bildirim yapılmadı (dış istek — kullanıcı kararı) | Kayıt |
 
 **ÇALIŞTIRILMADI / DOĞRULANMADI:** gerçek Windows/macOS cihaz, dinleme, oyunda FPS/ping (T025-GC); üst akım lisans beyanının doğrudan okunması (denetçi erişemedi; uygulayıcı SHA-256 eşleşmesini bildirdi).
 

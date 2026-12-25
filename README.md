@@ -34,7 +34,7 @@ No sign-up screen, no server list, no friends list. A small window with two tabs
 1. **First start: pair once.** The Call tab asks one question: *"I will invite"* or *"I got an invite"*. Then it asks whether you are in the same home or live apart, and walks you through the steps one screen at a time. You send each other a code over any chat app, and both of you compare four words on screen before the other side is trusted. Until both of you have confirmed the words, your microphone stays off; to read the words aloud you hold the *"Hold to talk"* button in the window. You only do this once.
 2. **Every day after that: one button.** Press **Call**. If the other person has *"Stay ready for calls"* switched on, their app beeps and they accept; no code is exchanged again. Audio never starts before the call is accepted.
 3. **In a call.** A status line with the call time, a one-word connection quality (*Good / Fair / Poor*), your microphone level, and two buttons: mute and deafen.
-4. **Settings.** Microphone and headphone choice, a microphone test that works without the other person, noise reduction (light or strong), push-to-talk and shortcut keys, language. Addresses, statistics and diagnostics are folded away under *Advanced*; most people never open it.
+4. **Settings.** Microphone and headphone choice, a microphone test that works without the other person, noise reduction (light, strong, or the optional AI mode), push-to-talk and shortcut keys, language. Addresses, statistics and diagnostics are folded away under *Advanced*; most people never open it.
 
 <table>
   <tr>
@@ -77,7 +77,7 @@ Each item below is implemented, independently reviewed, and green on Windows CI.
 | Getting through NAT | Two-way invite/response codes with simultaneous dialing (UDP hole punching); automatic reconnect for up to 60 s |
 | Easier calling | Optional "Stay ready for calls" (off by default): the paired peer can ring you with a system beep, and nothing is sent until you accept — there is no auto-accept. A short, unauthenticated "address code" as a fallback when the stored address is stale. Not yet tried between two homes |
 | External address lookup | Optional single STUN query (off by default; once you opt in the choice is remembered until you untick it; default server `stun.cloudflare.com:3478`, editable) |
-| Noise reduction | Classical DSP chain (high-pass → noise suppression → gain control → limiter), on by default, switchable during a call. Two strengths: light, and a strong mode aimed at keyboard and mouse noise. Measured on synthetic signals only; the strong mode has not been listened to in a real call yet |
+| Noise reduction | Classical DSP chain (high-pass → noise suppression → gain control → limiter), on by default, switchable during a call. Light (default), a strong mode aimed at keyboard and mouse noise, and an optional **High (AI)** mode (DeepFilterNet3 running on your own computer, no network). In the first real game session the strong mode still let clicks and chair creaks through. On test recordings the AI mode nearly removes such sounds between words but only slightly reduces them while you are speaking; it adds about 43 ms of delay and has not been tried in a real call yet |
 | Controls | Mute and deafen, with the rule that nothing captured while muted is ever sent |
 | Bad networks | Adaptive jitter buffer, bitrate steps (64 → 24 kbit/s) and Opus FEC; tuned in simulation only, can be switched off in the settings file |
 | Push-to-talk & Windows shell | Push-to-talk on a keyboard key or mouse side button (closes the microphone when focus moves to an elevated window or the lock screen), system tray, single instance, optional start with Windows (off by default) |
@@ -89,7 +89,7 @@ Real-device evidence so far is a single machine: a 30-minute local loopback run 
 ## 🚧 Not done yet
 
 - **More real-world calls.** One two-home call has worked (see status above); other networks, long calls, bad connections, headset changes and the rest of the manual checklists are still open.
-- **AI-assisted noise suppression and echo cancellation.** In the first real call the light classical chain sounded clean, but keyboard and mouse clicks came through; a strong classical mode was added for that and is waiting for a real-call listening test.
+- **Echo cancellation.** Use headphones; with loud headphones a little of your own voice can come back.
 - **Seeing the new UI on real screens.** The two-tab UI, the English texts, "Stay ready", the address code and macOS push-to-talk are implemented, reviewed and green in CI, but have not been used on real devices yet.
 - **Systematic checks on a real Windows PC.** The portable folder and the UI were used for the first real call, but push-to-talk, tray, start-with-Windows and the manual checklists have not been gone through.
 - Game impact (ping/FPS) measurement, and tuning of the adaptive network logic on a real connection.

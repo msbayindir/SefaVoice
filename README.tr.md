@@ -34,7 +34,7 @@ Hesap yok. Telemetri yok. Ses kaydı yok. Uygulama varsayılan olarak hiçbir d�
 1. **İlk açılış: bir kez eşleş.** Görüşme sekmesi tek bir şey sorar: *"Davet edeceğim"* mi, *"Bana davet geldi"* mi? Sonra aynı evde mi ayrı evlerde mi olduğunuzu sorar ve adımları ekran ekran gösterir. Birbirinize herhangi bir mesajlaşma uygulamasından bir kod gönderirsiniz; karşı tarafa güvenilmeden önce ikiniz de ekrandaki dört kelimeyi karşılaştırırsınız. İkiniz de kelimeleri onaylayana kadar mikrofonun kapalı kalır; kelimeleri sesli okumak için penceredeki *"Basılı tut, konuş"* düğmesini basılı tutarsın. Bunu yalnız bir kez yaparsınız.
 2. **Sonraki her gün: tek düğme.** **Ara**'ya bas. Karşı tarafta *"Hazır bekle"* açıksa onun uygulaması bip sesiyle çalar, o kabul eder; yeniden kod alıp vermek gerekmez. Arama kabul edilmeden ses başlamaz.
 3. **Görüşme sırasında.** Süreyi gösteren bir durum satırı, tek kelimelik bağlantı kalitesi (*İyi / Orta / Zayıf*), mikrofon seviyen ve iki düğme: mikrofonu kapat, sesi kapat.
-4. **Ayarlar.** Mikrofon ve kulaklık seçimi, karşı taraf olmadan çalışan mikrofon testi, gürültü azaltma (hafif ya da güçlü), bas-konuş ve kısayol tuşları, dil. Adresler, istatistikler ve tanılama *Gelişmiş* başlığı altında katlı durur; çoğu kişinin açması gerekmez.
+4. **Ayarlar.** Mikrofon ve kulaklık seçimi, karşı taraf olmadan çalışan mikrofon testi, gürültü azaltma (hafif, güçlü ya da isteğe bağlı yapay zekâ kipi), bas-konuş ve kısayol tuşları, dil. Adresler, istatistikler ve tanılama *Gelişmiş* başlığı altında katlı durur; çoğu kişinin açması gerekmez.
 
 <table>
   <tr>
@@ -77,7 +77,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 | NAT'tan geçme | İki yönlü davet/yanıt kodu ve eşzamanlı arama (UDP delik açma); 60 saniyeye kadar kendiliğinden yeniden bağlanma |
 | Kolay arama | İsteğe bağlı "Hazır bekle" (varsayılan kapalı): eşleşilen kişi sistem bip sesiyle seni çaldırabilir, sen kabul etmeden hiçbir ses gitmez — otomatik kabul yoktur. Kayıtlı adres eskidiğinde yedek olarak kısa, kimlik doğrulamayan bir "adres kodu". Henüz iki ayrı evde denenmedi |
 | Dış adres bulma | İsteğe bağlı tek STUN sorgusu (varsayılan kapalı; bir kez onay verince kutuyu kaldırana kadar hatırlanır; varsayılan sunucu `stun.cloudflare.com:3478`, değiştirilebilir) |
-| Gürültü azaltma | Klasik DSP zinciri (yüksek geçiren filtre → gürültü bastırma → kazanç denetimi → sınırlayıcı), varsayılan açık, görüşme sırasında değiştirilebilir. İki güç: hafif ve klavye/fare sesine yönelik güçlü kip. Yalnız yapay sinyallerle ölçüldü; güçlü kip henüz gerçek görüşmede dinlenmedi |
+| Gürültü azaltma | Klasik DSP zinciri (yüksek geçiren filtre → gürültü bastırma → kazanç denetimi → sınırlayıcı), varsayılan açık, görüşme sırasında değiştirilebilir. Hafif (varsayılan), klavye/fare sesine yönelik güçlü kip ve isteğe bağlı **Yüksek (yapay zekâ)** kipi (DeepFilterNet3; kendi bilgisayarında çalışır, ağ kullanmaz). İlk gerçek oyun görüşmesinde güçlü kipte tık ve koltuk gıcırtısı hâlâ duyuldu. Test kayıtlarında yapay zekâ kipi bu sesleri kelime aralarında neredeyse siliyor, konuşurken ise yalnız biraz azaltıyor; yaklaşık 43 ms gecikme ekler ve henüz gerçek görüşmede denenmedi |
 | Denetimler | Sustur ve sesi kapat; susturulmuşken yakalanan hiçbir ses gönderilmez |
 | Kötü ağlar | Uyarlamalı jitter buffer, bit hızı basamakları (64 → 24 kbit/s) ve Opus FEC; yalnız benzetimde ayarlandı, ayar dosyasından kapatılabilir |
 | Bas-konuş ve Windows kabuğu | Klavye tuşu ya da fare yan tuşuyla bas-konuş (odak yükseltilmiş pencereye ya da kilit ekranına geçince mikrofonu kapatır), sistem tepsisi, tek örnek, isteğe bağlı Windows ile başlama (varsayılan kapalı) |
@@ -89,7 +89,7 @@ Aşağıdaki her madde yazıldı, bağımsız incelemeden geçti ve Windows CI'd
 ## 🚧 Henüz yapılmayanlar
 
 - **Daha fazla gerçek görüşme.** İki ev arasında bir görüşme çalıştı (yukarıdaki duruma bakın); başka ağlar, uzun görüşmeler, kötü bağlantı, kulaklık değişimi ve elle test listelerinin kalanı açık.
-- **Yapay zekâ destekli gürültü bastırma ve yankı önleme.** İlk gerçek görüşmede hafif klasik zincir temiz duyuldu, ama klavye ve fare sesleri karşıya geçti; bunun için güçlü bir klasik kip eklendi ve gerçek görüşmede dinlenmeyi bekliyor.
+- **Yankı önleme.** Kulaklık kullan; kulaklık sesi çok açıksa kendi sesinin bir kısmı geri gelebilir.
 - **Yeni arayüzün gerçek ekranda görülmesi.** İki sekmeli arayüz, İngilizce metinler, "Hazır bekle", adres kodu ve macOS bas-konuş yazıldı, incelendi ve CI'da yeşil; ama henüz gerçek cihazlarda kullanılmadı.
 - **Gerçek bir Windows bilgisayarda sistemli kontroller.** Taşınabilir klasör ve arayüz ilk gerçek görüşmede kullanıldı; ama bas-konuş, tepsi, Windows ile başlatma ve elle kontrol listeleri gözden geçirilmedi.
 - Oyun etkisi (ping/FPS) ölçümü ve uyarlamalı ağ mantığının gerçek bağlantıda ayarlanması.
