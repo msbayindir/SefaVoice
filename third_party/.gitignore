@@ -1,0 +1,3 @@
+# The crate's build script leaves these in the package folder when clang assembles for Windows
+# (cross checks); the package itself has none.
+*.asm

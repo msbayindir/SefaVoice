@@ -111,7 +111,16 @@ pub struct Shared {
     submitted: AtomicU64,
     completed: AtomicU64,
     thread: OnceLock<Thread>,
-    seed: Mutex<Option<Seed>>,
+    control: Mutex<Control>,
+    #[cfg(test)]
+    unparks: AtomicU64,
+}
+
+/// Start of the thread (control side, then the worker once; never the audio side).
+struct Control {
+    /// Taken by the worker itself, so it survives a thread that could not be created.
+    seed: Option<Seed>,
+    spawned: bool,
 }
 
 impl core::fmt::Debug for Shared {
@@ -145,26 +154,27 @@ impl Shared {
 
     /// The engine is wanted: starts the thread the first time, wakes it otherwise (and lets a
     /// failed engine try again). **Not for the audio thread** (lock, thread creation).
+    /// A thread that could not be created is [`WorkerState::Failed`] and tried again by the
+    /// next request.
     pub fn request(self: &Arc<Self>) {
-        let seed = self
-            .seed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        match seed {
-            Some(seed) => {
-                let me = Arc::clone(self);
-                let spawned = thread::Builder::new()
-                    .name("sv-ai-ns".into())
-                    .spawn(move || worker(&me, seed));
-                if spawned.is_err() {
-                    self.set_state(WorkerState::Failed);
-                }
-            }
-            None => {
-                self.retry.store(true, Ordering::Release);
-                self.wake();
-            }
+        self.request_with(|me| {
+            thread::Builder::new()
+                .name("sv-ai-ns".into())
+                .spawn(move || worker(&me))
+                .map(drop)
+        });
+    }
+
+    fn request_with(self: &Arc<Self>, spawn: impl FnOnce(Arc<Self>) -> std::io::Result<()>) {
+        self.retry.store(true, Ordering::Release);
+        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        if control.spawned {
+            drop(control);
+            self.wake();
+        } else if spawn(Arc::clone(self)).is_ok() {
+            control.spawned = true;
+        } else {
+            self.set_state(WorkerState::Failed);
         }
     }
 
@@ -172,7 +182,14 @@ impl Shared {
     /// sees the thread handle or the worker sees what was stored before.
     fn wake(&self) {
         fence(Ordering::SeqCst);
+        self.unpark();
+    }
+
+    /// The only place that wakes the worker (one non-blocking call).
+    fn unpark(&self) {
         if let Some(t) = self.thread.get() {
+            #[cfg(test)]
+            self.unparks.fetch_add(1, Ordering::Relaxed);
             t.unpark();
         }
     }
@@ -210,12 +227,17 @@ impl Link {
                 submitted: AtomicU64::new(0),
                 completed: AtomicU64::new(0),
                 thread: OnceLock::new(),
-                seed: Mutex::new(Some(Seed {
-                    input,
-                    output,
-                    factory,
-                    wanted,
-                })),
+                control: Mutex::new(Control {
+                    seed: Some(Seed {
+                        input,
+                        output,
+                        factory,
+                        wanted,
+                    }),
+                    spawned: false,
+                }),
+                #[cfg(test)]
+                unparks: AtomicU64::new(0),
             }),
             seq: 0,
         }
@@ -244,9 +266,7 @@ impl Link {
         // Full = the worker is ≥ RING_HOPS blocks behind; this block becomes a hole.
         if self.input.push(hop).is_ok() {
             self.shared.submitted.store(self.seq, Ordering::Release);
-            if let Some(t) = self.shared.thread.get() {
-                t.unpark();
-            }
+            self.shared.unpark();
         }
         let due = self.seq.wrapping_sub(QUEUE_HOPS);
         let mut hit = false;
@@ -274,7 +294,14 @@ impl Drop for Link {
     }
 }
 
-fn worker(sh: &Shared, mut seed: Seed) {
+fn worker(sh: &Shared) {
+    let seed = sh
+        .control
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .seed
+        .take();
+    let Some(mut seed) = seed else { return };
     let _ = sh.thread.set(thread::current());
     fence(Ordering::SeqCst);
     let mut engine: Option<Box<dyn HopEngine>> = None;
@@ -350,4 +377,84 @@ fn worker(sh: &Shared, mut seed: Seed) {
 /// Drops the engine; a panic in its destructor must not end the worker.
 fn discard(engine: &mut Option<Box<dyn HopEngine>>) {
     let _ = catch_unwind(AssertUnwindSafe(|| *engine = None));
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    struct Echo;
+
+    impl HopEngine for Echo {
+        fn process(&mut self, input: &Block, output: &mut Block) -> bool {
+            *output = *input;
+            true
+        }
+    }
+
+    fn link() -> Link {
+        Link::new(
+            Arc::new(|| Some(Box::new(Echo) as Box<dyn HopEngine>)),
+            Box::new(|| true),
+        )
+    }
+
+    fn wait(mut f: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(60), "timeout");
+            thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    /// T025-D1: a thread that cannot be created is a failure the next request repairs.
+    #[test]
+    fn thread_that_could_not_start_is_retried() {
+        let mut l = link();
+        let sh = Arc::clone(l.shared());
+        for _ in 0..2 {
+            sh.request_with(|_| Err(std::io::Error::other("no thread")));
+            assert_eq!(sh.state(), WorkerState::Failed);
+            assert!(!sh.started());
+        }
+        let mut out = [0.0; BLOCK_10MS];
+        for _ in 0..2 * RING_HOPS {
+            assert!(!l.exchange(&[1.0; BLOCK_10MS], &mut out));
+        }
+        sh.request();
+        wait(|| sh.state() == WorkerState::Ready);
+        wait(|| {
+            thread::sleep(Duration::from_millis(1));
+            l.exchange(&[1.0; BLOCK_10MS], &mut out)
+        });
+        // Started once only: another request must not create a second thread.
+        sh.request_with(|_| panic!("already running"));
+    }
+
+    /// At most one wake-up per block, whatever the state of the worker.
+    #[test]
+    fn at_most_one_unpark_per_block() {
+        let mut l = link();
+        let sh = Arc::clone(l.shared());
+        let mut out = [0.0; BLOCK_10MS];
+        let n = |sh: &Shared| sh.unparks.load(Ordering::Relaxed);
+        l.exchange(&[1.0; BLOCK_10MS], &mut out);
+        assert_eq!(n(&sh), 0, "no thread yet");
+        sh.request();
+        wait(|| sh.state() == WorkerState::Ready);
+        let (mut total, start) = (0, n(&sh));
+        for i in 0..200 {
+            let before = n(&sh);
+            l.exchange(&[1.0; BLOCK_10MS], &mut out);
+            let woke = n(&sh) - before;
+            assert!(woke <= 1, "block {i}: {woke}");
+            total += woke;
+            if i % 3 == 0 {
+                wait(|| sh.caught_up());
+            }
+        }
+        assert_eq!(n(&sh) - start, total);
+        assert!(total > 0);
+    }
 }

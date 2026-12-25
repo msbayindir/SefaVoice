@@ -167,6 +167,18 @@ pub struct WarnInput {
     pub port_fallback: bool,
 }
 
+/// Note about the noise reduction, the same for a call and for the microphone test (T025-D4):
+/// `Yüksek` broke, or it (or another mode) fell back because the computer could not keep up.
+pub const fn ns_note(high_failed: bool, fell_back: bool) -> Option<Text> {
+    if high_failed {
+        Some(NS_HIGH_FAILED)
+    } else if fell_back {
+        Some(NS_FALLBACK)
+    } else {
+        None
+    }
+}
+
 /// Active warnings, most important first.
 pub fn active(i: &WarnInput) -> Vec<Text> {
     let mut out = Vec::new();
@@ -199,11 +211,7 @@ pub fn active(i: &WarnInput) -> Vec<Text> {
     if i.ptt_mode && i.hotkey.elevated_foreground {
         out.push(ELEVATED_PTT);
     }
-    if i.ns_high_failed {
-        out.push(NS_HIGH_FAILED);
-    } else if i.ns_fallback {
-        out.push(NS_FALLBACK);
-    }
+    out.extend(ns_note(i.ns_high_failed, i.ns_fallback));
     if i.bluetooth_capture {
         out.push(BLUETOOTH);
     }
@@ -413,6 +421,18 @@ mod tests {
         i.ns_high_failed = true;
         assert_eq!(active(&i), [LOST, NS_HIGH_FAILED, BLUETOOTH]);
         assert!(NS_HIGH_FAILED.tr.contains("devam ediyor"));
+        // T025-D4: the microphone test shows the same notes (nothing is sent there).
+        assert_eq!(ns_note(false, false), None);
+        assert_eq!(ns_note(false, true), Some(NS_FALLBACK));
+        assert_eq!(ns_note(true, false), Some(NS_HIGH_FAILED));
+        assert_eq!(ns_note(true, true), Some(NS_HIGH_FAILED));
+        for t in [NS_FALLBACK, NS_HIGH_FAILED] {
+            assert!(
+                !t.tr.contains("görüşme") && !t.tr.contains("gitme"),
+                "{t:?}"
+            );
+            assert!(!t.en.contains("call") && !t.en.contains("sent"), "{t:?}");
+        }
     }
 
     /// The app decides `ns_fallback` per call from the engine's counter.

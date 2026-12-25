@@ -1088,6 +1088,9 @@ fn mic_test(app: &mut SefaApp, ui: &mut egui::Ui) {
         if no_out {
             kit::notice(ui, Notice::Warn, l.t(tx::NO_LOOPBACK));
         }
+        if let Some(n) = app.mic_ns_note() {
+            kit::notice(ui, Notice::Warn, l.t(n));
+        }
         if let Some(m) = app.mic_meter(Instant::now()) {
             meter_line(ui, l, &m);
         }

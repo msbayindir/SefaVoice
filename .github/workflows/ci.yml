@@ -76,6 +76,18 @@ jobs:
         if: success() || failure()
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
+      # T025-D3: `Yuksek (yapay zeka)` ozelligi (sv-app `ai-ns`, varsayilan acik) KAPALI derleme.
+      # Yalniz `-p sv-app`: baska paket secilirse sv-dsp'nin kendi dev bagimliligi ozelligi acar.
+      - name: Ozellik kapali - cargo clippy -p sv-app --no-default-features --all-targets (--offline)
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          $t = cargo tree -p sv-app --no-default-features -e normal --locked --offline --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($t | Select-String -SimpleMatch 'tract-') { "HATA: ozellik kapaliyken tract bagli"; exit 1 }
+          cargo clippy -p sv-app --no-default-features --all-targets --locked --offline -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: cargo test --workspace --locked (--offline)
         if: success() || failure()
         run: cargo test --workspace --locked --offline --no-fail-fast
@@ -299,6 +311,38 @@ jobs:
           $lc = & $dumpbin /nologo /loadconfig $distExe
           if ($LASTEXITCODE -ne 0) { "HATA: dumpbin /loadconfig cikis kodu $LASTEXITCODE"; $bad++ }
           $lc | Select-String -Pattern '(?i)(depend|guard flags)' | ForEach-Object { "$_" }
+          if ($bad -gt 0) { exit 1 }
+
+      # T025-Y1: urun dis program baslatmaz. tract-linalg'in Windows kodu `wmic` calistiriyordu;
+      # yamali kopya (third_party/tract-linalg-0.23.12) bunu kaldirir. Yama devre disi kalirsa
+      # (or. surum yukseltme) dizgi exe'ye geri gelir ve adim kirmizi olur.
+      - name: Dagitim exe'sinde "wmic" dizgisi olmamali (ASCII ve UTF-16LE)
+        if: steps.dist.outcome == 'success'
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path 'dist/SefaVoice/SefaVoice.exe').Path
+          $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+          $text = $latin1.GetString([System.IO.File]::ReadAllBytes($exe))
+          # Bayt bayt arama (buyuk/kucuk harf duyarli); -1 = yok.
+          function Find-Bytes([string]$hay, [string]$s, [System.Text.Encoding]$enc) {
+            $hay.IndexOf($latin1.GetString($enc.GetBytes($s)), [System.StringComparison]::Ordinal)
+          }
+          $ascii = [System.Text.Encoding]::ASCII
+          $utf16 = [System.Text.Encoding]::Unicode
+          # Aramanin kendisi calisiyor mu: DOS basligi ve bilinen iki ornek.
+          if ((Find-Bytes $text 'This program' $ascii) -lt 0) { throw "arama calismiyor (exe)" }
+          if ((Find-Bytes "xxwmic" 'wmic' $ascii) -ne 2) { throw "arama calismiyor (ASCII)" }
+          if ((Find-Bytes "xw`0m`0i`0c`0" 'wmic' $utf16) -ne 1) { throw "arama calismiyor (UTF-16LE)" }
+          $bad = 0
+          foreach ($e in @(@('ASCII', $ascii), @('UTF-16LE', $utf16))) {
+            $at = Find-Bytes $text 'wmic' $e[1]
+            if ($at -ge 0) {
+              $from = [Math]::Max(0, $at - 32)
+              $near = $text.Substring($from, [Math]::Min(96, $text.Length - $from)) -replace '[^\x20-\x7e]', '.'
+              "HATA: exe'de wmic ($($e[0])) konum ${at}: $near"
+              $bad++
+            } else { "yok: wmic ($($e[0]))" }
+          }
           if ($bad -gt 0) { exit 1 }
 
       # T007 hazirligi: derlenmis programlar indirilebilsin. Yalniz onceki tum adimlar
