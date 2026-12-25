@@ -1590,21 +1590,23 @@ pub const AUDIO_STREAM_LOST: Text = t(
     "The audio device disappeared or was turned off. Connect it again; SefaVoice will try to \
 open it again.",
 );
-/// Noise reduction fell back (deadline guard, T012-E).
+/// Noise reduction fell back (deadline guard, T012-E). Shown during a call and in the
+/// microphone test (T025-D4), so it speaks of neither.
 pub const NS_FALLBACK: Text = t(
-    "Gürültü azaltma, bilgisayar zamanında yetişemediği için bu görüşmede daha hafif kipe geçti; \
-bilgisayar rahatlayınca yeniden dener. Sesin gitmeye devam ediyor; oyun ya da başka programlar \
-işlemciyi yoruyor olabilir.",
-    "Noise reduction switched to a lighter mode during this call because the computer could not \
-keep up; it tries again when the computer is less busy. Your voice is still being sent; a game or \
-other programs may be keeping the processor busy.",
+    "Gürültü azaltma, bilgisayar zamanında yetişemediği için daha hafif kipe geçti; bilgisayar \
+rahatlayınca yeniden dener. Ses kesilmez, devam ediyor; oyun ya da başka programlar işlemciyi \
+yoruyor olabilir.",
+    "Noise reduction switched to a lighter mode because the computer could not keep up; it tries \
+again when the computer is less busy. The sound is not interrupted; a game or other programs may \
+be keeping the processor busy.",
 );
-/// The AI noise reduction could not start or stopped with an error (T025).
+/// The AI noise reduction could not start or stopped with an error (T025; call and
+/// microphone test).
 pub const NS_HIGH_FAILED: Text = t(
-    "Yüksek (yapay zekâ) gürültü azaltma çalışmadı; Hafif kullanılıyor. Sesin gitmeye devam ediyor. \
-Ayarlar'dan yeniden seçersen bir daha denenir.",
-    "High (AI) noise reduction did not work; Light is used. Your voice is still being sent. \
-Choose it again in Settings to try once more.",
+    "Yüksek (yapay zekâ) gürültü azaltma çalışmadı; Hafif kullanılıyor. Ses kesilmez, devam ediyor. \
+Yüksek'i yeniden seçersen bir daha denenir.",
+    "High (AI) noise reduction did not work; Light is used. The sound is not interrupted. \
+Choose High again to try once more.",
 );
 /// Settings could not be saved.
 pub const SAVE_FAILED: Text = t(

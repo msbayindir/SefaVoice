@@ -9,7 +9,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["spikes"]
+exclude = ["spikes", "third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -113,6 +113,11 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
 # already in Cargo.lock (eframe/winit/wgpu); no new package. Only the features needed.
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFRunLoop", "CFMachPort", "CFDate"] }
+
+# T025-Y1: upstream starts an external program on Windows to read the cache sizes; the copy
+# differs in that one function (third_party/tract-linalg-0.23.12/SEFAVOICE-PATCH.md).
+[patch.crates-io]
+tract-linalg = { path = "third_party/tract-linalg-0.23.12" }
 
 [profile.dev]
 # Bağımlılıkların hata ayıklama bilgisi CI süresini ve önbelleği büyütür.

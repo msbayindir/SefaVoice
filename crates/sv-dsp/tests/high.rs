@@ -232,6 +232,77 @@ fn model_lives_only_while_selected() {
     wait("drop", || k.drops.load(Ordering::Acquire) == 2);
 }
 
+/// The thread ends with the chain, also when the model is already unloaded (then it sleeps
+/// without a time limit and only the drop wakes it).
+#[test]
+fn worker_thread_ends_with_the_chain() {
+    let k = Arc::new(Knobs::default());
+    let mut rig = Rig::new(NsMode::Light, fake(&k));
+    let x = scene(200);
+    rig.engage(&x);
+    rig.control.set_mode(NsMode::Light);
+    rig.run(&x[..4_800]);
+    rig.wait_state(WorkerState::Idle);
+    wait("drop", || k.drops.load(Ordering::Acquire) == 1);
+    std::thread::sleep(Duration::from_millis(20));
+    // The thread holds the only other strong reference.
+    let w = Arc::downgrade(rig.sw.worker());
+    assert!(w.strong_count() >= 2);
+    drop(rig);
+    let t = Instant::now();
+    while w.strong_count() > 0 {
+        assert!(t.elapsed() < Duration::from_secs(10), "thread still there");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Every new run of blocks starts from nothing: coming back to the mode (the model may still
+/// be loaded) and an engine that was loaded again after breaking both take the full
+/// settling + warm-up again before they are heard.
+#[test]
+fn every_new_run_warms_up_in_full() {
+    fn blocks_until_heard(rig: &mut Rig, x: &[f32]) -> u32 {
+        let w = Arc::clone(rig.sw.worker());
+        let mut n = 0;
+        for c in x.as_chunks::<BLOCK_10MS>().0.iter() {
+            n += 1;
+            rig.push(c);
+            wait("worker", || {
+                w.caught_up() || w.state() != WorkerState::Ready
+            });
+            if rig.sw.sel() > 0.0 {
+                return n;
+            }
+        }
+        panic!("never heard");
+    }
+    let full = QUEUE_HOPS as u32 + SETTLE_HOPS + WARMUP_HITS;
+    let k = Arc::new(Knobs::default());
+    let x = scene(200);
+    let mut rig = Rig::new(NsMode::High, fake(&k));
+    rig.wait_state(WorkerState::Ready);
+    assert_eq!(blocks_until_heard(&mut rig, &x), full);
+    rig.run(&x[..4_800]);
+    // Left and chosen again at once.
+    rig.control.set_mode(NsMode::Light);
+    rig.run(&x[..2_400]);
+    assert_eq!(rig.sw.sel(), 0.0);
+    rig.control.set_mode(NsMode::High);
+    rig.wait_state(WorkerState::Ready);
+    assert_eq!(blocks_until_heard(&mut rig, &x), full, "chosen again");
+    rig.run(&x[..4_800]);
+    // Broken and loaded again.
+    k.nan.store(true, Ordering::Release);
+    rig.push(&x[..BLOCK_10MS]);
+    rig.wait_state(WorkerState::Failed);
+    rig.run(&x[..4_800]);
+    assert_eq!(rig.sw.sel(), 0.0);
+    k.nan.store(false, Ordering::Release);
+    rig.control.set_mode(NsMode::High);
+    rig.wait_state(WorkerState::Ready);
+    assert_eq!(blocks_until_heard(&mut rig, &x), full, "loaded again");
+}
+
 /// While the model loads and warms up, exactly the `Hafif` output (and latency) is heard.
 #[test]
 fn light_is_heard_until_the_model_is_warm() {
@@ -486,13 +557,21 @@ fn single_late_block_is_filled_without_a_jump() {
 }
 
 /// What fills a late block is exactly the `Hafif` output of the same moment under the gate of
-/// the same moment.
+/// the same moment: with speech, and with noise only (gate closed: a late block must not let
+/// the noise through).
 #[test]
 fn late_block_is_filled_with_the_same_moment() {
+    let gain = late_block_fill(&scene(200));
+    assert!(gain > 0.9, "gate open at some point: {gain}");
+    let gain = late_block_fill(&white(200 * BLOCK_10MS, 43, -40.0));
+    assert!(gain < 0.07, "gate closed throughout: {gain}");
+}
+
+/// Returns the largest gate gain in the checked range.
+fn late_block_fill(x: &[f32]) -> f32 {
     let k = Arc::new(Knobs::default());
     let mut rig = Rig::new(NsMode::High, fake(&k));
     rig.wait_state(WorkerState::Ready);
-    let x = scene(200);
     let mut light = SonoraSwitch::new(SonoraNsLevel::Moderate, DspControl::new(NsMode::Light));
     let mut strong = StrongNs::new();
     let (mut l, mut g, mut y) = (Vec::new(), Vec::new(), Vec::new());
@@ -521,13 +600,15 @@ fn late_block_is_filled_with_the_same_moment() {
         (HIGH_NS_LATENCY - SONORA_NS_LATENCY) as usize,
         (HIGH_NS_LATENCY - STRONG_NS_LATENCY) as usize,
     );
-    let mut peak = 0.0f32;
+    let (mut peak, mut gain) = (0.0f32, 0.0f32);
     for i in late.start * BLOCK_10MS + DECLICK_SAMPLES as usize..late.end * BLOCK_10MS {
         let want = l[i - dl] * g[i - dg];
-        peak = peak.max(want.abs());
+        peak = peak.max(l[i - dl].abs());
+        gain = gain.max(g[i - dg]);
         assert!((y[i] - want).abs() < 1e-6, "{i}: {} {want}", y[i]);
     }
     assert!(peak > 1e-3, "not silence: {peak}");
+    gain
 }
 
 /// The link alone, with numbered blocks: a result is only ever returned for the block it is

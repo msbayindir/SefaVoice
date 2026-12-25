@@ -102,6 +102,8 @@ pub struct MicTestUi {
     pub loopback: bool,
     pub meter: Arc<LevelMeter>,
     pub watch: MeterWatch,
+    /// T025-D4: gürültü azaltma bu testte hafif kipe düştü mü (her testte yeni).
+    pub ns_watch: Arc<NsWatch>,
 }
 
 // T025: arayüzün `Yüksek (yapay zekâ)` seçeneği ile motorun derlenmiş olması aynı şeydir.
@@ -447,6 +449,7 @@ impl SefaApp {
                 loopback: false,
                 meter: Arc::new(LevelMeter::new()),
                 watch: MeterWatch::default(),
+                ns_watch: Arc::default(),
             },
             // T015-B: macOS reads nothing (not offered; `vm::caps`).
             autostart: vm::caps::autostart_initial(
@@ -855,6 +858,17 @@ impl SefaApp {
         vm::meter::line(Who::Test, v, false)
     }
 
+    /// Süren testte gürültü azaltma notu (T025-D4; görüşmedekiyle aynı yazılar). Düşme notu
+    /// yalnız test hâlâ `Yüksek`teyken: A/B ile başka kip seçilince geçerli değildir.
+    pub fn mic_ns_note(&self) -> Option<vm::i18n::Text> {
+        self.mic.test.as_ref()?;
+        let high = self.mic.dsp.mode() == NsMode::High;
+        vm::warnings::ns_note(
+            self.mic.dsp.high_failed(),
+            high && self.mic.ns_watch.fallbacks() > 0,
+        )
+    }
+
     /// Mikrofon testini başlatır (yalnız kullanıcı; görüşme dışında). Ağ kullanılmaz.
     pub fn start_mic_test(&mut self) {
         if self.mic.test.is_some() {
@@ -873,7 +887,7 @@ impl SefaApp {
         // Test kipi ayardan başlar; A/B ayarı değiştirmez.
         let mode = vm::settings::effective_mode(self.settings.settings.voice.ns_mode);
         self.mic.dsp.set_mode(mode);
-        let chain = match build_tx_chain(&DspConfig::default(), &self.mic.dsp) {
+        let mut chain = match build_tx_chain(&DspConfig::default(), &self.mic.dsp) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "app: mic test chain build failed");
@@ -883,6 +897,8 @@ impl SefaApp {
                 return;
             }
         };
+        self.mic.ns_watch = Arc::default();
+        watch_ns(&mut chain, &self.mic.ns_watch);
         let rt = crate::desktop::runtime(0, &self.settings);
         let cfg = MicTestConfig {
             capture: rt.session.pipeline.capture,
