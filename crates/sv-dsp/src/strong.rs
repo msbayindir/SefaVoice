@@ -734,6 +734,8 @@ pub struct StrongNs {
     /// HPF'd, FloatS16-scaled VAD input.
     vad_in: Box<[f32; BLOCK_10MS]>,
     expander: Expander,
+    /// The gate as it was before the last block's gain ramp ([`Self::gate_curve`]).
+    gate_before: Expander,
     onset: Option<OnsetDetector>,
     /// Variant D: extra delay of the audio (empty = none).
     delay: Option<DelayLine>,
@@ -793,6 +795,7 @@ impl StrongNs {
             ns_in: Box::new([0.0; BLOCK_10MS]),
             vad_in: Box::new([0.0; BLOCK_10MS]),
             expander: Expander::with_params(&p),
+            gate_before: Expander::with_params(&p),
             onset: p.provisional.map(|v| {
                 OnsetDetector::new(v.rise_db, v.sustain.min(max_sustain(extra_delay)), v.rule)
             }),
@@ -810,6 +813,13 @@ impl StrongNs {
     /// The gate (diagnostics/tests).
     pub fn expander(&self) -> &Expander {
         &self.expander
+    }
+
+    /// The gain the gate applied to each sample of the last processed block (same decisions
+    /// and ramps; T025: `Yüksek` applies it to its own engine's output). Allocation-free.
+    pub fn gate_curve(&self, out: &mut [f32; BLOCK_10MS]) {
+        out.fill(1.0);
+        self.gate_before.clone().apply(out);
     }
 }
 
@@ -858,6 +868,7 @@ impl BlockProcessor for StrongNs {
         let p = self.vad.analyze(&self.vad_in[..]);
         self.last_probability = p;
         self.expander.update_with_onset(p, onset);
+        self.gate_before.clone_from(&self.expander);
 
         if !self.ns.process(&self.ns_in[..], output) {
             return false;

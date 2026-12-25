@@ -11,9 +11,9 @@ use sv_net::transport::Ipv6State;
 
 use super::i18n::{
     ADDRESS_FIX_INVALID, ADDRESS_FIX_UNUSABLE, ADDRESS_FORMAT, ADDRESS_IPV6, BLUETOOTH,
-    ELEVATED_PTT, IPV6_AFTER_RESTART, IPV6_STATUS_UNAVAILABLE, NS_FALLBACK, OWN_CODE_LAN_ONLY,
-    OWN_CODE_V6_ONLY, PORT_FALLBACK, PTT_KEY_UNUSABLE_MAC, PTT_NEEDS_PERMISSION, PTT_UNAVAILABLE,
-    SAVE_FAILED, STUN_FAILED, Text,
+    ELEVATED_PTT, IPV6_AFTER_RESTART, IPV6_STATUS_UNAVAILABLE, NS_FALLBACK, NS_HIGH_FAILED,
+    OWN_CODE_LAN_ONLY, OWN_CODE_V6_ONLY, PORT_FALLBACK, PTT_KEY_UNUSABLE_MAC, PTT_NEEDS_PERMISSION,
+    PTT_UNAVAILABLE, SAVE_FAILED, STUN_FAILED, Text,
 };
 
 /// T017 follow-up LOW-2: the banner text for an internet address from Settings → Advanced
@@ -151,6 +151,9 @@ pub struct WarnInput {
     pub hotkeys_running: bool,
     /// Noise reduction fell back during this call (deadline guard).
     pub ns_fallback: bool,
+    /// T025: `Yüksek (yapay zekâ)` could not be loaded or broke (`DspControl::high_failed`);
+    /// said instead of `ns_fallback`, whose reason (a busy computer) would be wrong.
+    pub ns_high_failed: bool,
     /// T018: push-to-talk waits for the macOS "Input Monitoring" permission (macOS trial only;
     /// always `false` on Windows).
     pub ptt_needs_permission: bool,
@@ -196,7 +199,9 @@ pub fn active(i: &WarnInput) -> Vec<Text> {
     if i.ptt_mode && i.hotkey.elevated_foreground {
         out.push(ELEVATED_PTT);
     }
-    if i.ns_fallback {
+    if i.ns_high_failed {
+        out.push(NS_HIGH_FAILED);
+    } else if i.ns_fallback {
         out.push(NS_FALLBACK);
     }
     if i.bluetooth_capture {
@@ -404,6 +409,10 @@ mod tests {
         i.audio_lost = true;
         assert_eq!(active(&i), [LOST, NS_FALLBACK, BLUETOOTH]);
         assert!(NS_FALLBACK.tr.contains("devam ediyor"));
+        // T025: a broken engine is not blamed on a busy computer.
+        i.ns_high_failed = true;
+        assert_eq!(active(&i), [LOST, NS_HIGH_FAILED, BLUETOOTH]);
+        assert!(NS_HIGH_FAILED.tr.contains("devam ediyor"));
     }
 
     /// The app decides `ns_fallback` per call from the engine's counter.

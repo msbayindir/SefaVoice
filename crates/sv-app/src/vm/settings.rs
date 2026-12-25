@@ -3,9 +3,9 @@
 //! - **Quality (T008A-F10):** the outgoing processing mode lives in exactly one place, the
 //!   settings file field `voice.ns_mode`. The app copies it into the lock-free `DspControl`
 //!   the TX chain reads (at start and on every change) and never sends `SetNsMode` (the chain
-//!   factory ignores the controller's copy). `Ham`, `Hafif` and `Güçlü` (T008-B1) exist; a
-//!   file that says `High` (not built yet) or an unknown value runs as `Hafif` and is shown as
-//!   such (the unknown value is mapped by `sv-core`'s `NsMode` deserialiser, so the rest of the
+//!   factory ignores the controller's copy). `Ham`, `Hafif`, `Güçlü` (T008-B1) and,
+//!   where it is built in ([`HIGH_OFFERED`], T025), `Yüksek (yapay zekâ)` exist; a stored
+//!   `High` without it or an unknown value runs as `Hafif` and is shown as such (the unknown value is mapped by `sv-core`'s `NsMode` deserialiser, so the rest of the
 //!   file still loads).
 //! - **Load note (T011-D6):** a settings file that was invalid, unreadable, too large or written
 //!   by a newer version makes the app run on defaults — PTT and hotkeys off, i.e. an **open
@@ -21,41 +21,64 @@ use sv_platform::settings_store::{LoadNote, SettingsFile};
 use super::i18n::{
     AUTOSTART_CHANGE_FAILED, AUTOSTART_OTHER, AUTOSTART_UNREADABLE, IPV6_STATUS_OFF,
     IPV6_STATUS_ON, IPV6_STATUS_UNAVAILABLE, LOAD_INVALID, LOAD_NS_RESET, LOAD_SANITIZED,
-    LOAD_TOO_NEW, LOAD_UNREADABLE, MODE_LIGHT_HINT, MODE_LIGHT_LABEL, MODE_RAW_HINT,
-    MODE_RAW_LABEL, MODE_STRONG_HINT, MODE_STRONG_LABEL, NOT_YET_ECHO, NOT_YET_HIGH, NOT_YET_RX,
-    PORT_INVALID, RESTART_NOTE, SAVE_BLOCKED, STUN_SERVER_INVALID, Text,
+    LOAD_TOO_NEW, LOAD_UNREADABLE, MODE_HIGH_HINT, MODE_HIGH_LABEL, MODE_LIGHT_HINT,
+    MODE_LIGHT_LABEL, MODE_RAW_HINT, MODE_RAW_LABEL, MODE_STRONG_HINT, MODE_STRONG_LABEL,
+    NOT_YET_ECHO, NOT_YET_RX, PORT_INVALID, RESTART_NOTE, SAVE_BLOCKED, STUN_SERVER_INVALID, Text,
 };
 
 /// Fixed UDP port used when the settings do not name one (T006 behaviour).
 pub const DEFAULT_PORT: u16 = 47_820;
 
-/// Outgoing modes offered, in display order (no "High (AI)": not built yet).
+/// `Yüksek (yapay zekâ)` is built into this app (T025): feature `ai-ns`, on the systems whose
+/// window and processing chain are built. `app.rs` checks at compile time that `sv-dsp` agrees.
+pub const HIGH_OFFERED: bool = cfg!(all(feature = "ai-ns", any(windows, target_os = "macos")));
+
+/// Outgoing modes offered, in display order.
+#[cfg(all(feature = "ai-ns", any(windows, target_os = "macos")))]
+pub const OFFERED_MODES: [NsMode; 4] = [NsMode::Raw, NsMode::Light, NsMode::Strong, NsMode::High];
+/// Outgoing modes offered, in display order (this build has no `Yüksek`).
+#[cfg(not(all(feature = "ai-ns", any(windows, target_os = "macos"))))]
 pub const OFFERED_MODES: [NsMode; 3] = [NsMode::Raw, NsMode::Light, NsMode::Strong];
 
-/// Effective mode of a stored value (`High` is not available → `Light`).
+/// Effective mode of a stored value (`High` → `Light` where it is not built in).
 pub const fn effective_mode(stored: NsMode) -> NsMode {
+    effective_mode_with(stored, HIGH_OFFERED)
+}
+
+const fn effective_mode_with(stored: NsMode, high: bool) -> NsMode {
     match stored {
         NsMode::Raw => NsMode::Raw,
         NsMode::Strong => NsMode::Strong,
+        NsMode::High if high => NsMode::High,
         NsMode::Light | NsMode::High => NsMode::Light,
     }
 }
 
-/// Mode name.
+/// Name of a mode as it runs ([`effective_mode`]).
 pub const fn mode_label(m: NsMode) -> Text {
-    match effective_mode(m) {
+    label_of(effective_mode(m))
+}
+
+const fn label_of(m: NsMode) -> Text {
+    match m {
         NsMode::Raw => MODE_RAW_LABEL,
         NsMode::Strong => MODE_STRONG_LABEL,
-        NsMode::Light | NsMode::High => MODE_LIGHT_LABEL,
+        NsMode::Light => MODE_LIGHT_LABEL,
+        NsMode::High => MODE_HIGH_LABEL,
     }
 }
 
-/// Mode explanation (one line under each option).
+/// Explanation of a mode as it runs (one line under each option).
 pub const fn mode_hint(m: NsMode) -> Text {
-    match effective_mode(m) {
+    hint_of(effective_mode(m))
+}
+
+const fn hint_of(m: NsMode) -> Text {
+    match m {
         NsMode::Raw => MODE_RAW_HINT,
         NsMode::Strong => MODE_STRONG_HINT,
-        NsMode::Light | NsMode::High => MODE_LIGHT_HINT,
+        NsMode::Light => MODE_LIGHT_HINT,
+        NsMode::High => MODE_HIGH_HINT,
     }
 }
 
@@ -107,7 +130,7 @@ pub fn needs_restart(started: &SettingsFile, now: &SettingsFile) -> bool {
 }
 
 /// Features shown as "not yet available" (disabled), never as working.
-pub const NOT_YET: [Text; 3] = [NOT_YET_HIGH, NOT_YET_ECHO, NOT_YET_RX];
+pub const NOT_YET: [Text; 2] = [NOT_YET_ECHO, NOT_YET_RX];
 
 /// Warning for the way the settings file was loaded (`None`: nothing to say).
 pub const fn load_warning(note: LoadNote) -> Option<Text> {
@@ -471,19 +494,20 @@ mod tests {
         }
     }
 
-    /// T008A-F10: the stored mode is the single source; `High` is not offered and runs as
-    /// `Light`; the choice survives a save/load round trip.
+    /// T008A-F10: the stored mode is the single source; `High` is offered only where it is
+    /// built in and runs as `Light` elsewhere (T025); the choice survives a save/load round trip.
     #[test]
     fn quality_mode_single_source_and_persistence() {
         assert_eq!(effective_mode(NsMode::Raw), NsMode::Raw);
         assert_eq!(effective_mode(NsMode::Light), NsMode::Light);
-        assert_eq!(effective_mode(NsMode::High), NsMode::Light);
         assert_eq!(effective_mode(NsMode::Strong), NsMode::Strong);
-        assert!(!OFFERED_MODES.contains(&NsMode::High));
+        assert_eq!(effective_mode_with(NsMode::High, false), NsMode::Light);
+        assert_eq!(effective_mode_with(NsMode::High, true), NsMode::High);
+        assert_eq!(OFFERED_MODES.contains(&NsMode::High), HIGH_OFFERED);
         assert_eq!(
-            OFFERED_MODES,
+            OFFERED_MODES[..3],
             [NsMode::Raw, NsMode::Light, NsMode::Strong],
-            "Ham / Hafif / Güçlü, in this order"
+            "Ham / Hafif / Güçlü, in this order (then Yüksek)"
         );
         // Every offered mode runs as itself and has its own name and explanation.
         for m in OFFERED_MODES {
@@ -520,24 +544,35 @@ mod tests {
         assert!(!h.contains("yok eder") && !h.contains("siler"), "{h}");
         let mut f = SettingsFile::default();
         assert_eq!(f.settings.voice.ns_mode, NsMode::Light, "default");
-        for m in [NsMode::Raw, NsMode::Strong, NsMode::Light] {
+        for m in [NsMode::Raw, NsMode::Strong, NsMode::High, NsMode::Light] {
             f.settings.voice.ns_mode = m;
             let back = parse(&to_text(&f).unwrap());
             assert_eq!(back.note, LoadNote::Ok);
             assert_eq!(back.file.settings.voice.ns_mode, m);
         }
-        assert_eq!(
-            mode_label(effective_mode(NsMode::High)),
-            mode_label(NsMode::Light)
-        );
+        let shown = if HIGH_OFFERED {
+            NsMode::High
+        } else {
+            NsMode::Light
+        };
+        assert_eq!(mode_label(NsMode::High), label_of(shown));
+        assert_eq!(mode_hint(NsMode::High), hint_of(shown));
+        // T025: the texts of `Yüksek`, on every build: name, limit, cost, added delay
+        // (`HIGH_NS_LATENCY` − `Hafif` = 2066 samples, pinned in `sv-dsp/src/high.rs`).
+        assert_eq!(label_of(NsMode::High), MODE_HIGH_LABEL);
+        let h = hint_of(NsMode::High);
+        assert!(h.tr.contains("Konuşurken araya giren sesleri"), "{h:?}");
+        assert!(h.tr.contains("tam silmez") && h.en.contains("does not fully remove"));
+        assert!(h.tr.contains("kendiliğinden Hafif'e geçer") && h.en.contains("switches to Light"));
+        assert!(h.tr.contains("yaklaşık 43 ms daha geç") && h.en.contains("about 43 ms later"));
         for t in NOT_YET {
             assert!(t.tr.ends_with("henüz yok"), "{t:?}");
             assert!(t.en.ends_with("not available yet"), "{t:?}");
         }
     }
 
-    /// T008-B1: files written before `Güçlü` existed still load; a stored `High` (never
-    /// offered) and an unknown or damaged mode value run as `Hafif` **without** discarding the
+    /// T008-B1: files written before `Güçlü` existed still load; a stored `High` is
+    /// known (runs as `Hafif` where it is not built in), an unknown or damaged mode value runs as `Hafif` **without** discarding the
     /// rest of the file (PTT and hotkeys stay as the user set them, no "defaults in use" note).
     /// T008-B1 fix 1 (LOW-1) and text follow-up: an unknown value is reported with its own
     /// neutral note (`NsModeReset`), not silently `Ok` and not as the PTT/hotkey "values

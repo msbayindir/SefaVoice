@@ -11,7 +11,8 @@
 //! - **Kipler** ([`DspControl`], atomik): `Ham` = HPF, NS ve AGC2 devre dışı (çıkış, girişin
 //!   NS gecikmesi kadar gecikmiş hâli; limiter eşik altında bit düzeyinde geçirgen),
 //!   `Hafif` = hepsi açık (sonora NS Moderate), `Güçlü` = hepsi açık, NS yerine
-//!   [`crate::strong::StrongNs`] (T008-B1). `Yüksek (AI)` yoktur, `Hafif` gibi davranır.
+//!   [`crate::strong::StrongNs`] (T008-B1). `Yüksek (yapay zekâ)` yalnız `ai-ns` özelliğiyle
+//!   derlenir (T025, `crate::high`: bu aşamayı sarar); yoksa `Hafif` gibi davranır.
 //! - **Ürün NS aşaması** ([`SonoraSwitch`], `NsEngineKind::Sonora`): `Hafif` ve `Güçlü`
 //!   motorları **ikisi de her blokta çalışır** (durumları sıcak kalır). Gecikme: `Ham` ve
 //!   `Hafif` 334 örnek, `Güçlü` 814 örnek (334 + 480 örnek ileri bakış; T008-B1 düzeltme 1,
@@ -205,19 +206,51 @@ fn mode_from_u8(v: u8) -> NsMode {
 #[derive(Debug, Clone)]
 pub struct DspControl {
     mode: Arc<AtomicU8>,
+    /// `Yüksek` işçileri (bu denetimle kurulan zincirler). Ses thread'i dokunmaz.
+    #[cfg(feature = "ai-ns")]
+    high: Arc<crate::high::Workers>,
 }
+
+/// `Yüksek (yapay zekâ)` bu derlemede var mı (`ai-ns` özelliği).
+pub const HIGH_AVAILABLE: bool = cfg!(feature = "ai-ns");
 
 impl DspControl {
     /// Yeni denetim.
     pub fn new(mode: NsMode) -> Self {
         Self {
             mode: Arc::new(AtomicU8::new(mode_to_u8(mode))),
+            #[cfg(feature = "ai-ns")]
+            high: Arc::default(),
         }
     }
 
-    /// İstenen kip (RT güvenli: tek atomik yazma).
+    /// İstenen kip. RT güvenli (tek atomik yazma); **`High` hariç** (`ai-ns`): işçiyi uyandırır,
+    /// ilk seferde başlatır (kilit + thread kurma) → yalnız arayüz/denetim thread'inden.
     pub fn set_mode(&self, mode: NsMode) {
         self.mode.store(mode_to_u8(mode), Ordering::Relaxed);
+        #[cfg(feature = "ai-ns")]
+        if mode == NsMode::High {
+            self.high.request();
+        }
+    }
+
+    /// `Yüksek` seçili ama motoru yüklenemedi ya da bozuldu (yeniden seçilince denenir).
+    /// Arayüz thread'i içindir (kilit); `ai-ns` kapalıyken hep `false`.
+    pub fn high_failed(&self) -> bool {
+        #[cfg(feature = "ai-ns")]
+        {
+            self.mode() == NsMode::High && self.high.failed()
+        }
+        #[cfg(not(feature = "ai-ns"))]
+        {
+            false
+        }
+    }
+
+    /// `Yüksek` işçileri (yalnız zincir kurulumu ve testler).
+    #[cfg(feature = "ai-ns")]
+    pub(crate) fn high_workers(&self) -> &crate::high::Workers {
+        &self.high
     }
 
     /// İstenen kip.
@@ -225,11 +258,12 @@ impl DspControl {
         mode_from_u8(self.mode.load(Ordering::Relaxed))
     }
 
-    /// Zincirin uyguladığı kip: `High` → `Light` (AI yok); `Raw`, `Light`, `Strong` aynen.
+    /// Zincirin uyguladığı kip: `High`, `ai-ns` yoksa `Light`; diğerleri aynen.
     pub fn effective_mode(&self) -> NsMode {
         match self.mode() {
             NsMode::Raw => NsMode::Raw,
             NsMode::Strong => NsMode::Strong,
+            NsMode::High if HIGH_AVAILABLE => NsMode::High,
             NsMode::Light | NsMode::High => NsMode::Light,
         }
     }
@@ -600,7 +634,7 @@ impl SonoraSwitch {
 
 /// `v`'yi `target`'a en çok `step` kadar yaklaştırır.
 #[inline]
-fn approach(v: f32, target: f32, step: f32) -> f32 {
+pub(crate) fn approach(v: f32, target: f32, step: f32) -> f32 {
     if v < target {
         (v + step).min(target)
     } else if v > target {
@@ -735,7 +769,12 @@ fn push_post(chain: &mut TxChain, s: Box<dyn TxStage>) -> Result<(), DspError> {
 /// NS motorunu kurar (RT dışında).
 pub fn build_noise_suppressor(cfg: &DspConfig, control: &DspControl) -> Box<dyn NoiseSuppressor> {
     match cfg.engine {
-        NsEngineKind::Sonora => Box::new(SonoraSwitch::new(cfg.sonora_level, control.clone())),
+        NsEngineKind::Sonora => {
+            let switch = SonoraSwitch::new(cfg.sonora_level, control.clone());
+            #[cfg(feature = "ai-ns")]
+            let switch = crate::high::HighSwitch::new(switch, control, crate::high::dfn3_factory());
+            Box::new(switch)
+        }
         NsEngineKind::SonoraStrong => Box::new(Moded::new(StrongNs::new(), control.clone())),
         #[cfg(feature = "eval-engines")]
         NsEngineKind::Nnnoiseless => Box::new(Moded::new(NnnoiseNs::new(), control.clone())),
@@ -1003,7 +1042,15 @@ mod tests {
         assert_eq!(c.mode(), NsMode::Light);
         c.set_mode(NsMode::High);
         assert_eq!(c.mode(), NsMode::High);
-        assert_eq!(c.effective_mode(), NsMode::Light);
+        assert_eq!(
+            c.effective_mode(),
+            if HIGH_AVAILABLE {
+                NsMode::High
+            } else {
+                NsMode::Light
+            }
+        );
+        assert!(!c.high_failed());
         c.set_mode(NsMode::Strong);
         assert_eq!(c.mode(), NsMode::Strong);
         assert_eq!(c.effective_mode(), NsMode::Strong);

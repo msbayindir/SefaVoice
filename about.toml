@@ -40,3 +40,8 @@ accepted = ["OFL-1.1", "Ubuntu-font-1.0"]
 # grafiğinde olduğundan cargo-about onu da listeler).
 [assert_no_alloc]
 accepted = ["BSD-1-Clause"]
+
+# T025 (`Yüksek`): yalnız derleme zamanı proc-macro zincirinde (deep-filter-rt → … →
+# const-random-macro); ikiliye bağlanmaz (deny.toml'daki istisna ile aynı).
+[tiny-keccak]
+accepted = ["CC0-1.0"]

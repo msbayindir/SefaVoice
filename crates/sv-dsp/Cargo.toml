@@ -19,6 +19,11 @@ sonora-simd.workspace = true
 # Evaluation-only engine (T008-A F1): not RT-safe across threads, kept out of product
 # builds; enabled only via the `eval-engines` feature below.
 nnnoiseless = { workspace = true, optional = true }
+# `Yüksek` (T025 stage 1): DeepFilterNet3 inference, only behind `ai-ns`.
+deep-filter-rt = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }
+# Bounded SPSC rings to the isolated worker (already in Cargo.lock).
+rtrb = { workspace = true, optional = true }
 thiserror.workspace = true
 [features]
 default = []
@@ -26,7 +31,12 @@ default = []
 # Enable: `--features sv-dsp/eval-engines` (sv-engine's dev-dependency enables it for
 # `cargo test --workspace`).
 eval-engines = ["dep:nnnoiseless"]
+# AI noise suppression (`Yüksek`, T025): enabled only by sv-app. Off = the crate builds and
+# behaves exactly as without it.
+ai-ns = ["dep:deep-filter-rt", "dep:ndarray", "dep:rtrb"]
 [dev-dependencies]
+# The crate's own tests always build `Yüksek` (T025), also under `cargo test --workspace`.
+sv-dsp = { path = ".", features = ["ai-ns"] }
 # Sıcak yolda allocation yokluğu testi (tests/no_alloc.rs).
 assert_no_alloc.workspace = true
 [lints]
