@@ -35,6 +35,9 @@ exceptions = [
     { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
     # Debug derlemede RT allocation denetimi (CLAUDE.md "assert_no_alloc").
     { crate = "assert_no_alloc", allow = ["BSD-1-Clause"] },
+    # T025: yalnız derleme zamanı (deep-filter-rt → rust-ini → … → const-random-macro, proc-macro);
+    # ürün ikilisine bağlanmaz. CC0-1.0 kamu malı adamasıdır. Yalnızca bu crate için.
+    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
 ]
 
 [licenses.private]
