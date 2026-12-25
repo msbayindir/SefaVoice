@@ -14,7 +14,7 @@ exclude = ["spikes"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96"
 publish = false
 license = "MIT"
 repository = "https://github.com/msbayindir/SefaVoice"
@@ -76,8 +76,11 @@ sonora = "=0.3.0"
 sonora-agc2 = { version = "=0.3.0", default-features = false }
 sonora-simd = { version = "=0.3.0", default-features = false }
 nnnoiseless = { version = "=0.5.2", default-features = false }
-# AI çıkarım bağımlılıkları (tract vb.) T008 bake-off'undan sonra entegratör sırasıyla
-# eklenir (ADR-005 Ek B: `cargo deny`/`cargo audit` istisnasız geçmeli).
+# T025 stage 1: standard DeepFilterNet3 on tract 0.23 (`Yüksek`, feature `sv-dsp/ai-ns`).
+# Weights embedded in the package (unmodified upstream ONNX); no build script, no download.
+deep-filter-rt = "=0.2.0"
+# The array views `DfTract::process` takes (the version deep-filter-rt uses).
+ndarray = { version = "0.17", default-features = false }
 
 # --- ağ ve güvenlik (ADR-001, ADR-002, ADR-008) ---
 quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

@@ -259,6 +259,7 @@ fn banners(app: &SefaApp) -> Vec<(Notice, &'static str)> {
             .as_ref()
             .is_some_and(|p| p.ptt_possible_for(&app.settings.settings.voice)),
         ns_fallback: app.ns_fallback,
+        ns_high_failed: app.dsp.high_failed(),
         ptt_needs_permission: needs_permission(app),
         ptt_key_unusable: vm::hotkey::ptt_key_unusable(
             CURRENT,

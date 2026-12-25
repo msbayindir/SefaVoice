@@ -29,7 +29,9 @@ portable distribution from:
 4. rust-standard-library-COPYRIGHT.html - copied from the pinned Rust toolchain
    (share/doc/rust/COPYRIGHT-library.html); the Rust standard library is statically linked.
 5. The files in this folder (licenses/third-party/ of the repository), copied verbatim:
-     - sonora-webrtc-BSD-3-Clause.txt - WebRTC / sonora notice (also in item 1).
+     - sonora-webrtc-BSD-3-Clause.txt - WebRTC / sonora notice (also in item 1);
+     - DeepFilterNet3-MIT.txt - code and model weights of the "High (AI)" noise
+       suppression (the code's license is also in item 1).
 
 Static Microsoft C/C++ runtime
 ------------------------------
@@ -40,4 +42,6 @@ no separate notice text is shipped for it. (Not reviewed by a lawyer.)
 
 Models
 ------
-No AI model files are distributed (the models/ folder does not exist in this release).
+The "High (AI)" noise suppression uses the DeepFilterNet3 model (MIT OR Apache-2.0). Its
+weights are embedded in the executable; nothing is downloaded. No separate model files are
+distributed (there is no models/ folder). Notice: DeepFilterNet3-MIT.txt.

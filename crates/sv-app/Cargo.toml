@@ -11,6 +11,12 @@ repository.workspace = true
 name = "sefavoice"
 path = "src/main.rs"
 
+[features]
+default = ["ai-ns"]
+# T025: `Yüksek (yapay zekâ)` noise suppression (Windows and macOS: where sv-dsp is linked).
+# Without it the option is not offered and a saved `High` runs as `Hafif`.
+ai-ns = ["sv-dsp/ai-ns"]
+
 # T012: the pure view-model modules (`src/vm/`) build and test on every OS; the eframe
 # window builds on Windows and (T015-B, ADR-011 trial) macOS. eframe is built without the
 # Linux winit backends, so it does not compile on Linux; WASAPI and Win32 code stay

@@ -1593,7 +1593,8 @@ mod strong_round2 {
 /// ([`strong_gate`]).
 ///
 /// External engines (the spike) read `DIR/work/s<k>_{full,bg}.f32` (high-passed input, raw
-/// little-endian f32) and write files with the same names to their own directory.
+/// little-endian f32; `DIR/work/raw/` has them before the high-pass) and write files with the
+/// same names to their own directory.
 mod real_speech {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -2272,6 +2273,13 @@ mod real_speech {
         for (k, i) in inputs.iter().enumerate() {
             write_f32(&work.join(format!("s{k}_full.f32")), &i.full)?;
             write_f32(&work.join(format!("s{k}_bg.f32")), &i.bg)?;
+        }
+        // Chain input before the HPF, for external runs of a whole stage (`HighSwitch`).
+        let raw = work.join("raw");
+        fs::create_dir_all(&raw).map_err(|e| format!("{}: {e}", raw.display()))?;
+        for (k, s) in scenes.iter().enumerate() {
+            write_f32(&raw.join(format!("s{k}_full.f32")), &s.full)?;
+            write_f32(&raw.join(format!("s{k}_bg.f32")), &s.bg)?;
         }
 
         let mut all = vec![PathRun {

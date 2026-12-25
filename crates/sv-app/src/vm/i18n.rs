@@ -726,10 +726,18 @@ pub const MODE_LIGHT_HINT: Text = t(
     "Fan, uğultu ve oda gürültüsünü azaltır (önerilen).",
     "Reduces fan, hum and room noise (recommended).",
 );
-/// Not available yet (disabled).
-pub const NOT_YET_HIGH: Text = t(
-    "Yüksek (yapay zekâ ile gürültü bastırma) — henüz yok",
-    "High (AI noise suppression) — not available yet",
+/// Mode name (T025).
+pub const MODE_HIGH_LABEL: Text = t("Yüksek (yapay zekâ)", "High (AI)");
+/// Mode explanation (T025: what it does, its limits, its delay compared with `Hafif`).
+pub const MODE_HIGH_HINT: Text = t(
+    "Arka plan seslerini yapay zekâ ile kısar; konuşmadığın anlarda klavye ve gıcırtı gibi sesleri \
+Güçlü'den daha çok kısar. Konuşurken araya giren sesleri (özellikle fare tıkını) tam silmez. \
+İşlemciyi daha çok kullanır; bilgisayarın yetişemezse kendiliğinden Hafif'e geçer. Sesin karşıya \
+Hafif'e göre yaklaşık 43 ms daha geç gider.",
+    "Lowers background sounds with AI; while you are not speaking it lowers sounds like typing \
+and creaking more than Strong does. It does not fully remove sounds that happen while you speak \
+(mouse clicks in particular). It uses more of the processor; if your computer cannot keep up, it \
+switches to Light by itself. Your voice reaches the other side about 43 ms later than with Light.",
 );
 /// Not available yet (disabled).
 pub const NOT_YET_ECHO: Text = t(
@@ -1584,10 +1592,19 @@ open it again.",
 );
 /// Noise reduction fell back (deadline guard, T012-E).
 pub const NS_FALLBACK: Text = t(
-    "Gürültü azaltma, bilgisayar zamanında yetişemediği için daha hafif kipe geçti. Sesin gitmeye \
-devam ediyor; oyun ya da başka programlar işlemciyi yoruyor olabilir.",
-    "Noise reduction switched to a lighter mode because the computer could not keep up. Your \
-voice is still being sent; a game or other programs may be keeping the processor busy.",
+    "Gürültü azaltma, bilgisayar zamanında yetişemediği için bu görüşmede daha hafif kipe geçti; \
+bilgisayar rahatlayınca yeniden dener. Sesin gitmeye devam ediyor; oyun ya da başka programlar \
+işlemciyi yoruyor olabilir.",
+    "Noise reduction switched to a lighter mode during this call because the computer could not \
+keep up; it tries again when the computer is less busy. Your voice is still being sent; a game or \
+other programs may be keeping the processor busy.",
+);
+/// The AI noise reduction could not start or stopped with an error (T025).
+pub const NS_HIGH_FAILED: Text = t(
+    "Yüksek (yapay zekâ) gürültü azaltma çalışmadı; Hafif kullanılıyor. Sesin gitmeye devam ediyor. \
+Ayarlar'dan yeniden seçersen bir daha denenir.",
+    "High (AI) noise reduction did not work; Light is used. Your voice is still being sent. \
+Choose it again in Settings to try once more.",
 );
 /// Settings could not be saved.
 pub const SAVE_FAILED: Text = t(
@@ -2449,7 +2466,8 @@ pub const ALL: &[Text] = &[
     MODE_RAW_HINT,
     MODE_STRONG_HINT,
     MODE_LIGHT_HINT,
-    NOT_YET_HIGH,
+    MODE_HIGH_LABEL,
+    MODE_HIGH_HINT,
     NOT_YET_ECHO,
     NOT_YET_RX,
     STANDBY_LABEL,
@@ -2618,6 +2636,7 @@ pub const ALL: &[Text] = &[
     ELEVATED_PTT,
     AUDIO_STREAM_LOST,
     NS_FALLBACK,
+    NS_HIGH_FAILED,
     SAVE_FAILED,
     OWN_CODE_LAN_ONLY,
     OWN_CODE_V6_ONLY,
@@ -3413,8 +3432,9 @@ mod tests {
     /// Language-neutral literals allowed in the non-test part of the `vm` modules (T019-D6).
     /// None of them is a sentence; each group says why it is not translated.
     const VM_NEUTRAL_LITERALS: &[&str] = &[
-        // `cfg` value; the renderer environment variable and its value (never shown).
+        // `cfg` values; the renderer environment variable and its value (never shown).
         "macos",
+        "ai-ns",
         "SEFAVOICE_RENDERER",
         "glow",
         "wgpu",

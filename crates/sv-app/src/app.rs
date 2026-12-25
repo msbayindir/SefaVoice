@@ -104,6 +104,9 @@ pub struct MicTestUi {
     pub watch: MeterWatch,
 }
 
+// T025: arayüzün `Yüksek (yapay zekâ)` seçeneği ile motorun derlenmiş olması aynı şeydir.
+const _: () = assert!(vm::settings::HIGH_OFFERED == sv_dsp::chain::HIGH_AVAILABLE);
+
 /// DSP zinciri kurucuları (oturum thread'inde, RT dışında çağrılır). Kip `control`'dan
 /// okunur; denetleyicinin `TxChainContext::ns_mode`'u kullanılmaz (kip yalnız atomikle
 /// değişir, `SetNsMode` gönderilmez — zincir yeniden kurulursa NS yeniden uyarlanırdı).
