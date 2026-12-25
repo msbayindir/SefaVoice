@@ -1228,3 +1228,20 @@ Denetçi koşuları: Linux 1088 geçti ×2, fmt/check/clippy/release temiz, Wind
 **T009-D3 (dar bantta takılma) yeniden üretimi:** soyut modelde (`bottleneck_sim` ile aynı) **aynen üretildi**: 65,0–65,8 kbps sınırda 40 kbps + FEC, 250 ms kalıcı kuyruk, %0,8–2,2 kayıp; sınır kalkınca 4 sn'de toparlanır. İnce taramada başka kilit bantları da var: 57,1–57,7 kbps (250 ms kuyruk, **%12–13 kayıp** — yeni, D3'ten kötü), 73,3–73,6, 89,4, 49,0–49,7. Örüntü: sınır bir basamağın tel hızının hemen altındaysa. Gerçek Opus'lu matris benzetiminde (tek tohum, sentetik sinyal) 65 kbps'te **üretilmedi** (48 kbps, ortalama kuyruk 25 ms); ancak 49–52 kbps'te alıcının jitter hedefi 128–178 ms'ye çıkıyor (≈ +100 ms dinleme gecikmesi). Gerçek konuşmada ve gerçek ağda durum DOĞRULANMADI. Kullanıcı etkisi (çıkarım): ≈ +210–250 ms ses gecikmesi ve aynı hattaki oyun trafiğine ≈ +250 ms ping. Algoritma bu fazda **değiştirilmedi**; bulgu açık kalır (ORTA), gerçek cihaz testi 14 ile bakılacak.
 
 **Süreç notu:** ortak `CARGO_TARGET_DIR` farklı ağaç kopyaları arasında derleme çıktısını karıştırabiliyor (doğrulayıcının ilk test koşusu başka ağacın derlemesini kullandı; yalıtılmış koşu 1099/0). Bundan sonra bağımsız inceleme koşuları yalıtılmış derleme ayarıyla yapılır; CI sonucu belirleyicidir.
+
+## T025 — Yapay zekâ gürültü engelleme (`Yüksek`)
+
+**Aşama 0/0b (yalnız ölçüm aracı; bağımsız denetim yapılmadı).** Sonuç görev dosyasında.
+
+**Aşama 1, denetim 1 (`4d83dec`, taban `8ce3ec1`): FIX_REQUIRED.** Linux: fmt, clippy, Windows çapraz clippy, `cargo deny`, `cargo audit` temiz; test 1200/0 ×2. `Ham/Hafif/Güçlü` çıktısı tabanla aynı (özellik açık ve kapalı). Gerçek zamanlı kurallar ses tarafında sağlanıyor; sessize alma/bas-konuş yolunda sızıntı bulunmadı. 18 mutanttan 5'i anlamlı biçimde hayatta kaldı (test boşluğu). CI 51710407326: Windows ve tedarik zinciri yeşil (Windows'ta 1219 test); `SefaVoice.exe` 20,7 → 57,9 MB, taşınabilir paket 8,70 → 25,87 MB; macOS paketi 7,72 → 24,68 MB.
+
+| No | Önem | Bulgu | Karar |
+|---|---|---|---|
+| T025-Y1 | YÜKSEK | `tract-linalg` Windows'ta ilk model yüklemesinde `wmic` süreci başlatıyor (kaynaktan ve Linux'ta çağrı yolundan kanıt; gerçek Windows'ta gözlenmedi): pencere parlaması/odak kaybı, antivirüs sezgisi, çıplak adla süreç arama | **Düzeltilecek** (ek tur; görev dosyası) |
+| T025-D1 | DÜŞÜK | İş parçacığı açılamazsa yeniden denenemiyor; "yeniden seç" yazısı o durumda doğru değil | Düzeltilecek |
+| T025-D2 | DÜŞÜK | Test boşlukları (5 mutant) | Düzeltilecek |
+| T025-D3 | DÜŞÜK | CI'da özellik kapalı derleme yok | Düzeltilecek |
+| T025-D4 | DÜŞÜK | Mikrofon testinde `Yüksek` düşünce not yok | Düzeltilecek |
+
+**ÇALIŞTIRILMADI / DOĞRULANMADI:** gerçek Windows/macOS cihaz, dinleme, oyunda FPS/ping (T025-GC); üst akım lisans beyanının doğrudan okunması (denetçi erişemedi; uygulayıcı SHA-256 eşleşmesini bildirdi).
+

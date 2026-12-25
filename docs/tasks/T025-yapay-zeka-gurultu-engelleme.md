@@ -47,6 +47,11 @@ Gerçek kayıtlarla (ESC-50, CC0/CC-BY; depoda yok): DFN3 + `Güçlü` kapısı 
 4. Mutasyon denemeleri (en az 6) ve sonuçları.
 5. Bağımsız denetim; kritik/yüksek açık yok.
 
+### Aşama 1 ek tur (denetim 1 sonrası, 2026-12-25)
+- **T025-Y1 (YÜKSEK):** `tract-linalg` 0.23.12 Windows'ta ilk model yüklemesinde önbellek boyutunu öğrenmek için `wmic` sürecini başlatıyor (`cache.rs` `detect()`). Ürün dış süreç başlatmaz. Çözüm sırası: (a) üst akımın desteklediği, süreç başlatmadan önbellek bilgisini veren/önceden dolduran bir yol varsa o (kaynakla kanıtlanır); (b) yoksa `third_party/tract-linalg-0.23.12/` altında **en küçük farkla** yamalı kopya (`detect()` Windows'ta `CacheInfo::default()` döner; CPUID zaten tamamlar) + kök `Cargo.toml` `[patch.crates-io]`; yamanın ne olduğu ve nedeni kopyanın yanında `SEFAVOICE-PATCH.md` dosyasında. Her iki durumda Windows CI adımı: paketlenen `SefaVoice.exe` içinde `wmic` dizgisi yok (yoksa adım kırmızı).
+- **T025-D1…D4:** iş parçacığı açılamazsa yeniden denenebilsin (ya da yazı düzeltilsin); eksik testler (kapalı kapıda geç blok, boşta bırakınca iş parçacığı biter, blok başına en çok bir uyandırma, yeni koşuda yeniden başlama, yeniden yüklemede koruma sıfırlanır); CI'da özellik kapalı derleme adımı; mikrofon testinde de `Yüksek` düşünce/bozulunca aynı not.
+- **Ek yetkili dosyalar:** `third_party/**`, `.github/workflows/ci.yml`, `crates/sv-app/src/` içinde mikrofon testi notu için gereken dosya(lar).
+
 ## Kabul kriterleri (aşama 0)
 1. Tablo ve WAV dosyaları üretildi; her sayı için donanım, yük koşulu ve yöntem yazıldı. Çalışmayan yol "ÇALIŞTIRILMADI" diye yazılır, tahmin sayı yazılmaz.
 2. Ürün derlemesi değişmedi: `cargo build --release --locked` çıktısına yeni paket girmedi (`cargo tree` ile gösterilir); kapılar yeşil.
